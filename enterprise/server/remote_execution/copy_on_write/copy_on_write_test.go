@@ -194,7 +194,7 @@ func TestCOW_EagerFetchChunksOption(t *testing.T) {
 		digests[i] = d
 		path := filepath.Join(testfs.MakeTempDir(t), fmt.Sprintf("chunk-%d", i))
 		require.NoError(t, os.WriteFile(path, data, 0644))
-		require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d}, path))
+		require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d}, path, repb.DigestFunction_BLAKE3))
 	}
 
 	newStore := func(eagerFetchChunks int) (*copy_on_write.COWStore, []*copy_on_write.Mmap) {
@@ -1157,7 +1157,7 @@ func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
 		digests[i] = d
 		path := filepath.Join(testfs.MakeTempDir(t), "chunk")
 		require.NoError(t, os.WriteFile(path, data[i], 0644))
-		require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d}, path))
+		require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d}, path, repb.DigestFunction_BLAKE3))
 	}
 	newStore := func() *copy_on_write.COWStore {
 		dir := filepath.Join(testfs.MakeTempDir(t), snaputil.MemoryFileName)
@@ -1252,7 +1252,7 @@ func BenchmarkAcquireUFFDChunk(b *testing.B) {
 		digests[i] = d
 		p := filepath.Join(tmpDir, fmt.Sprintf("chunk-%d", i))
 		require.NoError(b, os.WriteFile(p, data, 0644))
-		require.NoError(b, fc.AddFile(ctx, &repb.FileNode{Digest: d}, p))
+		require.NoError(b, fc.AddFile(ctx, &repb.FileNode{Digest: d}, p, repb.DigestFunction_BLAKE3))
 	}
 
 	newStore := func(tb testing.TB) *copy_on_write.COWStore {

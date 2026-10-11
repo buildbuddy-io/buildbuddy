@@ -113,7 +113,7 @@ func GetArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient 
 	}
 
 	node := &repb.FileNode{Digest: d}
-	fetchedLocally := localCache.FastLinkFile(ctx, node, outputPath)
+	fetchedLocally := localCache.FastLinkFile(ctx, node, outputPath, repb.DigestFunction_BLAKE3)
 	if fetchedLocally {
 		return ChunkSourceLocalFilecache, nil
 	}
@@ -276,8 +276,8 @@ func cacheLocally(ctx context.Context, localCache interfaces.FileCache, d *repb.
 	fileNode := &repb.FileNode{Digest: d}
 	// Snapshot files are keyed by content digest, so a file that is already
 	// in the file cache doesn't need to be saved again.
-	if !localCache.ContainsFile(ctx, fileNode) {
-		if err := localCache.AddFile(ctx, fileNode, path); err != nil {
+	if !localCache.ContainsFile(ctx, fileNode, repb.DigestFunction_BLAKE3) {
+		if err := localCache.AddFile(ctx, fileNode, path, repb.DigestFunction_BLAKE3); err != nil {
 			return false, err
 		}
 		return true, nil

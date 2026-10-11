@@ -2452,7 +2452,7 @@ type mapFileCache struct {
 	files map[string][]byte
 }
 
-func (c *mapFileCache) Read(ctx context.Context, node *repb.FileNode) ([]byte, error) {
+func (c *mapFileCache) Read(ctx context.Context, node *repb.FileNode, _ repb.DigestFunction_Value) ([]byte, error) {
 	b, ok := c.files[node.GetDigest().GetHash()]
 	if !ok {
 		return nil, status.NotFoundError("not in file cache")
@@ -2460,7 +2460,7 @@ func (c *mapFileCache) Read(ctx context.Context, node *repb.FileNode) ([]byte, e
 	return b, nil
 }
 
-func (c *mapFileCache) Write(ctx context.Context, node *repb.FileNode, b []byte) (int, error) {
+func (c *mapFileCache) Write(ctx context.Context, node *repb.FileNode, b []byte, _ repb.DigestFunction_Value) (int, error) {
 	c.files[node.GetDigest().GetHash()] = b
 	return len(b), nil
 }

@@ -119,7 +119,7 @@ func checkLegacyFormat(format diskimage.Format) error {
 func AddDiskImageToFileCache(ctx context.Context, fileCache interfaces.FileCache, containerImage string, format diskimage.Format, imagePath string) error {
 	sharedCtx := sharedFileCacheContext(ctx, fileCache)
 	node := diskImageFileNode(containerImage, format)
-	return fileCache.AddFile(sharedCtx, node, imagePath)
+	return fileCache.AddFile(sharedCtx, node, imagePath, repb.DigestFunction_SHA256)
 }
 
 // getDiskImagesPath returns the parent directory where legacy disk images are
@@ -203,10 +203,10 @@ func MigrateImagesToFileCache(ctx context.Context, fileCache interfaces.FileCach
 			continue
 		}
 		node := diskImageFileNodeFromKey(cacheKey)
-		if fileCache.ContainsFile(sharedCtx, node) {
+		if fileCache.ContainsFile(sharedCtx, node, repb.DigestFunction_SHA256) {
 			continue
 		}
-		if err := fileCache.AddFile(sharedCtx, node, legacyPath); err != nil {
+		if err := fileCache.AddFile(sharedCtx, node, legacyPath, repb.DigestFunction_SHA256); err != nil {
 			return fmt.Errorf("add legacy disk image %q to filecache: %w", legacyPath, err)
 		}
 		log.Infof("Migrated legacy ext4 image with cache key %q from %q to filecache", cacheKey, legacyPath)
@@ -229,7 +229,7 @@ func LinkCachedImage(ctx context.Context, fileCache interfaces.FileCache, cacheR
 	if useFileCache(fileCache) {
 		sharedCtx := sharedFileCacheContext(ctx, fileCache)
 		node := diskImageFileNode(containerImage, format)
-		if ok := fileCache.FastLinkFile(sharedCtx, node, outputPath); ok {
+		if ok := fileCache.FastLinkFile(sharedCtx, node, outputPath, repb.DigestFunction_SHA256); ok {
 			log.CtxDebugf(ctx, "Linked cached %q disk image to %q", containerImage, outputPath)
 			return nil
 		}
@@ -261,7 +261,7 @@ func IsImageCached(ctx context.Context, fileCache interfaces.FileCache, cacheRoo
 	if useFileCache(fileCache) {
 		sharedCtx := sharedFileCacheContext(ctx, fileCache)
 		node := diskImageFileNode(containerImage, format)
-		return fileCache.ContainsFile(sharedCtx, node), nil
+		return fileCache.ContainsFile(sharedCtx, node, repb.DigestFunction_SHA256), nil
 	}
 	if err := checkLegacyFormat(format); err != nil {
 		return false, err
