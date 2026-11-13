@@ -82,7 +82,7 @@ var (
 	maxLabels   = 20
 	maxLabelLen = 50
 
-	// Snapshotted at registration so heartbeats don't re-walk the flagset.
+	// Snapshotted at registration so details responses don't re-walk the flagset.
 	configuredFlagsCache atomic.Pointer[[]string]
 )
 
@@ -449,11 +449,6 @@ func openStream(ctx context.Context, client cppb.CacheProxyRegistryClient, summa
 // sendHeartbeat writes one message to the stream.
 func sendHeartbeat(stream cppb.CacheProxyRegistry_RegisterAndStreamHeartbeatClient, req *cppb.RegisterCacheProxyRequest) error {
 	summary := req.GetSummary()
-	if summary != nil {
-		if flags := configuredFlagsCache.Load(); flags != nil {
-			summary.ConfiguredFlags = *flags
-		}
-	}
 	if req.Details == nil {
 		req.Details = &cppb.CacheProxyDetails{}
 	}
