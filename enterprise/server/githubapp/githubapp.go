@@ -1200,6 +1200,29 @@ func normalizeTemplateURL(templateURL string) (string, error) {
 	return repoURL.String(), nil
 }
 
+func isDirectoryWithinRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	dir, err := os.OpenInRoot(root, rel)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	fileInfo, err := dir.Stat()
+	return err == nil && fileInfo.IsDir()
+}
+
+func removeGitHubWorkflows(templateDir string) error {
+	root, err := os.OpenRoot(templateDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.RemoveAll(".github/workflows")
+}
+
 // TODO(siggisim): consider moving template cloning to a remote action if it causes us troubles doing this on apps.
 func cloneTemplate(email, tmpDirName, token, srcURL, destURL, srcDir, destDir string, templateVariables map[string]string, needsInit bool) error {
 	// Make a temporary directory for the template
@@ -1227,7 +1250,7 @@ func cloneTemplate(email, tmpDirName, token, srcURL, destURL, srcDir, destDir st
 		return err
 	}
 	// Remove any github workflows directories, because we won't have permission to create them
-	err = os.RemoveAll(filepath.Join(templateTmpDir, ".github/workflows"))
+	err = removeGitHubWorkflows(templateTmpDir)
 	if err != nil {
 		return err
 	}
@@ -1236,8 +1259,7 @@ func cloneTemplate(email, tmpDirName, token, srcURL, destURL, srcDir, destDir st
 		return status.FailedPreconditionErrorf("invalid template path: %q", srcDir)
 	}
 	path := filepath.Join(templateTmpDir, srcDir)
-	// Intentionally using Lstat to avoid following symlinks
-	if fileInfo, err := os.Lstat(path); err != nil || !fileInfo.IsDir() {
+	if !isDirectoryWithinRoot(templateTmpDir, path) {
 		return status.FailedPreconditionErrorf("not a valid directory: %q", srcDir)
 	}
 	// Replace any template variables

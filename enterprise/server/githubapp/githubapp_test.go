@@ -311,6 +311,28 @@ func TestReplaceRejectsSymlink(t *testing.T) {
 	require.Equal(t, "before", string(contents))
 }
 
+func TestTemplateDirectoryRejectsIntermediateSymlink(t *testing.T) {
+	templateDir := t.TempDir()
+	targetDir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(targetDir, "subdir"), 0755))
+	require.NoError(t, os.Symlink(targetDir, filepath.Join(templateDir, "link")))
+
+	path := filepath.Join(templateDir, "link/subdir")
+	require.False(t, isDirectoryWithinRoot(templateDir, path))
+}
+
+func TestRemoveGitHubWorkflowsDoesNotFollowSymlink(t *testing.T) {
+	templateDir := t.TempDir()
+	targetDir := t.TempDir()
+	workflowsDir := filepath.Join(targetDir, "workflows")
+	require.NoError(t, os.Mkdir(workflowsDir, 0755))
+	require.NoError(t, os.Symlink(targetDir, filepath.Join(templateDir, ".github")))
+
+	require.Error(t, removeGitHubWorkflows(templateDir))
+	_, err := os.Stat(workflowsDir)
+	require.NoError(t, err)
+}
+
 func TestUnlinkGitHubRepo_DeletesScheduledRuns(t *testing.T) {
 	te, ctx := setupEnv(t)
 	insertRepo(t, te, ctx)
