@@ -276,25 +276,22 @@ func (d *InvocationDB) DeleteInvocation(ctx context.Context, invocationID string
 }
 
 func (d *InvocationDB) DeleteInvocationWithPermsCheck(ctx context.Context, authenticatedUser *interfaces.UserInfo, invocationID string) error {
-	if authenticatedUser == nil {
-		return status.InvalidArgumentError("authenticatedUser cannot be nil.")
-	}
-	u := *authenticatedUser
-
-	qb := query_builder.NewQuery(`DELETE FROM "Invocations"`)
-	qb.AddWhereClause("invocation_id = ?", invocationID)
-	if err := perms.AddPermissionsCheckToQuery(ctx, d.env, qb); err != nil {
-		return err
-	}
-	q, args := qb.Build()
-
 	return d.h.Transaction(ctx, func(tx interfaces.DB) error {
-		result := tx.NewQuery(ctx, "invocationdb_delete_invocation_with_perms_check").Raw(q, args...).Exec()
-		if result.Error != nil {
-			return result.Error
+		var in tables.Invocation
+		if err := tx.NewQuery(ctx, "invocationdb_get_invocation_for_delete").Raw(
+			`SELECT user_id, group_id, perms FROM "Invocations" WHERE invocation_id = ?`+d.h.SelectForUpdateModifier(),
+			invocationID).Take(&in); err != nil {
+			if db.IsRecordNotFound(err) {
+				return status.NotFoundErrorf("No invocation with id %s exists.", invocationID)
+			}
+			return err
 		}
-		if result.RowsAffected == 0 {
-			return status.NotFoundErrorf("No invocation with id %s exists that user %s has write permissions on.", invocationID, u.GetUserID())
+		if err := perms.AuthorizeWrite(authenticatedUser, getACL(&in)); err != nil {
+			return err
+		}
+		if err := tx.NewQuery(ctx, "invocationdb_delete_invocation_with_perms_check").Raw(
+			`DELETE FROM "Invocations" WHERE invocation_id = ?`, invocationID).Exec().Error; err != nil {
+			return err
 		}
 		if err := tx.NewQuery(ctx, "invocationdb_delete_executions").Raw(
 			`DELETE FROM "Executions" WHERE invocation_id = ?`, invocationID).Exec().Error; err != nil {
