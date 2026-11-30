@@ -9,6 +9,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/exptest"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/testredis"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
@@ -803,4 +804,48 @@ func TestCgroupSettings_AdditionalPIDsLimit(t *testing.T) {
 	settings := tasksize.GetCgroupSettings(ctx, env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{})
 	const wantPidsMax = 10_300 // 10K base limit + (1.5*200 = 300) CPU-based limit
 	assert.Equal(t, int64(10_300), settings.GetPidsMax())
+}
+
+func TestCgroupSettings_MemoryLimit(t *testing.T) {
+	const (
+		defaultLimit = int64(45 * tasksize.GiB)
+		higherLimit  = int64(64 * tasksize.GiB)
+	)
+	env := testenv.GetTestEnv(t)
+	exptest.Setup(t, env)
+
+	evaluator := func(flag memprovider.InMemoryFlag, ctx openfeature.FlattenedContext) (any, openfeature.ProviderResolutionDetail) {
+		variant := flag.DefaultVariant
+		switch ctx["group_id"] {
+		case "GRexempt":
+			variant = "exempt"
+		case "GRhigher":
+			variant = "higher"
+		}
+		return flag.Variants[variant], openfeature.ProviderResolutionDetail{Variant: variant}
+	}
+	provider := memprovider.NewInMemoryProvider(map[string]memprovider.InMemoryFlag{
+		"remote_execution.memory_limit_bytes": {
+			State:            memprovider.Enabled,
+			DefaultVariant:   "default",
+			Variants:         map[string]any{"default": int(defaultLimit), "higher": int(higherLimit), "exempt": 0},
+			ContextEvaluator: &evaluator,
+		},
+	})
+	require.NoError(t, openfeature.SetProviderAndWait(provider))
+
+	size := &scpb.TaskSize{EstimatedMemoryBytes: 10 * tasksize.GiB}
+	settingsForGroup := func(groupID string) *scpb.CgroupSettings {
+		return tasksize.GetCgroupSettings(t.Context(), env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{
+			TaskGroupId: groupID,
+		})
+	}
+
+	// The default and higher-limit groups use their experiment values.
+	require.Equal(t, defaultLimit, settingsForGroup("GRdefault").GetMemoryLimitBytes())
+	require.Equal(t, higherLimit, settingsForGroup("GRhigher").GetMemoryLimitBytes())
+
+	// Zero in the exempt variant leaves the field unset, so the executor
+	// skips writing memory.max for that task.
+	require.Nil(t, settingsForGroup("GRexempt").MemoryLimitBytes)
 }
