@@ -3044,14 +3044,14 @@ func (s *Store) BuildTxnForRangeSplit(leftRange *rfpb.RangeDescriptor, newRangeI
 		initialMembers[replicaID] = r.GetNhid()
 	}
 
-	// Assemble new range descriptor.
-	newRightRange := proto.Clone(leftRange).(*rfpb.RangeDescriptor)
-	newRightRange.Start = splitKey
-	newRightRange.RangeId = newRangeID
-	newRightRange.Generation += 1
-	newRightRange.Replicas = replicas
-	newRightRange.LastAddedReplicaId = nil
-	newRightRange.LastReplicaAddedAtUsec = nil
+	newRightRange := &rfpb.RangeDescriptor{
+		Start:       splitKey,
+		End:         bytes.Clone(leftRange.GetEnd()),
+		PartitionId: leftRange.GetPartitionId(),
+		RangeId:     newRangeID,
+		Replicas:    replicas,
+		Generation:  leftRange.GetGeneration() + 1,
+	}
 
 	updatedLeftRange := proto.Clone(leftRange).(*rfpb.RangeDescriptor)
 	updatedLeftRange.End = splitKey
@@ -3161,6 +3161,11 @@ func (s *Store) SplitRange(ctx context.Context, req *rfpb.SplitRangeRequest) (*r
 	remoteRD, err := s.validatedRangeAgainstMetaRange(ctx, req.GetRange())
 	if err != nil {
 		return nil, err
+	}
+
+	// Don't split while replicas are being added or removed.
+	if len(remoteRD.GetStaging()) > 0 || len(remoteRD.GetRemoved()) > 0 {
+		return nil, status.FailedPreconditionErrorf("range %d has %d staging and %d removed replicas; finish the replica changes before splitting", remoteRD.GetRangeId(), len(remoteRD.GetStaging()), len(remoteRD.GetRemoved()))
 	}
 
 	leftRange := remoteRD
