@@ -688,6 +688,80 @@ func TestGetTreeCaching(t *testing.T) {
 	assert.Less(t, fetch2Time, fetch1Time/2)
 }
 
+// Reads cached trees whose TreeCaches are too small for the buffer pool, fit
+// in it, and are bigger than its biggest buffers.
+func TestGetTreeCachingTreeCacheSizes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The TreeCache is about numDirs * fileNameLen bytes.
+		numDirs, fileNameLen int
+	}{
+		{name: "too_small_for_pool", numDirs: 3, fileNameLen: 100},
+		{name: "pooled", numDirs: 3, fileNameLen: 1 << 20},
+		{name: "bigger_than_pool_max", numDirs: 70, fileNameLen: 1 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "cache.tree_cache_write_probability", 1.0)
+			instanceName := ""
+			ctx := context.Background()
+			te := testenv.GetTestEnv(t)
+			ctx, err := prefix.AttachUserPrefixToContext(ctx, te.GetAuthenticator())
+			require.NoError(t, err)
+
+			clientConn := runCASServer(ctx, t, te)
+			bsClient := bspb.NewByteStreamClient(clientConn)
+			casClient := repb.NewContentAddressableStorageClient(clientConn)
+
+			upload := func(dir *repb.Directory) *repb.Digest {
+				d, err := cachetools.UploadProto(ctx, bsClient, instanceName, repb.DigestFunction_SHA256, dir)
+				require.NoError(t, err)
+				return d
+			}
+			// The root isn't cached, so the tree is root/child/dir-N. Long
+			// file names make the TreeCache big without many uploads.
+			fileRN, _ := testdigest.RandomCASResourceBuf(t, 100)
+			child := &repb.Directory{}
+			wantNames := []string{"child"}
+			for i := range tc.numDirs {
+				dirName := fmt.Sprintf("dir-%d", i)
+				fileName := fmt.Sprintf("%d-%s", i, strings.Repeat("a", tc.fileNameLen))
+				dirDigest := upload(&repb.Directory{
+					Files: []*repb.FileNode{{Name: fileName, Digest: fileRN.GetDigest()}},
+				})
+				child.Directories = append(child.Directories, &repb.DirectoryNode{Name: dirName, Digest: dirDigest})
+				wantNames = append(wantNames, dirName, fileName)
+			}
+			rootDigest := upload(&repb.Directory{
+				Directories: []*repb.DirectoryNode{{Name: "child", Digest: upload(child)}},
+			})
+			slices.Sort(wantNames)
+
+			readTree := func() {
+				names := cas.ReadTree(ctx, t, casClient, instanceName, rootDigest)
+				slices.Sort(names)
+				// ElementsMatch would print the long names if it failed.
+				require.True(t, slices.Equal(wantNames, names), "GetTree returned the wrong names")
+			}
+			treeCacheHits := func() float64 {
+				return testmetrics.CounterValueForLabels(t, metrics.TreeCacheLookupCount, prometheus.Labels{
+					metrics.TreeCacheLookupStatus: "hit",
+					metrics.TreeCacheLookupLevel:  "1",
+				})
+			}
+
+			// Fill the tree cache.
+			readTree()
+
+			// Tree cache writes are asynchronous, so retry until there's a hit.
+			hitsBefore := treeCacheHits()
+			for i := 0; i < 100 && treeCacheHits() == hitsBefore; i++ {
+				readTree()
+			}
+			require.Greater(t, treeCacheHits(), hitsBefore)
+		})
+	}
+}
+
 func NestForTest(t *testing.T, ctx context.Context, bsClient bspb.ByteStreamClient, instanceName string, dirToNest *repb.Directory, prefix string, levels int) (*repb.Digest, []string) {
 	outFiles := make([]string, 0)
 	rootDir := dirToNest
@@ -1636,6 +1710,16 @@ func (c *treeCacheSpy) Get(ctx context.Context, rn *rspb.ResourceName) ([]byte, 
 		c.mu.Unlock()
 	}
 	return c.Cache.Get(ctx, rn)
+}
+
+// Big TreeCaches are read with Reader instead of Get.
+func (c *treeCacheSpy) Reader(ctx context.Context, rn *rspb.ResourceName, uncompressedOffset, limit int64) (io.ReadCloser, error) {
+	if isTreeCacheRN(rn) && rn.GetCacheType() == rspb.CacheType_CAS {
+		c.mu.Lock()
+		c.blobGets++
+		c.mu.Unlock()
+	}
+	return c.Cache.Reader(ctx, rn, uncompressedOffset, limit)
 }
 
 func (c *treeCacheSpy) FindMissing(ctx context.Context, rns []*rspb.ResourceName) ([]*repb.Digest, error) {

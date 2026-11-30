@@ -1491,6 +1491,9 @@ func (c *FirecrackerContainer) shouldSaveRemoteSnapshot(ctx context.Context) boo
 	if remoteSavePolicy == platform.AlwaysSaveSnapshot {
 		return true
 	}
+	if remoteSavePolicy == platform.NeverSaveSnapshot {
+		return false
+	}
 
 	// We want to more frequently save the default snapshot, because it is used as a fallback for
 	// runs on other branches, so we want it to stay relatively up-to-date.
@@ -1544,6 +1547,9 @@ func (c *FirecrackerContainer) shouldSaveLocalSnapshot(ctx context.Context) bool
 
 	if savePolicy == platform.AlwaysSaveSnapshot {
 		return true
+	}
+	if savePolicy == platform.NeverSaveSnapshot {
+		return false
 	}
 
 	// We want to more frequently save the default snapshot, because it is used as a fallback for
@@ -3346,6 +3352,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetrics.VmExecTransportDialDurationUsec = c.vmExec.transportDialDuration.Microseconds()
 		result.VMMetrics.VmExecDialAttempts = c.vmExec.dialAttempts
 		result.VMMetrics.VmExecReadySignalReceived = c.vmExec.readySignalReceived
+		result.VMMetrics.GuestKernelImageHash = c.vmConfig.GetGuestKernelVersion()
 
 		// If a VFS (FUSE) download failed, always return that as the command
 		// error so that the task can be retried (even if the task ignored the
