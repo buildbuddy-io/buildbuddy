@@ -16,6 +16,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"gorm.io/gorm"
 
+	akpb "github.com/buildbuddy-io/buildbuddy/proto/api_key"
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	grpb "github.com/buildbuddy-io/buildbuddy/proto/group"
 	usagepb "github.com/buildbuddy-io/buildbuddy/proto/usage"
@@ -1417,6 +1418,10 @@ func PostAutoMigrate(db *gorm.DB) error {
 	dropIndexIfExists(m, "APIKeys", "value")
 	dropIndexIfExists(m, "APIKeys", "api_key_value_index")
 
+	if err := backfillAPIKeyVisibility(db); err != nil {
+		return err
+	}
+
 	type ColRef struct {
 		table  Table
 		column string
@@ -1456,6 +1461,61 @@ func PostAutoMigrate(db *gorm.DB) error {
 		}
 	}
 
+	return nil
+}
+
+// backfillAPIKeyVisibility populates APIKeys.visibility from the deprecated
+// visible_to_developers column for keys whose visibility was never written,
+// i.e. keys created before the visibility column was populated.
+//
+// This runs on every startup and is expected to stay for a long time, since
+// there is no guarantee of when a given deployment upgrades past the version
+// that introduced the visibility column. To keep it safe to run forever:
+//
+//   - It only touches rows whose visibility is still the column default (0),
+//     so it never overwrites a visibility that was explicitly written.
+//   - Consequently, a non-impersonation key must never be stored with a
+//     visibility of 0: this would be indistinguishable from an unpopulated
+//     row, and the key would be made visible to group admins on the next
+//     startup. Keys hidden from group admins need a non-zero visibility.
+//
+// Impersonation keys are skipped: they intentionally have no visibility.
+//
+// This becomes a no-op once the visible_to_developers column is dropped.
+func backfillAPIKeyVisibility(db *gorm.DB) error {
+	m := db.Migrator()
+	if !m.HasTable("APIKeys") || !m.HasColumn(&APIKey{}, "visibility") || !m.HasColumn(&APIKey{}, "visible_to_developers") {
+		return nil
+	}
+	adminsOnly := int32(akpb.Visibility_VISIBLE_TO_GROUP_ADMINS)
+	adminsAndDevelopers := int32(akpb.Visibility_VISIBLE_TO_GROUP_ADMINS | akpb.Visibility_VISIBLE_TO_DEVELOPERS)
+	// Two separate statements rather than a single CASE expression: postgres
+	// infers the type of bound parameters in a CASE as text, which can't be
+	// assigned to the integer visibility column.
+	rowsAffected := int64(0)
+	for _, u := range []struct {
+		visibleToDevelopers bool
+		visibility          int32
+	}{
+		{visibleToDevelopers: true, visibility: adminsAndDevelopers},
+		{visibleToDevelopers: false, visibility: adminsOnly},
+	} {
+		tx := db.Exec(`
+			UPDATE "APIKeys"
+			SET visibility = ?
+			WHERE impersonation = false
+			AND visibility = 0
+			AND visible_to_developers = ?`,
+			u.visibility, u.visibleToDevelopers,
+		)
+		if tx.Error != nil {
+			return tx.Error
+		}
+		rowsAffected += tx.RowsAffected
+	}
+	if rowsAffected > 0 {
+		log.Infof("Backfilled visibility of %d API keys from visible_to_developers", rowsAffected)
+	}
 	return nil
 }
 
