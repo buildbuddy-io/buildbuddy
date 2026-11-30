@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,7 +30,11 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	testmount.RunWithLimitedMountPermissions(m)
+	if os.Geteuid() != 0 {
+		testmount.RunWithLimitedMountPermissions(m)
+		return
+	}
+	os.Exit(m.Run())
 }
 
 func randomDir(subDirs []string) string {
@@ -1313,6 +1318,64 @@ func TestImageToDirectory_Ext4LayoutsAndFeatures(t *testing.T) {
 		info, err := os.Lstat(filepath.Join(outDir, "bigsparse.bin"))
 		require.NoError(t, err)
 		require.Equal(t, int64(sparseSize), info.Size())
+	})
+
+	t.Run("PreservesOwnership", func(t *testing.T) {
+		tmp := testfs.MakeTempDir(t)
+		probe := filepath.Join(tmp, "chown_probe")
+		require.NoError(t, os.WriteFile(probe, nil, 0644))
+		const wantUID, wantGID = 1234, 5678
+		canChown := os.Chown(probe, wantUID, wantGID) == nil
+
+		imgPath := filepath.Join(tmp, "owned.ext4")
+		out, err := exec.CommandContext(ctx, "/sbin/mke2fs", "-t", "ext4", "-b", "4096", imgPath, "8M").CombinedOutput()
+		require.NoError(t, err, "%s", out)
+
+		srcFile := filepath.Join(tmp, "src.txt")
+		require.NoError(t, os.WriteFile(srcFile, []byte("hello"), 0644))
+		requests := []string{
+			"mkdir /owned_dir",
+			fmt.Sprintf("write %s /owned_dir/owned.txt", srcFile),
+			"symlink /owned_dir/owned_link owned.txt",
+			fmt.Sprintf("set_inode_field /owned_dir uid %d", wantUID),
+			fmt.Sprintf("set_inode_field /owned_dir gid %d", wantGID),
+			fmt.Sprintf("set_inode_field /owned_dir/owned.txt uid %d", wantUID),
+			fmt.Sprintf("set_inode_field /owned_dir/owned.txt gid %d", wantGID),
+			fmt.Sprintf("set_inode_field /owned_dir/owned_link uid %d", wantUID),
+			fmt.Sprintf("set_inode_field /owned_dir/owned_link gid %d", wantGID),
+		}
+		cmd := exec.CommandContext(ctx, "/sbin/debugfs", "-w", imgPath)
+		cmd.Stdin = strings.NewReader(strings.Join(requests, "\n"))
+		out, err = cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+
+		for _, useGo := range []bool{false, true} {
+			modeName := "debugfs"
+			if useGo {
+				modeName = "go"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				flags.Set(t, "executor.use_go_ext4_extractor", useGo)
+				outDir := testfs.MakeTempDir(t)
+				require.NoError(t, ext4.ImageToDirectory(ctx, imgPath, outDir, []string{"/owned_dir"}))
+				if !canChown {
+					return
+				}
+				pathsToCheck := []string{"owned_dir", "owned_dir/owned.txt"}
+				if useGo {
+					// debugfs rdump does not lchown symlinks, whereas the Go extractor preserves symlink ownership too.
+					pathsToCheck = append(pathsToCheck, "owned_dir/owned_link")
+				}
+				for _, rel := range pathsToCheck {
+					info, err := os.Lstat(filepath.Join(outDir, rel))
+					require.NoError(t, err)
+					st, ok := info.Sys().(*syscall.Stat_t)
+					require.True(t, ok)
+					require.Equal(t, uint32(wantUID), st.Uid, "uid mismatch for %s", rel)
+					require.Equal(t, uint32(wantGID), st.Gid, "gid mismatch for %s", rel)
+				}
+			})
+		}
 	})
 }
 

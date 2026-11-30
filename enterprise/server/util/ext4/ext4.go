@@ -521,11 +521,17 @@ type ext4Reader struct {
 	dirCache        map[uint32]map[string]uint32
 	dirCacheEntries int
 	bytesWritten    uint64
+
+	euid        uint32
+	egid        uint32
+	warnedChown bool
 }
 
 type ext4Inode struct {
 	ino     uint32
 	mode    uint16
+	uid     uint32
+	gid     uint32
 	size    uint64
 	blocks  uint64
 	fileACL uint64
@@ -651,6 +657,8 @@ func openExt4Reader(f *os.File) (*ext4Reader, error) {
 		needsRecovery:  incompat&ext4IncompatRecover != 0,
 		inodeTables:    inodeTables,
 		inodeCacheBuf:  make([]byte, bSize),
+		euid:           uint32(os.Geteuid()),
+		egid:           uint32(os.Getegid()),
 	}, nil
 }
 
@@ -718,6 +726,8 @@ func (r *ext4Reader) readInode(ino uint32) (ext4Inode, error) {
 	}
 	le := binary.LittleEndian
 	mode := le.Uint16(raw[0x00:0x02])
+	uid := uint32(le.Uint16(raw[0x02:0x04])) | (uint32(le.Uint16(raw[0x78:0x7A])) << 16)
+	gid := uint32(le.Uint16(raw[0x18:0x1A])) | (uint32(le.Uint16(raw[0x7A:0x7C])) << 16)
 	size := uint64(le.Uint32(raw[0x04:0x08]))
 	if mode&ext4ModeMask == ext4ModeReg || (r.largeDir && mode&ext4ModeMask == ext4ModeDir) {
 		size |= uint64(le.Uint32(raw[0x6C:0x70])) << 32
@@ -741,6 +751,8 @@ func (r *ext4Reader) readInode(ino uint32) (ext4Inode, error) {
 	in := ext4Inode{
 		ino:     ino,
 		mode:    mode,
+		uid:     uid,
+		gid:     gid,
 		size:    size,
 		blocks:  blocks,
 		fileACL: fileACL,
@@ -1291,6 +1303,10 @@ func extractInode(ctx context.Context, r *ext4Reader, dirRoot *os.Root, relPrefi
 				if !existing.IsDir() {
 					return nil
 				}
+			} else if err := r.maybeChown(ctx, func(uid, gid int) error {
+				return dirRoot.Lchown(target, uid, gid)
+			}, target, in.uid, in.gid); err != nil {
+				return status.InternalErrorf("chown %q: %s", target, err)
 			}
 			if depth < ext4MaxRootFDs {
 				var err error
@@ -1346,10 +1362,15 @@ func extractInode(ctx context.Context, r *ext4Reader, dirRoot *os.Root, relPrefi
 			}
 			return status.InternalErrorf("symlink %q -> %q: %s", target, linkTarget, err)
 		}
+		if err := r.maybeChown(ctx, func(uid, gid int) error {
+			return dirRoot.Lchown(target, uid, gid)
+		}, target, in.uid, in.gid); err != nil {
+			return status.InternalErrorf("chown %q: %s", target, err)
+		}
 		return nil
 
 	case ext4ModeReg:
-		// Mask off setuid/setgid/sticky bits and ignore guest uid/gid for untrusted images.
+		// Mask off setuid/setgid/sticky bits for untrusted images.
 		perm := os.FileMode(in.mode & 0o777)
 		dst, err := dirRoot.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		if err != nil {
@@ -1359,6 +1380,7 @@ func extractInode(ctx context.Context, r *ext4Reader, dirRoot *os.Root, relPrefi
 			return status.InternalErrorf("create %q: %s", target, err)
 		}
 		copyErr := r.copyFile(ctx, in, dst)
+		chownErr := r.maybeChown(ctx, dst.Chown, target, in.uid, in.gid)
 		chmodErr := dst.Chmod(perm)
 		// Preserve mtime; guest workspace mounts use MS_NOATIME so atime is ignored.
 		chtimesErr := setFileMtime(dst, in.mtime)
@@ -1368,6 +1390,9 @@ func extractInode(ctx context.Context, r *ext4Reader, dirRoot *os.Root, relPrefi
 				return status.FromContextError(ctx)
 			}
 			return status.InternalErrorf("copy %q from ext4 image: %s", target, copyErr)
+		}
+		if chownErr != nil {
+			return status.InternalErrorf("chown %q: %s", target, chownErr)
 		}
 		if chmodErr != nil {
 			return status.InternalErrorf("chmod %q: %s", target, chmodErr)
@@ -1384,6 +1409,30 @@ func extractInode(ctx context.Context, r *ext4Reader, dirRoot *os.Root, relPrefi
 		// Skip special files (FIFOs, sockets, device nodes).
 		return nil
 	}
+}
+
+func (r *ext4Reader) maybeChown(ctx context.Context, chownFn func(int, int) error, target string, uid, gid uint32) error {
+	if (uid == r.euid && gid == r.egid) || uid == 0xFFFFFFFF || gid == 0xFFFFFFFF {
+		return nil
+	}
+	if r.euid != 0 {
+		if !r.warnedChown {
+			r.warnedChown = true
+			log.CtxWarningf(ctx, "Cannot restore ext4 ownership (%d:%d on %q) when not running as root", uid, gid, target)
+		}
+		return nil
+	}
+	if err := chownFn(int(uid), int(gid)); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EINVAL) {
+			if !r.warnedChown {
+				r.warnedChown = true
+				log.CtxWarningf(ctx, "Failed to restore ext4 ownership (%d:%d on %q): %s", uid, gid, target, err)
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func setFileMtime(f *os.File, mtime time.Time) error {
