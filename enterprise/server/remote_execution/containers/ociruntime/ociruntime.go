@@ -289,7 +289,6 @@ func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, e
 	if err != nil {
 		return nil, fmt.Errorf("marshal effective OCI seccomp profile: %w", err)
 	}
-	log.Infof("Configured OCI seccomp profile source=%q additional_syscalls=%v sha256=%x", "embedded default", *seccompAdditionalSyscalls, sha256.Sum256(profileJSON))
 
 	// Enable masquerading on the host if it isn't enabled already.
 	if err := networking.EnableMasquerading(env.GetServerContext()); err != nil {
@@ -322,6 +321,11 @@ func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, e
 		return nil, status.FailedPreconditionError("could not find a usable container runtime in PATH")
 	}
 	log.Infof("Located OCI runtime binary at %s", rt)
+	if filepath.Base(rt) == "runsc" {
+		log.Warningf("Not applying the OCI seccomp profile under runsc; gVisor's own syscall filter is used instead.")
+	} else {
+		log.Infof("Configured OCI seccomp profile source=%q additional_syscalls=%v sha256=%x", "embedded default", *seccompAdditionalSyscalls, sha256.Sum256(profileJSON))
+	}
 
 	// Configure the tini binary path.
 	binDir := filepath.Join(buildRoot, "executor", "bin")
