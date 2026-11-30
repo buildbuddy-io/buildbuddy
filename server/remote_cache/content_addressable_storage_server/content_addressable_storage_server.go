@@ -604,12 +604,12 @@ func makeTreeCacheActionResult(blob *rspb.ResourceName) ([]byte, error) {
 	return proto.Marshal(ar)
 }
 
-func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, rootDir *capb.DirectoryWithDigest, treeCachePointer *digest.ResourceName, treeCache *capb.TreeCache) error {
+func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, rootDir *capb.DirectoryWithDigest, treeCachePointer *digest.ResourceName, treeCache *capb.TreeCache, dedupe bool) error {
 	rootCache, childCaches, err := splitTree(rootDir, treeCache)
 	if err != nil {
 		return nil
 	}
-	if treeCacheDedupeEntries.Get(ctx) {
+	if dedupe {
 		rootCache.Children = dedupeDirectories(rootCache.Children)
 		for _, childCache := range childCaches {
 			childCache.Children = dedupeDirectories(childCache.Children)
@@ -1088,8 +1088,9 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 				}
 				copy(treeCache.Children, allDescendents)
 				treeCache.Children = append(treeCache.Children, allCachedSubtreeContents...)
+				dedupe := treeCacheDedupeEntries.Get(ctx)
 				cacheEG.Go(func() error {
-					return s.cacheTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, treeCache)
+					return s.cacheTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, treeCache, dedupe)
 				})
 			}
 		}
