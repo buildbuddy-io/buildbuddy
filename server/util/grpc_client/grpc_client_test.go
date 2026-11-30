@@ -109,7 +109,7 @@ func TestClientConnPoolSplitter(t *testing.T) {
 // pendingRPCSeriesCount returns the number of series in the
 // PendingClientRPCsPerConnection gauge vec that carry the given target label.
 // A series persists at value 0 after its RPC finishes, so this observes which
-// (target, pool, method, connection) combinations ever carried an RPC.
+// (target, pool, connection) combinations ever carried an RPC.
 func pendingRPCSeriesCount(t *testing.T, target string) int {
 	ch := make(chan prometheus.Metric)
 	go func() {
