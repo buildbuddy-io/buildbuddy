@@ -333,25 +333,37 @@ type ReferenceWriter interface {
 	Commit() (*refpb.Reference, error)
 }
 
-// A Cache implementation that supports reading and writing refpb.References.
-type ReferenceCache interface {
-	Cache
-
-	// IsReferenceable returns whether the cache may be able to create a
-	// reference for r.
+// A Referencer stores blobs in shared storage (e.g. GCS) and hands out
+// refpb.References to them.
+type Referencer interface {
+	// IsReferenceable returns whether a reference may be created for r.
 	IsReferenceable(ctx context.Context, r *rspb.ResourceName) bool
 
 	// Returns a writer that stages the written bytes as the resource named by
-	// r in shared storage, without writing r as an entry in this cache (so
-	// that the created reference can be claimed by another cache). The
-	// reference returned by Commit can be dereferenced with Dereference() or
-	// stored with WriteReference() by an identically-configured ReferenceCache;
-	// no cache owns the staged blob until a cache stores the reference, and at
+	// r in shared storage, without writing r as an entry in any cache (so
+	// that the created reference can be claimed by a cache). The reference
+	// returned by Commit can be dereferenced with Dereference() or stored
+	// with WriteReference() by an identically-configured ReferenceCache; no
+	// cache owns the staged blob until a cache stores the reference, and at
 	// most one may do so without cloning.
 	//
 	// To release resources, callers *must* call Close() on the returned
 	// ReferenceWriter regardless of whether the commit succeeds or not.
 	CreateReference(ctx context.Context, r *rspb.ResourceName) (ReferenceWriter, error)
+
+	// Converts a refpb.Reference into an io.ReadCloser serving the resource
+	// named by r. The stored blob is decrypted and transcoded as needed so the
+	// returned bytes use r's compressor, with offset and limit interpreted in
+	// uncompressed bytes. The reference must come from an
+	// identically-configured Referencer or ReferenceCache, or dereferencing
+	// will fail.
+	Dereference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, offset, limit int64) (io.ReadCloser, error)
+}
+
+// A Cache implementation that supports reading and writing refpb.References.
+type ReferenceCache interface {
+	Cache
+	Referencer
 
 	// Reads the provided resource from the cache and returns a reference to it.
 	// The provided reference can be dereferenced into an io.ReadCloser using
@@ -360,13 +372,6 @@ type ReferenceCache interface {
 	// caller should try reading it directly from the Cache via Get(), Reader(),
 	// or similar.
 	ReadReference(ctx context.Context, r *rspb.ResourceName) (*refpb.Reference, error)
-
-	// Converts a refpb.Reference into an io.ReadCloser serving the resource
-	// named by r. The stored blob is decrypted and transcoded as needed so the
-	// returned bytes use r's compressor, with offset and limit interpreted in
-	// uncompressed bytes. The reference must come from ReadReference() from an
-	// identically-configured ReferenceCache, or dereferencing will fail.
-	Dereference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, offset, limit int64) (io.ReadCloser, error)
 
 	// Stores the resource named by r using the provided reference to a blob
 	// in shared storage instead of a byte stream. If mustClone is true, the
