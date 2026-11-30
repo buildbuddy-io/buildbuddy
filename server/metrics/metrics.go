@@ -2218,6 +2218,13 @@ var (
 		CommandName,
 	})
 
+	FirecrackerWorkspaceExtractedBytes = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "firecracker",
+		Name:      "workspace_extracted_bytes",
+		Help:      "Total number of file bytes extracted from Firecracker action workspace ext4 images by the in-process Go extractor.",
+	})
+
 	MaxRecyclableResourceUsageEvent = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: bbNamespace,
 		Subsystem: "remote_execution",
