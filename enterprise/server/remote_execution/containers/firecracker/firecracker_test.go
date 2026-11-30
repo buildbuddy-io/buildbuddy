@@ -5488,7 +5488,7 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		poolOpts := firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig(1, off)}
 		t.Cleanup(firecracker.StartGenericVMPool(context.Background(), env, experiments, poolOpts))
 		hits := func() float64 {
-			return testmetrics.CounterValueForLabels(t, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.StatusHumanReadableLabel: "hit"})
+			return testmetrics.CounterValueForLabels(t, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: metrics.HitStatusLabel})
 		}
 		for _, tc := range []struct {
 			name, check string
@@ -5681,9 +5681,9 @@ func BenchmarkFirecrackerGenericSnapshotPool(b *testing.B) {
 		require.Less(b, time.Since(start), 30*time.Second, "pool did not become ready")
 	}
 	counter := func(status string) float64 {
-		return testmetrics.CounterValueForLabels(b, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.StatusHumanReadableLabel: status})
+		return testmetrics.CounterValueForLabels(b, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: status})
 	}
-	hits, misses := counter("hit"), counter("miss")
+	hits, misses := counter(metrics.HitStatusLabel), counter(metrics.MissStatusLabel)
 	latencies := make([]time.Duration, b.N)
 	var next atomic.Int64
 	var eg errgroup.Group

@@ -2943,11 +2943,11 @@ func (p *genericVMPool) drain() {
 }
 
 func recordGenericVMPoolTake(hit bool) {
-	result := "miss"
+	result := metrics.MissStatusLabel
 	if hit {
-		result = "hit"
+		result = metrics.HitStatusLabel
 	}
-	metrics.FirecrackerGenericVMPoolTakes.With(prometheus.Labels{metrics.StatusHumanReadableLabel: result}).Inc()
+	metrics.FirecrackerGenericVMPoolTakes.With(prometheus.Labels{metrics.CacheHitMissStatus: result}).Inc()
 }
 
 func (p *genericVMPool) signal() {
