@@ -241,7 +241,9 @@ func TestACIsolation(t *testing.T) {
 func TestACIsolation_RemoteInstanceName(t *testing.T) {
 	te := testenv.GetTestEnv(t)
 	ctx := getAnonContext(t, te)
-	maxSizeBytes := int64(defaultExt4BlockSize * 1)
+	// Keep the file below the disk cache's eviction watermark. This test checks
+	// isolation, not eviction.
+	maxSizeBytes := int64(defaultExt4BlockSize * 10)
 	rootDirSrc := testfs.MakeTempDir(t)
 	rootDirDest := testfs.MakeTempDir(t)
 
