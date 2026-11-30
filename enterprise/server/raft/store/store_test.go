@@ -1833,6 +1833,49 @@ func TestSplitRange_RejectsStagingOrRemovedReplicas(t *testing.T) {
 	}
 }
 
+func TestBuildTxnForRangeSplit_NewRangeDescriptor(t *testing.T) {
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	sf.StartShard(t, ctx, s1)
+
+	// Set every field on the left range; only the expected ones may carry
+	// over to the new range.
+	left := s1.GetRange(2).CloneVT()
+	left.PartitionId = "p1"
+	left.LastAddedReplicaId = proto.Uint64(4)
+	left.LastReplicaAddedAtUsec = proto.Int64(1234)
+	left.Staging = []*rfpb.ReplicaDescriptor{{RangeId: 2, ReplicaId: 5, Nhid: proto.String("staging-nhid")}}
+	left.Removed = []*rfpb.ReplicaDescriptor{{RangeId: 2, ReplicaId: 6, Nhid: proto.String("removed-nhid")}}
+	left.Deleted = true
+	require.Len(t, left.GetReplicas(), 1)
+
+	splitKey := []byte("a")
+	res, err := s1.BuildTxnForRangeSplit(left, 3, splitKey, []uint64{7})
+	require.NoError(t, err)
+
+	expectedRight := &rfpb.RangeDescriptor{
+		Start:       splitKey,
+		End:         left.GetEnd(),
+		PartitionId: "p1",
+		RangeId:     3,
+		Generation:  left.GetGeneration() + 1,
+		Replicas: []*rfpb.ReplicaDescriptor{{
+			RangeId:   3,
+			ReplicaId: 7,
+			Nhid:      proto.String(left.GetReplicas()[0].GetNhid()),
+		}},
+	}
+	require.True(t, proto.Equal(expectedRight, res.NewRightRange), "want %v, got %v", expectedRight, res.NewRightRange)
+
+	expectedLeft := left.CloneVT()
+	expectedLeft.End = splitKey
+	expectedLeft.Generation++
+	require.True(t, proto.Equal(expectedLeft, res.UpdatedLeftRange), "want %v, got %v", expectedLeft, res.UpdatedLeftRange)
+}
+
 func TestSplitNonMetaRange(t *testing.T) {
 	flags.Set(t, "cache.raft.target_range_size_bytes", 0) // disable auto splitting
 	// store_test is sensitive to cpu pressure stall on remote executor. Increase

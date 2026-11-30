@@ -3044,14 +3044,14 @@ func (s *Store) BuildTxnForRangeSplit(leftRange *rfpb.RangeDescriptor, newRangeI
 		initialMembers[replicaID] = r.GetNhid()
 	}
 
-	// Assemble new range descriptor.
-	newRightRange := proto.Clone(leftRange).(*rfpb.RangeDescriptor)
-	newRightRange.Start = splitKey
-	newRightRange.RangeId = newRangeID
-	newRightRange.Generation += 1
-	newRightRange.Replicas = replicas
-	newRightRange.LastAddedReplicaId = nil
-	newRightRange.LastReplicaAddedAtUsec = nil
+	newRightRange := &rfpb.RangeDescriptor{
+		Start:       splitKey,
+		End:         bytes.Clone(leftRange.GetEnd()),
+		PartitionId: leftRange.GetPartitionId(),
+		RangeId:     newRangeID,
+		Replicas:    replicas,
+		Generation:  leftRange.GetGeneration() + 1,
+	}
 
 	updatedLeftRange := proto.Clone(leftRange).(*rfpb.RangeDescriptor)
 	updatedLeftRange.End = splitKey
