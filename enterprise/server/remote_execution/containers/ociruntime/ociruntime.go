@@ -947,8 +947,9 @@ func (c *ociContainer) Remove(ctx context.Context) error {
 
 	var firstErr error
 
-	if err := c.invokeRuntimeSimple(ctx, "delete", "--force", c.cid); err != nil {
-		firstErr = status.UnavailableErrorf("delete container: %s", err)
+	deleteErr := c.invokeRuntimeSimple(ctx, "delete", "--force", c.cid)
+	if deleteErr != nil {
+		firstErr = status.UnavailableErrorf("delete container: %s", deleteErr)
 	}
 
 	if len(c.mergedMounts) > 0 {
@@ -965,7 +966,7 @@ func (c *ociContainer) Remove(ctx context.Context) error {
 		}
 	}
 
-	if err := c.cleanupNetwork(ctx); err != nil && firstErr == nil {
+	if err := c.cleanupNetwork(ctx, deleteErr == nil); err != nil && firstErr == nil {
 		firstErr = status.UnavailableErrorf("cleanup network: %s", err)
 	}
 
@@ -1013,7 +1014,9 @@ func (c *ociContainer) createNetwork(ctx context.Context) error {
 	return nil
 }
 
-func (c *ociContainer) cleanupNetwork(ctx context.Context) error {
+// cleanupNetwork pools the network only if recycle is set; it should not be set
+// if processes from the container may still be using the network.
+func (c *ociContainer) cleanupNetwork(ctx context.Context, recycle bool) error {
 	n := c.network
 	c.network = nil
 
@@ -1023,7 +1026,7 @@ func (c *ociContainer) cleanupNetwork(ctx context.Context) error {
 
 	// Add to the pool but only if this is not a loopback-only or userspace
 	// network.
-	if containerNetwork, ok := n.(*networking.ContainerNetwork); ok && c.networkEnabled {
+	if containerNetwork, ok := n.(*networking.ContainerNetwork); ok && c.networkEnabled && recycle {
 		if c.networkPool.Add(ctx, containerNetwork) {
 			return nil
 		}
