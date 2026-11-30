@@ -16,6 +16,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaploader"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/diskimage"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
@@ -181,6 +182,38 @@ func gitTask(branch, base, defaultBranch string, props ...*repb.Platform_Propert
 	}
 }
 
+func TestSnapshotKeySet_DetachedCheckout(t *testing.T) {
+	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
+	ctx := context.Background()
+	loader, err := snaploader.New(setupEnv(t))
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name, base, defaultBranch string
+		wantFallbackRefs          []string
+	}{
+		{name: "no git refs", wantFallbackRefs: nil},
+		{name: "default branch only", defaultBranch: "main", wantFallbackRefs: []string{"main", snaputil.UniversalSnapshotRef}},
+		{name: "base branch only", base: "pr-base", wantFallbackRefs: []string{"pr-base", snaputil.UniversalSnapshotRef}},
+		{name: "base and default branches", base: "pr-base", defaultBranch: "main", wantFallbackRefs: []string{"pr-base", "main", snaputil.UniversalSnapshotRef}},
+		{name: "duplicate fallback branches", base: "main", defaultBranch: "main", wantFallbackRefs: []string{"main", snaputil.UniversalSnapshotRef}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Set the task's GIT_BRANCH to an empty string to simulate a detached checkout.
+			task := gitTask("", tc.base, tc.defaultBranch)
+			keys, err := loader.SnapshotKeySet(ctx, task, "config-hash", "")
+			require.NoError(t, err)
+			require.Empty(t, keys.GetBranchKey().GetRef())
+			require.Empty(t, keys.GetWriteKey().GetRef())
+			var fallbackRefs []string
+			for _, key := range keys.GetFallbackKeys() {
+				fallbackRefs = append(fallbackRefs, key.GetRef())
+			}
+			require.Equal(t, tc.wantFallbackRefs, fallbackRefs)
+		})
+	}
+}
+
 func TestIsLikelyDefaultSnapshot(t *testing.T) {
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
 	ctx := context.Background()
@@ -285,6 +318,14 @@ func TestUnpackFallbackKey(t *testing.T) {
 	// Now try unpacking with the complete PR key set, including fallbacks. This
 	// should succeed.
 	mustUnpack(t, ctx, loader, forkKeys, forkWorkDir, opts)
+
+	// A detached remote run should also be able to read the default branch's
+	// snapshot, while keeping its writes separate from the default branch.
+	detachedKeys, err := loader.SnapshotKeySet(ctx, gitTask("", "", "main"), "config-hash", "")
+	require.NoError(t, err)
+	require.Empty(t, detachedKeys.GetWriteKey().GetRef())
+	detachedWorkDir := testfs.MakeDirAll(t, workDir, "VM-detached")
+	mustUnpack(t, ctx, loader, detachedKeys, detachedWorkDir, opts)
 }
 
 func TestPackAndUnpackChunkedFiles_Immutability(t *testing.T) {
@@ -914,7 +955,7 @@ func TestUnpackContainerImage_RemoteSnapshotDisabledExceptUndirtiedRootfsChunks(
 
 	// Cache the image using the task's original instance name.
 	imageCOW, err := snaploader.UnpackContainerImage(
-		ctx, loader, instanceName, imageRef, imagePath,
+		ctx, loader, instanceName, imageRef, diskimage.Ext4, imagePath,
 		testfs.MakeDirAll(t, workDir, "image-chunks"), chunkSize,
 		snaploader.RemoteContainerImageAccessOptions{RemoteReadsEnabled: true, RemoteWritesEnabled: true})
 	require.NoError(t, err)
@@ -925,12 +966,12 @@ func TestUnpackContainerImage_RemoteSnapshotDisabledExceptUndirtiedRootfsChunks(
 
 	// Container image manifests are scoped to the original instance name.
 	// Lookups from other instance names should fail.
-	_, err = snaploader.GetCachedContainerImage(ctx, loader, "other-instance", imageRef, true)
+	_, err = snaploader.GetCachedContainerImage(ctx, loader, "other-instance", imageRef, diskimage.Ext4, true)
 	require.Error(t, err)
 	require.True(t, status.IsNotFoundError(err))
 
 	// Lookups from the original instance name should succeed.
-	imageSnapshot, err := snaploader.GetCachedContainerImage(ctx, loader, instanceName, imageRef, true)
+	imageSnapshot, err := snaploader.GetCachedContainerImage(ctx, loader, instanceName, imageRef, diskimage.Ext4, true)
 	require.NoError(t, err)
 	rootfs, err := snaploader.UnpackContainerImageSnapshot(
 		ctx, loader, imageSnapshot, testfs.MakeDirAll(t, workDir, "rootfs-chunks"))
@@ -1015,7 +1056,7 @@ func TestUnpackContainerImage_UnpackingFromCacheIsBestEffort(t *testing.T) {
 			expected, err := os.ReadFile(imagePath)
 			require.NoError(t, err)
 			cow, err := snaploader.UnpackContainerImage(
-				ctx, loader, "task-instance", "example.com/image:latest", imagePath,
+				ctx, loader, "task-instance", "example.com/image:latest", diskimage.Ext4, imagePath,
 				testfs.MakeDirAll(t, workDir, "chunks"), 1,
 				snaploader.RemoteContainerImageAccessOptions{RemoteReadsEnabled: true, RemoteWritesEnabled: true})
 
@@ -1044,7 +1085,7 @@ func TestUnpackContainerImage_CleansOutputDirBeforeUnpack(t *testing.T) {
 
 	// Populate the container-image cache.
 	cow, err := snaploader.UnpackContainerImage(
-		ctx, loader, "task-instance", imageRef, imagePath,
+		ctx, loader, "task-instance", imageRef, diskimage.Ext4, imagePath,
 		testfs.MakeDirAll(t, workDir, "initial-chunks"), 1,
 		snaploader.RemoteContainerImageAccessOptions{RemoteReadsEnabled: true, RemoteWritesEnabled: true})
 	require.NoError(t, err)
@@ -1058,7 +1099,7 @@ func TestUnpackContainerImage_CleansOutputDirBeforeUnpack(t *testing.T) {
 	// Use a nonexistent EXT4 path to prove the cached snapshot is used. If the
 	// stale directory caused a fallback conversion, this call would fail.
 	cow, err = snaploader.UnpackContainerImage(
-		ctx, loader, "task-instance", imageRef, filepath.Join(workDir, "missing.ext4"), outDir, 1,
+		ctx, loader, "task-instance", imageRef, diskimage.Ext4, filepath.Join(workDir, "missing.ext4"), outDir, 1,
 		snaploader.RemoteContainerImageAccessOptions{RemoteReadsEnabled: true, RemoteWritesEnabled: true})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cow.Close()) })

@@ -88,8 +88,6 @@ var (
 
 	overlayfsEnabled = flag.Bool("executor.workspace.overlayfs_enabled", false, "Enable overlayfs support for anonymous action workspaces. ** UNSTABLE **")
 
-	measureWorkspaceDiskUsage = flag.Bool("executor.workspace.measure_disk_usage", false, "If set, measure the disk space used by the task's buildroot (workspace) after each task finishes and report it in the task's usage stats. Note: this requires walking the entire workspace tree, which may add CPU/IO overhead for tasks with large workspaces.")
-
 	// workspacePoolIsolationTypes are the isolation types whose containers stop
 	// all of the task's processes when the runner removes them.
 	workspacePoolIsolationTypes = []platform.ContainerType{platform.DockerContainerType, platform.PodmanContainerType, platform.OCIContainerType, platform.FirecrackerContainerType}
@@ -121,10 +119,6 @@ const (
 	// Memory usage estimate multiplier for pooled runners, relative to the
 	// default memory estimate for execution tasks.
 	runnerMemUsageEstimateMultiplierBytes = 6.5
-
-	// Maximum number of attempts to take a paused runner from the pool before
-	// giving up and creating a new runner.
-	maxUnpauseAttempts = 5
 
 	// If a runner exceeds this percentage of its total memory or disk allocation,
 	// it should not be recycled, because it may cause failures if it's reused
@@ -231,6 +225,15 @@ type taskRunner struct {
 	// atomic because in some cases we want to print runner metadata for debug
 	// purposes but without having to hold the pool lock.
 	state atomic.Int32
+	// containerPaused is whether the container is paused. When Get takes a
+	// runner from the pool, the container stays paused until Run, so that
+	// nothing in the container runs while the executor prepares the workspace
+	// for the task.
+	containerPaused bool
+	// containerRemoved is whether the container has been removed. This can
+	// happen before the runner is removed, if the container could not be paused
+	// before uploading outputs.
+	containerRemoved bool
 
 	worker *persistentworker.Worker
 
@@ -540,6 +543,12 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 		r.setState(ready)
 		r.p.mu.Unlock()
 	case ready:
+		if r.containerPaused {
+			if err := r.Container.Unpause(ctx); err != nil {
+				return commandutil.ErrorResult(status.UnavailableErrorf("unpause container: %s", err))
+			}
+			r.containerPaused = false
+		}
 	case removed:
 		return commandutil.ErrorResult(status.UnavailableErrorf("Not starting new task since executor is shutting down"))
 	default:
@@ -565,7 +574,7 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 // result has been returned to the client and before the workspace is cleaned
 // up), so it doesn't add latency to task completion.
 func (r *taskRunner) measureWorkspaceDiskUsage(ctx context.Context) {
-	if !*measureWorkspaceDiskUsage {
+	if !execution_experiments.MeasureWorkspaceDiskUsage.Get(ctx) {
 		return
 	}
 
@@ -611,6 +620,28 @@ func (r *taskRunner) UploadOutputs(ctx context.Context, ioStats *repb.IOStats, e
 		// SpliceWithoutValidation only makes sense for tasks instructed to use
 		// chunking.
 		ctx = cdc.ContextWithSpliceWithoutValidation(ctx)
+	}
+	// If the container can write to the host workspace, pause it so that nothing
+	// in the container runs while the executor uploads outputs from the
+	// workspace. Other containers are paused when the runner is added back to
+	// the pool. Only runners in the ready state have a container that can be
+	// paused.
+	r.p.mu.RLock()
+	s := r.getState()
+	r.p.mu.RUnlock()
+	if s == ready && !r.containerPaused && r.Container.ExecutionWritesHostWorkspace() {
+		if err := r.Container.Pause(ctx); err != nil {
+			// If pause failed (e.g. all processes have exited), remove
+			// instead, and prevent recycling since the container cannot be
+			// reused in this state.
+			log.CtxWarningf(ctx, "Failed to pause container before uploading outputs, removing it instead: %s", err)
+			r.doNotReuse = true
+			if err := r.removeContainer(ctx); err != nil {
+				return status.UnavailableErrorf("remove container: %s", err)
+			}
+		} else {
+			r.containerPaused = true
+		}
 	}
 	txInfo, err := r.Workspace.UploadOutputs(ctx, r.task.Command, executeResponse, cmdResult)
 	if err != nil {
@@ -661,6 +692,30 @@ func (r *taskRunner) shutdown(ctx context.Context) error {
 	return nil
 }
 
+// removeContainer stops the persistent worker, if there is one, and removes
+// the container, which kills any processes that are still running in it. It
+// does nothing if the container was already removed.
+func (r *taskRunner) removeContainer(ctx context.Context) error {
+	if r.containerRemoved {
+		return nil
+	}
+	errs := []error{}
+	if r.worker != nil {
+		if err := r.worker.Stop(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := r.Container.Remove(ctx); err != nil {
+		errs = append(errs, err)
+	} else {
+		r.containerRemoved = true
+	}
+	if len(errs) > 0 {
+		return errSlice(errs)
+	}
+	return nil
+}
+
 func (r *taskRunner) Remove(ctx context.Context) error {
 	r.p.mu.Lock()
 	s := r.getState()
@@ -678,14 +733,10 @@ func (r *taskRunner) Remove(ctx context.Context) error {
 	if err := r.shutdown(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	if r.worker != nil {
-		if err := r.worker.Stop(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if err := r.Container.Remove(ctx); err != nil {
+	if err := r.removeContainer(ctx); err != nil {
 		errs = append(errs, err)
-	} else {
+	}
+	if r.containerRemoved {
 		// Pool the workspace for later tasks, now that no container uses it.
 		// Note: if we don't move the workspace to the pool dir here (e.g. if
 		// the task is not eligible for pooling or if pooling fails), then
@@ -893,11 +944,14 @@ func (p *pool) add(ctx context.Context, r *taskRunner) *labeledError {
 		return err
 	}
 
-	if err := r.Container.Pause(ctx); err != nil {
-		return &labeledError{
-			status.WrapError(err, "failed to pause container before adding to the pool"),
-			"pause_failed",
+	if !r.containerPaused {
+		if err := r.Container.Pause(ctx); err != nil {
+			return &labeledError{
+				status.WrapError(err, "failed to pause container before adding to the pool"),
+				"pause_failed",
+			}
 		}
+		r.containerPaused = true
 	}
 
 	stats, err := r.Container.Stats(ctx)
@@ -1290,7 +1344,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType &&
 		snaputil.IsChunkedSnapshotSharingEnabled()
 	if props.RecycleRunner && !snapshotEnabledRunner {
-		r := p.takeWithRetry(ctx, key)
+		r := p.take(ctx, key)
 		if r != nil {
 			p.mu.Lock()
 			r.task = task
@@ -1493,39 +1547,9 @@ func (p *pool) String() string {
 	return runnerSlice(p.runners).String()
 }
 
-// takeWithRetry attempts to take (unpause) a runner from the pool. If the
-// unpause fails, it retries up to 5 times. For any given attempt, if there
-// are no runners available to unpause, this will return nil. If an unpause
-// operation fails on a given attempt, the runner is removed from the pool.
-func (p *pool) takeWithRetry(ctx context.Context, key *rnpb.RunnerKey) *taskRunner {
-	for i := 1; i <= maxUnpauseAttempts; i++ {
-		r := p.take(ctx, key)
-		if r == nil {
-			// No matches found; return.
-			return nil
-		}
-
-		// Found a match; unpause it.
-		if err := r.Container.Unpause(ctx); err != nil {
-			log.CtxWarningf(ctx, "Unpause attempt for runner %s failed: %s", r, err)
-			// If we fail to unpause, subsequent unpause attempts are also
-			// likely to fail, so remove the container from the pool and also
-			// remove the runner itself.
-			p.mu.Lock()
-			p.remove(r)
-			p.mu.Unlock()
-			r.RemoveInBackground(ctx)
-			continue
-		}
-
-		return r
-	}
-	return nil
-}
-
 // take finds the most recently used runner in the pool that matches the given
-// query. If one is found, it is marked ready and returned. The caller must
-// unpause the runner.
+// query. If one is found, it is marked ready and returned. The container is
+// still paused.
 func (p *pool) take(ctx context.Context, key *rnpb.RunnerKey) *taskRunner {
 	p.mu.Lock()
 	defer p.mu.Unlock()

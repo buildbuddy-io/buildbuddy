@@ -56,7 +56,7 @@ func Range(key []byte) ([]byte, []byte) {
 // AtimeIndexPrefix is the keyspace of the node-local atime index: one entry
 // per file record, sorted by (partition, atime). It is in the unreplicated
 // local region, outside every replica's prefix, so it is never part of a
-// range. Nothing writes to it yet.
+// range.
 var AtimeIndexPrefix = []byte{'\x01', 'a', 't', 'i', 'd', 'x', '/'}
 
 // AtimeIndexKey returns AtimeIndexPrefix + partitionID + '/' + atimeUsec
@@ -93,6 +93,12 @@ func ParseAtimeIndexKey(key []byte) (partitionID string, atimeUsec int64, fileKe
 // AtimeIndexPartitionRange returns the bounds of a partition's index entries.
 func AtimeIndexPartitionRange(partitionID string) ([]byte, []byte) {
 	return Range(MakeKey(AtimeIndexPrefix, []byte(partitionID), []byte{'/'}))
+}
+
+// AtimeIndexBuiltKey is where a node records that it has built a partition's
+// atime index. It sorts before every index entry.
+func AtimeIndexBuiltKey(partitionID string) []byte {
+	return MakeKey([]byte("\x01atidx-built/"), []byte(partitionID))
 }
 
 // PartitionIDFromRangeStart parses the partition ID out of a range descriptor's

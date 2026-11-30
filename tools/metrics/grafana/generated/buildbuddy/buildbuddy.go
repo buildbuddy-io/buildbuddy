@@ -731,13 +731,6 @@ func executorPoolRow() *dashboard.RowBuilder {
   ${quantile},
   sum by (le) (rate(rpc_client_call_duration_seconds_bucket{region="${region}", job="${pool}", rpc_method="build.bazel.remote.execution.v2.Execution/PublishOperation", rpc_response_status_code="OK"}[${window}]))
 ) * 1e6`, "PublishOperation stream (OK)").RefId("D"))).
-		WithPanel(ts("Tasks executing by stage", "").
-			Description("Stages come from the executor's task lifecycle. The RPC lines are active streams to the app: a LeaseTask stream is open from the moment a task is dequeued (before the lease is granted) until the lease is closed; a PublishOperation stream is open only while the task is leased and running. The gap between LeaseTask and PublishOperation is tasks holding a slot while waiting on the scheduler to claim or finalize.").
-			Min(0).
-			Tooltip(multiTooltip()).
-			WithTarget(dash.PromQuery(`sum by (stage) (buildbuddy_remote_execution_tasks_executing{region="${region}", job="${pool}"})`, "{{stage}}").RefId("A")).
-			WithTarget(dash.PromQuery(`sum(buildbuddy_grpc_client_rpcs_per_connection{region="${region}", job="${pool}", grpc_method="/scheduler.Scheduler/LeaseTask"})`, "LeaseTask RPCs").RefId("B")).
-			WithTarget(dash.PromQuery(`sum(buildbuddy_grpc_client_rpcs_per_connection{region="${region}", job="${pool}", grpc_method="/build.bazel.remote.execution.v2.Execution/PublishOperation"})`, "PublishOperation RPCs").RefId("C"))).
 		WithPanel(ts("Actions executed per second", dash.UnitOps).
 			Min(0).
 			FillOpacity(10).

@@ -420,8 +420,6 @@ const (
 	// disambiguating between multiple pools connecting to the same target.
 	GRPCPoolIDLabel = "pool_id"
 
-	GRPCMethodLabel = "grpc_method"
-
 	// The direction of an HTTP/2 flow-control window relative to the local
 	// endpoint: `remote` (the window for data we send) or `local` (the window
 	// for data we receive).
@@ -1497,6 +1495,13 @@ var (
 		Subsystem: "remote_execution",
 		Name:      "tasks_started_count",
 		Help:      "Number of tasks started remotely, but not necessarily completed. Includes retry attempts of the same task.",
+	})
+
+	RemoteExecutionXcodeVersionFallbacks = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_execution",
+		Name:      "xcode_version_fallbacks",
+		Help:      "Number of times the executor falls back to the worker default because a version-only request did not match an installed Xcode.",
 	})
 
 	RemoteExecutionExecutedActionMetadataDurationsUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
@@ -3635,6 +3640,33 @@ var (
 		PartitionID,
 	})
 
+	RaftAtimeIndexBuilt = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_built",
+		Help:      "1 once this node has built the partition's atime index, 0 while it is building.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexMissingEntriesRepaired = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_missing_entries_repaired",
+		Help:      "Records found without an atime-index entry after the partition's index was built. Should stay at zero.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexSizeBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_size_bytes",
+		Help:      "Estimated disk usage of the partition's atime index on this node.",
+	}, []string{
+		PartitionID,
+	})
+
 	RaftAtimeUpdateGCSCount = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: bbNamespace,
 		Subsystem: "raft",
@@ -4849,11 +4881,10 @@ var (
 		Namespace: bbNamespace,
 		Subsystem: "grpc",
 		Name:      "client_rpcs_per_connection",
-		Help:      "A gauge measuring the number of pending RPCs per gRPC client connection, broken down by target, connection pool, and gRPC method.",
+		Help:      "Number of pending RPCs per gRPC client connection, broken down by target and connection pool.",
 	}, []string{
 		GRPCTargetLabel,
 		GRPCPoolIDLabel,
-		GRPCMethodLabel,
 		ConnectionIndexLabel,
 	})
 

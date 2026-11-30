@@ -3,6 +3,7 @@ package ocicache
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"io"
 
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -114,8 +115,25 @@ func FetchManifestFromAC(ctx context.Context, acClient repb.ActionCacheClient, r
 		manifestMiss(ctx, repo, hash, originalRef)
 		return nil, status.InternalErrorf("missing OCIManifestContent in auxiliary metadata for manifest %s@%s", repo, hash)
 	}
+	if err := verifyManifestDigest(mc.GetRaw(), hash); err != nil {
+		log.CtxWarningf(ctx, "Ignoring cached manifest %s@%s: %s", repo, hash, err)
+		manifestMiss(ctx, repo, hash, originalRef)
+		return nil, status.NotFoundErrorf("cached manifest %s@%s does not match its digest", repo, hash)
+	}
 	manifestHit(ctx, repo, hash, originalRef)
 	return mc, nil
+}
+
+func verifyManifestDigest(raw []byte, hash ctr.Hash) error {
+	h, err := ctr.Hasher(hash.Algorithm)
+	if err != nil {
+		return status.InvalidArgumentErrorf("manifest digest %s: %s", hash, err)
+	}
+	h.Write(raw)
+	if got := hex.EncodeToString(h.Sum(nil)); got != hash.Hex {
+		return status.DataLossErrorf("manifest content hashes to %s:%s, expected %s", hash.Algorithm, got, hash)
+	}
+	return nil
 }
 
 func manifestACKey(repo ctrname.Repository, refhash ctr.Hash) (*digest.ACResourceName, error) {
@@ -398,9 +416,10 @@ func NewBlobReadThroughCacher(ctx context.Context, rc io.ReadCloser, bsClient bs
 		return nil, err
 	}
 	return &readThroughCacher{
-		ctx:   ctx,
-		rc:    rc,
-		cache: cache,
+		ctx:       ctx,
+		rc:        rc,
+		cache:     cache,
+		remaining: contentLength,
 	}, nil
 }
 
@@ -409,16 +428,20 @@ type readThroughCacher struct {
 	rc    io.ReadCloser
 	cache interfaces.CommittedWriteCloser
 
-	cacheErr error
+	cacheErr   error
+	remaining  int64
+	blobExists bool
 }
 
 func (r *readThroughCacher) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
-	if r.cacheErr != nil {
+	if err != nil && err != io.EOF {
+		r.cacheErr = err
 		return n, err
 	}
+	r.remaining -= int64(n)
 
-	if n > 0 {
+	if n > 0 && r.cacheErr == nil && !r.blobExists {
 		written, writeErr := r.cache.Write(p[:n])
 		r.cacheErr = writeErr
 		if r.cacheErr == nil {
@@ -426,12 +449,16 @@ func (r *readThroughCacher) Read(p []byte) (int, error) {
 				log.CtxWarningf(r.ctx, "Short write to cache. Wanted %v, wrote %v", n, written)
 				r.cacheErr = io.ErrShortWrite
 			}
-		} else if !status.IsAlreadyExistsError(r.cacheErr) {
+		} else if status.IsAlreadyExistsError(r.cacheErr) {
+			r.blobExists = true
+			r.cacheErr = nil
+		} else {
 			log.CtxWarningf(r.ctx, "Error writing to cache: %s", r.cacheErr)
 		}
 	}
 
-	if err == io.EOF && r.cacheErr == nil {
+	if err == io.EOF && r.remaining == 0 && r.cacheErr == nil {
+		// After AlreadyExists, UploadWriter.Commit returns nil, so this still writes the blob metadata.
 		r.cacheErr = r.cache.Commit()
 		if r.cacheErr != nil {
 			log.CtxWarningf(r.ctx, "Error committing blob to cache: %s", r.cacheErr)

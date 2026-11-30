@@ -436,7 +436,10 @@ func (r *runnerService) credentialEnvOverrides(ctx context.Context, req *rnpb.Ru
 	envOverrides := []string{
 		ci_runner_env.BuildBuddyAPIKeyEnvVarName + "=" + apiKey.Value,
 		ci_runner_env.RepoUserEnvVarName + "=" + username,
-		ci_runner_env.RepoTokenEnvVarName + "=" + accessToken,
+	}
+	// Leave tokens injected via env-secrets intact when no token was resolved.
+	if accessToken != "" {
+		envOverrides = append(envOverrides, ci_runner_env.RepoTokenEnvVarName+"="+accessToken)
 	}
 	return envOverrides, nil
 }
@@ -504,8 +507,12 @@ func (r *runnerService) Run(ctx context.Context, req *rnpb.RunRequest) (*rnpb.Ru
 
 		// We must set all env overrides in a single platform property, so add them
 		// to credential-related env overrides that were set above.
-		if headerKey == platform.OverrideHeaderPrefix+platform.EnvOverridesPropertyName {
+		if headerKey == platform.DeprecatedOverrideHeaderPrefix+platform.EnvOverridesPropertyName {
 			envOverrides = append(envOverrides, headerVal)
+			continue
+		}
+		if propName, propVal, ok := strings.Cut(headerVal, "="); ok && headerKey == platform.OverrideHeader && strings.EqualFold(propName, platform.EnvOverridesPropertyName) {
+			envOverrides = append(envOverrides, propVal)
 			continue
 		}
 

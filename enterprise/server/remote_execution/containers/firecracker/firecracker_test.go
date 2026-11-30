@@ -25,6 +25,7 @@ import (
 
 	"github.com/bazelbuild/rules_go/go/runfiles"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/action_cache_server_proxy"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/byte_stream_server_proxy"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/clientidentity"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ociconv"
@@ -41,6 +42,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/testcontainer"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/testregistry"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/cpuset"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/diskimage"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
 	"github.com/buildbuddy-io/buildbuddy/server/backends/disk_cache"
@@ -58,6 +60,8 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testnetworking"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testport"
+	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/networking"
@@ -75,6 +79,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 
 	bspb "github.com/buildbuddy-io/buildbuddy/proto/bytestream"
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
@@ -171,9 +176,10 @@ func TestGuestAPIVersion(t *testing.T) {
 	//
 	// Note that if you go with option 1, ALL VM snapshots will be invalidated
 	// which will negatively affect customer experience. Be careful!
-	// Compatible change: existing snapshots never set the new InitializeRequest fields.
+	// Compatible change: only VMs with an EROFS root pass -scratch_ext4 or
+	// set overlay_container_root.
 	const (
-		expectedHash    = "9abaf488911621c069234c8a496bd8fd8a6ff3b602c4222b687936352f9ea8d1"
+		expectedHash    = "e9a0f7d90a3f5473f4f339105d35833a334572e67595aaeae4260c95aa3739b4"
 		expectedVersion = "20"
 	)
 	assert.Equal(t, expectedHash, firecracker.GuestAPIHash)
@@ -242,7 +248,7 @@ func addTestImageToFileCache(ctx context.Context, t testing.TB, fc interfaces.Fi
 	// Filecache preloads hardlink the runfile, so both paths must be on the same
 	// device. Fail during setup with a clear error instead of relying on EXDEV.
 	require.Equal(t, imageInfo.Sys().(*syscall.Stat_t).Dev, cacheInfo.Sys().(*syscall.Stat_t).Dev, "runfile %q and filecache root %q must be on the same device", imagePath, rootDir)
-	require.NoError(t, ociconv.AddDiskImageToFileCache(ctx, fc, imageRef, imagePath))
+	require.NoError(t, ociconv.AddDiskImageToFileCache(ctx, fc, imageRef, diskimage.Ext4, imagePath))
 }
 
 func getTestEnv(ctx context.Context, t testing.TB, opts envOpts) *testenv.TestEnv {
@@ -865,7 +871,7 @@ func TestFirecrackerPullImage_SkipsPullWhenContainerfsCached(t *testing.T) {
 	testfs.WriteRandomString(t, workDir, "containerfs.ext4", 4*chunkSize)
 	ext4Path := filepath.Join(workDir, "containerfs.ext4")
 	cow, err := snaploader.UnpackContainerImage(
-		ctx, loader, instanceName, imageRef, ext4Path,
+		ctx, loader, instanceName, imageRef, diskimage.Ext4, ext4Path,
 		testfs.MakeDirAll(t, workDir, "chunks"), chunkSize,
 		snaploader.RemoteContainerImageAccessOptions{RemoteReadsEnabled: true, RemoteWritesEnabled: true})
 	require.NoError(t, err)
@@ -941,7 +947,7 @@ func TestFirecrackerVMExecReadySignalAfterSnapshotResume(t *testing.T) {
 func TestFirecrackerSnapshotAndResume(t *testing.T) {
 	// Test for both small and large memory sizes
 	for _, memorySize := range []int64{minMemSizeMB, 4000} {
-		ctx := context.Background()
+		ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 		env := getTestEnv(ctx, t, envOpts{})
 		env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
 		rootDir := testfs.MakeTempDir(t)
@@ -1069,7 +1075,7 @@ func TestFirecrackerSnapshotAndResume(t *testing.T) {
 }
 
 func TestFirecrackerSnapshotAndResume_GuestKernelVersionChange(t *testing.T) {
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 	env := getTestEnv(ctx, t, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
 	workDir := testfs.MakeDirAll(t, testfs.MakeTempDir(t), "work")
@@ -1111,6 +1117,7 @@ func TestFirecrackerSnapshotAndResume_GuestKernelVersionChange(t *testing.T) {
 	res := original.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-c", "echo preserved > /root/kernel-version-test"}}, nil /*=stdio*/)
 	require.NoError(t, res.Error)
 	require.Zero(t, res.ExitCode)
+	require.Equal(t, originalGuestKernelVersion, res.VMMetrics.GetGuestKernelImageHash())
 	require.NoError(t, original.Pause(ctx))
 
 	// Simulate a change to the default guest kernel version.
@@ -1126,6 +1133,9 @@ func TestFirecrackerSnapshotAndResume_GuestKernelVersionChange(t *testing.T) {
 	require.Zero(t, res.ExitCode)
 	// The output from the original run should be present in the snapshot.
 	require.Equal(t, "preserved\n", string(res.Stdout))
+	// The resumed VM is still running the original kernel, so that's the
+	// version that should be reported for the execution.
+	require.Equal(t, originalGuestKernelVersion, res.VMMetrics.GetGuestKernelImageHash())
 
 	// Changing other fields in the snapshot key should still cause a cold boot.
 	// Cold boots should use the updated default guest kernel version.
@@ -1136,7 +1146,7 @@ func TestFirecrackerSnapshotAndResume_GuestKernelVersionChange(t *testing.T) {
 }
 
 func TestFirecracker_LocalSnapshotSharing(t *testing.T) {
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 	env := getTestEnv(ctx, t, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
 	rootDir := testfs.MakeTempDir(t)
@@ -1386,7 +1396,7 @@ func TestFirecracker_LocalSnapshotSharing_DontResave(t *testing.T) {
 }
 
 func TestFirecracker_LocalSnapshotSharing_DontResave_RemoteChunkFallback(t *testing.T) {
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 	env := getTestEnv(ctx, t, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
 
@@ -1498,6 +1508,82 @@ func TestFirecracker_LocalSnapshotSharing_DontResave_RemoteChunkFallback(t *test
 	assert.False(t, res.VMMetadata.GetSavedLocalSnapshot())
 }
 
+func TestFirecracker_SnapshotSave_ACWriteCapability(t *testing.T) {
+	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
+	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
+	for _, tc := range []struct {
+		name         string
+		capabilities []cappb.Capability
+		anonymous    bool
+		malformedJWT bool
+		skipRemote   bool
+		wantRemote   bool
+	}{
+		{name: "CAS-only key", capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}, wantRemote: false},
+		{name: "Read only key", capabilities: []cappb.Capability{}, wantRemote: false},
+		{name: "AC write key", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, wantRemote: true},
+		{name: "quota still applies", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, skipRemote: true},
+		{name: "anonymous", anonymous: true, wantRemote: false},
+		{name: "malformed JWT", malformedJWT: true, wantRemote: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := getTestEnv(ctx, t, envOpts{})
+			workDir := testfs.MakeTempDir(t)
+			// An explicit save policy and platform override cannot grant AC write.
+			task := &repb.ExecutionTask{
+				Command: &repb.Command{
+					Arguments: []string{"./buildbuddy_ci_runner"},
+					Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+						{Name: "recycle-runner", Value: "true"},
+					}},
+				},
+				PlatformOverrides: &repb.Platform{Properties: []*repb.Platform_Property{
+					{Name: platform.SnapshotSavePolicyPropertyName, Value: platform.AlwaysSaveSnapshot},
+					{Name: platform.SkipRemoteSnapshotSavePropertyName, Value: "false"},
+					{Name: platform.SkipLocalSnapshotSavePropertyName, Value: "false"},
+				}},
+			}
+			if tc.skipRemote {
+				platform.SetValue(task.PlatformOverrides, platform.SkipRemoteSnapshotSavePropertyName, "true")
+			}
+			opts := firecracker.ContainerOpts{
+				ContainerImage:         busyboxImage,
+				ActionWorkingDirectory: workDir,
+				VMConfiguration: &fcpb.VMConfiguration{
+					NumCpus:           1,
+					MemSizeMb:         minMemSizeMB,
+					NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+					ScratchDiskSizeMb: 100,
+				},
+				ExecutorConfig: getExecutorConfig(t),
+			}
+			c, err := firecracker.NewContainer(ctx, env, task, opts)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(ctx)) })
+			require.NoError(t, container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher))
+			require.NoError(t, c.Create(ctx, workDir))
+			res := c.Exec(ctx, &repb.Command{Arguments: []string{"true"}}, nil /*=stdio*/)
+			require.NoError(t, res.Error)
+			require.Zero(t, res.ExitCode)
+
+			saveCtx := ctx
+			if tc.malformedJWT {
+				saveCtx = auth.ContextWithTrustedJWT(ctx, "invalid")
+			} else if !tc.anonymous {
+				saveCtx = claims.AuthContextWithJWT(ctx, &claims.Claims{Capabilities: tc.capabilities}, nil)
+				saveCtx = auth.ContextWithTrustedJWT(saveCtx, saveCtx.Value(authutil.ContextTokenStringKey).(string))
+			}
+			require.NoError(t, c.Pause(saveCtx))
+			stats := c.PostCompletionStats().GetFirecrackerPostExecStats()
+			assert.Equal(t, tc.wantRemote, stats.GetSnapshotSavedRemotely())
+			// Only remote snapshot saves require AC write; local saves are
+			// left as requested by the user.
+			assert.True(t, stats.GetSnapshotSavedLocally())
+		})
+	}
+}
+
 func TestFirecracker_RemoteSnapshotSharing_SavePolicy(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -1538,7 +1624,7 @@ func TestFirecracker_RemoteSnapshotSharing_SavePolicy(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 			env := getTestEnv(ctx, t, envOpts{})
 			rootDir := testfs.MakeTempDir(t)
 			cfg := getExecutorConfig(t)
@@ -1676,6 +1762,72 @@ func TestFirecracker_RemoteSnapshotSharing_SavePolicy(t *testing.T) {
 	}
 }
 
+func TestFirecracker_SnapshotSharing_NeverSavePolicy(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
+	fc := newTestFileCache(ctx, t, testfs.MakeTempDir(t), fileCacheSize)
+	env.SetFileCache(fc)
+	rootDir := testfs.MakeTempDir(t)
+	cfg := getExecutorConfig(t)
+
+	var containersToCleanup []*firecracker.FirecrackerContainer
+	t.Cleanup(func() {
+		for _, vm := range containersToCleanup {
+			err := vm.Remove(ctx)
+			assert.NoError(t, err)
+		}
+	})
+
+	// The default branch, where the other policies always save, so a save
+	// here can only be stopped by the never policy.
+	task := &repb.ExecutionTask{
+		Command: &repb.Command{
+			Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+				{Name: "recycle-runner", Value: "true"},
+				{Name: platform.SnapshotSavePolicyPropertyName, Value: platform.NeverSaveSnapshot},
+				{Name: platform.MinTimeBetweenSnapshotWritesPropertyName, Value: "0s"},
+			}},
+			Arguments: []string{"./buildbuddy_ci_runner"},
+			EnvironmentVariables: []*repb.Command_EnvironmentVariable{
+				{Name: "GIT_REPO_DEFAULT_BRANCH", Value: "main"},
+				{Name: "GIT_BRANCH", Value: "main"},
+			},
+		},
+		ExecuteRequest: &repb.ExecuteRequest{
+			InstanceName: "test-instance-name",
+		},
+	}
+
+	for _, run := range []string{"First", "Second"} {
+		workDir := testfs.MakeDirAll(t, rootDir, "work-"+run)
+		opts := firecracker.ContainerOpts{
+			ContainerImage:         busyboxImage,
+			ActionWorkingDirectory: workDir,
+			VMConfiguration: &fcpb.VMConfiguration{
+				NumCpus:           1,
+				MemSizeMb:         minMemSizeMB,
+				NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+				ScratchDiskSizeMb: 100,
+			},
+			ExecutorConfig: cfg,
+		}
+		vm, err := firecracker.NewContainer(ctx, env, task, opts)
+		require.NoError(t, err)
+		containersToCleanup = append(containersToCleanup, vm)
+		require.NoError(t, container.PullImageIfNecessary(ctx, env, vm, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher))
+		require.NoError(t, vm.Create(ctx, workDir))
+
+		res := vm.Exec(ctx, appendToLog(run), nil /*=stdio*/)
+		require.NoError(t, res.Error)
+		// The second run starts clean because the first saved nothing.
+		require.Equal(t, run+"\n", string(res.Stdout))
+		assert.False(t, res.VMMetadata.GetSavedLocalSnapshot())
+		assert.False(t, res.VMMetadata.GetSavedRemoteSnapshot())
+		require.NoError(t, vm.Pause(ctx))
+	}
+}
+
 func TestFirecracker_SnapshotSharing_ReadPolicy(t *testing.T) {
 	tests := []struct {
 		name                      string
@@ -1715,7 +1867,7 @@ func TestFirecracker_SnapshotSharing_ReadPolicy(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 			cfg := getExecutorConfig(t)
 			rootDir1 := testfs.MakeTempDir(t)
 			rootDir2 := testfs.MakeTempDir(t)
@@ -1847,7 +1999,7 @@ func TestFirecracker_SnapshotSharing_UniversalFallback(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 			env := getTestEnv(ctx, t, envOpts{})
 			env.SetClock(fakeClock)
 			rootDir := testfs.MakeTempDir(t)
@@ -1979,7 +2131,7 @@ func TestFirecracker_SnapshotSharing_UniversalFallback_SavePolicy(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 			env := getTestEnv(ctx, t, envOpts{})
 			cfg := getExecutorConfig(t)
 			env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
@@ -2091,7 +2243,7 @@ func TestFirecracker_SnapshotSharing_ReadPolicy_FallbackSnapshot(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 			cfg := getExecutorConfig(t)
 			rootDir1 := testfs.MakeTempDir(t)
 			rootDir2 := testfs.MakeTempDir(t)
@@ -2235,7 +2387,7 @@ func TestFirecracker_SnapshotSharing_MinWriteInterval(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 			rootDir := testfs.MakeTempDir(t)
 			workDir := testfs.MakeDirAll(t, rootDir, "work")
 			env := getTestEnv(ctx, t, envOpts{})
@@ -2317,7 +2469,7 @@ func TestFirecracker_SnapshotSharing_MinWriteInterval(t *testing.T) {
 
 func TestFirecracker_RemoteSnapshotSharing_RemoteInstanceName(t *testing.T) {
 	skipUnsupportedImage(t, workflowsImage)
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 	env := getTestEnv(ctx, t, envOpts{})
 	cfg := getExecutorConfig(t)
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
@@ -2386,7 +2538,7 @@ printf '%s' $ATTEMPT_NUMBER | tee ./attempts
 }
 
 func TestFirecracker_RemoteSnapshotSharing_Devbox(t *testing.T) {
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 	env := getTestEnv(ctx, t, envOpts{})
 	cfg := getExecutorConfig(t)
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
@@ -2469,7 +2621,7 @@ printf '%s' $ATTEMPT_NUMBER | tee ./attempts
 }
 
 func TestFirecracker_SnapshotSharing_MergeQueueBranches(t *testing.T) {
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 	env := getTestEnv(ctx, t, envOpts{})
 	cfg := getExecutorConfig(t)
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
@@ -2681,7 +2833,7 @@ func TestFirecracker_RemoteSnapshotSharing_CacheProxy(t *testing.T) {
 	// Enable cache proxy cluster-local snapshot storage
 	flags.Set(t, "executor.store_snapshots_in_local_cluster_only", true)
 
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 	env := getTestEnv(ctx, t, envOpts{runProxy: true})
 	rootDir := testfs.MakeTempDir(t)
 	cfg := getExecutorConfig(t)
@@ -2757,7 +2909,7 @@ func TestFirecracker_RemoteSnapshotSharing_CacheProxy(t *testing.T) {
 
 func TestFirecrackerBalloon(t *testing.T) {
 	flags.Set(t, "executor.firecracker_enable_balloon", true)
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 
 	env := getTestEnv(ctx, t, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
@@ -2841,7 +2993,7 @@ free -h
 }
 
 func TestFirecrackerBalloon_DecreasesMemorySnapshotSize(t *testing.T) {
-	ctx := context.Background()
+	ctx := testauth.WithAuthenticatedUserInfo(context.Background(), testauth.User("US1", "GR1"))
 
 	// execAndPause runs a memory intensive command in a VM and saves the snapshot.
 	// Returns the number of bytes written to the cache.
@@ -5231,22 +5383,30 @@ func assertCommandResult(t testing.TB, expected *interfaces.CommandResult, actua
 }
 
 func TestFirecrackerGenericSnapshot(t *testing.T) {
-	for _, kernel := range []struct {
+	for _, tc := range []struct {
 		name        string
 		experiments []string
+		erofsRoot   bool
 	}{
 		{name: "default kernel"},
 		{name: "6.18 kernel", experiments: []string{"upgrade-fc-guest-kernel"}},
+		{name: "default kernel with EROFS root", erofsRoot: true},
+		{name: "6.18 kernel with EROFS root", experiments: []string{"upgrade-fc-guest-kernel"}, erofsRoot: true},
 	} {
-		t.Run(kernel.name, func(t *testing.T) {
-			testFirecrackerGenericSnapshot(t, kernel.experiments)
+		t.Run(tc.name, func(t *testing.T) {
+			testFirecrackerGenericSnapshot(t, tc.experiments, tc.erofsRoot)
 		})
 	}
 }
 
-func testFirecrackerGenericSnapshot(t *testing.T, experiments []string) {
+func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoot bool) {
 	ctx := context.Background()
 	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
+	flags.Set(t, "executor.firecracker_generic_erofs_root", erofsRoot)
+	format := diskimage.Ext4
+	if erofsRoot {
+		format = diskimage.Erofs
+	}
 	env := getTestEnv(ctx, t, envOpts{})
 	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1", "US2", "GR2"))
 	env.SetAuthenticator(auth)
@@ -5291,6 +5451,8 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string) {
 			// If `unshare` is available in the image, then test creating a user namespace.
 			// This could fail if we don't properly mount the rootfs.
 			command += "; test -e /etc/lsb-release; unshare -Ur true"
+			// File ownership comes from the image.
+			command += `; test "$(stat -c %G /etc/shadow)" = shadow`
 		} else {
 			command += "; test ! -e /etc/lsb-release"
 		}
@@ -5298,6 +5460,12 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string) {
 		// Generic VMs always have a network interface.
 		command += `; test -n "$(awk '$2 == "00000000"' /proc/net/route)"`
 		command += `; test "$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max)" = 1073741824`
+		if erofsRoot {
+			// Root writes go to an overlay over the read-only image.
+			command += `; test "$(awk '$2 == "/" {print $3}' /proc/mounts)" = overlay; touch /etc/written`
+			// Room for the largest disk estimate a generic VM can get.
+			command += fmt.Sprintf(`; test "$(df -kP / | awk 'NR == 2 {print $4}')" -ge %d`, tasksize.MaxEstimatedFreeDiskRecycleFalse/1024)
+		}
 		if user != "" {
 			command = "id -u; touch /tmp/user-marker; /bin/true"
 		}
@@ -5329,7 +5497,7 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string) {
 		assert.Empty(t, lastTask.GetExecutionId())
 		assert.Nil(t, lastTask.GetActionDigest())
 		// Images are cached under the task's instance, not the generic snapshot's.
-		_, err = snaploader.GetCachedContainerImage(ctx, loader, "generic-instance", image, false /*=remoteEnabled*/)
+		_, err = snaploader.GetCachedContainerImage(ctx, loader, "generic-instance", image, format, false /*=remoteEnabled*/)
 		assert.NoError(t, err)
 		return snap
 	}
@@ -5393,10 +5561,15 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string) {
 		runFromScratch(t, 3)
 	})
 	t.Run("evicted memory", func(t *testing.T) {
-		files := snapshots[0].GetChunkedFiles()
-		require.Len(t, files, 1)
-		require.NotEmpty(t, files[0].GetChunks())
-		require.True(t, env.GetFileCache().DeleteFile(genericSnapshotCtx, &repb.FileNode{Digest: files[0].GetChunks()[0].GetDigest()}))
+		var memory *fcpb.ChunkedFile
+		for _, f := range snapshots[0].GetChunkedFiles() {
+			if f.GetName() == snaputil.MemoryFileName {
+				memory = f
+			}
+		}
+		require.NotNil(t, memory)
+		require.NotEmpty(t, memory.GetChunks())
+		require.True(t, env.GetFileCache().DeleteFile(genericSnapshotCtx, &repb.FileNode{Digest: memory.GetChunks()[0].GetDigest()}))
 		runFromScratch(t, 1)
 	})
 }

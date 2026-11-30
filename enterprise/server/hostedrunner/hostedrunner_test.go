@@ -229,9 +229,9 @@ func TestRemoteHeaders_EnvOverrides(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = r.Run(ctx, &rnpb.RunRequest{
-		GitRepo:       &gitpb.GitRepo{RepoUrl: "sample"},
+		GitRepo:       &gitpb.GitRepo{RepoUrl: "sample", AccessToken: "repo-token"},
 		RepoState:     &gitpb.RepoState{Branch: "test"},
-		RemoteHeaders: []string{"x-buildbuddy-platform.env-overrides=PWD=supersecret,USERNAME=bb"},
+		RemoteHeaders: []string{"x-buildbuddy-platform=env-overrides=PWD=supersecret,USERNAME=bb"},
 		Steps:         []*rnpb.Step{{Run: "test-val"}},
 	})
 	require.NoError(t, err)
@@ -240,7 +240,7 @@ func TestRemoteHeaders_EnvOverrides(t *testing.T) {
 	execClient := te.GetRemoteExecutionClient().(*fakeExecutionClient)
 	require.Equal(t, 1, len(execClient.executeRequests))
 	execReq := execClient.executeRequests[0]
-	envOverridesMetadata := execReq.Metadata.Get(platform.OverrideHeaderPrefix + platform.EnvOverridesPropertyName)
+	envOverridesMetadata := execReq.Metadata.Get(platform.DeprecatedOverrideHeaderPrefix + platform.EnvOverridesPropertyName)
 	require.Greater(t, len(envOverridesMetadata), 0)
 	// If a platform property is specified multiple times, the latest value is applied.
 	// Check that value to simulate what would actually be applied.
@@ -471,6 +471,35 @@ func TestCredentialEnvOverrides_PrivateRepo(t *testing.T) {
 	require.Contains(t, envOverrides, "REPO_TOKEN="+fakeToken)
 }
 
+func TestRun_GitTokenFromSecrets(t *testing.T) {
+	te, ctx := getEnv(t)
+	r, err := New(te)
+	require.NoError(t, err)
+
+	_, err = r.Run(ctx, &rnpb.RunRequest{
+		GitRepo:   &gitpb.GitRepo{RepoUrl: "https://ghe.example.com/org/repo"},
+		RepoState: &gitpb.RepoState{Branch: "main"},
+		ExecProperties: []*repb.Platform_Property{
+			{Name: platform.EnvSecretsPropertyName, Value: "REPO_TOKEN"},
+		},
+		Steps: []*rnpb.Step{{Run: "echo hello"}},
+	})
+	require.NoError(t, err)
+
+	execClient := te.GetRemoteExecutionClient().(*fakeExecutionClient)
+	require.Len(t, execClient.executeRequests, 1)
+	execReq := execClient.executeRequests[0]
+	overrides := execReq.Metadata.Get(platform.DeprecatedOverrideHeaderPrefix + platform.EnvOverridesPropertyName)
+	require.NotEmpty(t, overrides)
+	for _, override := range overrides {
+		require.NotContains(t, override, "REPO_TOKEN=")
+	}
+	command := getExecution(t, ctx, te, execReq.Payload).Command
+	require.Contains(t, command.GetPlatform().GetProperties(), &repb.Platform_Property{
+		Name: platform.EnvSecretsPropertyName, Value: "REPO_TOKEN",
+	})
+}
+
 func TestRun_GitCredentialsFromEnv(t *testing.T) {
 	te, ctx := getEnv(t)
 	r, err := New(te)
@@ -487,7 +516,7 @@ func TestRun_GitCredentialsFromEnv(t *testing.T) {
 	execClient := te.GetRemoteExecutionClient().(*fakeExecutionClient)
 	require.Equal(t, 1, len(execClient.executeRequests))
 	execReq := execClient.executeRequests[0]
-	overrides := execReq.Metadata.Get(platform.OverrideHeaderPrefix + platform.EnvOverridesPropertyName)
+	overrides := execReq.Metadata.Get(platform.DeprecatedOverrideHeaderPrefix + platform.EnvOverridesPropertyName)
 	require.Greater(t, len(overrides), 0)
 	require.Contains(t, overrides[len(overrides)-1], "REPO_USER=user,REPO_TOKEN=token")
 	for _, ev := range getExecution(t, ctx, te, execReq.Payload).Command.GetEnvironmentVariables() {
