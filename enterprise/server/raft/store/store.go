@@ -3163,9 +3163,7 @@ func (s *Store) SplitRange(ctx context.Context, req *rfpb.SplitRangeRequest) (*r
 		return nil, err
 	}
 
-	// Don't split while replicas are being added or removed. The driver
-	// already avoids this, but it decides from the local range descriptor,
-	// which can be stale; check the descriptor from the meta range.
+	// Don't split while replicas are being added or removed.
 	if len(remoteRD.GetStaging()) > 0 || len(remoteRD.GetRemoved()) > 0 {
 		return nil, status.FailedPreconditionErrorf("range %d has %d staging and %d removed replicas; finish the replica changes before splitting", remoteRD.GetRangeId(), len(remoteRD.GetStaging()), len(remoteRD.GetRemoved()))
 	}
