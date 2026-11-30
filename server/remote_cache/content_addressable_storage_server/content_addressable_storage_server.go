@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"slices"
@@ -74,8 +75,8 @@ type ContentAddressableStorageServer struct {
 	cache interfaces.Cache
 
 	// Hooks for deterministic offline replay of GetTree. Set before serving.
-	treeCacheWriteRoll         func(ctx context.Context, dir *rspb.ResourceName) float64
-	synchronousTreeCacheWrites bool
+	treeCacheWriteRoll func(ctx context.Context, dir *rspb.ResourceName) float64
+	runTreeCacheWrites func(ctx context.Context, writes []func(ctx context.Context) error)
 }
 
 // SetTreeCacheWriteRoll replaces the random roll that is compared against
@@ -85,12 +86,12 @@ func (s *ContentAddressableStorageServer) SetTreeCacheWriteRoll(roll func(ctx co
 	s.treeCacheWriteRoll = roll
 }
 
-// SetSynchronousTreeCacheWrites makes GetTree run its tree cache writes
-// serially, in pointer digest order, after the walk and before returning,
-// instead of in the background during the walk. For deterministic offline
-// replay; not for production use.
-func (s *ContentAddressableStorageServer) SetSynchronousTreeCacheWrites(synchronous bool) {
-	s.synchronousTreeCacheWrites = synchronous
+// SetSynchronousTreeCacheWrites makes GetTree queue its tree cache writes,
+// one per tree cache pointer, and pass them to run after the walk and before
+// returning, instead of starting them in the background during the walk. For
+// deterministic offline replay; not for production use.
+func (s *ContentAddressableStorageServer) SetSynchronousTreeCacheWrites(run func(ctx context.Context, writes []func(ctx context.Context) error)) {
+	s.runTreeCacheWrites = run
 }
 
 func (s *ContentAddressableStorageServer) rollTreeCacheWrite(ctx context.Context, dir *rspb.ResourceName) float64 {
@@ -1081,34 +1082,25 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		}()
 	}()
 
-	type queuedTreeCacheWrite struct {
-		pointerHash string
-		write       func(ctx context.Context) error
-	}
 	// With synchronous writes, tree cache writes are queued here (guarded by
-	// mu) and run after the walk.
-	var queuedWrites []queuedTreeCacheWrite
+	// mu), keyed by pointer hash, and run after the walk.
+	var queuedWrites map[string]func(ctx context.Context) error
 	startCacheWrite := func(treeCachePointer *digest.ResourceName, write func(ctx context.Context) error) {
-		if !s.synchronousTreeCacheWrites {
+		if s.runTreeCacheWrites == nil {
 			cacheEG.Go(func() error { return write(cacheEGCtx) })
 			return
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		queuedWrites = append(queuedWrites, queuedTreeCacheWrite{treeCachePointer.GetDigest().GetHash(), write})
+		if queuedWrites == nil {
+			queuedWrites = make(map[string]func(ctx context.Context) error)
+		}
+		// A directory seen twice queues identical writes.
+		queuedWrites[treeCachePointer.GetDigest().GetHash()] = write
 	}
-	if s.synchronousTreeCacheWrites {
+	if s.runTreeCacheWrites != nil {
 		defer func() {
-			slices.SortStableFunc(queuedWrites, func(a, b queuedTreeCacheWrite) int {
-				return strings.Compare(a.pointerHash, b.pointerHash)
-			})
-			for i, w := range queuedWrites {
-				// A directory seen twice queues identical writes.
-				if i > 0 && w.pointerHash == queuedWrites[i-1].pointerHash {
-					continue
-				}
-				w.write(ctx)
-			}
+			s.runTreeCacheWrites(ctx, slices.Collect(maps.Values(queuedWrites)))
 		}()
 	}
 

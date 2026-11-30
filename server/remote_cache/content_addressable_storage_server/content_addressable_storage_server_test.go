@@ -2223,6 +2223,12 @@ func (c *treeCacheSpy) pointerKeys() []string {
 	return slices.DeleteFunc(c.treeCacheKeys(), func(k string) bool { return !strings.HasPrefix(k, "ac/") })
 }
 
+func runSerially(ctx context.Context, writes []func(ctx context.Context) error) {
+	for _, w := range writes {
+		w(ctx)
+	}
+}
+
 func replayHookPointerKey(t *testing.T, dirHash string) string {
 	return "ac/" + treeCachePointerHash(t, dirHash, "replay-hooks-test")
 }
@@ -2240,7 +2246,7 @@ func TestGetTreeReplayHooks_RollDecidesWrites(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 0.5)
 	var midX *repb.Digest
 	b, spy, casClient := setupReplayHookTest(t, func(s *content_addressable_storage_server.ContentAddressableStorageServer) {
-		s.SetSynchronousTreeCacheWrites(true)
+		s.SetSynchronousTreeCacheWrites(runSerially)
 		s.SetTreeCacheWriteRoll(func(ctx context.Context, dir *rspb.ResourceName) float64 {
 			if dir.GetDigest().GetHash() == midX.GetHash() {
 				return 0
@@ -2281,7 +2287,7 @@ func TestGetTreeReplayHooks_RollIsCalledOncePerCacheableDirectory(t *testing.T) 
 func TestGetTreeReplayHooks_SynchronousWritesAreDoneWhenGetTreeReturns(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	b, spy, casClient := setupReplayHookTest(t, func(s *content_addressable_storage_server.ContentAddressableStorageServer) {
-		s.SetSynchronousTreeCacheWrites(true)
+		s.SetSynchronousTreeCacheWrites(runSerially)
 	})
 	root, top, midX, midY := replayHookFixture(b)
 	gate := make(chan struct{})
@@ -2316,7 +2322,7 @@ func TestGetTreeReplayHooks_RequestDoesNotHitItsOwnWrites(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	var top *repb.Digest
 	b, spy, casClient := setupReplayHookTest(t, func(s *content_addressable_storage_server.ContentAddressableStorageServer) {
-		s.SetSynchronousTreeCacheWrites(true)
+		s.SetSynchronousTreeCacheWrites(runSerially)
 		// Leave top uncached so that the second request looks up d.
 		s.SetTreeCacheWriteRoll(func(ctx context.Context, dir *rspb.ResourceName) float64 {
 			if dir.GetDigest().GetHash() == top.GetHash() {
@@ -2339,6 +2345,37 @@ func TestGetTreeReplayHooks_RequestDoesNotHitItsOwnWrites(t *testing.T) {
 	require.Equal(t, 2, gets, "second request hits d under both paths")
 }
 
+func TestGetTreeReplayHooks_RunnerGetsOneWritePerPointer(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
+	var top *repb.Digest
+	var queued int
+	b, spy, casClient := setupReplayHookTest(t, func(s *content_addressable_storage_server.ContentAddressableStorageServer) {
+		s.SetSynchronousTreeCacheWrites(func(ctx context.Context, writes []func(ctx context.Context) error) {
+			queued = len(writes)
+			// Run in parallel, as a replayer would.
+			var wg sync.WaitGroup
+			for _, w := range writes {
+				wg.Go(func() { w(ctx) })
+			}
+			wg.Wait()
+		})
+		s.SetTreeCacheWriteRoll(func(ctx context.Context, dir *rspb.ResourceName) float64 {
+			if dir.GetDigest().GetHash() == top.GetHash() {
+				return 2
+			}
+			return 0
+		})
+	})
+	d := b.mid("d")
+	top = b.dir(&repb.Directory{Directories: []*repb.DirectoryNode{dirNode("a", d), dirNode("b", d)}})
+	root := b.dir(&repb.Directory{Directories: []*repb.DirectoryNode{dirNode("top", top)}})
+
+	getTree(b.ctx, t, casClient, root, false)
+
+	require.Equal(t, 1, queued, "d is seen twice but queued once")
+	require.Equal(t, []string{replayHookPointerKey(t, d.GetHash())}, spy.pointerKeys())
+}
+
 func TestGetTreeReplayHooks_SynchronousWritesAreDeterministic(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	flags.Set(t, "cache.tree_cache_splitting_min_size", 2)
@@ -2346,7 +2383,7 @@ func TestGetTreeReplayHooks_SynchronousWritesAreDeterministic(t *testing.T) {
 	run := func(t *testing.T) []string {
 		var top *repb.Digest
 		b, spy, casClient := setupReplayHookTest(t, func(s *content_addressable_storage_server.ContentAddressableStorageServer) {
-			s.SetSynchronousTreeCacheWrites(true)
+			s.SetSynchronousTreeCacheWrites(runSerially)
 			// A split child shared by two paths of one cached directory is
 			// written racily, so keep top out of the cache.
 			s.SetTreeCacheWriteRoll(func(ctx context.Context, dir *rspb.ResourceName) float64 {
