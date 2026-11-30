@@ -179,10 +179,10 @@ func TestGuestAPIVersion(t *testing.T) {
 	//
 	// Note that if you go with option 1, ALL VM snapshots will be invalidated
 	// which will negatively affect customer experience. Be careful!
-	// Compatible change: only VMs with an EROFS root pass -scratch_ext4 or
-	// set overlay_container_root.
+	// Compatible change: only generic VMs (which are keyed by InitrdVersion)
+	// set InitializeRequest.dockerd or mount overlay container roots.
 	const (
-		expectedHash    = "e9a0f7d90a3f5473f4f339105d35833a334572e67595aaeae4260c95aa3739b4"
+		expectedHash    = "b230a4d06a2862d708b13a3a3e9401667a2eff1304caa3a2237e0c0ac7c70bfb"
 		expectedVersion = "20"
 	)
 	assert.Equal(t, expectedHash, firecracker.GuestAPIHash)
@@ -1120,6 +1120,7 @@ func TestFirecrackerSnapshotAndResume_GuestKernelVersionChange(t *testing.T) {
 	res := original.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-c", "echo preserved > /root/kernel-version-test"}}, nil /*=stdio*/)
 	require.NoError(t, res.Error)
 	require.Zero(t, res.ExitCode)
+	require.Equal(t, originalGuestKernelVersion, res.VMMetrics.GetGuestKernelImageHash())
 	require.NoError(t, original.Pause(ctx))
 
 	// Simulate a change to the default guest kernel version.
@@ -1135,6 +1136,9 @@ func TestFirecrackerSnapshotAndResume_GuestKernelVersionChange(t *testing.T) {
 	require.Zero(t, res.ExitCode)
 	// The output from the original run should be present in the snapshot.
 	require.Equal(t, "preserved\n", string(res.Stdout))
+	// The resumed VM is still running the original kernel, so that's the
+	// version that should be reported for the execution.
+	require.Equal(t, originalGuestKernelVersion, res.VMMetrics.GetGuestKernelImageHash())
 
 	// Changing other fields in the snapshot key should still cause a cold boot.
 	// Cold boots should use the updated default guest kernel version.
@@ -1758,6 +1762,72 @@ func TestFirecracker_RemoteSnapshotSharing_SavePolicy(t *testing.T) {
 				assert.Equal(t, int64(2), res.VMMetadata.GetSavedSnapshotVersionNumber())
 			}
 		})
+	}
+}
+
+func TestFirecracker_SnapshotSharing_NeverSavePolicy(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
+	fc := newTestFileCache(ctx, t, testfs.MakeTempDir(t), fileCacheSize)
+	env.SetFileCache(fc)
+	rootDir := testfs.MakeTempDir(t)
+	cfg := getExecutorConfig(t)
+
+	var containersToCleanup []*firecracker.FirecrackerContainer
+	t.Cleanup(func() {
+		for _, vm := range containersToCleanup {
+			err := vm.Remove(ctx)
+			assert.NoError(t, err)
+		}
+	})
+
+	// The default branch, where the other policies always save, so a save
+	// here can only be stopped by the never policy.
+	task := &repb.ExecutionTask{
+		Command: &repb.Command{
+			Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+				{Name: "recycle-runner", Value: "true"},
+				{Name: platform.SnapshotSavePolicyPropertyName, Value: platform.NeverSaveSnapshot},
+				{Name: platform.MinTimeBetweenSnapshotWritesPropertyName, Value: "0s"},
+			}},
+			Arguments: []string{"./buildbuddy_ci_runner"},
+			EnvironmentVariables: []*repb.Command_EnvironmentVariable{
+				{Name: "GIT_REPO_DEFAULT_BRANCH", Value: "main"},
+				{Name: "GIT_BRANCH", Value: "main"},
+			},
+		},
+		ExecuteRequest: &repb.ExecuteRequest{
+			InstanceName: "test-instance-name",
+		},
+	}
+
+	for _, run := range []string{"First", "Second"} {
+		workDir := testfs.MakeDirAll(t, rootDir, "work-"+run)
+		opts := firecracker.ContainerOpts{
+			ContainerImage:         busyboxImage,
+			ActionWorkingDirectory: workDir,
+			VMConfiguration: &fcpb.VMConfiguration{
+				NumCpus:           1,
+				MemSizeMb:         minMemSizeMB,
+				NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+				ScratchDiskSizeMb: 100,
+			},
+			ExecutorConfig: cfg,
+		}
+		vm, err := firecracker.NewContainer(ctx, env, task, opts)
+		require.NoError(t, err)
+		containersToCleanup = append(containersToCleanup, vm)
+		require.NoError(t, container.PullImageIfNecessary(ctx, env, vm, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher))
+		require.NoError(t, vm.Create(ctx, workDir))
+
+		res := vm.Exec(ctx, appendToLog(run), nil /*=stdio*/)
+		require.NoError(t, res.Error)
+		// The second run starts clean because the first saved nothing.
+		require.Equal(t, run+"\n", string(res.Stdout))
+		assert.False(t, res.VMMetadata.GetSavedLocalSnapshot())
+		assert.False(t, res.VMMetadata.GetSavedRemoteSnapshot())
+		require.NoError(t, vm.Pause(ctx))
 	}
 }
 
@@ -5461,6 +5531,41 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	t.Run("external networking", func(t *testing.T) {
 		assert.Equal(t, genericSnapshotID, run(t, ctx, busyboxImage, "", 1, fcpb.NetworkMode_NETWORK_MODE_EXTERNAL).GetVMMetadata().GetSnapshotId())
 	})
+	runDockerd := func(t *testing.T, cpus int64, expectSnapshot bool) {
+		skipUnsupportedImage(t, imageWithDockerInstalled)
+		dockerVMConfig := vmConfig(cpus, fcpb.NetworkMode_NETWORK_MODE_EXTERNAL)
+		dockerVMConfig.InitDockerd = true
+		opts := firecracker.ContainerOpts{
+			ContainerImage:        imageWithDockerInstalled,
+			ExecutorConfig:        cfg,
+			VMConfiguration:       dockerVMConfig,
+			GenericSnapshot:       true,
+			GuestMemoryLimitBytes: 1 << 30,
+		}
+		c, err := firecracker.NewContainer(ctx, env, task, opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+		workDir := testfs.MakeTempDir(t)
+		cmd := &repb.Command{
+			Arguments: []string{"bash", "-c", `
+				docker info 2>/dev/null | grep 'Storage Driver'
+				docker run --rm ` + busyboxImage + ` echo hello
+			`},
+		}
+		result := c.Run(ctx, cmd, workDir, oci.Credentials{})
+		require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
+		require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
+		if expectSnapshot {
+			assert.Equal(t, genericSnapshotID, result.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+		} else {
+			assert.NotEqual(t, genericSnapshotID, result.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+		}
+		assert.Regexp(t, `Storage Driver: (overlay2|overlayfs)`, string(result.Stdout))
+		assert.Contains(t, string(result.Stdout), "hello")
+	}
+	t.Run("dockerd", func(t *testing.T) {
+		runDockerd(t, 1, true)
+	})
 	t.Run("two CPUs", func(t *testing.T) {
 		assert.NotEqual(t, genericSnapshotID, run(t, ctx, busyboxImage, "", 2, off).GetVMMetadata().GetSnapshotId())
 	})
@@ -5540,6 +5645,9 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	}
 	t.Run("not built", func(t *testing.T) {
 		runFromScratch(t, 3)
+	})
+	t.Run("dockerd from scratch", func(t *testing.T) {
+		runDockerd(t, 3, false)
 	})
 	t.Run("evicted memory", func(t *testing.T) {
 		var memory *fcpb.ChunkedFile

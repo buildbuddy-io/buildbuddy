@@ -269,7 +269,12 @@ func TestCleanupZombieReplicaNotInRangeDescriptor(t *testing.T) {
 	stores := []*testutil.TestingStore{s1, s2, s3}
 	sf.StartShard(t, ctx, stores...)
 
+	const numRecords = 10
+	writeNRecords(ctx, t, s1, numRecords)
+
 	s := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+	rd := s.GetRange(2)
+	start, end := rd.GetStart(), rd.GetEnd()
 
 	addNode(t, s, ctx, 2, 4, s4.NHID())
 
@@ -297,17 +302,27 @@ func TestCleanupZombieReplicaNotInRangeDescriptor(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	now = time.Now()
+	for len(scanKeys(t, s4, start, end)) < numRecords {
+		require.Less(t, time.Since(now), 30*time.Second, "timeout waiting for c2n4 to get the range data")
+		time.Sleep(50 * time.Millisecond)
+	}
+
 	log.Info("====test setup complete====")
 
+	// The janitor removes the replica and its range data, and leaves nothing
+	// in the range descriptor.
 	now = time.Now()
 	for {
 		clock.Advance(11 * time.Second)
-		list := s4.ListAllReplicasInHistoryForTest()
-		if len(list) == 0 {
+		numReplicas := len(s4.ListAllReplicasInHistoryForTest())
+		numKeys := len(scanKeys(t, s4, start, end))
+		numRemoved := len(s1.GetRange(2).GetRemoved())
+		if numReplicas == 0 && numKeys == 0 && numRemoved == 0 {
 			break
 		}
 		if time.Since(now) > 30*time.Second {
-			require.FailNow(t, "timeout waiting for zombie janitor clean up")
+			require.FailNowf(t, "timeout waiting for zombie janitor clean up", "s4 has %d replicas and %d keys of range 2; the range descriptor has %d removed replicas", numReplicas, numKeys, numRemoved)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -1730,6 +1745,135 @@ func getReplica(t testing.TB, s *testutil.TestingStore, rangeID uint64) *replica
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestSplitRange_RejectsStagingOrRemovedReplicas(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		add  func(rd *rfpb.RangeDescriptor, repl *rfpb.ReplicaDescriptor)
+	}{
+		{
+			name: "staging",
+			add: func(rd *rfpb.RangeDescriptor, repl *rfpb.ReplicaDescriptor) {
+				rd.Staging = append(rd.Staging, repl)
+			},
+		},
+		{
+			name: "removed",
+			add: func(rd *rfpb.RangeDescriptor, repl *rfpb.ReplicaDescriptor) {
+				rd.Removed = append(rd.Removed, repl)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "cache.raft.enable_txn_cleanup", false)
+			flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+			flags.Set(t, "cache.raft.enable_driver", false)
+			flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+			// store_test is sensitive to cpu pressure stall on remote
+			// executor. Increase the single op timeout to make it less
+			// sensitive.
+			flags.Set(t, "cache.raft.op_timeout", 3*time.Second)
+			sf := testutil.NewStoreFactory(t)
+			s1 := sf.NewStore(t, testutil.StoreOptions{})
+			s2 := sf.NewStore(t, testutil.StoreOptions{})
+			s3 := sf.NewStore(t, testutil.StoreOptions{})
+			ctx := context.Background()
+
+			stores := []*testutil.TestingStore{s1, s2}
+			sf.StartShard(t, ctx, stores...)
+
+			s := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+			// Splitting an empty range always fails.
+			writeNRecords(ctx, t, s, 50)
+
+			rd := s.GetRange(2)
+			pendingRD := rd.CloneVT()
+			tc.add(pendingRD, &rfpb.ReplicaDescriptor{
+				RangeId:   2,
+				ReplicaId: 3,
+				Nhid:      proto.String(s3.NHID()),
+			})
+			pendingRD.Generation++
+			require.NoError(t, s.UpdateRangeDescriptor(ctx, rd, pendingRD))
+
+			// split retries while the lease moves or the leaseholder hasn't
+			// applied the latest descriptor yet.
+			split := func() error {
+				for {
+					s = testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+					rd := s.GetRange(2)
+					_, err := s.SplitRange(ctx, &rfpb.SplitRangeRequest{
+						Header: header.MakeLinearizableWithRangeValidation(rd, rd.GetReplicas()[0]),
+						Range:  rd,
+					})
+					msg := status.Message(err)
+					if status.IsOutOfRangeError(err) && (strings.HasPrefix(msg, constants.RangeLeaseInvalidMsg) || strings.HasPrefix(msg, constants.RangeNotCurrentMsg)) {
+						time.Sleep(10 * time.Millisecond)
+						continue
+					}
+					return err
+				}
+			}
+
+			err := split()
+			require.True(t, status.IsFailedPreconditionError(err), "expected FailedPrecondition, got %v", err)
+			s = testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+			require.Equal(t, rd.GetEnd(), s.GetRange(2).GetEnd())
+
+			// Once the replica change is finished, the split goes through.
+			clearedRD := pendingRD.CloneVT()
+			clearedRD.Staging = nil
+			clearedRD.Removed = nil
+			clearedRD.Generation++
+			require.NoError(t, s.UpdateRangeDescriptor(ctx, pendingRD, clearedRD))
+			require.NoError(t, split())
+			testutil.WaitForRangeLease(t, ctx, stores, 3)
+		})
+	}
+}
+
+func TestBuildTxnForRangeSplit_NewRangeDescriptor(t *testing.T) {
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	sf.StartShard(t, ctx, s1)
+
+	// Set every field on the left range; only the expected ones may carry
+	// over to the new range.
+	left := s1.GetRange(2).CloneVT()
+	left.PartitionId = "p1"
+	left.LastAddedReplicaId = proto.Uint64(4)
+	left.LastReplicaAddedAtUsec = proto.Int64(1234)
+	left.Staging = []*rfpb.ReplicaDescriptor{{RangeId: 2, ReplicaId: 5, Nhid: proto.String("staging-nhid")}}
+	left.Removed = []*rfpb.ReplicaDescriptor{{RangeId: 2, ReplicaId: 6, Nhid: proto.String("removed-nhid")}}
+	left.Deleted = true
+	require.Len(t, left.GetReplicas(), 1)
+
+	splitKey := []byte("a")
+	res, err := s1.BuildTxnForRangeSplit(left, 3, splitKey, []uint64{7})
+	require.NoError(t, err)
+
+	expectedRight := &rfpb.RangeDescriptor{
+		Start:       splitKey,
+		End:         left.GetEnd(),
+		PartitionId: "p1",
+		RangeId:     3,
+		Generation:  left.GetGeneration() + 1,
+		Replicas: []*rfpb.ReplicaDescriptor{{
+			RangeId:   3,
+			ReplicaId: 7,
+			Nhid:      proto.String(left.GetReplicas()[0].GetNhid()),
+		}},
+	}
+	require.True(t, proto.Equal(expectedRight, res.NewRightRange), "want %v, got %v", expectedRight, res.NewRightRange)
+
+	expectedLeft := left.CloneVT()
+	expectedLeft.End = splitKey
+	expectedLeft.Generation++
+	require.True(t, proto.Equal(expectedLeft, res.UpdatedLeftRange), "want %v, got %v", expectedLeft, res.UpdatedLeftRange)
 }
 
 func TestSplitNonMetaRange(t *testing.T) {

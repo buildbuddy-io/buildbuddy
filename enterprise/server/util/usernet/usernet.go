@@ -94,6 +94,10 @@ const (
 	maxQuotedBytes = 576 - header.IPv4MinimumSize - header.ICMPv4MinimumSize
 )
 
+// tcpProcessors is the number of TCP segment processor goroutines per stack.
+// gVisor defaults to GOMAXPROCS, which is hundreds on large hosts.
+const tcpProcessors = 4
+
 // udpIdleTimeout is how long a UDP flow may go without traffic in either
 // direction before it's closed. It's a var so that tests can shorten it; each
 // Network copies it when created.
@@ -253,7 +257,7 @@ func newNetwork(ctx context.Context, gatewayCIDR string, enableExternalNetworkin
 func (n *Network) startStack(prefixLen int) error {
 	n.stack = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol, arp.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, gicmp.NewProtocol4, gicmp.NewProtocol6},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolWithProcessors(tcpProcessors), udp.NewProtocol, gicmp.NewProtocol4, gicmp.NewProtocol6},
 	})
 	sack := tcpip.TCPSACKEnabled(true)
 	moderateReceiveBuffer := tcpip.TCPModerateReceiveBufferOption(true)
