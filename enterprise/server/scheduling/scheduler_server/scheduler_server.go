@@ -3696,7 +3696,7 @@ func (s *SchedulerServer) getRegisteredExecutionNodesFromRedis(ctx context.Conte
 // the given executors meets one of the configured upgrade triggers (see the
 // --remote_execution.upgrade_prompt_* flags), and nil otherwise. The urgency
 // reflects the most-outdated executor in the list.
-func (s *SchedulerServer) upgradePrompt(executors []*scpb.GetExecutionNodesResponse_Executor) *uppb.Prompt {
+func (s *SchedulerServer) upgradePrompt(executors []*scpb.Executor) *uppb.Prompt {
 	versions := make([]string, 0, len(executors))
 	for _, e := range executors {
 		versions = append(versions, e.GetNode().GetVersion())
@@ -3735,12 +3735,12 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 		return nil, err
 	}
 
-	executors := make([]*scpb.GetExecutionNodesResponse_Executor, len(registeredNodes))
+	executors := make([]*scpb.Executor, len(registeredNodes))
 	for i, regNode := range registeredNodes {
 		node := regNode.GetRegistration()
 		isDarwinExecutor := strings.EqualFold(node.OsFamily, platform.DarwinOperatingSystemName)
 		isWindowsExecutor := strings.EqualFold(node.OsFamily, platform.WindowsOperatingSystemName)
-		executors[i] = &scpb.GetExecutionNodesResponse_Executor{
+		executors[i] = &scpb.Executor{
 			Node: node,
 			IsDefault: !s.requireExecutorAuthorization ||
 				groupID == *sharedExecutorPoolGroupID ||
@@ -3751,7 +3751,7 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 			LastCheckInTime: regNode.GetLastPingTime(),
 		}
 	}
-	slices.SortFunc(executors, func(a, b *scpb.GetExecutionNodesResponse_Executor) int {
+	slices.SortFunc(executors, func(a, b *scpb.Executor) int {
 		if c := strings.Compare(a.GetNode().GetHost(), b.GetNode().GetHost()); c != 0 {
 			return c
 		}

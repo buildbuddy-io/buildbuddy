@@ -85,7 +85,7 @@ class ExecutorDeploy extends React.Component<ExecutorDeployProps, ExecutorDeploy
 interface ExecutorSetupProps {
   user: User;
   executorKeys: api_key.IApiKey[];
-  executors: scheduler.GetExecutionNodesResponse.Executor[];
+  executors: scheduler.Executor[];
   schedulerUri: string;
 }
 
@@ -152,10 +152,7 @@ interface ExecutorsListProps {
 
 class ExecutorsList extends React.Component<ExecutorsListProps> {
   render() {
-    let executorsByPool = new Map<
-      string,
-      { region: string; executor: scheduler.GetExecutionNodesResponse.Executor }[]
-    >();
+    let executorsByPool = new Map<string, { region: string; executor: scheduler.Executor }[]>();
     for (const r of this.props.regions) {
       for (const e of r.response.executor) {
         const key = r.name + "-" + (e.node?.osFamily || "") + "-" + (e.node?.arch || "") + "-" + (e.node?.pool || "");
