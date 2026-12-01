@@ -1972,17 +1972,10 @@ func TestGetTreeSkipCachedSubtreeFetch_OldFormatPointer(t *testing.T) {
 // cache.tree_cache_seed and counts how often it's evaluated. Other flags get
 // their defaults.
 type seedProvider struct {
-	expflag.FlagProvider
-
 	mu    sync.Mutex
 	seed  string
 	evals int
 }
-
-type seedDetails struct{}
-
-func (seedDetails) Variant() string    { return "" }
-func (seedDetails) FlagNotFound() bool { return true }
 
 func (p *seedProvider) setSeed(seed string) {
 	p.mu.Lock()
@@ -1998,20 +1991,28 @@ func (p *seedProvider) evaluations() int {
 
 func (p *seedProvider) StringDetails(ctx context.Context, name string, defaultValue string, opts ...any) (string, interfaces.ExperimentFlagDetails) {
 	if name != "cache.tree_cache_seed" {
-		return defaultValue, seedDetails{}
+		return defaultValue, nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.evals++
-	return p.seed, seedDetails{}
+	return p.seed, nil
 }
 
 func (p *seedProvider) BooleanDetails(ctx context.Context, name string, defaultValue bool, opts ...any) (bool, interfaces.ExperimentFlagDetails) {
-	return defaultValue, seedDetails{}
+	return defaultValue, nil
+}
+
+func (p *seedProvider) Int64Details(ctx context.Context, name string, defaultValue int64, opts ...any) (int64, interfaces.ExperimentFlagDetails) {
+	return defaultValue, nil
 }
 
 func (p *seedProvider) Float64Details(ctx context.Context, name string, defaultValue float64, opts ...any) (float64, interfaces.ExperimentFlagDetails) {
-	return defaultValue, seedDetails{}
+	return defaultValue, nil
+}
+
+func (p *seedProvider) ObjectDetails(ctx context.Context, name string, defaultValue map[string]any, opts ...any) (map[string]any, interfaces.ExperimentFlagDetails) {
+	return defaultValue, nil
 }
 
 func TestGetTree_TreeCacheSeedExperiment(t *testing.T) {
