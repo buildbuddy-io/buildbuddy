@@ -379,7 +379,16 @@ func (a *RemoteAuthenticator) TrustedJWTFromAuthContext(ctx context.Context) str
 }
 
 func (a *RemoteAuthenticator) AuthContextFromTrustedJWT(ctx context.Context, jwt string) context.Context {
-	return context.WithValue(ctx, authutil.ContextTokenStringKey, jwt)
+	// Also store the JWT's claims in the returned context so that
+	// AuthenticatedUser works on it, like it does for contexts returned by
+	// AuthenticatedGRPCContext. The JWT is trusted, so if its claims can't be
+	// parsed (e.g. it expired), still return a context containing the JWT.
+	c, err := a.claimsParser.Parse(ctx, jwt)
+	if err != nil {
+		log.CtxDebugf(ctx, "Error parsing claims from trusted JWT: %s", err)
+		return context.WithValue(ctx, authutil.ContextTokenStringKey, jwt)
+	}
+	return authContext(ctx, jwt, c)
 }
 
 func (a *RemoteAuthenticator) authenticate(ctx context.Context) (string, error) {
