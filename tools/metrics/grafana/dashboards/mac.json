@@ -5171,13 +5171,13 @@
           "text": "All",
           "value": "$__all"
         },
-        "definition": "label_values(up{job=\"mac-executor\"},region)",
+        "definition": "label_values(up{job=~\"mac-executor|mac-node\"},region)",
         "includeAll": true,
         "name": "region",
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(up{job=\"mac-executor\"},region)",
+          "query": "label_values(up{job=~\"mac-executor|mac-node\"},region)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
