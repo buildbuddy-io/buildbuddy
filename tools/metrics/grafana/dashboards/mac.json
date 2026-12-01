@@ -5171,6 +5171,10 @@
           "text": "All",
           "value": "$__all"
         },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "vm"
+        },
         "definition": "label_values(up{job=~\"mac-executor|mac-node\"},region)",
         "includeAll": true,
         "name": "region",
@@ -5291,13 +5295,13 @@
           "type": "prometheus",
           "uid": "vm"
         },
-        "definition": "label_values(node_uname_info{region=~\"${region}\"}, group_name)",
+        "definition": "label_values(node_uname_info{job=\"mac-node\", region=~\"${region}\"}, group_name)",
         "includeAll": true,
         "multi": true,
         "name": "group_name",
         "options": [],
         "query": {
-          "query": "label_values(node_uname_info{region=~\"${region}\"}, group_name)",
+          "query": "label_values(node_uname_info{job=\"mac-node\", region=~\"${region}\"}, group_name)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
