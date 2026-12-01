@@ -57,7 +57,6 @@ import (
 
 var (
 	enableTreeCaching         = flag.Bool("cache.enable_tree_caching", true, "If true, cache GetTree responses (full and partial)")
-	treeCacheSeed             = flag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache")
 	minTreeCacheLevel         = flag.Int("cache.tree_cache_min_level", 1, "The min level at which the tree may be cached. 0 is the root")
 	minTreeCacheDescendents   = flag.Int("cache.tree_cache_min_descendents", 3, "The min number of descendents a node must parent in order to be cached")
 	treeCacheWriteProbability = flag.Float64("cache.tree_cache_write_probability", .01, "Write to the tree cache with this probability")
@@ -65,8 +64,8 @@ var (
 	getTreeSubtreeSupport     = flag.Bool("cache.get_tree_subtree_support", true, "If true, respect the 'send_cache_subtrees' field on GetTree")
 	getTreeSubtreeMinDirCount = flag.Int("cache.get_tree_subtree_min_dir_count", 10, "The minimum number of directory children a subtree must have before we're willing to tell the client to cache it (inclusive).")
 
-	treeCachePointerBackfillProbability = expflag.Float64("cache.tree_cache_pointer_backfill_probability", 0, "The probability that a tree cache hit on a pointer without metadata rewrites the pointer with metadata, so that later GetTrees can skip reading its contents.")
-	getTreeSkipCachedSubtreeFetch       = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
+	treeCacheSeed                 = expflag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
+	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
 )
@@ -573,8 +572,8 @@ func (s *ContentAddressableStorageServer) fetchDir(ctx context.Context, dirName 
 	return dir, nil
 }
 
-func makeTreeCachePointer(directoryNode *rspb.ResourceName, digestFunction repb.DigestFunction_Value) (*digest.ResourceName, error) {
-	buf := strings.NewReader(directoryNode.GetDigest().GetHash() + *treeCacheSeed)
+func makeTreeCachePointer(seed string, directoryNode *rspb.ResourceName, digestFunction repb.DigestFunction_Value) (*digest.ResourceName, error) {
+	buf := strings.NewReader(directoryNode.GetDigest().GetHash() + seed)
 	d, err := digest.Compute(buf, digestFunction)
 	if err != nil {
 		return nil, err
@@ -813,15 +812,12 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 	return treeCache.GetChildren(), treeCache.GetTreeCacheChildren(), bytesRead, nil
 }
 
-// treeCacheHit is a tree cache hit. dirs is nil if the contents weren't read,
-// which only happens when sendAsDigest is set.
 type treeCacheHit struct {
 	rn *digest.ResourceName
 	// If set, the client gets this tree as a digest instead of its directories.
 	sendAsDigest bool
-	dirs         []*capb.DirectoryWithDigest
-	// If set, the caller should rewrite the pointer with this metadata.
-	backfillMeta *capb.TreeCachePointerMetadata
+	// nil if the contents weren't read, which only happens when sendAsDigest is set.
+	dirs []*capb.DirectoryWithDigest
 }
 
 // worthSendingAsDigest returns whether a cached subtree with dirCount
@@ -870,32 +866,11 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 	return treeCacheRN, meta, nil
 }
 
-// backfillTreeCachePointer rewrites a pointer that has no metadata. The
-// distributed cache's lookaside cache treats pointers as immutable, so apps
-// may keep serving the old pointer (and backfilling it again) until their
-// lookaside entry expires.
-func (s *ContentAddressableStorageServer) backfillTreeCachePointer(ctx context.Context, treeCachePointer, treeCacheBlob *digest.ResourceName, meta *capb.TreeCachePointerMetadata) error {
-	pointerBuf, err := makeTreeCacheActionResult(treeCacheBlob.ToProto(), meta)
-	if err != nil {
-		return err
-	}
-	err = s.cache.Set(ctx, treeCachePointer.ToProto(), pointerBuf)
-	setStatus := "success"
-	if err != nil {
-		setStatus = "error"
-	}
-	metrics.TreeCachePointerBackfillCount.With(prometheus.Labels{
-		metrics.TreeCacheSetStatus: setStatus,
-	}).Inc()
-	return err
-}
-
 // lookupCachedTreeNode returns the cached tree that a tree cache pointer refers
 // to, or a NotFoundError. The hit is sent to the client as a digest only if
 // digestAllowed, and its contents are left unread only if it is sent as a
-// digest and skipReadAllowed (which implies digestAllowed). If the pointer has
-// no metadata, the hit asks for a backfill with backfillProbability.
-func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed bool, backfillProbability float64) (*treeCacheHit, error) {
+// digest and skipReadAllowed (which implies digestAllowed).
+func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed bool) (*treeCacheHit, error) {
 	levelLabel := fmt.Sprintf("%d", min(level, 12))
 	miss := func() (*treeCacheHit, error) {
 		metrics.TreeCacheLookupCount.With(prometheus.Labels{
@@ -921,25 +896,14 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 		}
 		hit.sendAsDigest = true
 	} else {
-		var children []*rspb.ResourceName
-		if hit.dirs, children, bytesRead, err = s.readTreeCacheContents(ctx, treeCacheRN); err != nil {
+		if hit.dirs, _, bytesRead, err = s.readTreeCacheContents(ctx, treeCacheRN); err != nil {
 			return miss()
 		}
 		hit.sendAsDigest = digestAllowed && worthSendingAsDigest(len(hit.dirs))
 		contentsStatus = "read"
 
-		// Migration case, where older AC entries lack metadata. We backfill here, but only
-		// in a percentage of cases, to avoid a write storm when this initially rolls out.
-		if meta == nil {
-			if skipReadAllowed && hit.sendAsDigest {
-				contentsStatus = "read_no_metadata"
-			}
-			if backfillProbability > 0 && rand.Float64() < backfillProbability {
-				hit.backfillMeta = &capb.TreeCachePointerMetadata{
-					DirCount:          int64(len(hit.dirs)),
-					TreeCacheChildren: children,
-				}
-			}
+		if meta == nil && skipReadAllowed && hit.sendAsDigest {
+			contentsStatus = "read_no_metadata"
 		}
 	}
 
@@ -1124,7 +1088,8 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 
 	subtreesRequested := *getTreeSubtreeSupport && req.GetSendCachedSubtreeDigests()
 	skipSubtreeFetch := subtreesRequested && getTreeSkipCachedSubtreeFetch.Get(ctx)
-	backfillProbability := treeCachePointerBackfillProbability.Get(ctx)
+	// Evaluated once: a request must not mix seeds.
+	seed := treeCacheSeed.Get(ctx)
 
 	var fetch func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error)
 	fetch = func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error) {
@@ -1134,7 +1099,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			}, nil
 		}
 
-		treeCachePointer, err := makeTreeCachePointer(dirWithDigest.GetResourceName(), req.GetDigestFunction())
+		treeCachePointer, err := makeTreeCachePointer(seed, dirWithDigest.GetResourceName(), req.GetDigestFunction())
 		if err != nil {
 			return nil, err
 		}
@@ -1142,15 +1107,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			// The root is never sent as a digest.
 			digestAllowed := subtreesRequested && level > 0
 			skipReadAllowed := digestAllowed && skipSubtreeFetch && !contentsNeeded
-			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, skipReadAllowed, backfillProbability); err == nil {
-				if hit.backfillMeta != nil {
-					cacheEG.Go(func() error {
-						// Don't fail the group: that would cancel the other tree
-						// cache writes. Failures are counted in the backfill metric.
-						s.backfillTreeCachePointer(cacheEGCtx, treeCachePointer, hit.rn, hit.backfillMeta)
-						return nil
-					})
-				}
+			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, skipReadAllowed); err == nil {
 				return &fetchResult{
 					mainDirectories: hit.dirs,
 					cachedRoot:      hit.rn,

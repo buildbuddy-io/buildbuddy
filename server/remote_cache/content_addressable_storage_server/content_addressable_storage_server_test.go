@@ -33,6 +33,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cdc"
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
+	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
@@ -1958,11 +1959,92 @@ func TestGetTreeSkipCachedSubtreeFetch_OldFormatPointer(t *testing.T) {
 	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 
 	f.spy.resetCounts()
+	pointers := f.spy.pointerCount()
 	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	gets, findMissing := f.spy.counts()
 	assert.Equal(t, want, got)
 	assert.Positive(t, gets)
 	assert.Zero(t, findMissing)
+	assert.Equal(t, pointers, f.spy.pointerCount(), "old-format pointers are not rewritten")
+}
+
+// seedProvider is an experiment flag provider that serves a mutable
+// cache.tree_cache_seed and counts how often it's evaluated. Other flags get
+// their defaults.
+type seedProvider struct {
+	expflag.FlagProvider
+
+	mu    sync.Mutex
+	seed  string
+	evals int
+}
+
+type seedDetails struct{}
+
+func (seedDetails) Variant() string    { return "" }
+func (seedDetails) FlagNotFound() bool { return true }
+
+func (p *seedProvider) setSeed(seed string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.seed = seed
+}
+
+func (p *seedProvider) evaluations() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.evals
+}
+
+func (p *seedProvider) StringDetails(ctx context.Context, name string, defaultValue string, opts ...any) (string, interfaces.ExperimentFlagDetails) {
+	if name != "cache.tree_cache_seed" {
+		return defaultValue, seedDetails{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.evals++
+	return p.seed, seedDetails{}
+}
+
+func (p *seedProvider) BooleanDetails(ctx context.Context, name string, defaultValue bool, opts ...any) (bool, interfaces.ExperimentFlagDetails) {
+	return defaultValue, seedDetails{}
+}
+
+func (p *seedProvider) Float64Details(ctx context.Context, name string, defaultValue float64, opts ...any) (float64, interfaces.ExperimentFlagDetails) {
+	return defaultValue, seedDetails{}
+}
+
+func TestGetTree_TreeCacheSeedExperiment(t *testing.T) {
+	const seedA = "seed-a"
+	flags.Set(t, "cache.tree_cache_seed", seedA)
+	f := setupSkipFetch(t, false)
+	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
+	p := &seedProvider{seed: seedA}
+	expflag.SetFlagProvider(p)
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
+
+	hit := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
+	require.Len(t, hit.subtrees, 1)
+
+	p.setSeed("other-seed")
+	miss := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
+	assert.Empty(t, miss.subtrees, "entries written under another seed are not used")
+
+	p.setSeed(seedA)
+	assert.Equal(t, hit, getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2), "switching back hits the old entries")
+}
+
+func TestGetTree_TreeCacheSeedEvaluatedOncePerRequest(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_seed", "seed-a")
+	f := setupSkipFetch(t, false)
+	p := &seedProvider{seed: "seed-a"}
+	expflag.SetFlagProvider(p)
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
+
+	// Looks up pointers for the root, child2 and child3.
+	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
+	require.Len(t, got.subtrees, 1)
+	assert.Equal(t, 1, p.evaluations())
 }
 
 func TestGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) {
@@ -2086,12 +2168,6 @@ func setupSplitSkipFetch(t *testing.T) *skipFetchFixture {
 	return f
 }
 
-func (c *treeCacheSpy) setStripPointerMetadata(strip bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.stripPointerMetadata = strip
-}
-
 // lastPointerMetadata returns the metadata of the latest pointer written for
 // the directory with the given digest.
 func (c *treeCacheSpy) lastPointerMetadata(t *testing.T, dirHash, seed string) *capb.TreeCachePointerMetadata {
@@ -2152,27 +2228,9 @@ func countTreeDirs(ctx context.Context, t *testing.T, casClient repb.ContentAddr
 	}
 }
 
-func TestGetTreeSkipCachedSubtreeFetch_BackfillsOldFormatPointer(t *testing.T) {
-	f := setupSkipFetch(t, true)
-	f.spy.setStripPointerMetadata(false)
-	flags.Set(t, "cache.tree_cache_pointer_backfill_probability", 1.0)
-	n := f.spy.pointerCount()
-	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	require.Len(t, want.subtrees, 1)
-	f.spy.waitForPointers(t, n+1)
-
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
-	f.spy.resetCounts()
-	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	gets, findMissing := f.spy.counts()
-	assert.Equal(t, want, got)
-	assert.Zero(t, gets)
-	assert.Positive(t, findMissing)
-}
-
 // setupSharedSplitTree reads a tree whose cached directory "top" contains the
 // same split node_modules under two paths, and returns the root and top.
-func setupSharedSplitTree(t *testing.T, stripPointerMetadata bool) (ctx context.Context, spy *treeCacheSpy, casClient repb.ContentAddressableStorageClient, root, top *repb.Digest, seed string) {
+func setupSharedSplitTree(t *testing.T) (ctx context.Context, spy *treeCacheSpy, casClient repb.ContentAddressableStorageClient, root, top *repb.Digest, seed string) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	flags.Set(t, "cache.tree_cache_min_descendents", 3000)
 	flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
@@ -2185,7 +2243,7 @@ func setupSharedSplitTree(t *testing.T, stripPointerMetadata bool) (ctx context.
 	require.NoError(t, err)
 	c, err := memory_cache.NewMemoryCache(1000000000)
 	require.NoError(t, err)
-	spy = &treeCacheSpy{Cache: c, stripPointerMetadata: stripPointerMetadata}
+	spy = &treeCacheSpy{Cache: c}
 	te.SetCache(spy)
 	clientConn := runCASServer(ctx, t, te)
 	bsClient := bspb.NewByteStreamClient(clientConn)
@@ -2213,22 +2271,10 @@ func setupSharedSplitTree(t *testing.T, stripPointerMetadata bool) (ctx context.
 }
 
 func TestTreeCachePointerDirCount_SharedSplitChildCountedOnce(t *testing.T) {
-	ctx, spy, casClient, root, top, seed := setupSharedSplitTree(t, false)
+	ctx, spy, casClient, root, top, seed := setupSharedSplitTree(t)
 
 	meta := spy.lastPointerMetadata(t, top.GetHash(), seed)
 	require.Len(t, meta.GetTreeCacheChildren(), 1, "the split child appears under two paths but is stored once")
 	// The root directory is not part of the cached entry.
 	assert.Equal(t, countTreeDirs(ctx, t, casClient, root)-1, int(meta.GetDirCount()))
-}
-
-func TestTreeCachePointerDirCount_BackfillMatchesRead(t *testing.T) {
-	ctx, spy, casClient, root, top, seed := setupSharedSplitTree(t, true)
-	spy.setStripPointerMetadata(false)
-	flags.Set(t, "cache.tree_cache_pointer_backfill_probability", 1.0)
-	read := countTreeDirs(ctx, t, casClient, root) - 1
-	spy.waitForPointerWrites(t, top.GetHash(), seed, 2)
-
-	meta := spy.lastPointerMetadata(t, top.GetHash(), seed)
-	assert.Equal(t, read, int(meta.GetDirCount()))
-	require.Len(t, meta.GetTreeCacheChildren(), 1)
 }
