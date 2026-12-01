@@ -16,3 +16,13 @@ ts_library(
         "//app/util:color",
     ],
 )
+
+ts_library(
+    name = "segmented_bar",
+    srcs = ["segmented_bar.tsx"],
+    deps = [
+        "//:node_modules/@types/react",
+        "//:node_modules/react",
+        "//app/format",
+    ],
+)
