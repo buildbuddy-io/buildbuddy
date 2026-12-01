@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -21,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/usage/sku"
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
+	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
@@ -675,6 +677,9 @@ func usageClientLabel(execTask *repb.ExecutionTask) string {
 func (q *PriorityTaskScheduler) publishOperation(ctx context.Context, executionID string) (*operation.Publisher, error) {
 	if *region != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, "x-buildbuddy-executor-region", *region)
+	}
+	if apiKey := executor_auth.APIKey(); apiKey != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, authutil.ExecutorAPIKeyHeader, apiKey)
 	}
 	return operation.Publish(ctx, q.env.GetRemoteExecutionClient(), executionID)
 }

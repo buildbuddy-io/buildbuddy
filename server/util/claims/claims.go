@@ -480,14 +480,29 @@ func assembleES256JWT(token *jwt.Token) (string, error) {
 // where that is necessary.
 func AuthContextWithJWT(ctx context.Context, c *Claims, err error) context.Context {
 	if err != nil {
+		ctx = context.WithValue(ctx, contextClaimsKey, nil)
+		ctx = context.WithValue(ctx, authutil.ContextTokenStringKey, nil)
 		return authutil.AuthContextWithError(ctx, err)
 	}
 	tokenString, err := AssembleJWT(c, jwt.SigningMethodHS256)
 	if err != nil {
-		return authutil.AuthContextWithError(ctx, err)
+		return AuthContextWithJWT(ctx, nil, err)
 	}
 	ctx = context.WithValue(ctx, authutil.ContextTokenStringKey, tokenString)
 	return AuthContext(ctx, c)
+}
+
+// WithCapability returns a context with cap added to the authenticated user's
+// Claims and a freshly assembled JWT. If ctx has no valid Claims or already
+// has cap, ctx is returned unchanged.
+func WithCapability(ctx context.Context, cap cappb.Capability) context.Context {
+	c, err := ClaimsFromContext(ctx)
+	if err != nil || c.HasCapability(cap) {
+		return ctx
+	}
+	upgraded := *c
+	upgraded.Capabilities = append(slices.Clone(c.Capabilities), cap)
+	return AuthContextWithJWT(ctx, &upgraded, nil)
 }
 
 // Returns a Context containing auth state for the the provided Claims.

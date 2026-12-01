@@ -3669,3 +3669,142 @@ func TestPublishOperation_RecordsSnapshotSaveQuotaUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishOperation_RBECacheWrite(t *testing.T) {
+	newKeyUser := func(id, groupID string, caps ...capability.Capability) *testauth.TestUser {
+		u := testauth.User("", groupID)
+		u.APIKeyID = id
+		u.APIKeyOwnerGroupID = groupID
+		u.Capabilities = caps
+		u.GroupMemberships[0].Capabilities = caps
+		return u
+	}
+	users := map[string]interfaces.UserInfo{
+		"rbe-key":          apiKeyUser("AK_RBE", capability.Capability_CAS_WRITE, capability.Capability_RBE_CACHE_WRITE),
+		"rbe-and-exec-key": apiKeyUser("AK_RBE_EXEC", capability.Capability_CAS_WRITE, capability.Capability_RBE_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"cas-key":          apiKeyUser("AK_CAS", capability.Capability_CAS_WRITE),
+		"exec-key":         apiKeyUser("AK_EXEC", capability.Capability_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"shared-exec-key":  newKeyUser("AK_SHARED_EXEC", sharedPoolGroupID, capability.Capability_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"other-exec-key":   newKeyUser("AK_OTHER_EXEC", "GR2", capability.Capability_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"non-exec-key":     apiKeyUser("AK_NON_EXEC", capability.Capability_CACHE_WRITE),
+	}
+
+	for _, tc := range []struct {
+		name            string
+		taskKey         string
+		executorAPIKeys []string
+		wantCached      bool
+	}{
+		{name: "RBE-only key with org executor key caches AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"exec-key"}, wantCached: true},
+		{name: "RBE-only key with shared executor key caches AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"shared-exec-key"}, wantCached: true},
+		{name: "RBE-only key with other org executor key does not cache AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"other-exec-key"}, wantCached: false},
+		{name: "RBE-only key with non-executor key does not cache AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"non-exec-key"}, wantCached: false},
+		{name: "RBE-only key without executor key does not cache AC entry", taskKey: "rbe-key", wantCached: false},
+		{name: "RBE-only key with multiple executor headers does not cache AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"bogus-key", "exec-key"}, wantCached: false},
+		{name: "RBE+REGISTER_EXECUTOR key with invalid executor header does not cache AC entry", taskKey: "rbe-and-exec-key", executorAPIKeys: []string{"invalid-key"}, wantCached: false},
+		{name: "CAS-only key with org executor key does not cache AC entry", taskKey: "cas-key", executorAPIKeys: []string{"exec-key"}, wantCached: false},
+		{name: "CAS-only key with shared executor key does not cache AC entry", taskKey: "cas-key", executorAPIKeys: []string{"shared-exec-key"}, wantCached: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, conn, _ := setupEnv(t)
+			env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+			client := repb.NewExecutionClient(conn)
+
+			taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), tc.taskKey)
+			require.NoError(t, err)
+
+			arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
+			execStream, err := client.Execute(taskCtx, &repb.ExecuteRequest{
+				ActionDigest:   arn.GetDigest(),
+				DigestFunction: arn.GetDigestFunction(),
+			})
+			require.NoError(t, err)
+			require.NoError(t, execStream.CloseSend())
+			op, err := execStream.Recv()
+			require.NoError(t, err)
+			taskID := op.GetName()
+
+			publishCtx := taskCtx
+			for _, key := range tc.executorAPIKeys {
+				publishCtx = metadata.AppendToOutgoingContext(publishCtx, authutil.ExecutorAPIKeyHeader, key)
+			}
+			pubStream, err := client.PublishOperation(publishCtx)
+			require.NoError(t, err)
+			completedOp, err := operation.Assemble(taskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{ExitCode: 0},
+			})
+			require.NoError(t, err)
+			require.NoError(t, pubStream.Send(completedOp))
+			_, err = pubStream.CloseAndRecv()
+			require.NoError(t, err)
+
+			for {
+				_, err := execStream.Recv()
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+			}
+
+			acRN := digest.NewACResourceName(arn.GetDigest(), arn.GetInstanceName(), arn.GetDigestFunction())
+			_, err = cachetools.GetActionResult(taskCtx, env.GetActionCacheClient(), acRN)
+			if tc.wantCached {
+				require.NoError(t, err)
+				_, err = execution.GetCachedExecuteResponse(taskCtx, env.GetActionCacheClient(), taskID)
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got: %v", err)
+				_, err = execution.GetCachedExecuteResponse(taskCtx, env.GetActionCacheClient(), taskID)
+				require.True(t, status.IsNotFoundError(err), "expected no cached execute response, got: %v", err)
+			}
+		})
+	}
+
+	t.Run("direct ActionCache write with RBE-only key is dropped even with executor header", func(t *testing.T) {
+		env, _, _ := setupEnv(t)
+		env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+
+		taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), "rbe-key")
+		require.NoError(t, err)
+
+		arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
+		acRN := digest.NewACResourceName(arn.GetDigest(), arn.GetInstanceName(), arn.GetDigestFunction())
+
+		directCtx := metadata.AppendToOutgoingContext(taskCtx, authutil.ExecutorAPIKeyHeader, "exec-key")
+		require.NoError(t, cachetools.UploadActionResult(directCtx, env.GetActionCacheClient(), acRN, &repb.ActionResult{ExitCode: 0}))
+
+		_, err = cachetools.GetActionResult(taskCtx, env.GetActionCacheClient(), acRN)
+		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got: %v", err)
+	})
+
+	t.Run("RBE-only key rejects platform header overrides on cacheable actions", func(t *testing.T) {
+		env, conn, _ := setupEnv(t)
+		env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+		client := repb.NewExecutionClient(conn)
+
+		taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), "rbe-key")
+		require.NoError(t, err)
+
+		// Cacheable action with platform override header must be rejected.
+		arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
+		overrideCtx := metadata.AppendToOutgoingContext(taskCtx, platform.OverrideHeader, "container-image=docker://evil")
+		execStream, err := client.Execute(overrideCtx, &repb.ExecuteRequest{
+			ActionDigest:   arn.GetDigest(),
+			DigestFunction: arn.GetDigestFunction(),
+		})
+		require.NoError(t, err)
+		_, err = execStream.Recv()
+		require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDeniedError, got: %v", err)
+
+		// Uncacheable action (DoNotCache) with platform override header is still allowed.
+		uncacheableARN := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{DoNotCache: true}, &repb.Command{Arguments: []string{"test"}})
+		execStream, err = client.Execute(overrideCtx, &repb.ExecuteRequest{
+			ActionDigest:   uncacheableARN.GetDigest(),
+			DigestFunction: uncacheableARN.GetDigestFunction(),
+		})
+		require.NoError(t, err)
+		require.NoError(t, execStream.CloseSend())
+		_, err = execStream.Recv()
+		require.NoError(t, err)
+	})
+}
