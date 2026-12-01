@@ -346,10 +346,6 @@ export default class ApiKeysComponent extends React.Component<ApiKeysComponentPr
     onChange("capability", [capability.Capability.CAS_WRITE]);
   }
 
-  private onSelectRBEOnly(onChange: (name: string, value: any) => any) {
-    onChange("capability", [capability.Capability.CAS_WRITE, capability.Capability.RBE_CACHE_WRITE]);
-  }
-
   private onSelectReadWrite(onChange: (name: string, value: any) => any) {
     onChange("capability", [capability.Capability.CACHE_WRITE]);
   }
@@ -481,24 +477,6 @@ export default class ApiKeysComponent extends React.Component<ApiKeysComponentPr
                     </span>
                   </label>
                 </div>
-                {!this.props.userOwnedOnly && (
-                  <div className="field-container">
-                    <label className="checkbox-row">
-                      <input
-                        type="radio"
-                        onChange={this.onSelectRBEOnly.bind(this, onChange)}
-                        checked={isRBEOnly(request)}
-                        debug-id="rbe-only-radio-button"
-                      />
-                      <span>
-                        RBE-only key{" "}
-                        <span className="field-description">
-                          (allow action cache uploads from remote execution only)
-                        </span>
-                      </span>
-                    </label>
-                  </div>
-                )}
                 <div className="field-container">
                   <label className="checkbox-row">
                     <input
@@ -848,10 +826,6 @@ function isCASOnly<T extends ApiKeyFields>(apiKey: T | null) {
   return hasExactCapabilities(apiKey, [capability.Capability.CAS_WRITE]);
 }
 
-function isRBEOnly<T extends ApiKeyFields>(apiKey: T | null) {
-  return hasExactCapabilities(apiKey, [capability.Capability.CAS_WRITE, capability.Capability.RBE_CACHE_WRITE]);
-}
-
 function isExecutorKey<T extends ApiKeyFields>(apiKey: T | null) {
   return hasExactCapabilities(apiKey, [capability.Capability.CACHE_WRITE, capability.Capability.REGISTER_EXECUTOR]);
 }
@@ -882,8 +856,6 @@ function describeCapabilities<T extends ApiKeyFields>(apiKey: T) {
     capabilities = "Read-only";
   } else if (isCASOnly(apiKey)) {
     capabilities = "CAS-only";
-  } else if (isRBEOnly(apiKey)) {
-    capabilities = "RBE-only";
   } else if (isExecutorKey(apiKey)) {
     capabilities = "Executor";
   } else if (isCacheProxyKey(apiKey)) {

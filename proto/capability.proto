@@ -20,8 +20,6 @@ enum Capability {
   REGISTER_CACHE_PROXY = 32;  // 2^5
   // Allows sending notifications (such as email) via the notification API.
   SEND_NOTIFICATION = 64;  // 2^6
-  // Allows writing to the action cache from authenticated executors.
-  RBE_CACHE_WRITE = 128;  // 2^7
 }
 
 enum CacheCapabilityKey {

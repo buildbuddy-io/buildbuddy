@@ -55,7 +55,6 @@ export default class InvocationOverviewComponent extends React.Component<Props> 
     const parentWorkflowId = this.props.model.buildMetadataMap.get("WORKFLOW_ID");
     const hasCapabilityMetadata = this.props.model.invocation.createdWithCapabilities != null;
     const missingActionCacheWrite = hasCapabilityMetadata && !this.props.model.hasActionCacheWriteCapability();
-    const hasRBECacheWrite = hasCapabilityMetadata && this.props.model.hasRBECacheWriteCapability();
     const missingCASWrite = hasCapabilityMetadata && !this.props.model.hasCASWriteCapability();
 
     return (
@@ -212,20 +211,12 @@ export default class InvocationOverviewComponent extends React.Component<Props> 
             </Link>
           )}
           {hasCapabilityMetadata && (missingActionCacheWrite || missingCASWrite) && (
-            <div
-              className="detail"
-              title={
-                missingActionCacheWrite && !missingCASWrite && hasRBECacheWrite
-                  ? "This invocation's API key can only write to the action cache with RBE"
-                  : "This invocation's API key could not write to the cache"
-              }>
+            <div className="detail" title="This invocation's API key could not write to the cache">
               <Key />
               {missingActionCacheWrite && missingCASWrite
                 ? "Cache writes disabled"
                 : missingActionCacheWrite
-                  ? hasRBECacheWrite
-                    ? "RBE-only AC writes"
-                    : "AC writes disabled"
+                  ? "AC writes disabled"
                   : "CAS writes disabled"}
             </div>
           )}
