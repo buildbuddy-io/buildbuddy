@@ -72,11 +72,9 @@ func (s *InvocationSearchService) hydrateInvocationsFromDB(ctx context.Context, 
 	q := query_builder.NewQuery(`SELECT * FROM "Invocations"`)
 	q.AddWhereClause("invocation_id IN ?", invocationIds)
 	addOrderBy(sort, q)
-	u, err := s.env.GetAuthenticator().AuthenticatedUser(ctx)
-	if err != nil {
+	if err := perms.AddPermissionsCheckToQuery(ctx, s.env, q); err != nil {
 		return nil, err
 	}
-	addPermissionsCheckToQuery(u, q)
 
 	qStr, qArgs := q.Build()
 
@@ -150,26 +148,6 @@ func (s *InvocationSearchService) rawQueryInvocations(ctx context.Context, req *
 func (s *InvocationSearchService) IndexInvocation(ctx context.Context, invocation *inpb.Invocation) error {
 	// This is a no-op.
 	return nil
-}
-
-// TODO(tylerw): move this to a common place -- we'll use it a bunch.
-func addPermissionsCheckToQuery(u interfaces.UserInfo, q *query_builder.Query) {
-	o := query_builder.OrClauses{}
-	o.AddOr("(perms & ? != 0)", perms.OTHERS_READ)
-	groupArgs := []any{
-		perms.GROUP_READ,
-	}
-	groupParams := make([]string, 0)
-	for _, g := range u.GetGroupMemberships() {
-		groupArgs = append(groupArgs, g.GroupID)
-		groupParams = append(groupParams, "?")
-	}
-	groupParamString := "(" + strings.Join(groupParams, ", ") + ")"
-	groupQueryStr := fmt.Sprintf("(perms & ? != 0 AND group_id IN %s)", groupParamString)
-	o.AddOr(groupQueryStr, groupArgs...)
-	o.AddOr("(perms & ? != 0 AND user_id = ?)", perms.OWNER_READ, u.GetUserID())
-	orQuery, orArgs := o.Build()
-	q.AddWhereClause("("+orQuery+")", orArgs...)
 }
 
 func containsArrayFilters(filters []*sfpb.GenericFilter) bool {
@@ -378,7 +356,9 @@ func (s *InvocationSearchService) buildPrimaryQuery(ctx context.Context, fields 
 	// here for the non-Clickhouse case, and at the hydration step when
 	// querying clickhouse.
 	if !isOlapQuery {
-		addPermissionsCheckToQuery(u, q)
+		if err := perms.AddPermissionsCheckToQuery(ctx, s.env, q); err != nil {
+			return "", nil, err
+		}
 	}
 
 	addOrderBy(req.Sort, q)

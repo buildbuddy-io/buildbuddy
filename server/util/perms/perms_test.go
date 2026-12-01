@@ -145,6 +145,7 @@ func TestAuthorizeRead(t *testing.T) {
 	for _, test := range []struct {
 		name                string
 		authenticatedUserID string
+		user                interfaces.UserInfo
 		acl                 *aclpb.ACL
 		anonAuthDisabled    bool
 		wantErr             error
@@ -224,6 +225,18 @@ func TestAuthorizeRead(t *testing.T) {
 			},
 			wantErr: status.PermissionDeniedError("You do not have permission to perform this action."),
 		},
+		{
+			name: "user with empty ID in another group does not own ACL with empty owner",
+			user: testauth.User("", "GR1"),
+			acl: &aclpb.ACL{
+				UserId:            &uidpb.UserId{Id: ""},
+				GroupId:           "GR3",
+				OwnerPermissions:  &aclpb.ACL_Permissions{Read: true, Write: true},
+				GroupPermissions:  &aclpb.ACL_Permissions{Read: true, Write: true},
+				OthersPermissions: &aclpb.ACL_Permissions{},
+			},
+			wantErr: status.PermissionDeniedError("You do not have permission to perform this action."),
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			env := real_environment.NewRealEnv(nil)
@@ -244,6 +257,9 @@ func TestAuthorizeRead(t *testing.T) {
 				u, err = ta.AuthenticatedUser(ctx)
 				require.NoError(t, err)
 			}
+			if test.user != nil {
+				u = test.user
+			}
 
 			err := perms.AuthorizeRead(u, test.acl)
 
@@ -256,6 +272,7 @@ func TestAuthorizeWrite(t *testing.T) {
 	for _, test := range []struct {
 		name                string
 		authenticatedUserID string
+		user                interfaces.UserInfo
 		acl                 *aclpb.ACL
 		anonAuthDisabled    bool
 		wantErr             error
@@ -335,6 +352,18 @@ func TestAuthorizeWrite(t *testing.T) {
 			},
 			wantErr: status.PermissionDeniedError("You do not have permission to perform this action."),
 		},
+		{
+			name: "user with empty ID in another group does not own ACL with empty owner",
+			user: testauth.User("", "GR1"),
+			acl: &aclpb.ACL{
+				UserId:            &uidpb.UserId{Id: ""},
+				GroupId:           "GR3",
+				OwnerPermissions:  &aclpb.ACL_Permissions{Read: true, Write: true},
+				GroupPermissions:  &aclpb.ACL_Permissions{Read: true, Write: true},
+				OthersPermissions: &aclpb.ACL_Permissions{},
+			},
+			wantErr: status.PermissionDeniedError("You do not have permission to perform this action."),
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ta := testauth.NewTestAuthenticator(t, testauth.TestUsers(
@@ -351,6 +380,9 @@ func TestAuthorizeWrite(t *testing.T) {
 				user, err := ta.AuthenticatedUser(ctx)
 				require.NoError(t, err)
 				u = &user
+			}
+			if test.user != nil {
+				u = &test.user
 			}
 
 			err := perms.AuthorizeWrite(u, test.acl)
