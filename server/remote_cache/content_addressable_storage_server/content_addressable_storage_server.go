@@ -766,12 +766,11 @@ func unmarshalTreeCache(data []byte) (*capb.TreeCache, int, error) {
 }
 
 // readTreeCacheContents reads a TreeCache blob and its split children, and
-// returns all of their directories, the root's tree_cache_children and the
-// number of bytes read.
-func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Context, treeCacheRN *digest.ResourceName) ([]*capb.DirectoryWithDigest, []*rspb.ResourceName, int, error) {
+// returns all of their directories and the number of bytes read.
+func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Context, treeCacheRN *digest.ResourceName) ([]*capb.DirectoryWithDigest, int, error) {
 	treeCache, bytesRead, err := s.readTreeCache(ctx, treeCacheRN.ToProto())
 	if err != nil {
-		return nil, nil, 0, status.NotFoundErrorf("tree-cache-not-found")
+		return nil, 0, status.NotFoundErrorf("tree-cache-not-found")
 	}
 
 	// If we split out any directories, we need to also fetch all of those.
@@ -781,7 +780,7 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 		for _, childTreeCache := range treeCache.GetTreeCacheChildren() {
 			childRN := digest.ResourceNameFromProto(childTreeCache)
 			eg.Go(func() error {
-				extraKids, _, extraBytes, err := s.readTreeCacheContents(egCtx, childRN)
+				extraKids, extraBytes, err := s.readTreeCacheContents(egCtx, childRN)
 				if err != nil {
 					if status.IsNotFoundError(err) {
 						metrics.TreeCacheSplitLookupCount.With(prometheus.Labels{
@@ -806,10 +805,10 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 			})
 		}
 		if err := eg.Wait(); err != nil {
-			return nil, nil, 0, err
+			return nil, 0, err
 		}
 	}
-	return treeCache.GetChildren(), treeCache.GetTreeCacheChildren(), bytesRead, nil
+	return treeCache.GetChildren(), bytesRead, nil
 }
 
 type treeCacheHit struct {
@@ -896,7 +895,7 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 		}
 		hit.sendAsDigest = true
 	} else {
-		if hit.dirs, _, bytesRead, err = s.readTreeCacheContents(ctx, treeCacheRN); err != nil {
+		if hit.dirs, bytesRead, err = s.readTreeCacheContents(ctx, treeCacheRN); err != nil {
 			return miss()
 		}
 		hit.sendAsDigest = digestAllowed && worthSendingAsDigest(len(hit.dirs))
