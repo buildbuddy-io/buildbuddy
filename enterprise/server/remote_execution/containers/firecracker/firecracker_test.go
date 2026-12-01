@@ -1512,21 +1512,30 @@ func TestFirecracker_SnapshotSave_ACWriteCapability(t *testing.T) {
 	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
 	for _, tc := range []struct {
-		name         string
-		capabilities []cappb.Capability
-		anonymous    bool
-		malformedJWT bool
-		skipRemote   bool
-		wantRemote   bool
+		name                   string
+		capabilities           []cappb.Capability
+		anonymous              bool
+		malformedJWT           bool
+		skipRemote             bool
+		requireACWriteForLocal bool
+		wantLocal              bool
+		wantRemote             bool
 	}{
-		{name: "CAS-only key", capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}, wantRemote: false},
-		{name: "Read only key", capabilities: []cappb.Capability{}, wantRemote: false},
-		{name: "AC write key", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, wantRemote: true},
-		{name: "quota still applies", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, skipRemote: true},
-		{name: "anonymous", anonymous: true, wantRemote: false},
-		{name: "malformed JWT", malformedJWT: true, wantRemote: false},
+		{name: "CAS-only key", capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}, wantLocal: true},
+		{name: "Read only key", wantLocal: true},
+		{name: "AC write key", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, wantLocal: true, wantRemote: true},
+		{name: "quota still applies", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, skipRemote: true, wantLocal: true},
+		{name: "anonymous", anonymous: true, wantLocal: true},
+		{name: "malformed JWT", malformedJWT: true, wantLocal: true},
+		{name: "local check with CAS-only key", requireACWriteForLocal: true, capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}},
+		{name: "local check with AC write key", requireACWriteForLocal: true, capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, wantLocal: true, wantRemote: true},
+		{name: "local check with anonymous caller", requireACWriteForLocal: true, anonymous: true},
+		{name: "local check with malformed JWT", requireACWriteForLocal: true, malformedJWT: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.requireACWriteForLocal {
+				flags.Set(t, "executor.firecracker_require_ac_write_local_snapshots", true)
+			}
 			ctx := context.Background()
 			env := getTestEnv(ctx, t, envOpts{})
 			workDir := testfs.MakeTempDir(t)
@@ -1577,9 +1586,7 @@ func TestFirecracker_SnapshotSave_ACWriteCapability(t *testing.T) {
 			require.NoError(t, c.Pause(saveCtx))
 			stats := c.PostCompletionStats().GetFirecrackerPostExecStats()
 			assert.Equal(t, tc.wantRemote, stats.GetSnapshotSavedRemotely())
-			// Only remote snapshot saves require AC write; local saves are
-			// left as requested by the user.
-			assert.True(t, stats.GetSnapshotSavedLocally())
+			assert.Equal(t, tc.wantLocal, stats.GetSnapshotSavedLocally())
 		})
 	}
 }
