@@ -708,6 +708,9 @@ func (sm *Replica) clearInMemoryReplicaState() {
 	sm.rangeLease = nil
 	sm.leaseMu.Unlock()
 
+	for _, txn := range sm.prepared {
+		txn.Close()
+	}
 	sm.prepared = make(map[string]pebble.Batch)
 	sm.lockedKeys = make(map[string][]byte)
 	sm.lastAppliedIndex = 0
