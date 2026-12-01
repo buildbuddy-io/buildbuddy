@@ -1489,6 +1489,19 @@ func backfillAPIKeyVisibility(db *gorm.DB) error {
 	}
 	adminsOnly := int32(akpb.Visibility_VISIBLE_TO_GROUP_ADMINS)
 	adminsAndDevelopers := int32(akpb.Visibility_VISIBLE_TO_GROUP_ADMINS | akpb.Visibility_VISIBLE_TO_DEVELOPERS)
+
+	// Only issue the updates if there is something to backfill, so that this
+	// doesn't show up as a pending change on every run with
+	// --database.print_schema_changes_and_exit.
+	row := &struct{ Count int64 }{}
+	err := db.Raw(`SELECT COUNT(*) AS count FROM "APIKeys" WHERE impersonation = false AND visibility = 0`).Take(row).Error
+	if err != nil {
+		return err
+	}
+	if row.Count == 0 {
+		return nil
+	}
+
 	// Two separate statements rather than a single CASE expression: postgres
 	// infers the type of bound parameters in a CASE as text, which can't be
 	// assigned to the integer visibility column.
