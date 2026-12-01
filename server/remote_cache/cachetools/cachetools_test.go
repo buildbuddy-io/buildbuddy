@@ -177,6 +177,30 @@ func checkDirectoriesMatch(t *testing.T, expected []string, actual []*repb.Direc
 	assert.ElementsMatch(t, expected, actualDirNamesFromFiles)
 }
 
+func TestGetEmptyTree(t *testing.T) {
+	for _, df := range []repb.DigestFunction_Value{repb.DigestFunction_SHA256, repb.DigestFunction_BLAKE3} {
+		t.Run(df.String(), func(t *testing.T) {
+			d, err := digest.ComputeForMessage(&repb.Directory{}, df)
+			require.NoError(t, err)
+			rn := digest.NewCASResourceName(d, testInstance, df)
+			for _, cachedSubtrees := range []bool{false, true} {
+				t.Run(fmt.Sprint(cachedSubtrees), func(t *testing.T) {
+					flags.Set(t, "cache.request_cached_subtree_digests", cachedSubtrees)
+					fc, bs := &fakeFilecache{}, &fakeBytestreamClient{}
+					// No CAS client: fetching the known empty tree must not make an RPC.
+					tree, err := cachetools.GetAndMaybeCacheTreeFromRootDirectoryDigest(context.Background(), nil, rn, fc, bs)
+					require.NoError(t, err)
+					require.NotNil(t, tree.Root)
+					assert.Empty(t, cmp.Diff(&repb.Tree{Root: &repb.Directory{}}, tree, protocmp.Transform()))
+					assert.Zero(t, fc.readCount)
+					assert.Zero(t, fc.writeCount)
+					assert.Zero(t, bs.readCount)
+				})
+			}
+		})
+	}
+}
+
 func TestBasicGetTree(t *testing.T) {
 	flags.Set(t, "cache.request_cached_subtree_digests", false)
 	a := makeDirectory("a", []string{"b", "c"})

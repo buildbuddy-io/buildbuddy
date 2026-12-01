@@ -424,8 +424,6 @@ const (
 	// disambiguating between multiple pools connecting to the same target.
 	GRPCPoolIDLabel = "pool_id"
 
-	GRPCMethodLabel = "grpc_method"
-
 	// The direction of an HTTP/2 flow-control window relative to the local
 	// endpoint: `remote` (the window for data we send) or `local` (the window
 	// for data we receive).
@@ -2240,6 +2238,13 @@ var (
 		Help:      "Total number of disk write operations performed converting Firecracker action workspaces to/from ext4 images.",
 	}, []string{
 		CommandName,
+	})
+
+	FirecrackerWorkspaceExtractedBytes = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "firecracker",
+		Name:      "workspace_extracted_bytes",
+		Help:      "Total number of file bytes extracted from Firecracker action workspace ext4 images by the in-process Go extractor.",
 	})
 
 	MaxRecyclableResourceUsageEvent = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -4905,11 +4910,10 @@ var (
 		Namespace: bbNamespace,
 		Subsystem: "grpc",
 		Name:      "client_rpcs_per_connection",
-		Help:      "A gauge measuring the number of pending RPCs per gRPC client connection, broken down by target, connection pool, and gRPC method.",
+		Help:      "Number of pending RPCs per gRPC client connection, broken down by target and connection pool.",
 	}, []string{
 		GRPCTargetLabel,
 		GRPCPoolIDLabel,
-		GRPCMethodLabel,
 		ConnectionIndexLabel,
 	})
 

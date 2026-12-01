@@ -74,6 +74,15 @@ go_deps.module_override(
 )
 go_deps.module_override(
     patch_strip = 1,
+    patches = [
+        # Lets callers choose the number of TCP segment processor goroutines
+        # instead of always starting GOMAXPROCS of them per stack.
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:dev_gvisor_gvisor_tcp_processors.patch",
+    ],
+    path = "gvisor.dev/gvisor",
+)
+go_deps.module_override(
+    patch_strip = 1,
     patches = ["@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_mattn_go_sqlite3.patch"],
     path = "github.com/mattn/go-sqlite3",
 )

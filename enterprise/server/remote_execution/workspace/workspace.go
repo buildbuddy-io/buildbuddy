@@ -576,8 +576,13 @@ func (ws *Workspace) CleanInputsIfNecessary(keep map[fspath.Key]*repb.FileNode) 
 		delete(inputFilesToCleanUp, path)
 	}
 	if len(inputFilesToCleanUp) > 0 {
+		root, err := os.OpenRoot(ws.Path())
+		if err != nil {
+			return status.UnavailableErrorf("Failed to open workspace root: %s", err)
+		}
+		defer root.Close()
 		for path := range inputFilesToCleanUp {
-			if err := os.RemoveAll(filepath.Join(ws.Path(), path.NormalizedString())); err != nil && !os.IsNotExist(err) {
+			if err := root.RemoveAll(path.NormalizedString()); err != nil && !os.IsNotExist(err) {
 				return status.UnavailableErrorf("Failed to clean inputs: %s", err)
 			}
 			delete(ws.Inputs, path)
@@ -813,13 +818,21 @@ func (ws *Workspace) Clean() error {
 		cmd := ws.task.GetCommand()
 		outputPaths := slices.Concat(cmd.GetOutputFiles(), cmd.GetOutputDirectories(), cmd.GetOutputPaths())
 		workingDir := cmd.GetWorkingDirectory()
+		if len(outputPaths) == 0 {
+			return nil
+		}
+		root, err := os.OpenRoot(ws.Path())
+		if err != nil {
+			return status.UnavailableErrorf("Failed to open workspace root: %s", err)
+		}
+		defer root.Close()
 		for _, outputPath := range outputPaths {
 			// Resolve output path relative to working directory, since
 			// output paths in the command are relative to working_directory
 			// but ws.Inputs and the filesystem are relative to the
 			// workspace root.
 			fullOutputPath := filepath.Join(workingDir, outputPath)
-			if err := os.RemoveAll(filepath.Join(ws.Path(), fullOutputPath)); err != nil && !os.IsNotExist(err) {
+			if err := root.RemoveAll(fullOutputPath); err != nil && !os.IsNotExist(err) {
 				return status.UnavailableErrorf("Failed to clean workspace: %s", err)
 			}
 			// If the output path was a directory, we need to delete any known

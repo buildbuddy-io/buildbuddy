@@ -21,6 +21,7 @@ go_library(
         "//server/real_environment",
         "//server/remote_execution/config",
         "//server/util/authutil",
+        "//server/util/expflag",
         "//server/util/log",
         "//server/util/platform",
         "//server/util/proto",
@@ -37,6 +38,7 @@ go_test(
     deps = [
         ":tasksize",
         "//enterprise/server/experiments",
+        "//enterprise/server/testutil/exptest",
         "//enterprise/server/testutil/testredis",
         "//proto:remote_execution_go_proto",
         "//proto:scheduler_go_proto",

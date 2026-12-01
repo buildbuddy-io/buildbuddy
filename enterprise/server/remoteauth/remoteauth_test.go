@@ -266,6 +266,28 @@ func TestAuthenticatedGRPCContext(t *testing.T) {
 	require.NotNil(t, err)
 }
 
+func TestAuthContextFromTrustedJWT(t *testing.T) {
+	// Reparsing is disabled in the cache proxy, so AuthenticatedUser only
+	// works if the claims are stored in the context.
+	flags.Set(t, "auth.reparse_jwts", false)
+	authenticator, _ := setupES256(t)
+
+	tokenString, err := claims.AssembleJWT(&claims.Claims{UserID: "US1", GroupID: "GR1"}, jwt.SigningMethodES256)
+	require.NoError(t, err)
+	ctx := authenticator.AuthContextFromTrustedJWT(t.Context(), tokenString)
+	require.Equal(t, tokenString, authenticator.TrustedJWTFromAuthContext(ctx))
+	user, err := authenticator.AuthenticatedUser(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "US1", user.GetUserID())
+	require.Equal(t, "GR1", user.GetGroupID())
+
+	// JWTs whose claims can't be parsed are still stored in the context.
+	ctx = authenticator.AuthContextFromTrustedJWT(t.Context(), "invalid")
+	require.Equal(t, "invalid", authenticator.TrustedJWTFromAuthContext(ctx))
+	_, err = authenticator.AuthenticatedUser(ctx)
+	require.Error(t, err)
+}
+
 func TestJwtExpiry(t *testing.T) {
 	flags.Set(t, "auth.jwt_duration", 50*time.Second)
 	authenticator, fakeAuth := setupES256(t)

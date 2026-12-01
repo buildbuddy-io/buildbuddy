@@ -92,7 +92,7 @@ func checkFilesExist(ctx context.Context, cache interfaces.Cache, instanceName s
 	}
 	for _, d := range missing {
 		if d.GetSizeBytes() <= maxChunkSizeBytes {
-			return status.NotFoundErrorf("ActionResult output file %q not found in cache", digest.String(d))
+			return status.NotFoundErrorf("ActionResult blob %q not found in cache", digest.String(d))
 		}
 	}
 	checker := chunking.NewMissingChunkChecker(cache, repb.FindMissingBlobsRequest_AC_MISSING_CHUNK_VALIDATION)
@@ -102,14 +102,14 @@ func checkFilesExist(ctx context.Context, cache interfaces.Cache, instanceName s
 		eg.Go(func() error {
 			manifest, err := chunking.LoadManifest(egCtx, cache, d, instanceName, digestFunction)
 			if err != nil {
-				return status.WrapErrorf(err, "ActionResult output file %q: load chunk manifest", digest.String(d))
+				return status.WrapErrorf(err, "ActionResult blob %q: load chunk manifest", digest.String(d))
 			}
 			anyMissing, err := checker.AnyChunkMissing(egCtx, manifest)
 			if err != nil {
-				return status.WrapErrorf(err, "ActionResult output file %q: failed to check chunks", digest.String(d))
+				return status.WrapErrorf(err, "ActionResult blob %q: failed to check chunks", digest.String(d))
 			}
 			if anyMissing {
-				return status.NotFoundErrorf("ActionResult output file %q: missing chunks", digest.String(d))
+				return status.NotFoundErrorf("ActionResult blob %q: missing chunks", digest.String(d))
 			}
 			return nil
 		})
@@ -170,6 +170,8 @@ func ValidateActionResult(ctx context.Context, cache interfaces.Cache, remoteIns
 	for _, f := range r.OutputFiles {
 		appendDigest(f.GetDigest())
 	}
+	appendDigest(r.GetStdoutDigest())
+	appendDigest(r.GetStderrDigest())
 
 	g, gCtx := errgroup.WithContext(ctx)
 	chunkedTreeReadLimiter := semaphore.NewWeighted(chunkedTreeReadConcurrency)
