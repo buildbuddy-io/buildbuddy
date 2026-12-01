@@ -6,7 +6,6 @@ import Breadcrumbs from "../../../app/components/breadcrumbs/breadcrumbs";
 import LinkButton, { OutlinedLinkButton } from "../../../app/components/button/link_button";
 import { FilterInput } from "../../../app/components/filter_input/filter_input";
 import UpgradePrompt, { mostUrgent } from "../../../app/components/upgrade/upgrade";
-import ViewModeToggle, { ViewMode } from "../../../app/components/view_mode_toggle/view_mode_toggle";
 import router, { Path } from "../../../app/router/router";
 import rpcService from "../../../app/service/rpc_service";
 import { BuildBuddyError } from "../../../app/util/errors";
@@ -125,7 +124,6 @@ function matchesFilter(region: string, summary: cache_proxy.ICacheProxySummary, 
 
 interface CacheProxiesListProps {
   proxies: RegionalCacheProxy[];
-  summary: boolean;
 }
 
 class CacheProxiesList extends React.Component<CacheProxiesListProps> {
@@ -176,7 +174,6 @@ class CacheProxiesList extends React.Component<CacheProxiesListProps> {
                   proxy={p.summary}
                   lastCheckInTime={p.proxy.lastCheckInTime}
                   statistics={p.proxy.statistics}
-                  summary={this.props.summary}
                   href={
                     `${Path.cacheProxyPath}${encodeURIComponent(p.summary.proxyId)}` +
                     (p.region ? `?region=${encodeURIComponent(p.region)}` : "")
@@ -227,7 +224,6 @@ interface State {
   proxyKeys: api_key.IApiKey[];
   loading: FetchType[];
   error: BuildBuddyError | null;
-  viewMode: ViewMode;
   filter: string;
 }
 
@@ -237,7 +233,6 @@ export default class CacheProxiesComponent extends React.Component<Props, State>
     proxyKeys: [],
     loading: [],
     error: null,
-    viewMode: "summary",
     filter: this.props.search.get("filter") ?? "",
   };
 
@@ -323,10 +318,6 @@ export default class CacheProxiesComponent extends React.Component<Props, State>
     router.navigateTo(`/cache-proxies/${tabId}`);
   }
 
-  onChangeViewMode(viewMode: ViewMode) {
-    this.setState({ viewMode });
-  }
-
   onChangeFilter(e: React.ChangeEvent<HTMLInputElement>) {
     const filter = e.target.value;
     this.setState({ filter });
@@ -405,7 +396,6 @@ export default class CacheProxiesComponent extends React.Component<Props, State>
                         onChange={this.onChangeFilter.bind(this)}
                         rightElement={terms.length > 0 ? `${proxies.length} of ${allProxies.length}` : undefined}
                       />
-                      <ViewModeToggle viewMode={this.state.viewMode} onChange={this.onChangeViewMode.bind(this)} />
                     </div>
                   )}
                 </div>
@@ -418,7 +408,7 @@ export default class CacheProxiesComponent extends React.Component<Props, State>
                         <p>Click the "Setup" tab for instructions on self-hosting cache proxies.</p>
                       </div>
                     )}
-                    {hasProxies && <CacheProxiesList proxies={proxies} summary={this.state.viewMode === "summary"} />}
+                    {hasProxies && <CacheProxiesList proxies={proxies} />}
                   </>
                 )}
                 {activeTab === "setup" && <CacheProxySetup user={this.props.user} proxyKeys={this.state.proxyKeys} />}
