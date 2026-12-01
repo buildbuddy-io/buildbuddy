@@ -601,3 +601,38 @@ func TestParseClaims_ES256_RejectsHS256(t *testing.T) {
 	_, err = parser.Parse(t.Context(), hs256Token)
 	require.Error(t, err)
 }
+
+func TestAuthContextWithJWT_ErrorClearsExistingClaims(t *testing.T) {
+	authedCtx := claims.AuthContextWithJWT(t.Context(), &claims.Claims{UserID: "US123", GroupID: "GR456"}, nil)
+	parsed, err := claims.ClaimsFromContext(authedCtx)
+	require.NoError(t, err)
+	require.Equal(t, "US123", parsed.UserID)
+	require.NotEmpty(t, authedCtx.Value(authutil.ContextTokenStringKey))
+
+	errCtx := claims.AuthContextWithJWT(authedCtx, nil, status.UnauthenticatedError("bad key"))
+	parsed, err = claims.ClaimsFromContext(errCtx)
+	require.Nil(t, parsed)
+	require.True(t, status.IsUnauthenticatedError(err), "expected UnauthenticatedError, got %v", err)
+	require.Nil(t, errCtx.Value(authutil.ContextTokenStringKey))
+}
+
+func TestWithCapability(t *testing.T) {
+	orig := &claims.Claims{
+		UserID:       "US123",
+		GroupID:      "GR456",
+		Capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE, cappb.Capability_RBE_CACHE_WRITE},
+	}
+	authedCtx := claims.AuthContextWithJWT(t.Context(), orig, nil)
+
+	upgradedCtx := claims.WithCapability(authedCtx, cappb.Capability_CACHE_WRITE)
+	upgraded, err := claims.ClaimsFromContext(upgradedCtx)
+	require.NoError(t, err)
+	require.True(t, upgraded.HasCapability(cappb.Capability_CACHE_WRITE))
+	require.False(t, orig.HasCapability(cappb.Capability_CACHE_WRITE))
+	require.NotEqual(t, authedCtx.Value(authutil.ContextTokenStringKey), upgradedCtx.Value(authutil.ContextTokenStringKey))
+
+	// Unauthenticated context is returned unchanged.
+	unauthedCtx := claims.WithCapability(t.Context(), cappb.Capability_CACHE_WRITE)
+	_, err = claims.ClaimsFromContext(unauthedCtx)
+	require.Error(t, err)
+}

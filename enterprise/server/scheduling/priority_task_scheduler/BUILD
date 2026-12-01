@@ -8,6 +8,7 @@ go_library(
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/scheduling/priority_task_scheduler",
     deps = [
         "//enterprise/server/auth",
+        "//enterprise/server/remote_execution/executor_auth",
         "//enterprise/server/remote_execution/operation",
         "//enterprise/server/tasksize",
         "//proto:remote_execution_go_proto",
@@ -18,6 +19,7 @@ go_library(
         "//server/resources",
         "//server/usage/sku",
         "//server/util/alert",
+        "//server/util/authutil",
         "//server/util/bazel_request",
         "//server/util/expflag",
         "//server/util/flag",
@@ -51,6 +53,7 @@ go_test(
         "//server/resources",
         "//server/testutil/testenv",
         "//server/testutil/testmetrics",
+        "//server/util/authutil",
         "//server/util/expflag",
         "//server/util/log",
         "//server/util/status",
