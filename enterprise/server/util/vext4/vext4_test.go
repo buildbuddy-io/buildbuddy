@@ -53,16 +53,17 @@ var (
 	statTimeLine  = regexp.MustCompile(`(?m)^\s*([acm])time: (\S+)`)
 )
 
-func TestDirectoryToImage_RandomTree_SingleBlockGroup_Seed1(t *testing.T) {
+// Note: These tests are separate so that they can be sharded.
+func TestDirectoryToImage_SingleBlockGroupWithRandomTreeSeed1_MatchesMke2fs(t *testing.T) {
 	testRandomTree(t, randomTreeCase{seed: 1, freeBytes: 1 << 20, wantBlockGroups: 1})
 }
-func TestDirectoryToImage_RandomTree_SingleBlockGroup_Seed2(t *testing.T) {
+func TestDirectoryToImage_SingleBlockGroupWithRandomTreeSeed2_MatchesMke2fs(t *testing.T) {
 	testRandomTree(t, randomTreeCase{seed: 2, freeBytes: 1 << 20, wantBlockGroups: 1})
 }
-func TestDirectoryToImage_RandomTree_MultipleBlockGroups_Seed3(t *testing.T) {
+func TestDirectoryToImage_MultipleBlockGroupsWithRandomTreeSeed3_MatchesMke2fs(t *testing.T) {
 	testRandomTree(t, randomTreeCase{seed: 3, freeBytes: blockGroupBytes, wantBlockGroups: 2})
 }
-func TestDirectoryToImage_RandomTree_MultipleBlockGroups_Seed4(t *testing.T) {
+func TestDirectoryToImage_MultipleBlockGroupsWithRandomTreeSeed4_MatchesMke2fs(t *testing.T) {
 	testRandomTree(t, randomTreeCase{seed: 4, freeBytes: blockGroupBytes, wantBlockGroups: 2})
 }
 
@@ -75,7 +76,7 @@ type randomTreeCase struct {
 // testRandomTree checks that DirectoryToImage and mke2fs write the same image
 // for the random tree that testCase.seed generates.
 func testRandomTree(t *testing.T, testCase randomTreeCase) {
-	root := testfs.MakeTempDir(t)
+	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
 	rng := rand.New(rand.NewPCG(testCase.seed, 0))
 	paths := writeRandomTree(t, rng, src)
@@ -100,61 +101,80 @@ func testRandomTree(t *testing.T, testCase randomTreeCase) {
 	require.Equal(t, wantAccessTimes, gotAccessTimes)
 }
 
-func TestDirectoryToImage_EmptyTree(t *testing.T) {
-	root := testfs.MakeTempDir(t)
-	src := testfs.MakeDirAll(t, root, "src")
-	imagePath := filepath.Join(root, "image.ext4")
+func TestDirectoryToImage_EdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		treeSetup func(t *testing.T, src string)
+		wantErr   string
+	}{
+		{
+			name:      "EmptyTree",
+			treeSetup: func(t *testing.T, src string) {},
+			wantErr:   "",
+		},
+		{
+			name: "PreExistingLostAndFound",
+			treeSetup: func(t *testing.T, src string) {
+				testfs.WriteAllFileContents(t, src, map[string]string{
+					"lost+found/recovered": "data",
+					"other":                "other data",
+				})
+				err := os.Chmod(filepath.Join(src, "lost+found"), 0711)
+				require.NoError(t, err)
+			},
+			wantErr: "",
+		},
+		{
+			name: "LostAndFoundIsFile",
+			treeSetup: func(t *testing.T, src string) {
+				testfs.WriteAllFileContents(t, src, map[string]string{"lost+found": "data"})
+			},
+			wantErr: "lost+found is not a directory",
+		},
+		{
+			name: "NamedPipe",
+			treeSetup: func(t *testing.T, src string) {
+				err := syscall.Mkfifo(filepath.Join(src, "pipe"), 0644)
+				require.NoError(t, err)
+			},
+			wantErr: "unsupported file type",
+		},
+		{
+			name: "FileNeedsTooManyExtents",
+			treeSetup: func(t *testing.T, src string) {
+				// Inodes refer to at most 4 extent leaf blocks of 340 extents
+				// each. The file is sparse, so that it takes no space on disk.
+				const size = (4*340 + 1) * maxExtentBlocks * blockSize
+				file, err := os.Create(filepath.Join(src, "huge"))
+				require.NoError(t, err)
+				defer file.Close()
+				err = file.Truncate(size)
+				require.NoError(t, err)
+			},
+			wantErr: "needs more extents than an image can hold",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tmpfsTempDir(t)
+			src := testfs.MakeDirAll(t, root, "src")
+			tc.treeSetup(t, src)
+			imagePath := filepath.Join(root, "image.ext4")
 
-	err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+			err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
 
-	require.NoError(t, err)
-	requireMatchesMke2fs(t, src, imagePath)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.NoFileExists(t, imagePath)
+				return
+			}
+			require.NoError(t, err)
+			requireMatchesMke2fs(t, src, imagePath)
+		})
+	}
 }
 
-func TestDirectoryToImage_LostAndFoundInTree(t *testing.T) {
-	root := testfs.MakeTempDir(t)
-	src := testfs.MakeDirAll(t, root, "src")
-	testfs.WriteAllFileContents(t, src, map[string]string{
-		"lost+found/recovered": "data",
-		"other":                "other data",
-	})
-	err := os.Chmod(filepath.Join(src, "lost+found"), 0711)
-	require.NoError(t, err)
-	imagePath := filepath.Join(root, "image.ext4")
-
-	err = vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
-	require.NoError(t, err)
-	requireMatchesMke2fs(t, src, imagePath)
-}
-
-func TestDirectoryToImage_LostAndFoundIsNotADirectory(t *testing.T) {
-	root := testfs.MakeTempDir(t)
-	src := testfs.MakeDirAll(t, root, "src")
-	testfs.WriteAllFileContents(t, src, map[string]string{"lost+found": "data"})
-	imagePath := filepath.Join(root, "image.ext4")
-
-	err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
-	require.ErrorContains(t, err, "lost+found is not a directory")
-	require.NoFileExists(t, imagePath)
-}
-
-func TestDirectoryToImage_UnsupportedFileType(t *testing.T) {
-	root := testfs.MakeTempDir(t)
-	src := testfs.MakeDirAll(t, root, "src")
-	err := syscall.Mkfifo(filepath.Join(src, "pipe"), 0644)
-	require.NoError(t, err)
-	imagePath := filepath.Join(root, "image.ext4")
-
-	err = vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
-	require.ErrorContains(t, err, "unsupported file type")
-	require.NoFileExists(t, imagePath)
-}
-
-func TestDirectoryToImage_ImageExists(t *testing.T) {
-	root := testfs.MakeTempDir(t)
+func TestDirectoryToImage_ImageExists_Fails(t *testing.T) {
+	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
 	imagePath := testfs.WriteFile(t, root, "image.ext4", "existing image")
 
@@ -165,8 +185,8 @@ func TestDirectoryToImage_ImageExists(t *testing.T) {
 	require.Equal(t, "existing image", content)
 }
 
-func TestDirectoryToImage_LargeFile(t *testing.T) {
-	root := testfs.MakeTempDir(t)
+func TestDirectoryToImage_LargeFile_WritesExtentLeafBlocks(t *testing.T) {
+	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
 	// An inode holds 4 extents, and an extent leaf block holds 340. This
 	// file needs more than 340 extents of the maximum length, so the inode
@@ -227,27 +247,8 @@ func TestDirectoryToImage_LargeFile(t *testing.T) {
 	}
 }
 
-func TestDirectoryToImage_FileNeedsTooManyExtents(t *testing.T) {
-	root := testfs.MakeTempDir(t)
-	src := testfs.MakeDirAll(t, root, "src")
-	// An inode refers to at most 4 extent leaf blocks of 340 extents each.
-	// The file is sparse, so that it takes no space on disk.
-	const size = (4*340 + 1) * maxExtentBlocks * blockSize
-	file, err := os.Create(filepath.Join(src, "huge"))
-	require.NoError(t, err)
-	defer file.Close()
-	err = file.Truncate(size)
-	require.NoError(t, err)
-	imagePath := filepath.Join(root, "image.ext4")
-
-	err = vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
-	require.ErrorContains(t, err, "needs more extents than an image can hold")
-	require.NoFileExists(t, imagePath)
-}
-
-func TestDirectoryToImage_MoreInodesThanABlockGroupHolds(t *testing.T) {
-	root := testfs.MakeTempDir(t)
+func TestDirectoryToImage_InodesExceedBlockGroup_AddsBlockGroup(t *testing.T) {
+	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
 	// A block group holds at most 32768 inodes, and DirectoryToImage adds a
 	// quarter of the inodes of the tree as spare inodes, so the inodes of this
@@ -274,11 +275,35 @@ func TestDirectoryToImage_MoreInodesThanABlockGroupHolds(t *testing.T) {
 	require.Equal(t, files, gotFiles)
 }
 
-func TestDirectoryToImage_MoreHardLinksThanAnInodeKeeps(t *testing.T) {
-	root := testfs.MakeTempDir(t)
+func TestDirectoryToImage_FreeBytesAlmostFillBlockGroup_AddsBlockGroupForKernelReserve(t *testing.T) {
+	root := tmpfsTempDir(t)
+	src := testfs.MakeDirAll(t, root, "src")
+	imagePath := filepath.Join(root, "image.ext4")
+	// With a single block group, the image of an empty tree has 32250 free
+	// blocks. That covers freeBlocks, but not the blocks that the kernel
+	// reserves as well, so the image needs a second block group.
+	const freeBlocks = 32_000
+
+	err := vext4.DirectoryToImage(t.Context(), src, imagePath, freeBlocks*blockSize)
+
+	require.NoError(t, err)
+	info, err := os.Stat(imagePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(2*blockGroupBytes), info.Size())
+	fsck(t, imagePath)
+	// The kernel reserves 2% of the blocks of an image, up to 4096 blocks,
+	// and files cannot take them (see ext4_set_resv_clusters in the kernel).
+	totalBlocks := dumpe2fsValue(t, imagePath, "Block count:")
+	reservedBlocks := min(totalBlocks/50, 4096)
+	usableBlocks := dumpe2fsValue(t, imagePath, "Free blocks:") - reservedBlocks
+	require.GreaterOrEqual(t, usableBlocks, int64(freeBlocks))
+}
+
+func TestDirectoryToImage_HardLinksExceedLimit_CopiesFile(t *testing.T) {
+	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
 	first := testfs.WriteFile(t, src, "link-00000", "data")
-	// ext4 keeps at most 65000 links to an inode.
+	// ext4 allows at most 65000 hard links per inode.
 	const links = 65_001
 	for i := 1; i < links; i++ {
 		err := os.Link(first, filepath.Join(src, fmt.Sprintf("link-%05d", i)))
@@ -517,7 +542,7 @@ func requireMatchesMke2fs(t *testing.T, src, imagePath string) []imageEntry {
 	fsck(t, imagePath)
 	info, err := os.Stat(imagePath)
 	require.NoError(t, err)
-	referencePath := filepath.Join(testfs.MakeTempDir(t), "reference.ext4")
+	referencePath := filepath.Join(tmpfsTempDir(t), "reference.ext4")
 	err = ext4.DirectoryToImage(t.Context(), src, referencePath, info.Size())
 	require.NoError(t, err)
 	_, err = os.Lstat(filepath.Join(src, "lost+found"))
@@ -560,7 +585,7 @@ func readImage(t *testing.T, imagePath string) []imageEntry {
 	// contents of the files and the targets of the symlinks. The files in
 	// that directory do not have all the attributes that the inodes in the
 	// image have. For example, they do not share inodes.
-	dump := testfs.MakeTempDir(t)
+	dump := tmpfsTempDir(t)
 	debugfs(t, imagePath, "-R", "rdump / "+dump)
 	var entries []imageEntry
 	err := filepath.WalkDir(dump, func(path string, d fs.DirEntry, err error) error {
@@ -595,7 +620,7 @@ func readImage(t *testing.T, imagePath string) []imageEntry {
 	for _, e := range entries {
 		fmt.Fprintf(&script, "stat \"%s\"\n", strings.ReplaceAll(e.path, `"`, `""`))
 	}
-	scriptPath := testfs.WriteFile(t, testfs.MakeTempDir(t), "script", script.String())
+	scriptPath := testfs.WriteFile(t, tmpfsTempDir(t), "script", script.String())
 	stats := strings.Split(debugfs(t, imagePath, "-f", scriptPath), "debugfs: stat ")[1:]
 	require.Len(t, stats, len(entries))
 	firstLinks := map[string]string{}
@@ -662,4 +687,18 @@ func dumpe2fsValue(t *testing.T, imagePath, label string) int64 {
 	}
 	require.FailNow(t, "label not found in dumpe2fs output", "%s\n%s", label, out)
 	return 0
+}
+
+// tmpfsTempDir creates a directory for the files of a test in /dev/shm, which
+// is tmpfs. The tests create and delete tens of thousands of files and run
+// tools that call fsync, such as mke2fs. That takes over a minute on the disks
+// of busy executors, and about 2 seconds on tmpfs.
+func tmpfsTempDir(t *testing.T) string {
+	dir, err := os.MkdirTemp("/dev/shm", "vext4-test-*")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := os.RemoveAll(dir)
+		require.NoError(t, err)
+	})
+	return dir
 }

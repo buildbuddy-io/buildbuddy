@@ -1,6 +1,6 @@
 //go:build linux && !android
 
-// Package vext4 allows creating ext4 images, like mkfe2fs, but with [TODO]
+// Package vext4 allows creating ext4 images, like mke2fs, but with [TODO]
 // support for virtual file mapping and [TODO] lazy fetching of file data
 // blocks.
 //
@@ -31,6 +31,8 @@ import (
 //   - adds an empty lost+found directory, unless the tree has one.
 //
 // Unlike mke2fs, it fails if the tree holds special files such as named pipes.
+//
+// TODO: copy extended attributes and POSIX ACLs, as mke2fs does.
 func DirectoryToImage(ctx context.Context, dir, imagePath string, freeBytes int64) error {
 	// Use the current time for the directories that DirectoryToImage creates
 	// (the root directory and lost+found), for the creation time of every

@@ -1,5 +1,8 @@
 //go:build linux && !android
 
+// This file contains the inode type, as well as functions for reading a host
+// directory tree into a tree of inodes.
+
 package vext4
 
 import (
@@ -18,13 +21,13 @@ const (
 	lostAndFoundPerms = 0700
 )
 
+type inodeKind uint8
+
 const (
 	kindFile inodeKind = iota
 	kindDir
 	kindSymlink
 )
-
-type inodeKind uint8
 
 // inode is a file, directory or symlink of the tree. It holds the on-disk
 // attributes, the entries of a directory or the target of a symlink, the

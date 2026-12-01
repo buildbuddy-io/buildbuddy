@@ -31,8 +31,11 @@ go_test(
         # e2fsprogs 1.47.2) so that the tests always run the same version of
         # the tools.
         "test.container-image": "docker://mirror.gcr.io/library/ubuntu@sha256:da6fc2be547864451aa253836dd926da33623312df4a9a243e35dc877c378a78",
+        # The tests write their files to /dev/shm (see tmpfsTempDir in the
+        # test), which is about 64 MB by default. Raise the limit to leave
+        # room for the trees and the images.
+        "test.shm-size": "1GB",
     },
-    shard_count = 4,
     target_compatible_with = ["@platforms//os:linux"],
     deps = select({
         "@io_bazel_rules_go//go/platform:linux": [

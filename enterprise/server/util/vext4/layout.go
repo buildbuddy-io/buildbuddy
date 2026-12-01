@@ -115,6 +115,11 @@ func layout(inodes inodeList, freeBytes int64) (*blockLayout, error) {
 			groups = divCeil(neededInodes, maxInodesPerGroup)
 			continue
 		}
+		// The kernel reserves 2% of the blocks of an image, up to 4096 blocks,
+		// for the metadata that operations such as hole punching must be able
+		// to allocate (see ext4_set_resv_clusters in the kernel). Files cannot
+		// take those blocks, so leave them free in addition to freeBlocks.
+		neededFreeBlocks := freeBlocks + min(groups*blocksPerGroup/50, 4096)
 		l, err := layoutWith(inodes, groups, inodesPerGroup)
 		var outOfSpace *outOfSpaceError
 		switch {
@@ -122,8 +127,8 @@ func layout(inodes inodeList, freeBytes int64) (*blockLayout, error) {
 			groups += max(uint64(1), divCeil(outOfSpace.shortBlocks, blocksPerGroup))
 		case err != nil:
 			return nil, err
-		case l.freeBlocks() < freeBlocks:
-			groups += max(uint64(1), divCeil(freeBlocks-l.freeBlocks(), blocksPerGroup))
+		case l.freeBlocks() < neededFreeBlocks:
+			groups += max(uint64(1), divCeil(neededFreeBlocks-l.freeBlocks(), blocksPerGroup))
 		default:
 			return l, nil
 		}
