@@ -786,6 +786,8 @@ func (p *Provider) rebuildGenericSnapshot(c *FirecrackerContainer, cgroupParent 
 	go p.genericRebuilds.Do(p.poolsCtx, hash, func(ctx context.Context) (struct{}, error) {
 		vmConfig.InitDockerd = false
 		vmConfig.EnableDockerdTcp = false
+		// Match the startup build, since network mode isn't in the snapshot key.
+		vmConfig.NetworkMode = fcpb.NetworkMode_NETWORK_MODE_LOCAL
 		vmConfig.BootArgs = getBootArgs(vmConfig, true /*=genericSnapshot*/)
 		p.buildGenericSnapshot(ctx, cgroupParent, experiments, vmConfig)
 		return struct{}{}, nil
@@ -2901,20 +2903,16 @@ func (d *vmDemand) decayedPeak(now time.Time) float64 {
 
 // target returns how many VMs the pool should hold, idle or restoring.
 func (d *vmDemand) target(now time.Time, maxSize int) int {
-	peak := d.decayedPeak(now)
-	if peak < 1 {
-		// The decay never reaches zero.
-		peak = 0
-	}
-	return min(int(math.Ceil(peak))+1, maxSize)
+	return min(int(math.Floor(d.decayedPeak(now)))+1, maxSize)
 }
 
 type genericVMPool struct {
 	mu        sync.Mutex
 	idle      []idleVM // oldest first
 	restoring int
-	failures  int // consecutive failed restores
-	gen       int // incremented when the generic snapshot is rebuilt
+	failures  int       // consecutive failed restores
+	retryAt   time.Time // no restores start before this, after a failure
+	gen       int       // incremented when the generic snapshot is rebuilt
 	demand    vmDemand
 	wake      chan struct{}
 }
@@ -2931,8 +2929,9 @@ func (v idleVM) expired(now time.Time) bool {
 // take removes the newest unexpired idle VM from the pool, or returns nil if
 // there is none. resize removes expired VMs.
 func (p *genericVMPool) take() *FirecrackerContainer {
-	now := time.Now()
 	p.mu.Lock()
+	// Read the time under the lock, so takes are recorded in order.
+	now := time.Now()
 	p.demand.take(now)
 	var v *FirecrackerContainer
 	for i, idle := range slices.Backward(p.idle) {
@@ -2953,6 +2952,7 @@ func (p *genericVMPool) drain() {
 	p.mu.Lock()
 	p.gen++
 	p.failures = 0
+	p.retryAt = time.Time{}
 	idle := p.idle
 	p.idle = nil
 	p.mu.Unlock()
@@ -2978,9 +2978,9 @@ func (p *genericVMPool) signal() {
 // resize restores or removes VMs to match the pool's target size, until ctx is
 // done.
 func (p *genericVMPool) resize(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) {
-	for {
-		now := time.Now()
+	for ctx.Err() == nil {
 		p.mu.Lock()
+		now := time.Now()
 		var extra []idleVM
 		p.idle = slices.DeleteFunc(p.idle, func(v idleVM) bool {
 			if v.expired(now) {
@@ -2993,7 +2993,10 @@ func (p *genericVMPool) resize(ctx context.Context, env environment.Env, experim
 		n := min(max(len(p.idle)+p.restoring-target, 0), len(p.idle))
 		extra = append(extra, p.idle[:n]...)
 		p.idle = slices.Clone(p.idle[n:])
-		need := max(target-len(p.idle)-p.restoring, 0)
+		need := 0
+		if !now.Before(p.retryAt) {
+			need = max(target-len(p.idle)-p.restoring, 0)
+		}
 		p.restoring += need
 		p.mu.Unlock()
 		removePooledVMs(extra)
@@ -3021,31 +3024,31 @@ func (p *genericVMPool) restore(ctx context.Context, env environment.Env, experi
 			return nil, ctx.Err()
 		}
 		defer func() { <-genericVMRestoreSlots() }()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return newPooledGenericVM(ctx, env, experiments, opts)
 	}()
-	if err != nil {
-		p.mu.Lock()
-		p.failures++
-		backoff := min(time.Second<<min(p.failures-1, 6), time.Minute)
-		p.mu.Unlock()
-		if ctx.Err() == nil && !status.IsNotFoundError(err) {
-			log.CtxWarningf(ctx, "Failed to restore pooled generic VM: %s", err)
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(backoff):
-		}
+	if err != nil && ctx.Err() == nil && !status.IsNotFoundError(err) {
+		log.CtxWarningf(ctx, "Failed to restore pooled generic VM: %s", err)
 	}
 	// After ctx is done, the shutdown loop removes idle VMs.
 	p.mu.Lock()
-	p.restoring--
 	if v != nil && gen != p.gen {
-		// Restored from the snapshot that was rebuilt.
-		defer v.Remove(context.Background())
+		// Restored from the snapshot that was rebuilt. Remove it before
+		// decrementing restoring, so stop waits for it.
+		p.mu.Unlock()
+		v.Remove(context.Background())
 		v = nil
+		p.mu.Lock()
 	}
-	if v != nil {
+	p.restoring--
+	if err != nil && gen == p.gen {
+		p.failures++
+		p.retryAt = time.Now().Add(min(time.Second<<min(p.failures-1, 6), time.Minute))
+	} else if v != nil {
 		p.failures = 0
+		p.retryAt = time.Time{}
 		p.idle = append(p.idle, idleVM{vm: v, restoredAt: time.Now()})
 		p.demand.restored(time.Since(start))
 		metrics.FirecrackerGenericVMPoolRestoreDurationUsec.Observe(float64(time.Since(start).Microseconds()))
@@ -3184,13 +3187,13 @@ func (c *FirecrackerContainer) adoptPooledVM(ctx context.Context) (bool, error) 
 	// The task didn't dial vmexec, so it reports no dial stats.
 	c.vmExec.conn, c.vmExec.ready = v.vmExec.conn, v.vmExec.ready
 	c.vmConfig.GuestKernelVersion = v.vmConfig.GuestKernelVersion
-	c.createFromSnapshot = true
 	c.postCompletionStats = nil
 	c.network.(*usernet.Network).SetExternalNetworking(externalNetworkingEnabled(c.vmConfig.NetworkMode))
 	if err := c.setupCgroup(ctx); err != nil {
 		log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
 		return false, c.resetFailedRestore(ctx)
 	}
+	c.createFromSnapshot = true
 	adopted = true
 	return true, nil
 }

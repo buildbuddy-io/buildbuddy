@@ -122,7 +122,6 @@ var (
 
 	genericPoolBenchmarkConcurrency = flag.Int("generic_pool_benchmark_concurrency", 4, "Concurrent actions in BenchmarkFirecrackerGenericSnapshotPool.")
 	genericPoolBenchmarkSize        = flag.Int("generic_pool_benchmark_size", 2, "Maximum idle plus restoring VMs in the benchmark pool.")
-	genericPoolBenchmarkRestores    = flag.Int("generic_pool_benchmark_restores", 2, "Concurrent background restores in the benchmark.")
 	skipDockerTests                 = flag.Bool("skip_docker_tests", false, "Whether to skip docker-in-firecracker tests")
 )
 
@@ -5733,10 +5732,8 @@ func BenchmarkFirecrackerGenericSnapshotPool(b *testing.B) {
 	require.NoError(b, log.Configure())
 	require.Positive(b, *genericPoolBenchmarkConcurrency)
 	require.Positive(b, *genericPoolBenchmarkSize)
-	require.Positive(b, *genericPoolBenchmarkRestores)
 	flags.Set(b, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(b, "executor.firecracker_generic_vm_pool_max_size", *genericPoolBenchmarkSize)
-	flags.Set(b, "executor.firecracker_generic_vm_pool_max_concurrent_restores", *genericPoolBenchmarkRestores)
 	ctx := context.Background()
 	env := getTestEnv(ctx, b, envOpts{})
 	auth := testauth.NewTestAuthenticator(b, testauth.TestUsers("US1", "GR1"))

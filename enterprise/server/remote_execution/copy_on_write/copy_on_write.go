@@ -361,6 +361,8 @@ func (c *COWStore) GetPageAddress(offset uintptr, write bool) (uintptr, error) {
 // AcquireUFFDChunk maps the chunk containing offset for a UFFD copy. The chunk
 // stays mapped until release is called, which unmaps it.
 func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, release func(), err error) {
+	// Recorded under the name of the function this replaced, for dashboards.
+	defer c.updateUsageSummary("GetPageAddress", time.Now())
 	start := c.ChunkStartOffset(int64(offset))
 	c.eagerFetchNextChunks(start)
 	unlock := c.chunkLock.RLock(start)
