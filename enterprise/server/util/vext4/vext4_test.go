@@ -97,11 +97,13 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		treeSetup func(t *testing.T, src string)
+		freeBytes int64
 		wantErr   string
 	}{
 		{
 			name:      "EmptyTree",
 			treeSetup: func(t *testing.T, src string) {},
+			freeBytes: 0,
 			wantErr:   "",
 		},
 		{
@@ -114,14 +116,16 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 				err := os.Chmod(filepath.Join(src, "lost+found"), 0711)
 				require.NoError(t, err)
 			},
-			wantErr: "",
+			freeBytes: 0,
+			wantErr:   "",
 		},
 		{
 			name: "LostAndFoundIsFile",
 			treeSetup: func(t *testing.T, src string) {
 				testfs.WriteAllFileContents(t, src, map[string]string{"lost+found": "data"})
 			},
-			wantErr: "lost+found is not a directory",
+			freeBytes: 0,
+			wantErr:   "lost+found is not a directory",
 		},
 		{
 			name: "NamedPipe",
@@ -129,7 +133,8 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 				err := syscall.Mkfifo(filepath.Join(src, "pipe"), 0644)
 				require.NoError(t, err)
 			},
-			wantErr: "unsupported file type",
+			freeBytes: 0,
+			wantErr:   "unsupported file type",
 		},
 		{
 			name: "FileNeedsTooManyExtents",
@@ -143,7 +148,22 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 				err = file.Truncate(size)
 				require.NoError(t, err)
 			},
-			wantErr: "needs more extents than an image can hold",
+			freeBytes: 0,
+			wantErr:   "needs more extents than an image can hold",
+		},
+		{
+			name:      "NegativeFreeBytes",
+			treeSetup: func(t *testing.T, src string) {},
+			freeBytes: -1,
+			wantErr:   "negative freeBytes",
+		},
+		{
+			name:      "ImageExceedsSizeLimit",
+			treeSetup: func(t *testing.T, src string) {},
+			// The block numbers of an image are 32 bits, so an image has
+			// fewer than 2^32 blocks, which is 16 TiB.
+			freeBytes: 1 << 44,
+			wantErr:   "exceeds the 16 TiB limit",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,7 +172,7 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 			tc.treeSetup(t, src)
 			imagePath := filepath.Join(root, "image.ext4")
 
-			err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+			err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
 
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)

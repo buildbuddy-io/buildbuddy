@@ -23,6 +23,10 @@ import (
 // imagePath, which must not exist yet. The image has room for the tree and for
 // at least freeBytes of files that the guest creates.
 //
+// DirectoryToImage must not be called concurrently with modifications of the
+// directory tree. Otherwise, the image can have wrong file contents, and
+// DirectoryToImage does not detect that.
+//
 // The image holds the same tree that `mke2fs -d` writes. Like mke2fs,
 // DirectoryToImage:
 //   - records times in whole seconds, clamped to the signed 32-bit range;
@@ -34,6 +38,9 @@ import (
 //
 // TODO: copy extended attributes and POSIX ACLs, as mke2fs does.
 func DirectoryToImage(ctx context.Context, dir, imagePath string, freeBytes int64) error {
+	if freeBytes < 0 {
+		return fmt.Errorf("negative freeBytes: %d", freeBytes)
+	}
 	// Use the current time for the directories that DirectoryToImage creates
 	// (the root directory and lost+found), for the creation time of every
 	// inode, and for the superblock times.

@@ -43,6 +43,7 @@ package vext4
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 )
 
@@ -107,6 +108,11 @@ func layout(inodes inodeList, freeBytes int64) (*blockLayout, error) {
 	// too little space is left free.
 	groups := max(uint64(1), divCeil(dataBlocks+freeBlocks, blocksPerGroup))
 	for range maxLayoutAttempts {
+		// The images do not use the 64bit feature, so the block numbers of an
+		// image are 32 bits, which limits an image to 16 TiB.
+		if groups*blocksPerGroup > math.MaxUint32 {
+			return nil, fmt.Errorf("image of %d block groups exceeds the 16 TiB limit", groups)
+		}
 		// An inode table is a whole number of blocks, so round the number
 		// of inodes per group up to a multiple of the inodes per block.
 		inodesPerGroup := max(minInodesPerGroup, divCeil(neededInodes, groups))
