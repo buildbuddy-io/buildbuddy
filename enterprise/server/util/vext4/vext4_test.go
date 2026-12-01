@@ -53,52 +53,44 @@ var (
 	statTimeLine  = regexp.MustCompile(`(?m)^\s*([acm])time: (\S+)`)
 )
 
-// Note: These tests are separate so that they can be sharded.
-func TestDirectoryToImage_SingleBlockGroupWithRandomTreeSeed1_MatchesMke2fs(t *testing.T) {
-	testRandomTree(t, randomTreeCase{seed: 1, freeBytes: 1 << 20, wantBlockGroups: 1})
-}
-func TestDirectoryToImage_SingleBlockGroupWithRandomTreeSeed2_MatchesMke2fs(t *testing.T) {
-	testRandomTree(t, randomTreeCase{seed: 2, freeBytes: 1 << 20, wantBlockGroups: 1})
-}
-func TestDirectoryToImage_MultipleBlockGroupsWithRandomTreeSeed3_MatchesMke2fs(t *testing.T) {
-	testRandomTree(t, randomTreeCase{seed: 3, freeBytes: blockGroupBytes, wantBlockGroups: 2})
-}
-func TestDirectoryToImage_MultipleBlockGroupsWithRandomTreeSeed4_MatchesMke2fs(t *testing.T) {
-	testRandomTree(t, randomTreeCase{seed: 4, freeBytes: blockGroupBytes, wantBlockGroups: 2})
-}
+func TestDirectoryToImage_RandomTree_MatchesMke2fs(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		seed            uint64
+		freeBytes       int64
+		wantBlockGroups int64
+	}{
+		{name: "SingleBlockGroupSeed1", seed: 1, freeBytes: 1 << 20, wantBlockGroups: 1},
+		{name: "SingleBlockGroupSeed2", seed: 2, freeBytes: 1 << 20, wantBlockGroups: 1},
+		{name: "MultipleBlockGroupsSeed3", seed: 3, freeBytes: blockGroupBytes, wantBlockGroups: 2},
+		{name: "MultipleBlockGroupsSeed4", seed: 4, freeBytes: blockGroupBytes, wantBlockGroups: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tmpfsTempDir(t)
+			src := testfs.MakeDirAll(t, root, "src")
+			rng := rand.New(rand.NewPCG(tc.seed, 0))
+			paths := writeRandomTree(t, rng, src)
+			wantAccessTimes := accessTimes(t, src, paths)
+			imagePath := filepath.Join(root, "image.ext4")
 
-type randomTreeCase struct {
-	seed            uint64
-	freeBytes       int64
-	wantBlockGroups int64
-}
+			err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
 
-// testRandomTree checks that DirectoryToImage and mke2fs write the same image
-// for the random tree that testCase.seed generates.
-func testRandomTree(t *testing.T, testCase randomTreeCase) {
-	root := tmpfsTempDir(t)
-	src := testfs.MakeDirAll(t, root, "src")
-	rng := rand.New(rand.NewPCG(testCase.seed, 0))
-	paths := writeRandomTree(t, rng, src)
-	wantAccessTimes := accessTimes(t, src, paths)
-	imagePath := filepath.Join(root, "image.ext4")
-
-	err := vext4.DirectoryToImage(t.Context(), src, imagePath, testCase.freeBytes)
-
-	require.NoError(t, err)
-	info, err := os.Stat(imagePath)
-	require.NoError(t, err)
-	require.Equal(t, testCase.wantBlockGroups*blockGroupBytes, info.Size())
-	freeBlocks := dumpe2fsValue(t, imagePath, "Free blocks:")
-	require.GreaterOrEqual(t, freeBlocks*blockSize, testCase.freeBytes)
-	image := requireMatchesMke2fs(t, src, imagePath)
-	gotAccessTimes := map[string]string{}
-	for _, e := range image {
-		if _, ok := wantAccessTimes[e.path]; ok {
-			gotAccessTimes[e.path] = e.atime
-		}
+			require.NoError(t, err)
+			info, err := os.Stat(imagePath)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantBlockGroups*blockGroupBytes, info.Size())
+			freeBlocks := dumpe2fsValue(t, imagePath, "Free blocks:")
+			require.GreaterOrEqual(t, freeBlocks*blockSize, tc.freeBytes)
+			image := requireMatchesMke2fs(t, src, imagePath)
+			gotAccessTimes := map[string]string{}
+			for _, e := range image {
+				if _, ok := wantAccessTimes[e.path]; ok {
+					gotAccessTimes[e.path] = e.atime
+				}
+			}
+			require.Equal(t, wantAccessTimes, gotAccessTimes)
+		})
 	}
-	require.Equal(t, wantAccessTimes, gotAccessTimes)
 }
 
 func TestDirectoryToImage_EdgeCases(t *testing.T) {
