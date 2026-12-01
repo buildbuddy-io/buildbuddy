@@ -13,4 +13,4 @@ overrides:
   encoding-sniffer: "1.0.2"
   "@docusaurus/bundler@^3>copy-webpack-plugin": "14.0.0"
   "@docusaurus/bundler@^3>css-minimizer-webpack-plugin": "8.0.0"
-  tinypool: ">=2.2.0"
+  tinypool: "^2.2.0"
