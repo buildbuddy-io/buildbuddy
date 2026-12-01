@@ -58,7 +58,7 @@ func DirectoryToImage(ctx context.Context, dir, imagePath string, freeBytes int6
 	// Write the superblock copies and group descriptor tables, the bitmaps,
 	// the inode tables, the directory, symlink and extent leaf blocks, and
 	// then the contents of the files. The blocks that writeImage skips, such
-	// as the free blocks, stay holes in the image file.
+	// as the free blocks, are left as holes in the image file.
 	if err := writeImage(ctx, f, l, inodes, now); err != nil {
 		f.Close()
 		os.Remove(imagePath)

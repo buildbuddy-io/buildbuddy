@@ -53,7 +53,7 @@ var (
 	statTimeLine  = regexp.MustCompile(`(?m)^\s*([acm])time: (\S+)`)
 )
 
-func TestDirectoryToImage_RandomTree_MatchesMke2fs(t *testing.T) {
+func TestDirectoryToImage_WriteRandomTree_OutputMatchesMke2fs(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		seed            uint64
