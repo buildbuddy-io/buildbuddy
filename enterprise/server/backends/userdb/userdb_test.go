@@ -1428,37 +1428,6 @@ func TestGetAPIKeyForInternalUseOnly_PrefersCacheWritePermissions(t *testing.T) 
 	}
 }
 
-func TestGetAPIKeyForInternalUseOnly_PrefersRBEOnlyOverCASOnly(t *testing.T) {
-	ctx := context.Background()
-	env := newTestEnv(t)
-	adb := env.GetAuthDB()
-
-	createUser(t, ctx, env, "US1", "org1.io")
-	authCtx := authUserCtx(ctx, env, t, "US1")
-	gid := getGroup(t, authCtx, env).GroupID
-	defaultKeys, err := adb.GetAPIKeys(authCtx, gid, false /*=includeExpired*/)
-	require.NoError(t, err)
-	for _, k := range defaultKeys {
-		require.NoError(t, adb.DeleteAPIKey(authCtx, k.APIKeyID))
-	}
-
-	_, err = adb.CreateAPIKey(authCtx, gid, "a-cas", []cappb.Capability{cappb.Capability_CAS_WRITE}, 0, false)
-	require.NoError(t, err)
-	rbeKey, err := adb.CreateAPIKey(authCtx, gid, "z-rbe", []cappb.Capability{cappb.Capability_CAS_WRITE, cappb.Capability_RBE_CACHE_WRITE}, 0, false)
-	require.NoError(t, err)
-
-	key, err := adb.GetAPIKeyForInternalUseOnly(ctx, gid)
-	require.NoError(t, err)
-	require.Equal(t, rbeKey.APIKeyID, key.APIKeyID)
-
-	rwKey, err := adb.CreateAPIKey(authCtx, gid, "zz-rw", []cappb.Capability{cappb.Capability_CACHE_WRITE}, 0, false)
-	require.NoError(t, err)
-
-	key, err = adb.GetAPIKeyForInternalUseOnly(ctx, gid)
-	require.NoError(t, err)
-	require.Equal(t, rwKey.APIKeyID, key.APIKeyID)
-}
-
 func TestCreateAndGetAPIKey(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)

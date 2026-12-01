@@ -1173,14 +1173,12 @@ func (d *AuthDB) GetAPIKeyForInternalUseOnly(ctx context.Context, groupID string
 		return key, nil
 	}
 	key := &tables.APIKey{}
-	rbeOnlyCapabilities := int32(cappb.Capability_CAS_WRITE | cappb.Capability_RBE_CACHE_WRITE)
 	rq := d.h.NewQuery(ctx, "authdb_get_api_key_for_group").Raw(`
 		SELECT
 			*,
 			CASE
-				WHEN capabilities & ? > 0 THEN 3
-				WHEN (capabilities & ?) = ? THEN 2
-				WHEN capabilities & ? > 0 THEN 1
+				WHEN capabilities & `+fmt.Sprintf("%d", cappb.Capability_CACHE_WRITE)+` > 0 THEN 2
+				WHEN capabilities & `+fmt.Sprintf("%d", cappb.Capability_CAS_WRITE)+` > 0 THEN 1
 				ELSE 0
 			END AS cache_capabilities_rank
 		FROM "APIKeys"
@@ -1192,7 +1190,7 @@ func (d *AuthDB) GetAPIKeyForInternalUseOnly(ctx context.Context, groupID string
 			cache_capabilities_rank DESC,
 			label ASC
 		LIMIT 1
-	`, int32(cappb.Capability_CACHE_WRITE), rbeOnlyCapabilities, rbeOnlyCapabilities, int32(cappb.Capability_CAS_WRITE), groupID)
+	`, groupID)
 	if err := rq.Take(key); err != nil {
 		if db.IsRecordNotFound(err) {
 			return nil, status.NotFoundError("no API keys were found for the requested group")
