@@ -32,7 +32,6 @@ func (f *fakeResolver) zeropage(uffd uintptr, z *uffdIoZeropage) syscall.Errno {
 func newTestHandler(r faultResolver) *Handler {
 	return &Handler{
 		removedAddresses: make(map[int64]struct{}),
-		copyWindowBytes:  defaultCopyWindowBytes,
 		faultResolver:    r,
 	}
 }
@@ -424,17 +423,6 @@ func TestZero_RejectsInvalidProgress(t *testing.T) {
 	require.Contains(t, h.removedAddresses, int64(faultingAddress))
 }
 
-func TestNewHandler_InvalidCopyWindowUsesDefault(t *testing.T) {
-	for _, size := range []int64{0, 1000, 3 * 4096} {
-		h, err := NewHandler(size, nil)
-		require.NoError(t, err)
-		require.Equal(t, int64(defaultCopyWindowBytes), h.copyWindowBytes)
-	}
-	h, err := NewHandler(4<<20, nil)
-	require.NoError(t, err)
-	require.Equal(t, int64(4<<20), h.copyWindowBytes)
-}
-
 func TestNUMABinding(t *testing.T) {
 	// This test requires userfaultfd and memory-policy syscalls, which remote
 	// test sandboxes may disallow. Run the test binary directly on a NUMA host.
@@ -516,7 +504,7 @@ func copyPagesOnNUMANode(fd uintptr, node, otherNode int32) ([]int32, error) {
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, 0xc020aa00, uintptr(unsafe.Pointer(&reg))); errno != 0 { // UFFDIO_REGISTER
 		return nil, fmt.Errorf("UFFDIO_REGISTER: %w", errno)
 	}
-	h, err := NewHandler(defaultCopyWindowBytes, &node)
+	h, err := NewHandler(&node)
 	if err != nil {
 		return nil, err
 	}
@@ -556,6 +544,6 @@ func numaNodeFreeBytes(t *testing.T, node int32) int64 {
 
 func TestNewHandler_InvalidNUMANode(t *testing.T) {
 	node := int32(-1)
-	_, err := NewHandler(defaultCopyWindowBytes, &node)
+	_, err := NewHandler(&node)
 	require.ErrorContains(t, err, "negative NUMA node")
 }

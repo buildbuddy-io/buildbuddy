@@ -16,7 +16,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
-	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/prometheus/client_golang/prometheus"
@@ -155,31 +154,24 @@ type Handler struct {
 	// If these pages page fault again, they should be handled with UFFDIO_ZEROPAGE.
 	removedAddresses map[int64]struct{}
 
-	// Most memory copied into the guest per page fault.
-	copyWindowBytes int64
-	numaNode        *int32
+	numaNode *int32
 
 	// faultResolver performs the userfaultfd ioctls.
 	faultResolver faultResolver
 }
 
-const defaultCopyWindowBytes = 256 * 1024
+// copyWindowBytes is the most memory copied into the guest per page fault. It
+// must be a power of two of at least the page size.
+const copyWindowBytes = 256 * 1024
 
-// NewHandler returns a handler that copies at most copyWindowBytes, a power of
-// two of at least the page size, into the guest per page fault.
+// NewHandler returns a handler for page faults on a snapshot's guest memory.
 // A non-nil numaNode places guest pages on that host NUMA node when it has free memory.
-func NewHandler(copyWindowBytes int64, numaNode *int32) (*Handler, error) {
+func NewHandler(numaNode *int32) (*Handler, error) {
 	if numaNode != nil && *numaNode < 0 {
 		return nil, status.InvalidArgumentError("negative NUMA node")
 	}
-
-	if copyWindowBytes < int64(os.Getpagesize()) || copyWindowBytes&(copyWindowBytes-1) != 0 {
-		alert.UnexpectedEvent("invalid_uffd_copy_window", "UFFD fault copy window %d is not a power of two of at least the page size; using %d", copyWindowBytes, defaultCopyWindowBytes)
-		copyWindowBytes = defaultCopyWindowBytes
-	}
 	return &Handler{
 		removedAddresses: make(map[int64]struct{}),
-		copyWindowBytes:  copyWindowBytes,
 		numaNode:         numaNode,
 		faultResolver:    uffdFaultResolver{},
 	}, nil
@@ -626,10 +618,10 @@ func (h *Handler) copyDataFromMemorySnapshot(uffd uintptr, memoryStore *copy_on_
 		// each first touch slow.
 		copySize = chunkSize
 		relOffset := memoryStore.GetRelativeOffsetFromChunkStart(faultStoreOffset)
-		windowOffset := relOffset &^ uintptr(h.copyWindowBytes-1)
+		windowOffset := relOffset &^ uintptr(copyWindowBytes-1)
 		hostAddr = chunkAddr + windowOffset
 		destAddr = faultingAddress - relOffset + windowOffset
-		copySize = min(copySize-int64(windowOffset), h.copyWindowBytes)
+		copySize = min(copySize-int64(windowOffset), copyWindowBytes)
 	}
 
 	// Check that the request is within the valid guest memory range.

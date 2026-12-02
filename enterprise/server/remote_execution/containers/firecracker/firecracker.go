@@ -2505,7 +2505,7 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 	if *uffdNUMABinding {
 		numaNode = c.cgroupSettings.NumaNode
 	}
-	h, err := uffd.NewHandler(execution_experiments.FirecrackerFaultCopyWindowBytes.Get(ctx), numaNode)
+	h, err := uffd.NewHandler(numaNode)
 	if err != nil {
 		return status.WrapError(err, "create uffd handler")
 	}
