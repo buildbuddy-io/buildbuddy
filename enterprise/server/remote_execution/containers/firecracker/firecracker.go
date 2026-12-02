@@ -4749,9 +4749,6 @@ func (c *FirecrackerContainer) setupCgroup(ctx context.Context) error {
 	log.CtxInfof(ctx, "Lease %s granted %+v cpus on numa node: %d", leaseID, leasedCPUs, numaNode)
 	c.releaseCPUs = cleanupFunc
 	c.cgroupSettings.CpusetCpus = toInt32s(leasedCPUs)
-	// Ignore any NUMA node set by the app, and restrict the VM to a NUMA
-	// node only if the leaser pinned it to one.
-	c.cgroupSettings.NumaNode = nil
 	if numaNode != -1 {
 		c.cgroupSettings.NumaNode = new(int32(numaNode))
 	}
