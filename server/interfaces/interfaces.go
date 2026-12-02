@@ -1258,6 +1258,14 @@ type TaskLease interface {
 	Close(ctx context.Context, err error, retry bool)
 }
 
+// JWTAuthenticator authenticates JWTs issued by the app.
+type JWTAuthenticator interface {
+	// AuthContextFromJWT returns a context authenticated as the user that the
+	// given JWT was issued to. An empty JWT means the user is anonymous. It
+	// returns an error if the JWT is not acceptable.
+	AuthContextFromJWT(ctx context.Context, tokenString string) (context.Context, error)
+}
+
 // Runner represents an isolated execution environment.
 //
 // Runners are assigned a single task when they are retrieved from a Pool,
