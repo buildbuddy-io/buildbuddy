@@ -667,3 +667,54 @@ func TestGetCPUs(t *testing.T) {
 		require.LessOrEqual(t, cpu.CoreID, cpu.Processor)
 	}
 }
+
+func TestPreferLeastLoadedLogicalCPUs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		loads   [][]int
+		request int
+		want    []int
+	}{
+		{"idle sibling on busy core", [][]int{{0, 3, 1, 1}}, 1, []int{0}},
+		{"idle CPUs on busy node", [][]int{{2, 2, 2, 2, 2, 2, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 1}}, 2, []int{6, 7}},
+		{"idle smaller node", [][]int{{0, 0, 0, 0}, {2, 2, 2, 2, 2, 2, 2, 2}}, 6, []int{0, 1, 2, 3}},
+		{"one idle CPU on busy node", [][]int{{0, 3, 3, 3}, {1, 1, 1, 1}}, 4, []int{4, 5, 6, 7}},
+		{"too small idle node", [][]int{{0, 0}, {0, 1, 1, 1, 1, 1, 1, 1}}, 8, []int{2, 3, 4, 5, 6, 7, 8, 9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.cpu_leaser.enable", true)
+			flags.Set(t, "executor.cpu_leaser.cpuset", "")
+			var topology []cpuset.CPUInfo
+			var loads []int
+			for node, nodeLoads := range tc.loads {
+				for _, load := range nodeLoads {
+					cpu := len(topology)
+					topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: cpu / 2, NumaNode: node})
+					loads = append(loads, load)
+				}
+			}
+			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+			require.NoError(t, err)
+			counts := make([]int, len(topology))
+			var releases []func()
+			for range 4 * len(topology) {
+				_, cpus, release := cs.Acquire(1000, uuid.New(), cpuset.WithNoOverhead())
+				t.Cleanup(release)
+				cpu := cpus[0]
+				counts[cpu]++
+				if counts[cpu] > loads[cpu] {
+					releases = append(releases, release)
+				}
+			}
+			for cpu, load := range loads {
+				require.GreaterOrEqual(t, counts[cpu], load)
+			}
+			for _, release := range releases {
+				release()
+			}
+			_, cpus, release := cs.Acquire(int64(tc.request)*1000, uuid.New(), cpuset.WithNoOverhead())
+			t.Cleanup(release)
+			require.ElementsMatch(t, tc.want, cpus)
+		})
+	}
+}

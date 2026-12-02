@@ -75,12 +75,12 @@ type coreHeap struct {
 func (h coreHeap) Len() int { return len(h.cores) }
 func (h coreHeap) Less(i, j int) bool {
 	a, b := h.cores[i], h.cores[j]
-	if a.load != b.load {
-		return a.load < b.load
-	}
 	ac, bc := a.cpus[0], b.cpus[0]
 	if h.cpuLoad[ac] != h.cpuLoad[bc] {
 		return h.cpuLoad[ac] < h.cpuLoad[bc]
+	}
+	if a.load != b.load {
+		return a.load < b.load
 	}
 	if a.used != b.used {
 		return a.used < b.used
@@ -292,21 +292,40 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 		numCPUs = len(l.cpus)
 	}
 
-	// Prefer nodes that can satisfy the request, then the lowest load per core.
+	// Pick the node whose lease would have the fewest runnable threads per
+	// CPU: (existing load on its numCPUs least-loaded CPUs + numCPUs) / CPUs
+	// it can supply. This weighs load against a node being too small.
 	selectedNode, selectedLoad := -1, 0
+	var selectedLoads []int
+	selectedSum := 0
 	for id, node := range l.nodes {
 		load := 0
+		loads := make([]int, 0, node.cpus)
 		for _, cpus := range node.cores {
 			for _, cpu := range cpus {
 				load += l.load[cpu]
+				loads = append(loads, l.load[cpu])
 			}
 		}
+		slices.Sort(loads)
+		loads = loads[:min(numCPUs, len(loads))]
+		sum := numCPUs
+		for _, v := range loads {
+			sum += v
+		}
 		best := l.nodes[selectedNode]
-		if best == nil || min(numCPUs, node.cpus) > min(numCPUs, best.cpus) ||
-			(min(numCPUs, node.cpus) == min(numCPUs, best.cpus) &&
-				(load*len(best.cores) < selectedLoad*len(node.cores) ||
-					(load*len(best.cores) == selectedLoad*len(node.cores) && id < selectedNode))) {
-			selectedNode, selectedLoad = id, load
+		d := 0
+		if best != nil {
+			d = cmp.Compare(sum*len(selectedLoads), selectedSum*len(loads))
+		}
+		if d == 0 {
+			d = slices.Compare(loads, selectedLoads)
+		}
+		if d == 0 && best != nil {
+			d = cmp.Compare(load*len(best.cores), selectedLoad*len(node.cores))
+		}
+		if best == nil || d < 0 || (d == 0 && id < selectedNode) {
+			selectedNode, selectedLoad, selectedLoads, selectedSum = id, load, loads, sum
 		}
 	}
 	q := &coreHeap{cpuLoad: l.load}
