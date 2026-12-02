@@ -1124,6 +1124,41 @@ func countPresentKeys(t *testing.T, repl *testutil.TestingReplica, keys [][]byte
 	return present
 }
 
+// A snapshot whose range changes while it is being saved must be
+// self-consistent: it must hold the data for the whole range in its
+// descriptor, not the range in the live descriptor.
+func TestSnapshotConcurrentWithSplit(t *testing.T) {
+	stopc := make(chan struct{})
+	repl := testutil.NewTestingReplica(t, 1, 1)
+	t.Cleanup(func() { require.NoError(t, repl.Close()) })
+	_, err := repl.Open(stopc)
+	require.NoError(t, err)
+
+	em := newEntryMaker(t)
+	rd := writeDefaultRangeDescriptor(t, em, repl.Replica)
+	dataKeys := writeDirectKVs(t, em, repl.Replica, 100, 100)
+
+	snapI, err := repl.PrepareSnapshot()
+	require.NoError(t, err)
+
+	// Commit the split after the snapshot is taken but before it is saved.
+	leftRD := rd.CloneVT()
+	leftRD.End = dataKeys[50]
+	leftRD.Generation++
+	writeLocalRangeDescriptor(t, em, repl.Replica, leftRD)
+
+	buf := &bytes.Buffer{}
+	require.NoError(t, repl.SaveSnapshot(snapI, buf, nil /*=quitChan*/))
+
+	repl2 := testutil.NewTestingReplica(t, 1, 2)
+	t.Cleanup(func() { require.NoError(t, repl2.Close()) })
+	_, err = repl2.Open(stopc)
+	require.NoError(t, err)
+	require.NoError(t, repl2.RecoverFromSnapshot(buf, nil /*=quitChan*/))
+	verifyReplicaHasLocalRange(t, repl2, rd)
+	require.Equal(t, len(dataKeys), countPresentKeys(t, repl2, dataKeys))
+}
+
 // A partial restore must not persist the snapshot's applied index, so
 // Dragonboat reapplies the snapshot after restart.
 func TestRecoverFromSnapshotCrashMidApply(t *testing.T) {
