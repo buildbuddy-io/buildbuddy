@@ -315,6 +315,7 @@ func TestStreamHeartbeat_PersistsRegistration(t *testing.T) {
 		Summary: &cppb.CacheProxySummary{
 			Host: "proxy-1", ProxyId: "id-1", Version: "v1",
 		},
+		Statistics: &cppb.Statistics{CasReadHits: 7},
 	}))
 	require.NoError(t, closeAndWait(stream))
 
@@ -327,6 +328,7 @@ func TestStreamHeartbeat_PersistsRegistration(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, listResp.GetSummary(), 1)
 	assert.Equal(t, "id-1", listResp.GetSummary()[0].GetProxyId())
+	assert.Equal(t, int64(7), listResp.GetSummary()[0].GetStatistics().GetCasReadHits())
 
 	// The stored registration should record which app instance holds the
 	// stream, so other instances can route requests to it.
@@ -555,7 +557,6 @@ func getCacheProxyRequest(proxyID string) *cppb.GetCacheProxyRequest {
 		RequestContext:         &ctxpb.RequestContext{GroupId: testGroupID},
 		Selector:               &cppb.CacheProxySelector{ProxyId: proxyID},
 		IncludeConfiguredFlags: true,
-		IncludeStatistics:      true,
 	}
 }
 
@@ -584,13 +585,12 @@ func TestGetCacheProxy_ReturnsDetails(t *testing.T) {
 		if rsp.GetDetailsRequest().GetIncludeConfiguredFlags() {
 			details.ConfiguredFlags = []string{"--foo=bar"}
 		}
-		if rsp.GetDetailsRequest().GetIncludeStatistics() {
-			details.Statistics = &cppb.Statistics{AcReadHits: 42}
-		}
+		// Like older proxies, only send the top-level statistics.
 		proxyErr <- stream.Send(&cppb.RegisterCacheProxyRequest{
-			Summary:   summary,
-			Details:   details,
-			RequestId: rsp.GetRequestId(),
+			Summary:    summary,
+			Statistics: &cppb.Statistics{AcReadHits: 42},
+			Details:    details,
+			RequestId:  rsp.GetRequestId(),
 		})
 	}()
 
@@ -602,6 +602,7 @@ func TestGetCacheProxy_ReturnsDetails(t *testing.T) {
 	assert.NotNil(t, rsp.GetDetails().GetSummary().GetLastCheckInTime())
 	assert.Equal(t, []string{"--foo=bar"}, rsp.GetDetails().GetConfiguredFlags())
 	assert.Equal(t, int64(42), rsp.GetDetails().GetStatistics().GetAcReadHits())
+	assert.Equal(t, int64(42), rsp.GetDetails().GetSummary().GetStatistics().GetAcReadHits())
 }
 
 func TestGetCacheProxy_NotConnected(t *testing.T) {
@@ -819,7 +820,7 @@ func TestGetCacheProxy_ForwardsToPeer(t *testing.T) {
 	fwd := <-peer.forwarded
 	assert.True(t, fwd.GetDoNotForward())
 	assert.Equal(t, "id-1", fwd.GetSelector().GetProxyId())
-	assert.True(t, fwd.GetIncludeStatistics())
+	assert.True(t, fwd.GetIncludeConfiguredFlags())
 }
 
 func TestGetCacheProxy_ForwardedProxyDoesNotRespond(t *testing.T) {

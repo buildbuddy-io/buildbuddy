@@ -329,7 +329,7 @@ func (r *detailsRequestingRegistry) RegisterAndStreamHeartbeat(stream cppb.Cache
 func TestStreamHeartbeats_AnswersDetailsRequestWithRequestID(t *testing.T) {
 	registry := &detailsRequestingRegistry{
 		request: &cppb.RegisterCacheProxyResponse{
-			DetailsRequest: &cppb.GetCacheProxyRequest{IncludeConfiguredFlags: true, IncludeStatistics: true},
+			DetailsRequest: &cppb.GetCacheProxyRequest{IncludeConfiguredFlags: true},
 			RequestId:      "req-1",
 		},
 		received: make(chan *cppb.RegisterCacheProxyRequest, 10),
