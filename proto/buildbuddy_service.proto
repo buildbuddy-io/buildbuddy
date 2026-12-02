@@ -137,6 +137,8 @@ service BuildBuddyService {
       returns (stream execution_stats.WaitExecutionResponse);
   rpc GetExecutionNodes(scheduler.GetExecutionNodesRequest)
       returns (scheduler.GetExecutionNodesResponse);
+  rpc GetExecutor(scheduler.GetExecutorRequest)
+      returns (scheduler.GetExecutorResponse);
   rpc SearchExecution(execution_stats.SearchExecutionRequest)
       returns (execution_stats.SearchExecutionResponse);
   rpc GetExecutionTimeline(execution_stats.GetExecutionTimelineRequest)

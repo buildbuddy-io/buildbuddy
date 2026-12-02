@@ -1,6 +1,7 @@
 package cpuset_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/cpuset"
@@ -306,9 +307,7 @@ func TestCPUSetDisabledNumaBalancing(t *testing.T) {
 		cancel()
 	}
 	assert.Equal(t, 2, len(nodeFrequency))
-	// TODO: figure out why the node frequencies are sometimes slightly
-	// different, e.g. 498/502 instead of an even 500/500 split.
-	assert.InDelta(t, nodeFrequency[0], nodeFrequency[1], 4)
+	require.Equal(t, map[int]int{0: 500, 1: 500}, nodeFrequency)
 }
 
 func TestCPUSetDisabledManualCPUSet(t *testing.T) {
@@ -464,8 +463,289 @@ func getTestCPUs() []cpuset.CPUInfo {
 	for i := range 512 {
 		out = append(out, cpuset.CPUInfo{
 			Processor: i,
+			CoreID:    i % 256,
 			NumaNode:  (i / 128) % 2,
 		})
 	}
 	return out
+}
+
+func TestPhysicalCoreLeasing(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restricted=%t", restricted), func(t *testing.T) {
+			flags.Set(t, "executor.cpu_leaser.enable", true)
+			flags.Set(t, "executor.cpu_leaser.cpuset", "")
+			var topology []cpuset.CPUInfo
+			for core := range 8 {
+				for _, cpu := range []int{2 * core, 2*core + 1} {
+					topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: 2 * core, NumaNode: 0})
+				}
+			}
+			if restricted {
+				flags.Set(t, "executor.cpu_leaser.cpuset", "0-15")
+			}
+			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+			require.NoError(t, err)
+			var all []int
+			var releases []func()
+			for i := range 4 {
+				node, cpus, release := cs.Acquire(4000, uuid.New(), cpuset.WithNoOverhead())
+				require.Equal(t, 0, node)
+				require.Len(t, cpus, 4)
+				cores := map[int]bool{}
+				for _, cpu := range cpus {
+					cores[cpu/2] = true
+				}
+				require.Len(t, cores, 4, "each lease should span distinct cores")
+				if i == 1 {
+					first := map[int]bool{}
+					for _, cpu := range all {
+						first[cpu/2] = true
+					}
+					for core := range cores {
+						require.False(t, first[core], "use idle cores before siblings of leased cores")
+					}
+				}
+				all = append(all, cpus...)
+				releases = append(releases, release)
+			}
+			unique := map[int]bool{}
+			for _, cpu := range all {
+				unique[cpu] = true
+			}
+			require.Len(t, unique, 16, "SMT capacity remains available")
+			for _, release := range releases {
+				release()
+			}
+			for _, load := range cs.TestOnlyGetLoads() {
+				require.Zero(t, load)
+			}
+			_, cpus, release := cs.Acquire(16000, uuid.New(), cpuset.WithNoOverhead())
+			defer release()
+			require.Len(t, cpus, 16)
+		})
+	}
+}
+
+func TestNUMALoadPerPhysicalCore(t *testing.T) {
+	flags.Set(t, "executor.cpu_leaser.enable", true)
+	flags.Set(t, "executor.cpu_leaser.cpuset", "")
+	var topology []cpuset.CPUInfo
+	// Equal logical CPU counts, but node 7 has twice the physical cores.
+	for core := range 6 {
+		node := 2
+		if core >= 2 {
+			node = 7
+		}
+		threads := []int{core}
+		if core < 2 {
+			threads = append(threads, core+6)
+		}
+		for _, cpu := range threads {
+			topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: core, NumaNode: node})
+		}
+	}
+	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+	require.NoError(t, err)
+	counts := map[int]int{}
+	for range 12 {
+		node, cpus, release := cs.Acquire(1000, uuid.New(), cpuset.WithNoOverhead())
+		defer release()
+		require.Len(t, cpus, 1)
+		counts[node]++
+		if counts[2]+counts[7] == 2 {
+			require.Equal(t, 1, counts[2])
+			require.Equal(t, 1, counts[7])
+		}
+	}
+	require.Equal(t, map[int]int{2: 4, 7: 8}, counts)
+}
+
+func BenchmarkAcquirePhysicalCores(b *testing.B) {
+	flags.Set(b, "executor.cpu_leaser.enable", true)
+	flags.Set(b, "executor.cpu_leaser.warn_about_leaks", false)
+	flags.Set(b, "executor.cpu_leaser.cpuset", "")
+	for _, size := range []int64{4, 32, 256} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
+			require.NoError(b, err)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _, release := cs.Acquire(size*1000, "benchmark", cpuset.WithNoOverhead())
+				release()
+			}
+		})
+	}
+}
+
+func TestPhysicalCorePartialSaturation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		depth int
+		keep  map[int]bool
+		want  []int
+	}{
+		{"busy cores", 1, map[int]bool{0: true, 1: true, 2: true, 3: true}, []int{4, 5, 6, 7}},
+		{"heavily busy cores", 5, map[int]bool{0: true, 1: true, 2: true, 3: true}, []int{4, 5, 6, 7}},
+		{"idle siblings", 1, map[int]bool{0: true, 2: true}, []int{1, 3, 4, 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.cpu_leaser.enable", true)
+			flags.Set(t, "executor.cpu_leaser.cpuset", "")
+			var topology []cpuset.CPUInfo
+			for cpu := range 8 {
+				topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: cpu / 2})
+			}
+			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+			require.NoError(t, err)
+			var releaseIdle []func()
+			counts := map[int]int{}
+			for range 8 * tc.depth {
+				_, cpus, release := cs.Acquire(1000, uuid.New(), cpuset.WithNoOverhead())
+				require.Len(t, cpus, 1)
+				counts[cpus[0]]++
+				t.Cleanup(release)
+				if !tc.keep[cpus[0]] {
+					releaseIdle = append(releaseIdle, release)
+				}
+			}
+			for cpu := range 8 {
+				require.Equal(t, tc.depth, counts[cpu])
+			}
+			for _, release := range releaseIdle {
+				release()
+			}
+			_, cpus, release := cs.Acquire(4000, uuid.New(), cpuset.WithNoOverhead())
+			t.Cleanup(release)
+			require.ElementsMatch(t, tc.want, cpus)
+		})
+	}
+}
+
+func TestCoreIDsScopedToNUMANode(t *testing.T) {
+	for _, omitted := range []bool{false, true} {
+		t.Run(fmt.Sprint(omitted), func(t *testing.T) {
+			flags.Set(t, "executor.cpu_leaser.enable", true)
+			flags.Set(t, "executor.cpu_leaser.cpuset", "")
+			var topology []cpuset.CPUInfo
+			for cpu := range 8 {
+				info := cpuset.CPUInfo{Processor: cpu, NumaNode: cpu / 4}
+				if !omitted {
+					info.CoreID = (cpu % 4) / 2
+				}
+				topology = append(topology, info)
+			}
+			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+			require.NoError(t, err)
+			counts := map[int]int{}
+			for range 8 {
+				node, cpus, release := cs.Acquire(1000, uuid.New(), cpuset.WithNoOverhead())
+				t.Cleanup(release)
+				require.Len(t, cpus, 1)
+				require.Equal(t, node, cpus[0]/4)
+				counts[node]++
+			}
+			require.Equal(t, map[int]int{0: 4, 1: 4}, counts)
+		})
+	}
+}
+
+func TestPartialCoreCPUSet(t *testing.T) {
+	for _, restriction := range []string{"", "1-14"} {
+		t.Run(fmt.Sprintf("cpuset=%s", restriction), func(t *testing.T) {
+			flags.Set(t, "executor.cpu_leaser.enable", true)
+			flags.Set(t, "executor.cpu_leaser.cpuset", restriction)
+			var topology []cpuset.CPUInfo
+			for cpu := range 16 {
+				topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: 2 * (cpu / 2)})
+			}
+			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+			require.NoError(t, err)
+			_, cpus, release := cs.Acquire(10000, uuid.New(), cpuset.WithNoOverhead())
+			defer release()
+			require.Len(t, cpus, 10)
+			cores := map[int]int{}
+			for _, cpu := range cpus {
+				if restriction != "" {
+					require.GreaterOrEqual(t, cpu, 1)
+					require.LessOrEqual(t, cpu, 14)
+				}
+				cores[cpu/2]++
+			}
+			require.Len(t, cores, 8)
+			if restriction != "" {
+				require.Equal(t, 1, cores[0])
+				require.Equal(t, 1, cores[7])
+			}
+			for _, count := range cores {
+				require.LessOrEqual(t, count, 2)
+			}
+		})
+	}
+}
+
+func TestGetCPUs(t *testing.T) {
+	cpus, err := cpuset.GetCPUs()
+	require.NoError(t, err)
+	require.NotEmpty(t, cpus)
+	seen := map[int]bool{}
+	for _, cpu := range cpus {
+		require.False(t, seen[cpu.Processor], "duplicate logical CPU %d", cpu.Processor)
+		seen[cpu.Processor] = true
+		require.GreaterOrEqual(t, cpu.NumaNode, 0)
+		require.GreaterOrEqual(t, cpu.CoreID, 0)
+		require.LessOrEqual(t, cpu.CoreID, cpu.Processor)
+	}
+}
+
+func TestPreferLeastLoadedLogicalCPUs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		loads   [][]int
+		request int
+		want    []int
+	}{
+		{"idle sibling on busy core", [][]int{{0, 3, 1, 1}}, 1, []int{0}},
+		{"idle CPUs on busy node", [][]int{{2, 2, 2, 2, 2, 2, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 1}}, 2, []int{6, 7}},
+		{"idle smaller node", [][]int{{0, 0, 0, 0}, {2, 2, 2, 2, 2, 2, 2, 2}}, 6, []int{0, 1, 2, 3}},
+		{"one idle CPU on busy node", [][]int{{0, 3, 3, 3}, {1, 1, 1, 1}}, 4, []int{4, 5, 6, 7}},
+		{"too small idle node", [][]int{{0, 0}, {0, 1, 1, 1, 1, 1, 1, 1}}, 8, []int{2, 3, 4, 5, 6, 7, 8, 9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.cpu_leaser.enable", true)
+			flags.Set(t, "executor.cpu_leaser.cpuset", "")
+			var topology []cpuset.CPUInfo
+			var loads []int
+			for node, nodeLoads := range tc.loads {
+				for _, load := range nodeLoads {
+					cpu := len(topology)
+					topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: cpu / 2, NumaNode: node})
+					loads = append(loads, load)
+				}
+			}
+			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+			require.NoError(t, err)
+			counts := make([]int, len(topology))
+			var releases []func()
+			for range 4 * len(topology) {
+				_, cpus, release := cs.Acquire(1000, uuid.New(), cpuset.WithNoOverhead())
+				t.Cleanup(release)
+				cpu := cpus[0]
+				counts[cpu]++
+				if counts[cpu] > loads[cpu] {
+					releases = append(releases, release)
+				}
+			}
+			for cpu, load := range loads {
+				require.GreaterOrEqual(t, counts[cpu], load)
+			}
+			for _, release := range releases {
+				release()
+			}
+			_, cpus, release := cs.Acquire(int64(tc.request)*1000, uuid.New(), cpuset.WithNoOverhead())
+			t.Cleanup(release)
+			require.ElementsMatch(t, tc.want, cpus)
+		})
+	}
 }
