@@ -42,8 +42,10 @@ const (
 	e2fsckPath   = "/sbin/e2fsck"
 	debugfsPath  = "/sbin/debugfs"
 	dumpe2fsPath = "/sbin/dumpe2fs"
-	mountPath    = "/bin/mount"
-	umountPath   = "/bin/umount"
+
+	// Use mount tools to simplify loop device setup.
+	mountPath  = "/bin/mount"
+	umountPath = "/bin/umount"
 )
 
 // Regexes for parsing a subset of debugfs' inode description. Example lines:
@@ -515,15 +517,12 @@ func TestStore_ModifyMountedImage_ImageMatchesModifiedTree(t *testing.T) {
 	modifyTree(t, rand.New(rand.NewPCG(8, 0)), mountPoint)
 	unmount()
 
-	// The kernel caches the pages of the VBD file that it has read and
-	// written, so reading the VBD file again would not show what the store
-	// serves. Copy the image out of the store instead, then run e2fsck on the
-	// copy and mount it.
-	exportedPath := filepath.Join(root, "exported.ext4")
-	exportImage(t, store, exportedPath)
-	fsck(t, exportedPath)
-	exportedMountPoint, _ := mountExt4(t, exportedPath)
-	got := readTree(t, exportedMountPoint)
+	// Check the image again through VBD. The kernel does not keep the pages of
+	// the VBD file cached across opens, so e2fsck and the second mount read
+	// what the store serves.
+	fsck(t, devicePath)
+	remountPoint, _ := mountExt4(t, devicePath)
+	got := readTree(t, remountPoint)
 	// DirectoryToImage adds lost+found.
 	delete(got, "lost+found")
 	require.Equal(t, want, got)
@@ -1060,30 +1059,6 @@ func mountExt4(t *testing.T, imagePath string) (mountPoint string, unmount func(
 	})
 	t.Cleanup(unmount)
 	return mountPoint, unmount
-}
-
-// exportImage copies the image that the store serves to a new file at path.
-// It leaves the parts of the image that are all zeros as holes in the file.
-func exportImage(t *testing.T, store *vext4.Store, path string) {
-	size, err := store.SizeBytes()
-	require.NoError(t, err)
-	file, err := os.Create(path)
-	require.NoError(t, err)
-	defer file.Close()
-	err = file.Truncate(size)
-	require.NoError(t, err)
-	buf := make([]byte, 1<<20)
-	zeros := make([]byte, len(buf))
-	for offset := int64(0); offset < size; offset += int64(len(buf)) {
-		chunk := buf[:min(int64(len(buf)), size-offset)]
-		_, err := store.ReadAt(chunk, offset)
-		require.NoError(t, err)
-		if bytes.Equal(chunk, zeros[:len(chunk)]) {
-			continue
-		}
-		_, err = file.WriteAt(chunk, offset)
-		require.NoError(t, err)
-	}
 }
 
 // tmpfsTempDir creates a directory for the files of a test in /dev/shm, which

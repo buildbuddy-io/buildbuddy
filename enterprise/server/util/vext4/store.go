@@ -80,7 +80,7 @@ func (s *Store) ReadAt(p []byte, off int64) (int, error) {
 	// writtenBlocks only after the image file has the contents of the whole
 	// block. Until then, ReadAt reads the block from the host file, which
 	// still has the contents from before the write.
-	if err := s.checkRange(off, len(p)); err != nil {
+	if err := s.validateRange(off, len(p)); err != nil {
 		return 0, err
 	}
 	end := off + int64(len(p))
@@ -111,7 +111,7 @@ func (s *Store) ReadAt(p []byte, off int64) (int, error) {
 // image file, even if the affected blocks are virtual. Those blocks are read
 // from the image file from then on.
 func (s *Store) WriteAt(p []byte, off int64) (int, error) {
-	if err := s.checkRange(off, len(p)); err != nil {
+	if err := s.validateRange(off, len(p)); err != nil {
 		return 0, err
 	}
 	if len(p) == 0 {
@@ -131,7 +131,7 @@ func (s *Store) WriteAt(p []byte, off int64) (int, error) {
 		if off <= blockStart && blockStart+blockSize <= end {
 			continue
 		}
-		if err := s.copyVirtualBlock(block); err != nil {
+		if err := s.materializeBlock(block); err != nil {
 			return 0, err
 		}
 	}
@@ -150,7 +150,7 @@ func (s *Store) Close() error {
 	return s.image.Close()
 }
 
-func (s *Store) checkRange(off int64, length int) error {
+func (s *Store) validateRange(off int64, length int) error {
 	if off < 0 || off+int64(length) > s.sizeBytes {
 		return fmt.Errorf("bytes %d to %d are outside of the image, which has %d bytes", off, off+int64(length), s.sizeBytes)
 	}
@@ -180,10 +180,10 @@ func (s *Store) virtualBlockRangeAt(block uint64) *virtualBlockRange {
 	return &s.virtualBlockRanges[i]
 }
 
-// copyVirtualBlock copies the block from the host file to the image file, if
+// materializeBlock copies the block from the host file to the image file, if
 // the block is read from a host file. From then on, the block is read from the
 // image file. The caller must hold writeMu.
-func (s *Store) copyVirtualBlock(block uint64) error {
+func (s *Store) materializeBlock(block uint64) error {
 	blockRange := s.virtualBlockRangeAt(block)
 	if blockRange == nil {
 		return nil
