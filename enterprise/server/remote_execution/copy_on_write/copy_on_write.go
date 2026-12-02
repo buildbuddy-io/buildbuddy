@@ -358,6 +358,39 @@ func (c *COWStore) GetPageAddress(offset uintptr, write bool) (uintptr, error) {
 	return start + chunkRelativeAddress, nil
 }
 
+// AcquireUFFDChunk maps the chunk containing offset for a UFFD copy. The chunk
+// stays mapped until release is called, which unmaps it.
+func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, release func(), err error) {
+	// Recorded under the name of the function this replaced, for dashboards.
+	defer c.updateUsageSummary("GetPageAddress", time.Now())
+	start := c.ChunkStartOffset(int64(offset))
+	c.eagerFetchNextChunks(start)
+	unlock := c.chunkLock.RLock(start)
+	c.storeLock.RLock()
+	m := c.chunks[start]
+	c.storeLock.RUnlock()
+	size = c.calculateChunkSize(start)
+	if m == nil {
+		return memoryAddress(c.zeroBuf), size, unlock, nil
+	}
+	// Holding m.mu keeps the mmap LRU from unmapping the chunk mid-copy.
+	m.mu.Lock()
+	if err := m.initMap(); err != nil {
+		m.mu.Unlock()
+		unlock()
+		return 0, 0, nil, err
+	}
+	return memoryAddress(m.data), size, func() {
+		if unmapped, err := m.unmap(); err != nil {
+			log.Warningf("Failed to unmap UFFD source chunk: %s", err)
+		} else if unmapped && m.lru != nil {
+			m.lru.Remove(m)
+		}
+		m.mu.Unlock()
+		unlock()
+	}, nil
+}
+
 // SortedChunks returns all chunks sorted by offset.
 func (c *COWStore) SortedChunks() []*Mmap {
 	c.storeLock.RLock()
@@ -858,6 +891,17 @@ func (s *COWStore) eagerFetchChunksInBackground() {
 			return nil
 		})
 	}
+}
+
+// FetchAll fetches every chunk without mapping it, so the store no longer
+// depends on the cache.
+func (s *COWStore) FetchAll() error {
+	for _, c := range s.SortedChunks() {
+		if err := s.fetchChunk(c.Offset); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *COWStore) fetchChunk(offset int64) error {

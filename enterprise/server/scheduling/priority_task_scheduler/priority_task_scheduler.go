@@ -21,6 +21,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/usage/sku"
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
+	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
@@ -370,6 +371,7 @@ type PriorityTaskScheduler struct {
 	shuttingDown     bool
 	exec             IExecutor
 	taskLeaser       interfaces.TaskLeaser
+	jwtAuthenticator interfaces.JWTAuthenticator
 	clock            clockwork.Clock
 	runnerPool       interfaces.RunnerPool
 	checkQueueSignal chan struct{}
@@ -441,6 +443,7 @@ func NewPriorityTaskScheduler(env environment.Env, exec IExecutor, runnerPool in
 		q:                newTaskQueue(env.GetClock()),
 		exec:             exec,
 		taskLeaser:       taskLeaser,
+		jwtAuthenticator: env.GetJWTAuthenticator(),
 		clock:            env.GetClock(),
 		runnerPool:       runnerPool,
 		checkQueueSignal: make(chan struct{}, 64),
@@ -644,9 +647,6 @@ func (q *PriorityTaskScheduler) propagateExecutionTaskValuesToContext(ctx contex
 	// RBE or to workflows.
 	ctx = usageutil.WithLocalServerLabelsForClient(ctx, usageClientLabel(execTask))
 
-	if execTask.GetJwt() != "" {
-		ctx = auth.ContextWithTrustedJWT(ctx, execTask.GetJwt())
-	}
 	rmd := execTask.GetRequestMetadata()
 	if rmd == nil {
 		rmd = &repb.RequestMetadata{ToolInvocationId: execTask.GetInvocationId()}
@@ -670,6 +670,16 @@ func usageClientLabel(execTask *repb.ExecutionTask) string {
 		return string(sku.ClientExecutorWorkflows)
 	}
 	return usageutil.ServerName()
+}
+
+// authenticate returns a context authenticated as the owner of the task that
+// a reservation is for, given the reservation's JWT. It returns an error if the
+// JWT is not acceptable.
+func (q *PriorityTaskScheduler) authenticate(ctx context.Context, tokenString string) (context.Context, error) {
+	if q.jwtAuthenticator == nil {
+		return auth.ContextWithTrustedJWT(ctx, tokenString), nil
+	}
+	return q.jwtAuthenticator.AuthContextFromJWT(ctx, tokenString)
 }
 
 func (q *PriorityTaskScheduler) publishOperation(ctx context.Context, executionID string) (*operation.Publisher, error) {
@@ -1013,7 +1023,6 @@ func (q *PriorityTaskScheduler) handleTask() {
 	ctx := log.EnrichContext(q.rootContext, log.ExecutionIDKey, reservation.GetTaskId())
 	ctx, cancel := context.WithCancel(ctx)
 	ctx = tracing.ExtractProtoTraceMetadata(ctx, reservation.GetTraceMetadata())
-	ctx = auth.ContextWithTrustedJWT(ctx, reservation.GetJwt())
 	log.CtxDebugf(ctx, "Scheduling task of size %s", tasksize.String(nextTask.GetTaskSize()))
 
 	q.trackTask(reservation.EnqueueTaskReservationRequest, &cancel)
@@ -1029,6 +1038,18 @@ func (q *PriorityTaskScheduler) handleTask() {
 			q.signalQueue()
 		}()
 
+		// If jwt auth fails, we re-enqueue the task below to surface the
+		// error the client. We shouldn't retry the task but this is the only
+		// mechanism we have today to surface the error.
+		// TODO(vadim): add support for returning an error from lease
+		// without re-enqueue
+		authCtx, authErr := q.authenticate(ctx, reservation.GetJwt())
+		if authErr == nil {
+			ctx = authCtx
+		} else {
+			ctx = context.WithValue(ctx, authutil.ContextTokenStringKey, reservation.GetJwt())
+		}
+
 		lease, err := q.taskLeaser.Lease(ctx, reservation.GetTaskId())
 		if err != nil {
 			// NotFound means the task is already claimed.
@@ -1040,6 +1061,11 @@ func (q *PriorityTaskScheduler) handleTask() {
 			return
 		}
 		ctx = lease.Context()
+		if authErr != nil {
+			log.CtxErrorf(ctx, "Error authenticating task %q (re-enqueue for retry: true): %s", reservation.GetTaskId(), authErr)
+			lease.Close(ctx, status.WrapError(authErr, "authenticate task"), true)
+			return
+		}
 
 		if iid := lease.Task().GetInvocationId(); iid != "" {
 			ctx = log.EnrichContext(ctx, log.InvocationIDKey, iid)

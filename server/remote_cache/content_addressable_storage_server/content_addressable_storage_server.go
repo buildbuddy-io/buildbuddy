@@ -65,6 +65,7 @@ var (
 
 	treeCacheSeed                 = expflag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
 	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
+	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
 )
@@ -592,10 +593,16 @@ func makeTreeCacheDigest(digestFunction repb.DigestFunction_Value, buf []byte) (
 	return digest.NewResourceName(d, instanceName, rspb.CacheType_CAS, digestFunction), nil
 }
 
-func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, rootDir *capb.DirectoryWithDigest, treeCachePointer *digest.ResourceName, treeCache *capb.TreeCache) error {
+func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, rootDir *capb.DirectoryWithDigest, treeCachePointer *digest.ResourceName, treeCache *capb.TreeCache, dedupe bool) error {
 	rootCache, childCaches, err := splitTree(rootDir, treeCache)
 	if err != nil {
 		return nil
+	}
+	if dedupe {
+		rootCache.Children = dedupeDirectories(rootCache.Children)
+		for _, childCache := range childCaches {
+			childCache.Children = dedupeDirectories(childCache.Children)
+		}
 	}
 
 	allChildren := rootCache.GetChildren()
@@ -1163,8 +1170,9 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			treeCache := &capb.TreeCache{
 				Children: slices.Concat(allDescendents, allCachedSubtreeContents),
 			}
+			dedupe := treeCacheDedupeEntries.Get(ctx)
 			cacheEG.Go(func() error {
-				return s.cacheTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, treeCache)
+				return s.cacheTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, treeCache, dedupe)
 			})
 		}
 		return &fetchResult{
@@ -1229,6 +1237,20 @@ func isEligibleForSplitting(dir *capb.DirectoryWithDigest, name string, fch File
 		return false
 	}
 	return name == "node_modules" && fch.GetChildCount(dir.GetResourceName().GetDigest().GetHash()) > int64(*treeCacheSplittingMinSize)
+}
+
+// dedupeDirectories drops repeated digests in place, keeping the first
+// occurrence and the order.
+func dedupeDirectories(dirs []*capb.DirectoryWithDigest) []*capb.DirectoryWithDigest {
+	seen := make(map[string]struct{}, len(dirs))
+	return slices.DeleteFunc(dirs, func(d *capb.DirectoryWithDigest) bool {
+		h := d.GetResourceName().GetDigest().GetHash()
+		if _, ok := seen[h]; ok {
+			return true
+		}
+		seen[h] = struct{}{}
+		return false
+	})
 }
 
 func makeTreeCacheFromSubtree(root *capb.DirectoryWithDigest, allDigests map[string]*capb.DirectoryWithDigest) (*capb.TreeCache, error) {

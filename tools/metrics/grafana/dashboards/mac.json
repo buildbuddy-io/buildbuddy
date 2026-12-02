@@ -5171,13 +5171,17 @@
           "text": "All",
           "value": "$__all"
         },
-        "definition": "label_values(up{job=\"mac-executor\"},region)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "vm"
+        },
+        "definition": "label_values(up{job=~\"mac-executor|mac-node\"},region)",
         "includeAll": true,
         "name": "region",
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(up{job=\"mac-executor\"},region)",
+          "query": "label_values(up{job=~\"mac-executor|mac-node\"},region)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
@@ -5291,13 +5295,13 @@
           "type": "prometheus",
           "uid": "vm"
         },
-        "definition": "label_values(node_uname_info{region=~\"${region}\"}, group_name)",
+        "definition": "label_values(node_uname_info{job=\"mac-node\", region=~\"${region}\"}, group_name)",
         "includeAll": true,
         "multi": true,
         "name": "group_name",
         "options": [],
         "query": {
-          "query": "label_values(node_uname_info{region=~\"${region}\"}, group_name)",
+          "query": "label_values(node_uname_info{job=\"mac-node\", region=~\"${region}\"}, group_name)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,

@@ -32,6 +32,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testcache"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testleak"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
@@ -44,6 +45,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/buildbuddy-io/buildbuddy/server/util/upgrade"
 	"github.com/go-redis/redis/v8"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/jonboulle/clockwork"
@@ -1224,6 +1226,51 @@ func TestExecutorReEnqueue_ReservationCarriesTaskOwnerJWT(t *testing.T) {
 	lease := executor.Claim(taskID)
 	require.NoError(t, lease.ReEnqueue())
 	require.Equal(t, "group1", reservationGroupID(t, nextReservation(t, executor, taskID)))
+}
+
+func TestScheduleTask_SignReservationJWTsWithES256(t *testing.T) {
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			flags.Set(t, "remote_execution.sign_reservation_jwts_with_es256", enabled)
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			callerJWT := ctx.Value(authutil.ContextTokenStringKey).(string)
+			executor := newFakeExecutor(authenticatedContext(t, env, "user2"), t, env.GetSchedulerClient())
+			executor.Register()
+
+			taskID1 := scheduleTask(ctx, t, env, map[string]string{})
+			reservation1 := nextReservation(t, executor, taskID1)
+			taskID2 := scheduleTask(ctx, t, env, map[string]string{})
+			reservation2 := nextReservation(t, executor, taskID2)
+			lease := executor.Claim(taskID1)
+			require.NoError(t, lease.ReEnqueue())
+			reEnqueued := nextReservation(t, executor, taskID1)
+
+			// Reservations for the same caller should carry the same JWT, as
+			// they do with HS256, so that caches keyed by JWT keep working.
+			// That includes re-enqueued ones, which are built from the JWT
+			// stored with the task.
+			reservationJWT := reservation1.GetJwt()
+			require.Equal(t, reservationJWT, reservation2.GetJwt())
+			require.Equal(t, reservationJWT, reEnqueued.GetJwt())
+			if !enabled {
+				require.Equal(t, callerJWT, reservationJWT)
+				return
+			}
+			reservationClaims := &claims.Claims{}
+			parser := &jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}}
+			_, err := parser.ParseWithClaims(reservationJWT, reservationClaims, func(*jwt.Token) (any, error) {
+				return jwt.ParseECPublicKeyFromPEM([]byte(keyPair.PublicKeyPEM))
+			})
+			require.NoError(t, err)
+			callerClaims := &claims.Claims{}
+			_, _, err = new(jwt.Parser).ParseUnverified(callerJWT, callerClaims)
+			require.NoError(t, err)
+			require.Equal(t, callerClaims, reservationClaims)
+		})
+	}
 }
 
 func TestExecutorShutdown_ReturnedReservationDoesNotAllowConcurrentClaim(t *testing.T) {

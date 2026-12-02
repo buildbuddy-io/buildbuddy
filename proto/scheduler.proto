@@ -681,24 +681,50 @@ message GetExecutionNodesRequest {
   context.RequestContext request_context = 1;
 }
 
+// An executor registered with the scheduler, as returned by the
+// GetExecutionNodes and GetExecutor RPCs.
+message Executor {
+  ExecutionNode node = 1;
+
+  // Whether tasks will be routed to this node by default.
+  bool is_default = 2;
+
+  // Last time this executor checked in with the scheduler.
+  google.protobuf.Timestamp last_check_in_time = 3;
+}
+
 message GetExecutionNodesResponse {
   context.ResponseContext response_context = 1;
 
   repeated Executor executor = 2;
 
-  message Executor {
-    ExecutionNode node = 1;
-
-    // Whether tasks will be routed to this node by default.
-    bool is_default = 2;
-
-    // Last time this executor checked in with the scheduler.
-    google.protobuf.Timestamp last_check_in_time = 3;
-  }
-
   bool user_owned_executors_supported = 3;
 
   upgrade.Prompt upgrade_prompt = 4;
+}
+
+// ExecutorSelector identifies a single executor for the details-fetching
+// GetExecutor RPC.
+message ExecutorSelector {
+  // The executor_id of the executor to fetch. See ExecutionNode for a
+  // description of the executor_id.
+  string executor_id = 1;
+}
+
+// GetExecutorRequest and GetExecutorResponse are used to fetch details about
+// a single executor.
+message GetExecutorRequest {
+  context.RequestContext request_context = 1;
+
+  ExecutorSelector selector = 2;
+}
+
+message GetExecutorResponse {
+  context.ResponseContext response_context = 1;
+
+  Executor executor = 2;
+
+  upgrade.Prompt upgrade_prompt = 3;
 }
 
 // Persisted information about connected executors.

@@ -44,6 +44,7 @@ type RealEnv struct {
 	cacheProxyRegistryService            interfaces.CacheProxyRegistryService
 	taskRouter                           interfaces.TaskRouter
 	taskSizer                            interfaces.TaskSizer
+	jwtAuthenticator                     interfaces.JWTAuthenticator
 	healthChecker                        interfaces.HealthChecker
 	serverContext                        context.Context
 	workflowService                      interfaces.WorkflowService
@@ -417,6 +418,12 @@ func (r *RealEnv) GetTaskSizer() interfaces.TaskSizer {
 }
 func (r *RealEnv) SetTaskSizer(val interfaces.TaskSizer) {
 	r.taskSizer = val
+}
+func (r *RealEnv) GetJWTAuthenticator() interfaces.JWTAuthenticator {
+	return r.jwtAuthenticator
+}
+func (r *RealEnv) SetJWTAuthenticator(val interfaces.JWTAuthenticator) {
+	r.jwtAuthenticator = val
 }
 func (r *RealEnv) SetMetricsCollector(c interfaces.MetricsCollector) {
 	r.metricsCollector = c
