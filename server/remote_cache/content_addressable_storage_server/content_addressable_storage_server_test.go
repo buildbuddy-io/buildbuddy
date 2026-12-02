@@ -1969,6 +1969,28 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	assert.Equal(t, pointers, f.spy.pointerCount(), "legacy pointers are not rewritten")
 }
 
+// A server from before TreeCachePointer reads pointers as ActionResults. This
+// applies that read path's hit check (the pre-TreeCachePointer
+// readTreeCachePointer) to pointers written by GetTree.
+func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
+	f := setupSkipFetch(t)
+
+	f.spy.mu.Lock()
+	rns := slices.Clone(f.spy.pointerRNs)
+	f.spy.mu.Unlock()
+	require.NotEmpty(t, rns)
+	for _, rn := range rns {
+		buf, err := f.cache.Get(f.ctx, rn)
+		require.NoError(t, err)
+		ar := &repb.ActionResult{}
+		if err := proto.Unmarshal(buf, ar); err != nil {
+			continue
+		}
+		hit := len(ar.OutputFiles) >= 1 && ar.OutputFiles[0].Path == digest.TreeCacheRemoteInstanceName
+		assert.False(t, hit)
+	}
+}
+
 // seedProvider is an experiment flag provider that serves a mutable
 // cache.tree_cache_seed and counts how often it's evaluated. Other flags get
 // their defaults.
