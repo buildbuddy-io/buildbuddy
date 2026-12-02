@@ -1945,7 +1945,7 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	require.Len(t, want.subtrees, 1)
 
-	// Rewrite every pointer exactly as the legacy path writes it.
+	// Rewrite every pointer exactly as older servers write it.
 	f.spy.mu.Lock()
 	for i, rn := range f.spy.pointerRNs {
 		buf, err := proto.Marshal(&repb.ActionResult{
@@ -2224,7 +2224,7 @@ func (c *treeCacheSpy) pointerCount() int {
 	return len(c.pointers)
 }
 
-// Counts the number of directores in a tree, including duplicates.
+// Counts the number of directories in a tree, including duplicates.
 func countTreeDirs(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient, rootDigest *repb.Digest) int {
 	stream, err := casClient.GetTree(ctx, &repb.GetTreeRequest{RootDigest: rootDigest})
 	require.NoError(t, err)
