@@ -23,6 +23,7 @@ var (
 	cpuLeaserMinOverhead = flag.Int("executor.cpu_leaser.min_overhead", 2, "Always ensure at least this many extra cpus are included in a lease")
 	cpuLeaserCPUSet      = flag.String("executor.cpu_leaser.cpuset", "", "Manual override for the set of CPUs that may be leased. Ignored if empty. Ex. '0-1,3'")
 	warnAboutLeaks       = flag.Bool("executor.cpu_leaser.warn_about_leaks", true, "If set, warn about leaked leases")
+	numaPinningEnabled   = flag.Bool("executor.cpu_leaser.numa_pinning_enabled", false, "Pin each task to a single NUMA node, by leasing CPUs only from that node and restricting the task to memory on that node. The leaser does not track memory usage per node, so tasks can run out of memory on a node while other nodes have free memory.")
 )
 
 const (
@@ -254,26 +255,28 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 	// Get the set of CPUs, in order of load (incr).
 	leastLoaded := pq.GetAllOrdered()
 
-	// Find the numa node with the largest number of cores in the first
-	// numCPUs CPUs.
-	numaCount := make(map[int]int, l.numaNodes)
-	for i := 0; i < numCPUs; i++ {
-		c := leastLoaded[i]
-		numaCount[c.NumaNode]++
-	}
+	// If NUMA pinning is enabled, find the NUMA node with the largest number
+	// of cores in the first numCPUs CPUs. Otherwise, selectedNode is -1.
 	selectedNode := -1
-	numCores := 0
-	for numaNode, coreCount := range numaCount {
-		if coreCount > numCores {
-			selectedNode = numaNode
-			numCores = coreCount
+	if *numaPinningEnabled {
+		numaCount := make(map[int]int, l.numaNodes)
+		for _, c := range leastLoaded[:numCPUs] {
+			numaCount[c.NumaNode]++
+		}
+		numCores := 0
+		for numaNode, coreCount := range numaCount {
+			if coreCount > numCores {
+				selectedNode = numaNode
+				numCores = coreCount
+			}
 		}
 	}
 
-	// Now filter the set of CPUs to just the selected numaNode.
+	// Lease the least loaded CPUs. If NUMA pinning is enabled, lease only
+	// the CPUs on the selected node.
 	leaseSet := make([]int, 0, numCPUs)
 	for _, c := range leastLoaded {
-		if c.NumaNode != selectedNode {
+		if *numaPinningEnabled && c.NumaNode != selectedNode {
 			continue
 		}
 		leaseSet = append(leaseSet, c.Processor)

@@ -449,6 +449,45 @@ func TestCgroupSettings(t *testing.T) {
 	assert.Equal(t, 0, res.ExitCode)
 }
 
+func TestNumaPinning(t *testing.T) {
+	for _, testCase := range []struct {
+		name               string
+		numaPinningEnabled bool
+		wantCpusetMems     string
+	}{
+		{name: "Disabled", numaPinningEnabled: false, wantCpusetMems: ""},
+		{name: "Enabled", numaPinningEnabled: true, wantCpusetMems: "0"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			setupNetworking(t)
+			image := busyboxImage(t)
+			ctx := t.Context()
+			env := testenv.GetTestEnv(t)
+			installLeaserInEnv(t, env)
+			installFileCacheInEnv(t, env)
+			flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", testCase.numaPinningEnabled)
+			flags.Set(t, "executor.oci.runtime_root", testfs.MakeTempDir(t))
+			buildRoot := testfs.MakeTempDir(t)
+			provider, err := ociruntime.NewProvider(env, buildRoot, testfs.MakeTempDir(t))
+			require.NoError(t, err)
+			wd := testfs.MakeDirAll(t, buildRoot, "work")
+			c, err := provider.New(ctx, &container.Init{
+				Props: &platform.Properties{ContainerImage: image},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Remove(context.WithoutCancel(ctx))) })
+
+			cmd := &repb.Command{Arguments: []string{"cat", "/sys/fs/cgroup/cpuset.mems"}}
+			res := c.Run(ctx, cmd, wd, oci.Credentials{})
+
+			require.NoError(t, res.Error)
+			require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
+			cpusetMems := strings.TrimSpace(string(res.Stdout))
+			require.Equal(t, testCase.wantCpusetMems, cpusetMems)
+		})
+	}
+}
+
 func TestRunUsageStats(t *testing.T) {
 	setupNetworking(t)
 

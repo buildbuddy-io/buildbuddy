@@ -2007,6 +2007,10 @@ type CPULeaser interface {
 	// *must* be called after a task has been completed, in order to free
 	// these CPUs for other tasks.
 	//
+	// If NUMA pinning is disabled, the returned NUMA node is -1. In that
+	// case, the returned CPUs may be on different NUMA nodes, and callers
+	// should not restrict the task to memory on a particular node.
+	//
 	// The CPULeaser will attempt to return CPUs for exclusive use, but this
 	// is not guaranteed. It is the job of the CPULeaser to return the least
 	// loaded CPUs, so that no CPU is overloaded.

@@ -86,6 +86,7 @@ func TestParseCPUs(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			flags.Set(t, "executor.cpu_leaser.enable", true)
 			flags.Set(t, "executor.cpu_leaser.cpuset", test.input)
+			flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", true)
 			cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
 			if test.expectedError != "" {
 				require.Error(t, err)
@@ -267,6 +268,7 @@ func TestCPUSetRequestExceedsLeaseableCPUsMultiNuma(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.overhead", .20)
 	flags.Set(t, "executor.cpu_leaser.min_overhead", 2)
 	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:128-133")
+	flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", true)
 
 	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
 	require.NoError(t, err)
@@ -276,6 +278,22 @@ func TestCPUSetRequestExceedsLeaseableCPUsMultiNuma(t *testing.T) {
 	defer cancel()
 	assert.Equal(t, 1, numa)
 	assert.ElementsMatch(t, []int{128, 129, 130, 131, 132, 133}, cpus)
+}
+
+func TestAcquire_NumaPinningDisabled_LeasesCPUsAcrossNodes(t *testing.T) {
+	flags.Set(t, "executor.cpu_leaser.enable", true)
+	flags.Set(t, "executor.cpu_leaser.overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:128-131")
+	flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", false)
+
+	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
+	require.NoError(t, err)
+
+	numa, cpus, cancel := cs.Acquire(6000, uuid.New())
+	defer cancel()
+	assert.Equal(t, -1, numa)
+	assert.Len(t, cpus, 6)
 }
 
 func TestCPUSetDisabled(t *testing.T) {
@@ -288,13 +306,28 @@ func TestCPUSetDisabled(t *testing.T) {
 	numa1, cpus1, cancel1 := cs.Acquire(1100, task1)
 	defer cancel1()
 
-	assert.Equal(t, 0, numa1)
+	assert.Equal(t, -1, numa1)
 	assert.Equal(t, 48, len(cpus1))
+}
+
+func TestAcquire_LeaserAndNumaPinningDisabled_ReturnsCPUsOnAllNodes(t *testing.T) {
+	flags.Set(t, "executor.cpu_leaser.enable", false)
+	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:128-131")
+	flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", false)
+
+	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
+	require.NoError(t, err)
+
+	numa, cpus, cancel := cs.Acquire(1000, uuid.New())
+	defer cancel()
+	assert.Equal(t, -1, numa)
+	assert.ElementsMatch(t, []int{0, 1, 2, 3, 128, 129, 130, 131}, cpus)
 }
 
 func TestCPUSetDisabledNumaBalancing(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.enable", false)
 	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:130-133")
+	flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", true)
 
 	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
 	require.NoError(t, err)
@@ -320,7 +353,7 @@ func TestCPUSetDisabledManualCPUSet(t *testing.T) {
 	task1 := uuid.New()
 	numa1, cpus1, cancel1 := cs.Acquire(1100, task1)
 	defer cancel1()
-	assert.Equal(t, 0, numa1)
+	assert.Equal(t, -1, numa1)
 	// Should return all configured CPUs.
 	assert.Equal(t, []int{0, 1, 3}, cpus1)
 }
@@ -330,6 +363,7 @@ func TestNumaNodeFairness(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.overhead", 0)
 	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
 	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-1,1:128-131,0:2-3")
+	flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", true)
 
 	var allCPUs []int
 
@@ -358,6 +392,7 @@ func TestNumaNodesAreNotSplit(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.overhead", 0)
 	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
 	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:128-131")
+	flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", true)
 
 	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
 	require.NoError(t, err)
@@ -372,6 +407,7 @@ func TestNonContiguousNumaNodes(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.overhead", 0)
 	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
 	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:128-131")
+	flags.Set(t, "executor.cpu_leaser.numa_pinning_enabled", true)
 
 	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
 	require.NoError(t, err)

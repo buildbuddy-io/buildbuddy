@@ -2336,9 +2336,20 @@ func (c *FirecrackerContainer) getJailerConfig(ctx context.Context, kernelImageP
 		return nil, status.WrapError(err, "get cgroup version")
 	}
 
-	numaNode := 0
+	// The SDK requires a NUMA node, and pins the VM to that node by having
+	// the jailer set cpuset.mems to the node and cpuset.cpus to the CPUs on
+	// the node. The SDK skips both settings if the node does not exist, so
+	// pass -1 unless the VM is pinned to a NUMA node.
+	numaNode := -1
+	// cgroup.Setup() normally sets cpuset.cpus, but the go SDK clobbers that
+	// setting when applying the NUMA node setting. Override this manually
+	// for now.
+	cgroupArgs := []string{
+		fmt.Sprintf("cpuset.cpus=%s", cpuset.Format(c.cgroupSettings.GetCpusetCpus()...)),
+	}
 	if c.cgroupSettings.NumaNode != nil {
 		numaNode = int(c.cgroupSettings.GetNumaNode())
+		cgroupArgs = append(cgroupArgs, fmt.Sprintf("cpuset.mems=%d", numaNode))
 	}
 	return &fcclient.JailerConfig{
 		JailerBinary:   c.executorConfig.JailerBinaryPath,
@@ -2352,13 +2363,7 @@ func (c *FirecrackerContainer) getJailerConfig(ctx context.Context, kernelImageP
 		Stdout:         c.vmLogWriter(),
 		Stderr:         c.vmLogWriter(),
 		CgroupVersion:  cgroupVersion,
-		// We normally set cpuset.cpus in cgroup.Setup(), but the go
-		// SDK clobbers our setting when applying the NUMA node setting.
-		// Override this manually for now.
-		CgroupArgs: []string{
-			fmt.Sprintf("cpuset.cpus=%s", cpuset.Format(c.cgroupSettings.GetCpusetCpus()...)),
-			fmt.Sprintf("cpuset.mems=%d", numaNode),
-		},
+		CgroupArgs:     cgroupArgs,
 		// The jailer computes the full cgroup path by appending three path
 		// components:
 		// 1. The cgroup FS root: "/sys/fs/cgroup"
@@ -4744,7 +4749,12 @@ func (c *FirecrackerContainer) setupCgroup(ctx context.Context) error {
 	log.CtxInfof(ctx, "Lease %s granted %+v cpus on numa node: %d", leaseID, leasedCPUs, numaNode)
 	c.releaseCPUs = cleanupFunc
 	c.cgroupSettings.CpusetCpus = toInt32s(leasedCPUs)
-	c.cgroupSettings.NumaNode = new(int32(numaNode))
+	// Ignore any NUMA node set by the app, and restrict the VM to a NUMA
+	// node only if the leaser pinned it to one.
+	c.cgroupSettings.NumaNode = nil
+	if numaNode != -1 {
+		c.cgroupSettings.NumaNode = new(int32(numaNode))
+	}
 
 	if *debugDisableCgroup {
 		return nil
