@@ -295,6 +295,10 @@ const (
 	// The TreeCache set status: success/deadline_exceeded/other_error
 	TreeCacheSetStatus = "status"
 
+	// What GetTree did with the contents of a TreeCache hit:
+	// skipped/read_no_metadata/read
+	TreeCacheContentsStatus = "status"
+
 	// The TreeCache split lookup status: hit/miss/failure
 	TreeCacheSplitLookupStatus = "status"
 
@@ -1317,6 +1321,15 @@ var (
 		TreeCacheLookupLevel,
 	})
 
+	TreeCacheHitContentsCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "tree_cache_hit_contents_count",
+		Help:      "Total number of TreeCache hits, by whether their contents were read.",
+	}, []string{
+		TreeCacheContentsStatus,
+	})
+
 	TreeCacheSplitLookupCount = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: bbNamespace,
 		Subsystem: "remote_cache",
@@ -2077,6 +2090,23 @@ var (
 		Help:      "Time taken to dial the VM guest execution server after it has been started or resumed, in **microseconds**.",
 	}, []string{
 		CreatedFromSnapshot,
+	})
+
+	FirecrackerGenericVMPoolTakes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "firecracker",
+		Name:      "generic_vm_pool_takes",
+		Help:      "Number of tasks that looked for a pooled generic VM, by whether they adopted one (`hit`) or not (`miss`).",
+	}, []string{
+		CacheHitMissStatus,
+	})
+
+	FirecrackerGenericVMPoolRestoreDurationUsec = promauto.NewHistogram(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "firecracker",
+		Name:      "generic_vm_pool_restore_duration_usec",
+		Buckets:   durationUsecBuckets(1*time.Millisecond, 1*time.Minute, 2),
+		Help:      "Time from requesting a pooled generic VM until it is ready, including waiting for a restore slot, in **microseconds**.",
 	})
 
 	FirecrackerErrorCount = promauto.NewCounterVec(prometheus.CounterOpts{

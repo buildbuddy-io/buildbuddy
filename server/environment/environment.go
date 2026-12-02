@@ -81,6 +81,7 @@ type Env interface {
 	GetCacheRoutingService() interfaces.CacheRoutingService
 	GetTaskRouter() interfaces.TaskRouter
 	GetTaskSizer() interfaces.TaskSizer
+	GetJWTAuthenticator() interfaces.JWTAuthenticator
 	GetDefaultRedisClient() redis.UniversalClient
 	GetRemoteExecutionRedisClient() redis.UniversalClient
 	GetRemoteExecutionRedisPubSubClient() redis.UniversalClient

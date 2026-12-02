@@ -246,10 +246,9 @@ func (c *Proxy) prepareContext(ctx context.Context) context.Context {
 func (c *Proxy) readWriteContext(ctx context.Context) (context.Context, error) {
 	ctx, err := prefix.AttachUserPrefixToContext(c.prepareContext(ctx), c.env.GetAuthenticator())
 	if err != nil {
-		return ctx, err
+		return nil, err
 	}
-	ctx = authutil.ContextWithCachedAuthHeaders(ctx, c.env.GetAuthenticator())
-	return ctx, err
+	return authutil.ContextWithCachedAuthHeaders(ctx, c.env.GetAuthenticator()), nil
 }
 
 func (c *Proxy) FindMissing(ctx context.Context, req *dcpb.FindMissingRequest) (*dcpb.FindMissingResponse, error) {
@@ -435,10 +434,7 @@ func (c *Proxy) Read(req *dcpb.ReadRequest, stream dcpb.DistributedCache_ReadSer
 	// If no reference can be minted, fall through and stream the bytes.
 	if refCache, ok := c.cache.(interfaces.ReferenceCache); ok && c.sendReadReferences(ctx) {
 		if ref, err := refCache.ReadReference(ctx, rn); err == nil && ref != nil {
-			if err := stream.Send(&dcpb.ReadResponse{Reference: ref}); err != nil {
-				return err
-			}
-			return nil
+			return stream.Send(&dcpb.ReadResponse{Reference: ref})
 		}
 	}
 
@@ -746,11 +742,7 @@ func (c *Proxy) RemoteDelete(ctx context.Context, peer string, r *rspb.ResourceN
 		return err
 	}
 	_, err = client.Delete(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 func (c *Proxy) RemoteGetMulti(ctx context.Context, peer string, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
