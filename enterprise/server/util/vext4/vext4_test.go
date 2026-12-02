@@ -3,6 +3,8 @@
 package vext4_test
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -17,9 +19,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vext4"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
@@ -38,6 +42,8 @@ const (
 	e2fsckPath   = "/sbin/e2fsck"
 	debugfsPath  = "/sbin/debugfs"
 	dumpe2fsPath = "/sbin/dumpe2fs"
+	mountPath    = "/bin/mount"
+	umountPath   = "/bin/umount"
 )
 
 // Regexes for parsing a subset of debugfs' inode description. Example lines:
@@ -73,15 +79,16 @@ func TestDirectoryToImage_WriteRandomTree_OutputMatchesMke2fs(t *testing.T) {
 			wantAccessTimes := accessTimes(t, src, paths)
 			imagePath := filepath.Join(root, "image.ext4")
 
-			err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
+			store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
 
 			require.NoError(t, err)
+			devicePath := mountVBD(t, store)
 			info, err := os.Stat(imagePath)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantBlockGroups*blockGroupBytes, info.Size())
-			freeBlocks := dumpe2fsValue(t, imagePath, "Free blocks:")
+			freeBlocks := dumpe2fsValue(t, devicePath, "Free blocks:")
 			require.GreaterOrEqual(t, freeBlocks*blockSize, tc.freeBytes)
-			image := requireMatchesMke2fs(t, src, imagePath)
+			image := requireMatchesMke2fs(t, src, devicePath)
 			gotAccessTimes := map[string]string{}
 			for _, e := range image {
 				if _, ok := wantAccessTimes[e.path]; ok {
@@ -172,7 +179,7 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 			tc.treeSetup(t, src)
 			imagePath := filepath.Join(root, "image.ext4")
 
-			err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
+			store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
 
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
@@ -180,7 +187,8 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			requireMatchesMke2fs(t, src, imagePath)
+			devicePath := mountVBD(t, store)
+			requireMatchesMke2fs(t, src, devicePath)
 		})
 	}
 }
@@ -190,7 +198,7 @@ func TestDirectoryToImage_ImageExists_Fails(t *testing.T) {
 	src := testfs.MakeDirAll(t, root, "src")
 	imagePath := testfs.WriteFile(t, root, "image.ext4", "existing image")
 
-	err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+	_, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
 
 	require.ErrorIs(t, err, fs.ErrExist)
 	content := testfs.ReadFileAsString(t, root, "image.ext4")
@@ -222,12 +230,13 @@ func TestDirectoryToImage_LargeFile_WritesExtentLeafBlocks(t *testing.T) {
 	}
 	imagePath := filepath.Join(root, "image.ext4")
 
-	err = vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
 
 	require.NoError(t, err)
-	fsck(t, imagePath)
+	devicePath := mountVBD(t, store)
+	fsck(t, devicePath)
 	// debugfs labels an extent leaf block as ETB, for "extent tree block".
-	stat := debugfs(t, imagePath, "-R", "stat /large")
+	stat := debugfs(t, devicePath, "-R", "stat /large")
 	leafBlocks := strings.Count(stat, "(ETB0)")
 	require.Equal(t, 2, leafBlocks)
 	// Have debugfs print the image block of each of the blocks written above,
@@ -238,11 +247,11 @@ func TestDirectoryToImage_LargeFile_WritesExtentLeafBlocks(t *testing.T) {
 		fmt.Fprintf(&script, "bmap /large %d\n", logical)
 	}
 	scriptPath := testfs.WriteFile(t, root, "script", script.String())
-	bmaps := strings.Split(debugfs(t, imagePath, "-f", scriptPath), "debugfs: bmap ")[1:]
+	bmaps := strings.Split(debugfs(t, devicePath, "-f", scriptPath), "debugfs: bmap ")[1:]
 	require.Len(t, bmaps, len(logicalBlocks))
-	image, err := os.Open(imagePath)
+	device, err := os.Open(devicePath)
 	require.NoError(t, err)
-	defer image.Close()
+	defer device.Close()
 	for i, logical := range logicalBlocks {
 		// The last block of the file is only partly filled. The rest of it
 		// reads as zeros.
@@ -253,7 +262,7 @@ func TestDirectoryToImage_LargeFile_WritesExtentLeafBlocks(t *testing.T) {
 		physical, err := strconv.ParseInt(strings.TrimSpace(physicalBlock), 10, 64)
 		require.NoError(t, err)
 		got := make([]byte, blockSize)
-		_, err = image.ReadAt(got, physical*blockSize)
+		_, err = device.ReadAt(got, physical*blockSize)
 		require.NoError(t, err)
 		require.Equal(t, want, got, "logical block %d", logical)
 	}
@@ -272,17 +281,18 @@ func TestDirectoryToImage_InodesExceedBlockGroup_AddsBlockGroup(t *testing.T) {
 	}
 	imagePath := filepath.Join(root, "image.ext4")
 
-	err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
 
 	require.NoError(t, err)
+	devicePath := mountVBD(t, store)
 	info, err := os.Stat(imagePath)
 	require.NoError(t, err)
 	require.Equal(t, int64(2*blockGroupBytes), info.Size())
-	fsck(t, imagePath)
-	inodes := dumpe2fsValue(t, imagePath, "Inode count:")
+	fsck(t, devicePath)
+	inodes := dumpe2fsValue(t, devicePath, "Inode count:")
 	require.Greater(t, inodes, int64(files))
 	// debugfs prints an entry as /inode/mode/uid/gid/name/size/.
-	listing := debugfs(t, imagePath, "-R", "ls -p /")
+	listing := debugfs(t, devicePath, "-R", "ls -p /")
 	gotFiles := strings.Count(listing, "/file-")
 	require.Equal(t, files, gotFiles)
 }
@@ -296,18 +306,19 @@ func TestDirectoryToImage_FreeBytesAlmostFillBlockGroup_AddsBlockGroupForKernelR
 	// reserves as well, so the image needs a second block group.
 	const freeBlocks = 32_000
 
-	err := vext4.DirectoryToImage(t.Context(), src, imagePath, freeBlocks*blockSize)
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, freeBlocks*blockSize)
 
 	require.NoError(t, err)
+	devicePath := mountVBD(t, store)
 	info, err := os.Stat(imagePath)
 	require.NoError(t, err)
 	require.Equal(t, int64(2*blockGroupBytes), info.Size())
-	fsck(t, imagePath)
+	fsck(t, devicePath)
 	// The kernel reserves 2% of the blocks of an image, up to 4096 blocks,
 	// and files cannot take them (see ext4_set_resv_clusters in the kernel).
-	totalBlocks := dumpe2fsValue(t, imagePath, "Block count:")
+	totalBlocks := dumpe2fsValue(t, devicePath, "Block count:")
 	reservedBlocks := min(totalBlocks/50, 4096)
-	usableBlocks := dumpe2fsValue(t, imagePath, "Free blocks:") - reservedBlocks
+	usableBlocks := dumpe2fsValue(t, devicePath, "Free blocks:") - reservedBlocks
 	require.GreaterOrEqual(t, usableBlocks, int64(freeBlocks))
 }
 
@@ -326,16 +337,204 @@ func TestDirectoryToImage_HardLinksExceedLimit_CopiesFile(t *testing.T) {
 	}
 	imagePath := filepath.Join(root, "image.ext4")
 
-	err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
 
 	require.NoError(t, err)
-	fsck(t, imagePath)
-	firstStat := debugfs(t, imagePath, "-R", "stat /link-00000")
+	devicePath := mountVBD(t, store)
+	fsck(t, devicePath)
+	firstStat := debugfs(t, devicePath, "-R", "stat /link-00000")
 	require.Contains(t, firstStat, "Links: 65000 ")
-	lastStat := debugfs(t, imagePath, "-R", "stat /link-65000")
+	lastStat := debugfs(t, devicePath, "-R", "stat /link-65000")
 	require.Contains(t, lastStat, "Links: 1 ")
-	lastContent := debugfs(t, imagePath, "-R", "cat /link-65000")
+	lastContent := debugfs(t, devicePath, "-R", "cat /link-65000")
 	require.Equal(t, "data", lastContent)
+}
+
+func TestDirectoryToImage_TreeWithFileData_ImageFileHasOnlyMetadata(t *testing.T) {
+	root := tmpfsTempDir(t)
+	src := testfs.MakeDirAll(t, root, "src")
+	content := randomBytes(rand.New(rand.NewPCG(5, 0)), 8<<20)
+	testfs.WriteFile(t, src, "file", string(content))
+	imagePath := filepath.Join(root, "image.ext4")
+
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+
+	require.NoError(t, err)
+	devicePath := mountVBD(t, store)
+	// The image file is sparse, so the blocks that it takes on disk are the
+	// blocks that DirectoryToImage wrote.
+	st := &syscall.Stat_t{}
+	err = syscall.Stat(imagePath, st)
+	require.NoError(t, err)
+	imageBytesOnDisk := st.Blocks * 512
+	require.Less(t, imageBytesOnDisk, int64(1<<20))
+	gotContent := debugfs(t, devicePath, "-R", "cat /file")
+	require.True(t, string(content) == gotContent, "content of /file differs")
+}
+
+func TestStore_RandomWrites_ReadsMatchInMemoryCopy(t *testing.T) {
+	root := tmpfsTempDir(t)
+	src := testfs.MakeDirAll(t, root, "src")
+	rng := rand.New(rand.NewPCG(6, 0))
+	writeRandomTree(t, rng, src)
+	wantSrc := readTree(t, src)
+	imagePath := filepath.Join(root, "image.ext4")
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := store.Close()
+		require.NoError(t, err)
+	})
+	// Read and write the part of the image that has the metadata and the file
+	// data, and some of the free blocks after it. The rest of the image is
+	// free blocks, which read as zeros.
+	size, err := store.SizeBytes()
+	require.NoError(t, err)
+	want := make([]byte, size)
+	_, err = store.ReadAt(want, 0)
+	require.NoError(t, err)
+	want = want[:len(bytes.TrimRight(want, "\x00"))+16*blockSize]
+
+	for range 2000 {
+		// Most reads and writes start and end in the middle of a block.
+		offset := rng.IntN(len(want))
+		length := min(rng.IntN(3*blockSize), len(want)-offset)
+		if rng.IntN(2) == 0 {
+			data := randomBytes(rng, length)
+			_, err := store.WriteAt(data, int64(offset))
+			require.NoError(t, err)
+			copy(want[offset:], data)
+			continue
+		}
+		got := make([]byte, length)
+		_, err := store.ReadAt(got, int64(offset))
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(want[offset:offset+length], got), "read of %d bytes at offset %d differs", length, offset)
+	}
+
+	got := make([]byte, len(want))
+	_, err = store.ReadAt(got, 0)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(want, got), "image differs after the writes")
+	gotSrc := readTree(t, src)
+	require.Equal(t, wantSrc, gotSrc)
+}
+
+func TestStore_ConcurrentReadsAndWrites_ReadsMatchInMemoryCopy(t *testing.T) {
+	root := tmpfsTempDir(t)
+	src := testfs.MakeDirAll(t, root, "src")
+	rng := rand.New(rand.NewPCG(8, 0))
+	writeRandomTree(t, rng, src)
+	imagePath := filepath.Join(root, "image.ext4")
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := store.Close()
+		require.NoError(t, err)
+	})
+	// Read and write the blocks that have the metadata and the file data, and
+	// some of the free blocks after them.
+	size, err := store.SizeBytes()
+	require.NoError(t, err)
+	before := make([]byte, size)
+	_, err = store.ReadAt(before, 0)
+	require.NoError(t, err)
+	blocks := len(bytes.TrimRight(before, "\x00"))/blockSize + 16
+	before = before[:blocks*blockSize]
+	after := randomBytes(rng, len(before))
+
+	// Each writer writes a different eighth of every block, and all writers go
+	// through the blocks in the same order. The writers therefore write to the
+	// same block at about the same time, but never to the same bytes. A write
+	// to part of a virtual block first copies the block from the host file,
+	// and that copy must not overwrite what another writer wrote to the block.
+	const writers = 8
+	const readers = 2
+	errs := make([]error, writers+readers)
+	var writersDone, readersDone sync.WaitGroup
+	for w := range writers {
+		writersDone.Go(func() {
+			for block := range blocks {
+				offset := block*blockSize + w*blockSize/writers
+				_, err := store.WriteAt(after[offset:offset+blockSize/writers], int64(offset))
+				if err != nil {
+					errs[w] = err
+					return
+				}
+			}
+		})
+	}
+	// While the writers run, each byte that a reader gets must be either the
+	// byte from before the writes or the byte that a writer wrote.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for r := range readers {
+		readersDone.Go(func() {
+			readerRNG := rand.New(rand.NewPCG(9, uint64(r)))
+			for ctx.Err() == nil {
+				offset := readerRNG.IntN(len(before))
+				got := make([]byte, min(readerRNG.IntN(3*blockSize), len(before)-offset))
+				if _, err := store.ReadAt(got, int64(offset)); err != nil {
+					errs[writers+r] = err
+					return
+				}
+				for i, b := range got {
+					if b != before[offset+i] && b != after[offset+i] {
+						errs[writers+r] = fmt.Errorf("byte at offset %d is neither the byte from before the writes nor the written byte", offset+i)
+						return
+					}
+				}
+			}
+		})
+	}
+	writersDone.Wait()
+	cancel()
+	readersDone.Wait()
+
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	got := make([]byte, len(after))
+	_, err = store.ReadAt(got, 0)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(after, got), "image differs after the writes")
+}
+
+func TestStore_ModifyMountedImage_ImageMatchesModifiedTree(t *testing.T) {
+	root := tmpfsTempDir(t)
+	src := testfs.MakeDirAll(t, root, "src")
+	writeRandomTree(t, rand.New(rand.NewPCG(7, 0)), src)
+	wantSrc := readTree(t, src)
+	// modified starts as the same tree as src, because writeRandomTree writes
+	// the same tree for the same seed. It then gets the same changes as the
+	// mounted image.
+	modified := testfs.MakeDirAll(t, root, "modified")
+	writeRandomTree(t, rand.New(rand.NewPCG(7, 0)), modified)
+	modifyTree(t, rand.New(rand.NewPCG(8, 0)), modified)
+	want := readTree(t, modified)
+	imagePath := filepath.Join(root, "image.ext4")
+	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 64<<20)
+	require.NoError(t, err)
+	devicePath := mountVBD(t, store)
+
+	mountPoint, unmount := mountExt4(t, devicePath)
+	modifyTree(t, rand.New(rand.NewPCG(8, 0)), mountPoint)
+	unmount()
+
+	// The kernel caches the pages of the VBD file that it has read and
+	// written, so reading the VBD file again would not show what the store
+	// serves. Copy the image out of the store instead, then run e2fsck on the
+	// copy and mount it.
+	exportedPath := filepath.Join(root, "exported.ext4")
+	exportImage(t, store, exportedPath)
+	fsck(t, exportedPath)
+	exportedMountPoint, _ := mountExt4(t, exportedPath)
+	got := readTree(t, exportedMountPoint)
+	// DirectoryToImage adds lost+found.
+	delete(got, "lost+found")
+	require.Equal(t, want, got)
+	gotSrc := readTree(t, src)
+	require.Equal(t, wantSrc, gotSrc)
 }
 
 // randomTreeWriter writes a random directory tree. The entries cover the
@@ -434,10 +633,7 @@ func (w *randomTreeWriter) name(i int) string {
 
 func (w *randomTreeWriter) writeFile(path string) {
 	sizes := []int{0, 1, blockSize - 1, blockSize, blockSize + 1, 3 * blockSize, 100_000}
-	content := make([]byte, sizes[w.rng.IntN(len(sizes))])
-	for i := range content {
-		content[i] = byte(w.rng.Uint32())
-	}
+	content := randomBytes(w.rng, sizes[w.rng.IntN(len(sizes))])
 	err := os.WriteFile(path, content, 0644)
 	require.NoError(w.t, err)
 	// Some files are sparse. They have a hole after the content above, and
@@ -507,6 +703,139 @@ func (w *randomTreeWriter) setAttributes(path string) {
 	}
 	err = unix.UtimesNanoAt(unix.AT_FDCWD, path, times, unix.AT_SYMLINK_NOFOLLOW)
 	require.NoError(w.t, err)
+}
+
+func randomBytes(rng *rand.Rand, n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(rng.Uint32())
+	}
+	return b
+}
+
+// modifyTree makes random changes to the regular files in the directory tree
+// at root, and adds files to the tree. The changes depend only on rng and on
+// the file paths, so that the same changes can be made to two copies of a
+// tree.
+func modifyTree(t *testing.T, rng *rand.Rand, root string) {
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		// Only the mounted image has lost+found, which DirectoryToImage adds.
+		if path == filepath.Join(root, "lost+found") {
+			return filepath.SkipDir
+		}
+		if d.Type().IsRegular() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	for _, path := range files {
+		info, err := os.Lstat(path)
+		require.NoError(t, err)
+		// Change the file in one of five ways, or leave it as it is.
+		switch rng.IntN(6) {
+		case 0:
+			// Overwrite bytes in the middle of the file, which changes part of
+			// a block.
+			writeFileAt(t, path, randomBytes(rng, 1+rng.IntN(2*blockSize)), info.Size()/2)
+		case 1:
+			// Append to the file.
+			writeFileAt(t, path, randomBytes(rng, 1+rng.IntN(2*blockSize)), info.Size())
+		case 2:
+			err := os.Truncate(path, info.Size()/2)
+			require.NoError(t, err)
+		case 3:
+			err := os.Remove(path)
+			require.NoError(t, err)
+		case 4:
+			// Replace the file contents.
+			err := os.WriteFile(path, randomBytes(rng, rng.IntN(3*blockSize)), 0)
+			require.NoError(t, err)
+		}
+	}
+	// A new directory inherits the group and the setgid bit from a parent
+	// directory that has the setgid bit. writeRandomTree gives the top
+	// directory in a tree a random group and random permissions, and
+	// DirectoryToImage gives the image root directory other ones. Set the
+	// owner and the permissions on the new directory, so that they are the
+	// same in both trees.
+	newDir := filepath.Join(root, "new directory")
+	err = os.Mkdir(newDir, 0755)
+	require.NoError(t, err)
+	err = os.Chown(newDir, os.Geteuid(), os.Getegid())
+	require.NoError(t, err)
+	err = os.Chmod(newDir, 0755)
+	require.NoError(t, err)
+	for i, size := range []int{0, 1, blockSize, 3*blockSize + 1, 5 << 20} {
+		err := os.WriteFile(filepath.Join(newDir, fmt.Sprintf("file-%d", i)), randomBytes(rng, size), 0644)
+		require.NoError(t, err)
+	}
+}
+
+func writeFileAt(t *testing.T, path string, data []byte, offset int64) {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	defer file.Close()
+	_, err = file.WriteAt(data, offset)
+	require.NoError(t, err)
+}
+
+// treeEntry is what a directory tree has at a path.
+type treeEntry struct {
+	// mode is the type and the permissions.
+	mode     uint32
+	uid, gid uint32
+	// links and size are only set for regular files. They are zero for
+	// directories, where they depend on the filesystem, and for symlinks,
+	// because DirectoryToImage gives each hard link to a symlink a separate
+	// inode, as mke2fs does.
+	links uint64
+	size  int64
+	// target is the target of a symlink.
+	target string
+	// sha256 is the hash of the contents of a regular file.
+	sha256 string
+}
+
+// readTree returns the entries in the directory tree at root, by path relative
+// to root. It leaves out root.
+func readTree(t *testing.T, root string) map[string]treeEntry {
+	entries := map[string]treeEntry{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		st := &syscall.Stat_t{}
+		if err := syscall.Lstat(path, st); err != nil {
+			return err
+		}
+		e := treeEntry{mode: st.Mode, uid: st.Uid, gid: st.Gid}
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFREG:
+			content, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256(content)
+			e.links, e.size, e.sha256 = uint64(st.Nlink), st.Size, hex.EncodeToString(sum[:])
+		case syscall.S_IFLNK:
+			e.target, err = os.Readlink(path)
+			if err != nil {
+				return err
+			}
+		}
+		entries[strings.TrimPrefix(path, root+"/")] = e
+		return nil
+	})
+	require.NoError(t, err)
+	return entries
 }
 
 // accessTimes returns the access time of each of the paths in the tree at
@@ -699,6 +1028,68 @@ func dumpe2fsValue(t *testing.T, imagePath, label string) int64 {
 	}
 	require.FailNow(t, "label not found in dumpe2fs output", "%s\n%s", label, out)
 	return 0
+}
+
+// mountVBD mounts the store with VBD and returns the path to the VBD file.
+// Reading that file gives the whole image, including the file data that is not
+// in the image file. When the test ends, mountVBD unmounts VBD and closes the
+// store.
+func mountVBD(t *testing.T, store *vext4.Store) string {
+	device, err := vbd.New(store)
+	require.NoError(t, err)
+	mountDir := filepath.Join(tmpfsTempDir(t), "vbd")
+	err = device.Mount(t.Context(), mountDir)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// The test context is canceled by now.
+		err := device.Unmount(context.Background())
+		require.NoError(t, err)
+		err = store.Close()
+		require.NoError(t, err)
+	})
+	devicePath, err := device.FilePath()
+	require.NoError(t, err)
+	return devicePath
+}
+
+// mountExt4 mounts the image at imagePath through a loop device, so that the
+// kernel reads and writes the image as a guest kernel does. It returns the
+// mount point and a function that unmounts the image. That function has no
+// effect after the first call, and it also runs when the test ends.
+func mountExt4(t *testing.T, imagePath string) (mountPoint string, unmount func()) {
+	mountPoint = tmpfsTempDir(t)
+	out, err := exec.Command(mountPath, "-t", "ext4", "-o", "loop", imagePath, mountPoint).CombinedOutput()
+	require.NoError(t, err, "mount: %s", out)
+	unmount = sync.OnceFunc(func() {
+		out, err := exec.Command(umountPath, mountPoint).CombinedOutput()
+		require.NoError(t, err, "umount: %s", out)
+	})
+	t.Cleanup(unmount)
+	return mountPoint, unmount
+}
+
+// exportImage copies the image that the store serves to a new file at path.
+// It leaves the parts of the image that are all zeros as holes in the file.
+func exportImage(t *testing.T, store *vext4.Store, path string) {
+	size, err := store.SizeBytes()
+	require.NoError(t, err)
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	defer file.Close()
+	err = file.Truncate(size)
+	require.NoError(t, err)
+	buf := make([]byte, 1<<20)
+	zeros := make([]byte, len(buf))
+	for offset := int64(0); offset < size; offset += int64(len(buf)) {
+		chunk := buf[:min(int64(len(buf)), size-offset)]
+		_, err := store.ReadAt(chunk, offset)
+		require.NoError(t, err)
+		if bytes.Equal(chunk, zeros[:len(chunk)]) {
+			continue
+		}
+		_, err = file.WriteAt(chunk, offset)
+		require.NoError(t, err)
+	}
 }
 
 // tmpfsTempDir creates a directory for the files of a test in /dev/shm, which
