@@ -1933,7 +1933,6 @@ func TestGetTreeCachingDedupeEntriesSplitChildren(t *testing.T) {
 	for _, dedupe := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dedupe=%v", dedupe), func(t *testing.T) {
 			flags.Set(t, "cache.tree_cache_write_probability", 1.0)
-			flags.Set(t, "cache.tree_cache_splitting", true)
 			flags.Set(t, "cache.tree_cache_splitting_min_size", 3)
 			flags.Set(t, "cache.tree_cache_dedupe_entries", dedupe)
 			ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
