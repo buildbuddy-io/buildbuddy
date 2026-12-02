@@ -30,6 +30,7 @@ go_library(
         "//server/util/findmissing",
         "//server/util/grpc_client",
         "//server/util/grpc_server",
+        "//server/util/lib/set",
         "//server/util/log",
         "//server/util/prefix",
         "//server/util/proto",

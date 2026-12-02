@@ -33,6 +33,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
+	"github.com/buildbuddy-io/buildbuddy/server/util/lib/set"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
@@ -631,7 +632,7 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 	dirCount := len(rootCache.GetChildren())
 	if len(childCaches) > 0 {
 		mu := &sync.Mutex{}
-		countedChildren := map[string]bool{}
+		countedChildren := set.Set[string]{}
 		eg, egCtx := errgroup.WithContext(ctx)
 		for _, childCache := range childCaches {
 			eg.Go(func() error {
@@ -660,8 +661,8 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 					childBytesWritten += len(childBuf)
 				}
 				// A split child under several paths is stored, and read, once.
-				if !countedChildren[childBlob.GetDigest().GetHash()] {
-					countedChildren[childBlob.GetDigest().GetHash()] = true
+				if hash := childBlob.GetDigest().GetHash(); !countedChildren.Contains(hash) {
+					countedChildren.Add(hash)
 					dirCount += len(childCache.GetChildren())
 				}
 				rootCache.TreeCacheChildren = append(rootCache.TreeCacheChildren, childBlob.ToProto())
@@ -1081,7 +1082,9 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		// are considered big enough to be worth caching on the client side.
 		cachedSubtrees []*digest.ResourceName
 		// The directories contained in cachedSubtrees, kept for ancestor tree
-		// cache writes. Omits subtrees whose contents weren't read.
+		// cache writes. Every subtree is read if an ancestor in this request
+		// writes a tree cache entry; otherwise skipped reads leave their
+		// subtrees out.
 		subtreeDirectories []*capb.DirectoryWithDigest
 	}
 
@@ -1182,10 +1185,8 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 
 		if writeTreeCache && (len(allDescendents)+len(allCachedSubtreeContents)) >= *minTreeCacheDescendents {
 			treeCache := &capb.TreeCache{
-				Children: make([]*capb.DirectoryWithDigest, len(allDescendents)),
+				Children: slices.Concat(allDescendents, allCachedSubtreeContents),
 			}
-			copy(treeCache.Children, allDescendents)
-			treeCache.Children = append(treeCache.Children, allCachedSubtreeContents...)
 			cacheEG.Go(func() error {
 				return s.cacheTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, treeCache)
 			})
