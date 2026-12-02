@@ -10,6 +10,7 @@ go_library(
     deps = [
         "//proto:experiments_go_proto",
         "//server/util/expflag",
+        "//server/util/flag",
     ],
 )
 
