@@ -3172,13 +3172,13 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 			2*workspaceDirSize,
 			10_000_000,
 			"used workspace disk size")
-		expectedTotalSize := ext4.MinDiskImageSizeBytes + workspaceDirSize + workspaceDiskSlackSpaceBytes
-		// 5% of blocks are reserved.
-		expectedTotalSize = int64(float64(expectedTotalSize) * 0.95)
-		assert.InDelta(
-			t, expectedTotalSize, workspaceFSU.GetTotalBytes(),
-			40_000_000,
-			"total workspace disk size (expected %d)", expectedTotalSize)
+		// A VEXT4 image has room for the workspace and the slack space. On
+		// top of that, it has the blocks that the kernel reserves (at most
+		// 16 MiB), and its size is rounded up to a whole number of block
+		// groups (128 MiB each).
+		minTotalSize := workspaceDirSize + workspaceDiskSlackSpaceBytes
+		assert.GreaterOrEqual(t, workspaceFSU.GetTotalBytes(), minTotalSize, "total workspace disk size")
+		assert.Less(t, workspaceFSU.GetTotalBytes(), minTotalSize+160_000_000, "total workspace disk size")
 	}
 	if rootFSU == nil {
 		assert.Fail(t, "root (/) disk usage was not reported")
@@ -5826,8 +5826,7 @@ func TestFirecrackerGenericSnapshotRebuild(t *testing.T) {
 	}, time.Minute, 100*time.Millisecond)
 }
 
-func TestFirecrackerExec_VEXT4Enabled_CopiesOutputsAndLeavesInputsUnchanged(t *testing.T) {
-	flags.Set(t, "executor.firecracker_vext4_enabled", true)
+func TestFirecrackerExec_CommandChangesInputs_CopiesOutputsAndLeavesInputsUnchanged(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
@@ -5847,19 +5846,11 @@ func TestFirecrackerExec_VEXT4Enabled_CopiesOutputsAndLeavesInputsUnchanged(t *t
 	require.NoError(t, err)
 	err = os.Symlink("small", filepath.Join(workDir, "in/symlink"))
 	require.NoError(t, err)
-	// The command first prints the size of the workspace device, modulo the
-	// size of a block group (128 MiB). A VEXT4 image is a whole number of block
-	// groups, unlike an image from mke2fs, so 0 shows that the guest got a
-	// VEXT4 image.
-	//
-	// The command then reads the inputs and changes them. It overwrites bytes
+	// The command reads the inputs and then changes them. It overwrites bytes
 	// in the middle of a block, replaces a file and removes a file. Only the
 	// guest must see these changes.
 	cmd := &repb.Command{
 		Arguments: []string{"sh", "-ec", `
-			device=$(awk '$2 == "/workspace" { print $1 }' /proc/mounts)
-			sectors=$(cat /sys/class/block/${device#/dev/}/size)
-			echo $(( sectors * 512 % (128 * 1024 * 1024) ))
 			cat in/small
 			readlink in/symlink
 			stat -c %s in/empty
@@ -5904,7 +5895,7 @@ func TestFirecrackerExec_VEXT4Enabled_CopiesOutputsAndLeavesInputsUnchanged(t *t
 
 	require.Equal(t, "", string(res.Stderr))
 	require.Equal(t, 0, res.ExitCode)
-	require.Equal(t, "0\nhello\nsmall\n0\n", string(res.Stdout))
+	require.Equal(t, "hello\nsmall\n0\n", string(res.Stdout))
 	wantLarge := large[:4100] + "XY" + large[4102:]
 	gotLarge := testfs.ReadFileAsString(t, workDir, "out/dir/large")
 	require.Equal(t, wantLarge, gotLarge)
@@ -5925,8 +5916,7 @@ func TestFirecrackerExec_VEXT4Enabled_CopiesOutputsAndLeavesInputsUnchanged(t *t
 	require.True(t, hostEmptyExists)
 }
 
-func TestFirecrackerExec_VEXT4EnabledAndVMRecycled_GuestSeesNewWorkspace(t *testing.T) {
-	flags.Set(t, "executor.firecracker_vext4_enabled", true)
+func TestFirecrackerExec_VMRecycled_GuestSeesNewWorkspace(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))

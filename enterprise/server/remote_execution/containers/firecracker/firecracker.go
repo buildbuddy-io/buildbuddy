@@ -1978,11 +1978,11 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 		c.observeStageDuration("create_workspace_image", time.Since(start))
 	}()
 
-	// Exec unmounts the VBD after it copies the outputs of a task. If the VBD
-	// is still mounted, Exec skipped the unmount because the VM must not be
-	// recycled, so the VM should not have been given another task.
-	if c.workspaceVBD != nil {
-		return 0, status.FailedPreconditionError("workspace VBD is still mounted from the previous task")
+	// Exec detaches the workspace after it copies the outputs, unless the guest
+	// did not release the workspace device. Detach it now in that case, because
+	// the VBD cannot be mounted a second time.
+	if err := c.detachVEXT4Workspace(ctx); err != nil {
+		return 0, status.WrapError(err, "detach previous workspace")
 	}
 	if err := os.RemoveAll(imagePath); err != nil {
 		return 0, status.WrapError(err, "delete existing workspace disk image")
@@ -2010,9 +2010,10 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 
 // detachVEXT4Workspace stops serving the VEXT4 workspace image to the VM, so
 // that the files in the action working dir are no longer read. It does nothing
-// if the workspace image is not a VEXT4 image.
+// if no VEXT4 workspace image is attached.
 //
-// The guest must have unmounted the workspace, and the VM must be running.
+// The VM must be running. The guest should have unmounted the workspace,
+// because the workspace device is empty afterwards.
 func (c *FirecrackerContainer) detachVEXT4Workspace(ctx context.Context) error {
 	if c.workspaceVBD == nil {
 		return nil
@@ -3642,6 +3643,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		// If the healthcheck failed then the vmexec server has probably crashed
 		// and unmounting will most likely not work - skip unmounting, but still
 		// do a best-effort attempt to copy outputs from the image.
+		guestReleasedWorkspace := false
 		if vmHealthy {
 			if rsp, err := c.unmountWorkspace(ctx, client); err != nil {
 				log.CtxWarningf(ctx, "Failed to unmount workspace - not recycling VM")
@@ -3653,6 +3655,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 					result.DoNotRecycle = true
 					log.CtxWarningf(ctx, "Workspace device is still busy after unmounting - not recycling VM")
 				}
+				guestReleasedWorkspace = !rsp.GetBusy()
 			}
 		}
 		if err := c.pauseVM(ctx); err != nil {
@@ -3669,10 +3672,10 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		}
 		// Detach a VEXT4 workspace now, so that the files in the action
 		// working dir are no longer read once Exec returns and the caller is
-		// free to change them. If the VM is not going to be recycled, the
-		// guest may still have the workspace mounted, so leave the drive as it
-		// is, and let Remove unmount the VBD after it stops the VM.
-		if !result.DoNotRecycle {
+		// free to change them. If the guest may still be using the workspace
+		// device, leave the drive as it is. The VM is not recycled in that
+		// case, and Remove unmounts the VBD after it stops the VM.
+		if guestReleasedWorkspace {
 			if err := c.detachVEXT4Workspace(ctx); err != nil {
 				log.CtxWarningf(ctx, "Failed to detach VEXT4 workspace - not recycling VM: %s", err)
 				result.DoNotRecycle = true
