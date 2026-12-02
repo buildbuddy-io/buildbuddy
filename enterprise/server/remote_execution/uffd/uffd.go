@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -156,6 +157,7 @@ type Handler struct {
 
 	// Most memory copied into the guest per page fault.
 	copyWindowBytes int64
+	numaNode        *int32
 
 	// faultResolver performs the userfaultfd ioctls.
 	faultResolver faultResolver
@@ -165,7 +167,12 @@ const defaultCopyWindowBytes = 256 * 1024
 
 // NewHandler returns a handler that copies at most copyWindowBytes, a power of
 // two of at least the page size, into the guest per page fault.
-func NewHandler(copyWindowBytes int64) (*Handler, error) {
+// A non-nil numaNode places guest pages on that host NUMA node when it has free memory.
+func NewHandler(copyWindowBytes int64, numaNode *int32) (*Handler, error) {
+	if numaNode != nil && *numaNode < 0 {
+		return nil, status.InvalidArgumentError("negative NUMA node")
+	}
+
 	if copyWindowBytes < int64(os.Getpagesize()) || copyWindowBytes&(copyWindowBytes-1) != 0 {
 		alert.UnexpectedEvent("invalid_uffd_copy_window", "UFFD fault copy window %d is not a power of two of at least the page size; using %d", copyWindowBytes, defaultCopyWindowBytes)
 		copyWindowBytes = defaultCopyWindowBytes
@@ -173,6 +180,7 @@ func NewHandler(copyWindowBytes int64) (*Handler, error) {
 	return &Handler{
 		removedAddresses: make(map[int64]struct{}),
 		copyWindowBytes:  copyWindowBytes,
+		numaNode:         numaNode,
 		faultResolver:    uffdFaultResolver{},
 	}, nil
 }
@@ -289,6 +297,21 @@ func (h *Handler) receiveSetupMsg(ctx context.Context) (*setupMessage, error) {
 	}, nil
 }
 
+// preferNUMANode must run on a dedicated goroutine. Leaving its OS thread
+// locked makes Go destroy the thread on exit rather than reuse its memory policy.
+func preferNUMANode(node int32) error {
+	runtime.LockOSThread()
+	mask := make([]uint64, int(node)/64+1)
+	mask[int(node)/64] = 1 << (uint(node) % 64)
+	// The kernel reads one bit fewer than maxnode, so add one as libnuma does.
+	_, _, errno := unix.Syscall6(unix.SYS_SET_MEMPOLICY, unix.MPOL_PREFERRED, uintptr(unsafe.Pointer(&mask[0])), uintptr(len(mask)*64+1), 0, 0, 0)
+	runtime.KeepAlive(mask)
+	if errno != 0 {
+		return status.WrapError(errno, "prefer NUMA node for UFFD allocations")
+	}
+	return nil
+}
+
 func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStore) (err error) {
 	// Get uffd sent from firecracker
 	setup, err := h.receiveSetupMsg(ctx)
@@ -298,6 +321,13 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 	uffd := setup.Uffd
 	mappings := setup.Mappings
 	defer syscall.Close(int(uffd))
+
+	// Anonymous guest pages without a mapping policy use the allocating thread's policy.
+	if h.numaNode != nil {
+		if err := preferNUMANode(*h.numaNode); err != nil {
+			log.CtxWarningf(ctx, "Continuing without NUMA placement: %s", err)
+		}
+	}
 
 	pollFDs := []unix.PollFd{
 		{Fd: int32(uffd), Events: C.POLLIN},

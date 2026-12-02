@@ -93,6 +93,7 @@ import (
 )
 
 var (
+	uffdNUMABinding                       = flag.Bool("executor.firecracker_uffd_numa_binding", false, "Prefer the VM NUMA node for UFFD allocations.")
 	firecrackerCgroupVersion              = flag.String("executor.firecracker_cgroup_version", "", "Specifies the cgroup version for firecracker to use.")
 	debugStreamVMLogs                     = flag.Bool("executor.firecracker_debug_stream_vm_logs", false, "Stream firecracker VM logs to the terminal.")
 	debugTerminal                         = flag.Bool("executor.firecracker_debug_terminal", false, "Run an interactive terminal in the Firecracker VM connected to the executor's controlling terminal. For debugging only.")
@@ -2500,7 +2501,11 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 	if c.uffdHandler != nil {
 		return status.InternalErrorf("uffd handler is already running")
 	}
-	h, err := uffd.NewHandler(execution_experiments.FirecrackerFaultCopyWindowBytes.Get(ctx))
+	var numaNode *int32
+	if *uffdNUMABinding {
+		numaNode = c.cgroupSettings.NumaNode
+	}
+	h, err := uffd.NewHandler(execution_experiments.FirecrackerFaultCopyWindowBytes.Get(ctx), numaNode)
 	if err != nil {
 		return status.WrapError(err, "create uffd handler")
 	}
