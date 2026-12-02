@@ -80,7 +80,6 @@ func TestDirectoryToImage_WriteRandomTree_OutputMatchesMke2fs(t *testing.T) {
 			imagePath := filepath.Join(root, "image.ext4")
 
 			store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
-
 			require.NoError(t, err)
 			devicePath := mountVBD(t, store)
 			info, err := os.Stat(imagePath)
@@ -180,7 +179,6 @@ func TestDirectoryToImage_EdgeCases(t *testing.T) {
 			imagePath := filepath.Join(root, "image.ext4")
 
 			store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, tc.freeBytes)
-
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.NoFileExists(t, imagePath)
@@ -199,7 +197,6 @@ func TestDirectoryToImage_ImageExists_Fails(t *testing.T) {
 	imagePath := testfs.WriteFile(t, root, "image.ext4", "existing image")
 
 	_, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
 	require.ErrorIs(t, err, fs.ErrExist)
 	content := testfs.ReadFileAsString(t, root, "image.ext4")
 	require.Equal(t, "existing image", content)
@@ -231,7 +228,6 @@ func TestDirectoryToImage_LargeFile_WritesExtentLeafBlocks(t *testing.T) {
 	imagePath := filepath.Join(root, "image.ext4")
 
 	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
 	require.NoError(t, err)
 	devicePath := mountVBD(t, store)
 	fsck(t, devicePath)
@@ -282,7 +278,6 @@ func TestDirectoryToImage_InodesExceedBlockGroup_AddsBlockGroup(t *testing.T) {
 	imagePath := filepath.Join(root, "image.ext4")
 
 	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
 	require.NoError(t, err)
 	devicePath := mountVBD(t, store)
 	info, err := os.Stat(imagePath)
@@ -307,7 +302,6 @@ func TestDirectoryToImage_FreeBytesAlmostFillBlockGroup_AddsBlockGroupForKernelR
 	const freeBlocks = 32_000
 
 	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, freeBlocks*blockSize)
-
 	require.NoError(t, err)
 	devicePath := mountVBD(t, store)
 	info, err := os.Stat(imagePath)
@@ -338,7 +332,6 @@ func TestDirectoryToImage_HardLinksExceedLimit_CopiesFile(t *testing.T) {
 	imagePath := filepath.Join(root, "image.ext4")
 
 	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
 	require.NoError(t, err)
 	devicePath := mountVBD(t, store)
 	fsck(t, devicePath)
@@ -353,16 +346,16 @@ func TestDirectoryToImage_HardLinksExceedLimit_CopiesFile(t *testing.T) {
 func TestDirectoryToImage_TreeWithFileData_ImageFileHasOnlyMetadata(t *testing.T) {
 	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
-	content := randomBytes(rand.New(rand.NewPCG(5, 0)), 8<<20)
+	content := randomBytes(rand.New(rand.NewPCG(5, 0)), 2<<20)
 	testfs.WriteFile(t, src, "file", string(content))
 	imagePath := filepath.Join(root, "image.ext4")
 
 	store, err := vext4.DirectoryToImage(t.Context(), src, imagePath, 0)
-
 	require.NoError(t, err)
 	devicePath := mountVBD(t, store)
-	// The image file is sparse, so the blocks that it takes on disk are the
-	// blocks that DirectoryToImage wrote.
+	// The metadata for this image should be significantly less than 1 MiB, and
+	// we should only write metadata to disk. So, the total size on disk should
+	// be less than 1 MiB. The 2 MiB of file data should not be materialized.
 	st := &syscall.Stat_t{}
 	err = syscall.Stat(imagePath, st)
 	require.NoError(t, err)
@@ -372,7 +365,7 @@ func TestDirectoryToImage_TreeWithFileData_ImageFileHasOnlyMetadata(t *testing.T
 	require.True(t, string(content) == gotContent, "content of /file differs")
 }
 
-func TestStore_RandomWrites_ReadsMatchInMemoryCopy(t *testing.T) {
+func TestStore_RandomWrites_ReadsReturnExpectedContents(t *testing.T) {
 	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
 	rng := rand.New(rand.NewPCG(6, 0))
@@ -420,7 +413,7 @@ func TestStore_RandomWrites_ReadsMatchInMemoryCopy(t *testing.T) {
 	require.Equal(t, wantSrc, gotSrc)
 }
 
-func TestStore_ConcurrentReadsAndWrites_ReadsMatchInMemoryCopy(t *testing.T) {
+func TestStore_ConcurrentWritesToSameBlocks_NoWriteIsLost(t *testing.T) {
 	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
 	rng := rand.New(rand.NewPCG(8, 0))
@@ -443,11 +436,12 @@ func TestStore_ConcurrentReadsAndWrites_ReadsMatchInMemoryCopy(t *testing.T) {
 	before = before[:blocks*blockSize]
 	after := randomBytes(rng, len(before))
 
-	// Each writer writes a different eighth of every block, and all writers go
-	// through the blocks in the same order. The writers therefore write to the
-	// same block at about the same time, but never to the same bytes. A write
-	// to part of a virtual block first copies the block from the host file,
-	// and that copy must not overwrite what another writer wrote to the block.
+	// With O_DIRECT, a guest can write to different 512-byte sectors in the
+	// same block at the same time. To send such writes, each writer writes a
+	// different sector in every block, and all writers go through the blocks
+	// in the same order. A write to part of a virtual block first copies the
+	// block from the host file, and that copy must not overwrite what another
+	// writer wrote to the block.
 	const writers = 8
 	const readers = 2
 	errs := make([]error, writers+readers)
@@ -759,10 +753,10 @@ func modifyTree(t *testing.T, rng *rand.Rand, root string) {
 	}
 	// A new directory inherits the group and the setgid bit from a parent
 	// directory that has the setgid bit. writeRandomTree gives the top
-	// directory in a tree a random group and random permissions, and
-	// DirectoryToImage gives the image root directory other ones. Set the
-	// owner and the permissions on the new directory, so that they are the
-	// same in both trees.
+	// directory in a tree a random group and random permissions, whereas
+	// DirectoryToImage creates the image root directory with mode 0755, owned
+	// by root. Set the owner and the permissions on the new directory, so that
+	// they are the same in both trees.
 	newDir := filepath.Join(root, "new directory")
 	err = os.Mkdir(newDir, 0755)
 	require.NoError(t, err)

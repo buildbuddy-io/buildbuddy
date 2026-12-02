@@ -29,9 +29,11 @@ type Store struct {
 	// by image block, so that virtualBlockRangeAt can binary search them.
 	virtualBlockRanges []virtualBlockRange
 
-	// writeMu serializes writes. Otherwise, two writes to different parts of
-	// the same virtual block could both copy the block from the host file, and
-	// the second copy would overwrite the bytes from the first write.
+	// writeMu serializes writes. The guest normally writes whole blocks, but
+	// with O_DIRECT it can write to different 512-byte sectors in the same
+	// block at the same time. Without the lock, two such writes to a virtual
+	// block could both copy the block from the host file, and the second copy
+	// would overwrite the bytes from the first write.
 	writeMu sync.Mutex
 	// writtenBlocks are the blocks that WriteAt has written to the image
 	// file. Any virtual blocks in this set are no longer read from host files.
@@ -44,10 +46,10 @@ func newStore(image *os.File, l *blockLayout, inodes inodeList) *Store {
 		sizeBytes:     l.sizeBytes(),
 		writtenBlocks: make(atomicBitset, l.totalBlocks/64),
 	}
-	// layout assigns blocks to the files in inode list order, and each file
-	// gets higher block numbers than the file before it. The ranges are
-	// therefore sorted by image block, which the binary search in
-	// virtualBlockRangeAt requires.
+	// layout goes through the files in inode list order and gives each extent
+	// higher block numbers than the extent before it. The ranges are therefore
+	// sorted by image block, which the binary search in virtualBlockRangeAt
+	// requires.
 	for _, in := range inodes {
 		if in == nil || in.kind != kindFile {
 			continue
@@ -71,9 +73,13 @@ func (s *Store) SizeBytes() (int64, error) {
 }
 
 // ReadAt reads len(p) bytes from the image at offset off. Virtual blocks that
-// have not been written are served from the host files, and all other blocks
-// are served from the image file.
+// have not been written are served from host files, and all other blocks are
+// served from the image file.
 func (s *Store) ReadAt(p []byte, off int64) (int, error) {
+	// ReadAt does not need a lock, because WriteAt adds a virtual block to
+	// writtenBlocks only after the image file has the contents of the whole
+	// block. Until then, ReadAt reads the block from the host file, which
+	// still has the contents from before the write.
 	if err := s.checkRange(off, len(p)); err != nil {
 		return 0, err
 	}
@@ -133,8 +139,8 @@ func (s *Store) WriteAt(p []byte, off int64) (int, error) {
 		return 0, fmt.Errorf("write image: %w", err)
 	}
 	// ReadAt takes no lock, and reads a block from the image file as soon as
-	// the block is in writtenBlocks. Add the blocks only now that the bytes
-	// are in the image file.
+	// the block is in writtenBlocks. Add the blocks only now that the image
+	// file has the contents of the whole blocks.
 	s.writtenBlocks.setRange(first, last-first+1)
 	return len(p), nil
 }
@@ -233,8 +239,8 @@ func (r *virtualBlockRange) readAt(p []byte, imageOffset int64) error {
 	return nil
 }
 
-// atomicBitset is a set of block numbers, like bitset, that goroutines can
-// read and change at the same time without a lock.
+// atomicBitset is a set of unsigned integers that goroutines can read and
+// change at the same time without a lock.
 type atomicBitset []atomic.Uint64
 
 func (b atomicBitset) setRange(start, n uint64) {
@@ -243,6 +249,6 @@ func (b atomicBitset) setRange(start, n uint64) {
 	}
 }
 
-func (b atomicBitset) contains(block uint64) bool {
-	return b[block/64].Load()&(1<<(block%64)) != 0
+func (b atomicBitset) contains(i uint64) bool {
+	return b[i/64].Load()&(1<<(i%64)) != 0
 }

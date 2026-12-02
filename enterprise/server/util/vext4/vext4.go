@@ -30,7 +30,8 @@ import (
 // responsible for removing the image file.
 //
 // The directory tree must not be modified while DirectoryToImage runs or while
-// the Store is in use. Otherwise, the guest can read wrong file contents.
+// the Store is in use. Otherwise, guest reads can fail or return incorrect
+// file contents.
 //
 // The image holds the same tree that `mke2fs -d` writes. Like mke2fs,
 // DirectoryToImage:
