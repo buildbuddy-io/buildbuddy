@@ -205,6 +205,7 @@ var (
 		buildBuddyServicePrefix + "InvalidateAllSnapshotsForRepo",
 		// RBE deployment view
 		buildBuddyServicePrefix + "GetExecutionNodes",
+		buildBuddyServicePrefix + "GetExecutor",
 		// Cache proxy APIs
 		buildBuddyServicePrefix + "GetCacheProxies", // TODO(go/b/8433): remove
 		buildBuddyServicePrefix + "ListCacheProxies",
