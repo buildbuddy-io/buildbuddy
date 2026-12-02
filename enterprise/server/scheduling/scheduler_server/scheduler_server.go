@@ -2719,16 +2719,16 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 }
 
 // checkTaskAccessExperiment is a boolean experiment that controls whether
-// requests failing checkTaskAccess are rejected. It defaults to false, in
-// which case mismatches are only logged.
+// requests failing checkTaskAccess are rejected. It defaults to true, and when
+// disabled, mismatches are only logged.
 const checkTaskAccessExperiment = "remote_execution.task_access_check"
 
 func (s *SchedulerServer) taskAccessCheckEnforced(ctx context.Context, taskGroupID string) bool {
 	fp := s.env.GetExperimentFlagProvider()
 	if fp == nil {
-		return false
+		return true
 	}
-	return fp.Boolean(ctx, checkTaskAccessExperiment, false, experiments.WithContext("group_id", taskGroupID))
+	return fp.Boolean(ctx, checkTaskAccessExperiment, true, experiments.WithContext("group_id", taskGroupID))
 }
 
 // checkTaskAccessLogInterval bounds how often checkTaskAccess logs about a
