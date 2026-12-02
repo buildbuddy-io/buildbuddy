@@ -954,11 +954,11 @@ type FirecrackerContainer struct {
 	rootStore               *copy_on_write.COWStore
 	rootVBD                 *vbd.FS
 	memorySnapshotExportVBD *vbd.FS
-	// workspaceStore serves the VEXT4 workspace image for the current task. It
-	// is nil if the workspace image is a plain ext4 image file.
+	// workspaceStore serves the workspace image when the workspace is VEXT4.
+	// Otherwise it's nil.
 	workspaceStore *vext4.Store
-	// workspaceVBD exposes workspaceStore as a file, which backs the workspace
-	// drive while the task runs.
+	// workspaceVBD is the VBD mount for workspaceStore. The workspace drive
+	// points at it while the task runs.
 	workspaceVBD *vbd.FS
 
 	uffdHandler *uffd.Handler
@@ -1966,9 +1966,9 @@ func (c *FirecrackerContainer) createWorkspaceImage(ctx context.Context, workspa
 }
 
 // createVEXT4WorkspaceImage creates a VEXT4 image from the action working dir
-// and mounts it with VBD. The image file at imagePath contains only metadata,
-// and VBD serves file contents to the VM from the files in workspaceDir. It
-// returns the image size in bytes.
+// and mounts it with VBD. The image file at imagePath only contains metadata.
+// File contents are served from workspaceDir when the guest reads them.
+// Returns the image size in bytes.
 func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, workspaceDir, imagePath string) (int64, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -1978,9 +1978,9 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 		c.observeStageDuration("create_workspace_image", time.Since(start))
 	}()
 
-	// Exec detaches the workspace after it copies the outputs, unless the guest
-	// did not release the workspace device. Detach it now in that case, because
-	// the VBD cannot be mounted a second time.
+	// The previous workspace is normally detached at the end of Exec. If it's
+	// still attached, the guest hadn't released the workspace device back
+	// then, so detach it now.
 	if err := c.detachVEXT4Workspace(ctx); err != nil {
 		return 0, status.WrapError(err, "detach previous workspace")
 	}
@@ -1997,8 +1997,7 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 		return 0, err
 	}
 	mountPath := filepath.Join(c.getChroot(), workspaceDriveID+vbdMountDirSuffix)
-	// Use vmCtx, because the VBD stays mounted after the task context is done
-	// if Exec skips the unmount.
+	// Use vmCtx since the VBD can stay mounted after the task context is done.
 	if err := d.Mount(c.vmCtx, mountPath); err != nil {
 		store.Close()
 		return 0, status.WrapError(err, "mount workspace VBD")
@@ -2008,39 +2007,40 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	return store.SizeBytes()
 }
 
-// detachVEXT4Workspace stops serving the VEXT4 workspace image to the VM, so
-// that the files in the action working dir are no longer read. It does nothing
-// if no VEXT4 workspace image is attached.
+// detachVEXT4Workspace points the workspace drive at an empty file, then
+// unmounts the workspace VBD. It's a no-op if the workspace isn't VEXT4 or is
+// already detached.
 //
-// The VM must be running. The guest should have unmounted the workspace,
-// because the workspace device is empty afterwards.
+// The VM must be running, and the guest should have already unmounted the
+// workspace.
 func (c *FirecrackerContainer) detachVEXT4Workspace(ctx context.Context) error {
 	if c.workspaceVBD == nil {
 		return nil
 	}
-	// Firecracker has the VBD file open for as long as the file backs the
-	// workspace drive, and VBD cannot be unmounted while the file is open.
+	// Firecracker has the VBD file open while it's the workspace drive, and we
+	// can't unmount the VBD while it's open. So point the drive at the empty
+	// file first.
 	if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
 		return err
 	}
 	return c.unmountWorkspaceVBD(ctx)
 }
 
-// unmountWorkspaceVBD unmounts the VBD for the VEXT4 workspace image and
-// closes the image store. It does nothing if the VBD is not mounted.
+// unmountWorkspaceVBD unmounts the workspace VBD and closes the image store.
+// It's a no-op if the VBD isn't mounted.
 //
 // The VM must not have the VBD file open.
 func (c *FirecrackerContainer) unmountWorkspaceVBD(ctx context.Context) error {
 	if c.workspaceVBD == nil {
 		return nil
 	}
-	// The unmount blocks for as long as another mount namespace has a copy of
-	// the mount, so limit how long a task can wait for it.
+	// Unmounting can hang if another mount namespace has a copy of the mount,
+	// so don't wait longer than finalizationTimeout.
 	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 	defer cancel()
 	err := c.workspaceVBD.Unmount(ctx)
-	// Clear the VBD even if the unmount failed, because Unmount must not be
-	// called a second time.
+	// Clear the VBD even if unmounting failed, since it's not safe to call
+	// Unmount twice.
 	c.workspaceVBD = nil
 	if closeErr := c.workspaceStore.Close(); closeErr != nil {
 		log.CtxWarningf(ctx, "Failed to close VEXT4 workspace image: %s", closeErr)
@@ -2136,8 +2136,8 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 			return status.WrapError(err, "failed to create workspace image")
 		}
 		imageSizeBytes = sizeBytes
-		// The VM reads a VEXT4 image through VBD, because the image file does
-		// not contain the file data.
+		// The VM has to read the image through VBD, since the image file
+		// doesn't contain any file data.
 		chrootRelativeImagePath = filepath.Join(workspaceDriveID+vbdMountDirSuffix, vbd.FileName)
 	} else {
 		if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
@@ -2453,8 +2453,8 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 
 	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
 	if c.workspaceVBD != nil {
-		// Read a VEXT4 image through VBD, because the image file does not
-		// contain the file data that the guest did not write.
+		// The workspace is VEXT4, so read the image through VBD. The image
+		// file is missing any file data that the guest didn't write.
 		vbdFilePath, err := c.workspaceVBD.FilePath()
 		if err != nil {
 			return err
@@ -3670,11 +3670,11 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 			result.Error = status.UnavailableErrorf("error resuming VM after copying workspace outputs: %s", err)
 			return result
 		}
-		// Detach a VEXT4 workspace now, so that the files in the action
-		// working dir are no longer read once Exec returns and the caller is
-		// free to change them. If the guest may still be using the workspace
-		// device, leave the drive as it is. The VM is not recycled in that
-		// case, and Remove unmounts the VBD after it stops the VM.
+		// If the workspace is VEXT4, detach it now, so that we stop reading
+		// the files in the action working dir once Exec returns. If the guest
+		// might still be using the workspace device, leave the drive alone.
+		// The VM won't be recycled in that case, and Remove unmounts the VBD
+		// after stopping the VM.
 		if guestReleasedWorkspace {
 			if err := c.detachVEXT4Workspace(ctx); err != nil {
 				log.CtxWarningf(ctx, "Failed to detach VEXT4 workspace - not recycling VM: %s", err)

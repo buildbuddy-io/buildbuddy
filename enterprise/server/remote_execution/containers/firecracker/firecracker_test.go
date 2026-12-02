@@ -3172,10 +3172,9 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 			2*workspaceDirSize,
 			10_000_000,
 			"used workspace disk size")
-		// A VEXT4 image has room for the workspace and the slack space. On
-		// top of that, it has the blocks that the kernel reserves (at most
-		// 16 MiB), and its size is rounded up to a whole number of block
-		// groups (128 MiB each).
+		// With VEXT4, the disk has room for the workspace plus the slack
+		// space, plus up to 16 MiB that the kernel reserves. The size is then
+		// rounded up to a whole number of block groups (128 MiB each).
 		minTotalSize := workspaceDirSize + workspaceDiskSlackSpaceBytes
 		assert.GreaterOrEqual(t, workspaceFSU.GetTotalBytes(), minTotalSize, "total workspace disk size")
 		assert.Less(t, workspaceFSU.GetTotalBytes(), minTotalSize+160_000_000, "total workspace disk size")
@@ -5848,7 +5847,7 @@ func TestFirecrackerExec_CommandChangesInputs_CopiesOutputsAndLeavesInputsUnchan
 	require.NoError(t, err)
 	// The command reads the inputs and then changes them. It overwrites bytes
 	// in the middle of a block, replaces a file and removes a file. Only the
-	// guest must see these changes.
+	// guest should see these changes.
 	cmd := &repb.Command{
 		Arguments: []string{"sh", "-ec", `
 			cat in/small
@@ -5903,9 +5902,9 @@ func TestFirecrackerExec_CommandChangesInputs_CopiesOutputsAndLeavesInputsUnchan
 	// also shows at in/large-link.
 	gotLargeLink := testfs.ReadFileAsString(t, workDir, "out/dir/large-link")
 	require.Equal(t, wantLarge, gotLargeLink)
-	// The hard link adds no data blocks to the image, so the file data is
-	// still virtual when the outputs are copied. The copy is only correct if
-	// it reads the image through VBD.
+	// The hard link doesn't add any data blocks to the image, so the file
+	// data is still virtual when we copy the outputs. We only get the right
+	// contents if we read the image through VBD.
 	gotUnchangedLink := testfs.ReadFileAsString(t, workDir, "out/dir/unchanged-link")
 	require.Equal(t, unchanged, gotUnchangedLink)
 	hostLarge := testfs.ReadFileAsString(t, workDir, "in/large")
