@@ -297,8 +297,8 @@ message CgroupSettings {
   repeated int32 cpuset_cpus = 18;
 
   // CPUSet: the numa node that a task may run on. This field is set by the
-  // executor, based on the estimated task size. Any value set by the app is
-  // ignored.
+  // executor, based on the estimated task size. Apps should not set this
+  // value.
   optional int32 numa_node = 19;
 }
 

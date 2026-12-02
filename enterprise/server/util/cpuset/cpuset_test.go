@@ -101,8 +101,9 @@ func TestParseCPUs(t *testing.T) {
 				task := uuid.New()
 				node, cpus, cancel := cs.Acquire(1000, task, cpuset.WithNoOverhead())
 				defer cancel()
+				require.NotNil(t, node)
 				for _, cpu := range cpus {
-					actualCPUs[cpu] = node
+					actualCPUs[cpu] = int(*node)
 				}
 			}
 			assert.Equal(t, test.expectedCPUs, actualCPUs)
@@ -276,7 +277,8 @@ func TestCPUSetRequestExceedsLeaseableCPUsMultiNuma(t *testing.T) {
 	// Leases come from a single node: the one with the most CPUs.
 	numa, cpus, cancel := cs.Acquire(10_000, uuid.New())
 	defer cancel()
-	assert.Equal(t, 1, numa)
+	require.NotNil(t, numa)
+	assert.Equal(t, int32(1), *numa)
 	assert.ElementsMatch(t, []int{128, 129, 130, 131, 132, 133}, cpus)
 }
 
@@ -292,7 +294,7 @@ func TestAcquire_NumaPinningDisabled_LeasesCPUsAcrossNodes(t *testing.T) {
 
 	numa, cpus, cancel := cs.Acquire(6000, uuid.New())
 	defer cancel()
-	assert.Equal(t, -1, numa)
+	assert.Nil(t, numa)
 	assert.Len(t, cpus, 6)
 }
 
@@ -306,7 +308,7 @@ func TestCPUSetDisabled(t *testing.T) {
 	numa1, cpus1, cancel1 := cs.Acquire(1100, task1)
 	defer cancel1()
 
-	assert.Equal(t, -1, numa1)
+	assert.Nil(t, numa1)
 	assert.Equal(t, 48, len(cpus1))
 }
 
@@ -320,7 +322,7 @@ func TestAcquire_LeaserAndNumaPinningDisabled_ReturnsCPUsOnAllNodes(t *testing.T
 
 	numa, cpus, cancel := cs.Acquire(1000, uuid.New())
 	defer cancel()
-	assert.Equal(t, -1, numa)
+	assert.Nil(t, numa)
 	assert.ElementsMatch(t, []int{0, 1, 2, 3, 128, 129, 130, 131}, cpus)
 }
 
@@ -335,7 +337,8 @@ func TestCPUSetDisabledNumaBalancing(t *testing.T) {
 	for range 1000 {
 		task := uuid.New()
 		numa, _, cancel := cs.Acquire(1100, task)
-		nodeFrequency[numa]++
+		require.NotNil(t, numa)
+		nodeFrequency[int(*numa)]++
 		cancel()
 	}
 	assert.Equal(t, 2, len(nodeFrequency))
@@ -353,7 +356,7 @@ func TestCPUSetDisabledManualCPUSet(t *testing.T) {
 	task1 := uuid.New()
 	numa1, cpus1, cancel1 := cs.Acquire(1100, task1)
 	defer cancel1()
-	assert.Equal(t, -1, numa1)
+	assert.Nil(t, numa1)
 	// Should return all configured CPUs.
 	assert.Equal(t, []int{0, 1, 3}, cpus1)
 }
@@ -421,7 +424,9 @@ func TestNonContiguousNumaNodes(t *testing.T) {
 	defer cancel2()
 
 	assert.NotElementsMatch(t, cpus1, cpus2)
-	assert.NotEqual(t, numa1, numa2)
+	require.NotNil(t, numa1)
+	require.NotNil(t, numa2)
+	assert.NotEqual(t, *numa1, *numa2)
 }
 
 func TestMaxNumberOfLeases(t *testing.T) {

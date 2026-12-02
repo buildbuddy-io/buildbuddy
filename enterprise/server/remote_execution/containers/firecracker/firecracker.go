@@ -4746,12 +4746,10 @@ func (c *FirecrackerContainer) setupCgroup(ctx context.Context) error {
 	// Lease CPUs for task execution, and set cleanup function.
 	leaseID := uuid.New()
 	numaNode, leasedCPUs, cleanupFunc := c.env.GetCPULeaser().Acquire(c.vmConfig.NumCpus*1000, leaseID, cpuset.WithNoOverhead())
-	log.CtxInfof(ctx, "Lease %s granted %+v cpus on numa node: %d", leaseID, leasedCPUs, numaNode)
+	log.CtxInfof(ctx, "Lease %s granted %+v cpus", leaseID, leasedCPUs)
 	c.releaseCPUs = cleanupFunc
 	c.cgroupSettings.CpusetCpus = toInt32s(leasedCPUs)
-	if numaNode != -1 {
-		c.cgroupSettings.NumaNode = new(int32(numaNode))
-	}
+	c.cgroupSettings.NumaNode = numaNode
 
 	if *debugDisableCgroup {
 		return nil

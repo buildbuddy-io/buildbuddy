@@ -2002,12 +2002,12 @@ type DigestOperator interface {
 }
 
 type CPULeaser interface {
-	// Acquire returns an int numa node, and an []int set of CPUs that
+	// Acquire returns a numa node, and an []int set of CPUs that
 	// should be used as a cgroups cpuset. The returned cancel function
 	// *must* be called after a task has been completed, in order to free
 	// these CPUs for other tasks.
 	//
-	// If NUMA pinning is disabled, the returned NUMA node is -1. In that
+	// If NUMA pinning is disabled, the returned NUMA node is nil. In that
 	// case, the returned CPUs may be on different NUMA nodes, and callers
 	// should not restrict the task to memory on a particular node.
 	//
@@ -2019,7 +2019,7 @@ type CPULeaser interface {
 	// the returned set of CPUs will be the set available to the machine.
 	//
 	// Options can be configured via cpuset.
-	Acquire(milliCPU int64, taskID string, opts ...any) (int, []int, func())
+	Acquire(milliCPU int64, taskID string, opts ...any) (*int32, []int, func())
 }
 
 const (

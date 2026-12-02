@@ -224,7 +224,7 @@ func WithNoOverhead() Option {
 
 // Acquire leases a set of CPUs (identified by index) for a task. The returned
 // function should be called to free the CPUs when they are no longer used.
-func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []int, func()) {
+func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (*int32, []int, func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -256,8 +256,8 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 	leastLoaded := pq.GetAllOrdered()
 
 	// If NUMA pinning is enabled, find the NUMA node with the largest number
-	// of cores in the first numCPUs CPUs. Otherwise, selectedNode is -1.
-	selectedNode := -1
+	// of cores in the first numCPUs CPUs.
+	var selectedNode *int32
 	if *numaPinningEnabled {
 		numaCount := make(map[int]int, l.numaNodes)
 		for _, c := range leastLoaded[:numCPUs] {
@@ -266,7 +266,7 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 		numCores := 0
 		for numaNode, coreCount := range numaCount {
 			if coreCount > numCores {
-				selectedNode = numaNode
+				selectedNode = new(int32(numaNode))
 				numCores = coreCount
 			}
 		}
@@ -276,7 +276,7 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 	// the CPUs on the selected node.
 	leaseSet := make([]int, 0, numCPUs)
 	for _, c := range leastLoaded {
-		if *numaPinningEnabled && c.NumaNode != selectedNode {
+		if selectedNode != nil && int32(c.NumaNode) != *selectedNode {
 			continue
 		}
 		leaseSet = append(leaseSet, c.Processor)
