@@ -38,14 +38,12 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/quota"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rexec"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/protobuf/types/known/anypb"
 
 	capb "github.com/buildbuddy-io/buildbuddy/proto/cache"
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
@@ -594,25 +592,6 @@ func makeTreeCacheDigest(digestFunction repb.DigestFunction_Value, buf []byte) (
 	return digest.NewResourceName(d, instanceName, rspb.CacheType_CAS, digestFunction), nil
 }
 
-func makeTreeCacheActionResult(blob *rspb.ResourceName, meta *capb.TreeCachePointerMetadata) ([]byte, error) {
-	metaAny, err := anypb.New(meta)
-	if err != nil {
-		return nil, err
-	}
-	ar := &repb.ActionResult{
-		ExecutionMetadata: &repb.ExecutedActionMetadata{
-			AuxiliaryMetadata: []*anypb.Any{metaAny},
-		},
-		OutputFiles: []*repb.OutputFile{
-			{
-				Path:   digest.TreeCacheRemoteInstanceName,
-				Digest: blob.GetDigest(),
-			},
-		},
-	}
-	return proto.Marshal(ar)
-}
-
 func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, rootDir *capb.DirectoryWithDigest, treeCachePointer *digest.ResourceName, treeCache *capb.TreeCache) error {
 	rootCache, childCaches, err := splitTree(rootDir, treeCache)
 	if err != nil {
@@ -697,7 +676,8 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 	if err := s.cache.Set(ctx, treeCacheBlob.ToProto(), buf); err != nil {
 		return err
 	}
-	pointerBuf, err := makeTreeCacheActionResult(treeCacheBlob.ToProto(), &capb.TreeCachePointerMetadata{
+	pointerBuf, err := proto.Marshal(&capb.TreeCachePointer{
+		TreeCacheDigest:   treeCacheBlob.GetDigest(),
 		DirCount:          int64(dirCount),
 		TreeCacheChildren: rootCache.GetTreeCacheChildren(),
 	})
@@ -829,7 +809,7 @@ func worthSendingAsDigest(dirCount int) bool {
 
 // checkTreeCacheBlobsExist checks that a TreeCache blob and its split children
 // exist without reading them: pointers and blobs are evicted independently.
-func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.Context, treeCacheRN *digest.ResourceName, meta *capb.TreeCachePointerMetadata) error {
+func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.Context, treeCacheRN *digest.ResourceName, meta *capb.TreeCachePointer) error {
 	rns := make([]*rspb.ResourceName, 0, 1+len(meta.GetTreeCacheChildren()))
 	rns = append(rns, treeCacheRN.ToProto())
 	rns = append(rns, meta.GetTreeCacheChildren()...)
@@ -846,11 +826,18 @@ func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.C
 // readTreeCachePointer returns the CAS resource name of the TreeCache blob that
 // a tree cache pointer refers to, and the pointer's metadata, which is nil for
 // pointers written by older servers.
-func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName) (*digest.ResourceName, *capb.TreeCachePointerMetadata, error) {
+func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName) (*digest.ResourceName, *capb.TreeCachePointer, error) {
 	pointerBuf, err := s.cache.Get(ctx, treeCachePointer.ToProto())
 	if err != nil {
 		return nil, nil, err
 	}
+	ptr := &capb.TreeCachePointer{}
+	if err := proto.Unmarshal(pointerBuf, ptr); err == nil && ptr.GetTreeCacheDigest() != nil {
+		treeCacheRN := digest.NewResourceName(ptr.GetTreeCacheDigest(), treeCachePointer.GetInstanceName(), rspb.CacheType_CAS, treeCachePointer.GetDigestFunction())
+		return treeCacheRN, ptr, nil
+	}
+	// Pointers written by older servers are ActionResults. Remove this fallback
+	// once the tree cache seed has moved past them.
 	ar := &repb.ActionResult{}
 	if err := proto.Unmarshal(pointerBuf, ar); err != nil {
 		return nil, nil, err
@@ -859,11 +846,7 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 		return nil, nil, status.NotFoundErrorf("tree-cache-not-found")
 	}
 	treeCacheRN := digest.NewResourceName(ar.OutputFiles[0].Digest, treeCachePointer.GetInstanceName(), rspb.CacheType_CAS, treeCachePointer.GetDigestFunction())
-	meta := &capb.TreeCachePointerMetadata{}
-	if ok, _ := rexec.FindFirstAuxiliaryMetadata(ar.GetExecutionMetadata(), meta); !ok {
-		meta = nil
-	}
-	return treeCacheRN, meta, nil
+	return treeCacheRN, nil, nil
 }
 
 // lookupCachedTreeNode returns the cached tree that a tree cache pointer refers
