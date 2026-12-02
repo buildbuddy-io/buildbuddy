@@ -582,7 +582,8 @@ func (h *executorHandle) EnqueueTaskReservation(ctx context.Context, req *scpb.E
 
 	// Apply cgroup settings based on the adjusted size.
 	if *cgroupSettingsEnabled && (req.GetSchedulingMetadata().GetOs() == "" || req.GetSchedulingMetadata().GetOs() == platform.LinuxOperatingSystemName) {
-		req.SchedulingMetadata.CgroupSettings = tasksize.GetCgroupSettings(ctx, h.env.GetExperimentFlagProvider(), req.GetTaskSize(), req.GetSchedulingMetadata())
+		selfHosted := h.scheduler.enableUserOwnedExecutors && h.GroupID() != h.scheduler.GetSharedExecutorPoolGroupID()
+		req.SchedulingMetadata.CgroupSettings = tasksize.GetCgroupSettings(ctx, h.env.GetExperimentFlagProvider(), req.GetTaskSize(), req.GetSchedulingMetadata(), selfHosted)
 	}
 
 	reqProto := &scpb.RegisterAndStreamWorkResponse{
