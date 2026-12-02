@@ -13,6 +13,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/util/db"
+	"github.com/buildbuddy-io/buildbuddy/server/util/perms"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/stretchr/testify/require"
@@ -158,6 +159,32 @@ func TestDeleteInvocationsRollsBackOnFailure(t *testing.T) {
 			fmt.Sprintf(`SELECT COUNT(*) FROM "%s" WHERE invocation_id = ?`, table), "rollback").Take(&count))
 		require.Equal(t, 1, count, "table %s", table)
 	}
+}
+
+func TestNonMemberCannotDeletePublicInvocation(t *testing.T) {
+	te := testenv.GetTestEnv(t)
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers(
+		"member", "invocation-owner-group",
+		"non-member", "other-group",
+	))
+	te.SetAuthenticator(ta)
+	idb := invocationdb.NewInvocationDB(te, te.GetDBHandle())
+
+	memberCtx, err := ta.WithAuthenticatedUser(t.Context(), "member")
+	require.NoError(t, err)
+	created, err := idb.CreateInvocation(memberCtx, &tables.Invocation{InvocationID: "public-invocation", Perms: perms.OTHERS_READ})
+	require.NoError(t, err)
+	require.True(t, created)
+
+	nonMemberCtx, err := ta.WithAuthenticatedUser(t.Context(), "non-member")
+	require.NoError(t, err)
+	nonMember, err := ta.AuthenticatedUser(nonMemberCtx)
+	require.NoError(t, err)
+	err = idb.DeleteInvocationWithPermsCheck(nonMemberCtx, &nonMember, "public-invocation")
+	require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDenied, got %v", err)
+
+	_, err = idb.LookupInvocation(memberCtx, "public-invocation")
+	require.NoError(t, err)
 }
 
 func TestAttemptLogic(t *testing.T) {
