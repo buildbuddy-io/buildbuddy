@@ -1,30 +1,22 @@
 //go:build linux && !android
 
-// This file contains functions for writing the image file, including the
-// metadata that encode.go encodes and the contents of the files.
+// This file contains functions for writing the image file, which has the
+// metadata that encode.go encodes.
 
 package vext4
 
 import (
-	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"io"
 	"math/bits"
 	"os"
-	"syscall"
-
-	"golang.org/x/sys/unix"
-)
-
-const (
-	copyBufferSize = 1 << 20
 )
 
 // writeImage writes the image that l lays out to f, which is a new, empty
-// file.
-func writeImage(ctx context.Context, f *os.File, l *blockLayout, inodes inodeList, now uint32) error {
+// file. It writes only the metadata, and leaves file data blocks as holes,
+// because Store reads those blocks from the host files.
+func writeImage(f *os.File, l *blockLayout, inodes inodeList, now uint32) error {
 	if err := f.Truncate(l.sizeBytes()); err != nil {
 		return fmt.Errorf("size image: %w", err)
 	}
@@ -37,10 +29,7 @@ func writeImage(ctx context.Context, f *os.File, l *blockLayout, inodes inodeLis
 	if err := writeInodeTables(f, l, inodes, now); err != nil {
 		return err
 	}
-	if err := writeInodeMetadataBlocks(f, inodes); err != nil {
-		return err
-	}
-	return writeFileData(ctx, f, inodes)
+	return writeInodeMetadataBlocks(f, inodes)
 }
 
 // writeSuperblocks writes the superblock and the group descriptor table to
@@ -176,75 +165,6 @@ func writeInodeMetadataBlocks(f io.WriterAt, inodes inodeList) error {
 			if _, err := f.WriteAt(chunk, int64(e.physical)*blockSize); err != nil {
 				return fmt.Errorf("write data of inode %d: %w", in.num, err)
 			}
-		}
-	}
-	return nil
-}
-
-// writeFileData copies the contents of every regular file into the blocks
-// that layout gave the file.
-func writeFileData(ctx context.Context, f io.WriterAt, inodes inodeList) error {
-	// TODO: map these blocks to CAS sources instead of eagerly copying.
-	//
-	// Copying every input file into the image is the cost that VEXT4 exists
-	// to remove. The image should hold only the metadata that the functions
-	// above write, and the executor should serve reads of the blocks of each
-	// file from the file itself, or from the CAS when the action first reads
-	// them.
-	buf := make([]byte, copyBufferSize)
-	for _, in := range inodes {
-		if in == nil || in.kind != kindFile || in.size == 0 {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := copyFileData(f, in, buf); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// copyFileData copies the contents of the host file of in into the blocks of
-// in, using buf as the buffer.
-func copyFileData(f io.WriterAt, in *inode, buf []byte) error {
-	src, err := os.Open(in.hostPath)
-	if err != nil {
-		return fmt.Errorf("open file: %w", err)
-	}
-	defer src.Close()
-	for _, e := range in.extents {
-		// The last extent ends at the end of the file, which can be in the
-		// middle of a block.
-		start := int64(e.logical) * blockSize
-		end := min(int64(e.logical+e.length)*blockSize, in.size)
-		for offset := start; offset < end; {
-			// Skip the holes of sparse files. The image file is new, so the
-			// parts of it that are not written read as zeros, as holes do.
-			// The seek fails with ENXIO if no data follows the offset.
-			dataOffset, err := src.Seek(offset, unix.SEEK_DATA)
-			if errors.Is(err, syscall.ENXIO) {
-				break
-			}
-			if err != nil {
-				return fmt.Errorf("find data: %w", err)
-			}
-			if dataOffset >= end {
-				break
-			}
-			holeOffset, err := src.Seek(dataOffset, unix.SEEK_HOLE)
-			if err != nil {
-				return fmt.Errorf("find hole: %w", err)
-			}
-			chunk := buf[:min(int64(len(buf)), min(holeOffset, end)-dataOffset)]
-			if _, err := src.ReadAt(chunk, dataOffset); err != nil {
-				return fmt.Errorf("read %s at offset %d: %w", in.hostPath, dataOffset, err)
-			}
-			if _, err := f.WriteAt(chunk, int64(e.physical)*blockSize+dataOffset-start); err != nil {
-				return fmt.Errorf("write file data: %w", err)
-			}
-			offset = dataOffset + int64(len(chunk))
 		}
 	}
 	return nil
