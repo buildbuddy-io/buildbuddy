@@ -1911,7 +1911,12 @@ export default class InvocationActionCardComponent extends React.Component<Props
                               <>
                                 <div className="metadata-title">Persistent worker stats</div>
                                 <div>
-                                  <div>Status: {Number(runnerMetadata.taskNumber) > 1 ? "Warm" : "Cold"}</div>
+                                  <div>
+                                    Status:{" "}
+                                    {Number(runnerMetadata.taskNumber) > 1
+                                      ? "Warm (reused existing worker)"
+                                      : "Cold (started new worker)"}
+                                  </div>
                                   <div>Task number: {Number(runnerMetadata.taskNumber)}</div>
                                 </div>
                               </>
