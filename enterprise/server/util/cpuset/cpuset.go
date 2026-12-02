@@ -1,9 +1,12 @@
 package cpuset
 
 import (
+	"cmp"
+	"container/heap"
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,9 +15,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
-	"github.com/buildbuddy-io/buildbuddy/server/util/priority_queue"
 	"golang.org/x/exp/constraints"
-	"golang.org/x/exp/slices"
 )
 
 var (
@@ -41,16 +42,58 @@ func LeasingEnabled() bool {
 }
 
 type CPULeaser struct {
-	mu        sync.Mutex
-	cpus      []CPUInfo
-	leases    []lease
-	load      map[int]int
-	numaNodes int
+	mu     sync.Mutex
+	cpus   []CPUInfo
+	leases []lease
+	load   map[int]int
+	nodes  map[int]*numaNode
 }
 
 type CPUInfo struct {
 	Processor int // cpuset id
 	NumaNode  int // numa node
+	CoreID    int // Physical core ID, unique within NumaNode; SMT siblings share this ID.
+}
+
+// Topology is immutable after constructing the leaser.
+type numaNode struct {
+	cpus  int
+	cores map[int][]int
+}
+
+type leaseCore struct {
+	cpus []int
+	load int
+	used int
+}
+
+type coreHeap struct {
+	cores   []leaseCore
+	cpuLoad map[int]int
+}
+
+func (h coreHeap) Len() int { return len(h.cores) }
+func (h coreHeap) Less(i, j int) bool {
+	a, b := h.cores[i], h.cores[j]
+	if a.load != b.load {
+		return a.load < b.load
+	}
+	ac, bc := a.cpus[0], b.cpus[0]
+	if h.cpuLoad[ac] != h.cpuLoad[bc] {
+		return h.cpuLoad[ac] < h.cpuLoad[bc]
+	}
+	if a.used != b.used {
+		return a.used < b.used
+	}
+	return ac < bc
+}
+func (h coreHeap) Swap(i, j int) { h.cores[i], h.cores[j] = h.cores[j], h.cores[i] }
+func (h *coreHeap) Push(x any)   { h.cores = append(h.cores, x.(leaseCore)) }
+func (h *coreHeap) Pop() any {
+	i := len(h.cores) - 1
+	c := h.cores[i]
+	h.cores = h.cores[:i]
+	return c
 }
 
 type lease struct {
@@ -64,6 +107,7 @@ func toCPUInfos(processors []int, numaNode int) []CPUInfo {
 	for i, p := range processors {
 		infos[i] = CPUInfo{
 			Processor: p,
+			CoreID:    p,
 			NumaNode:  numaNode,
 		}
 	}
@@ -137,7 +181,7 @@ func parseCPUs(s string) ([]CPUInfo, error) {
 }
 
 type LeaserOpts struct {
-	// SystemCPUs is the set of available CPUs on the current system. If empty,
+	// SystemCPUs includes each CPU's NUMA node and physical CoreID. If empty,
 	// CPU information will be fetched from the OS.
 	SystemCPUs []CPUInfo
 }
@@ -175,6 +219,7 @@ func NewLeaser(opts LeaserOpts) (*CPULeaser, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid CPU %d in cpuset flag: CPU does not exist on this machine", cpu.Processor)
 			}
+			cpu.CoreID = sysCPU.CoreID
 			if cpu.NumaNode == -1 {
 				cpu.NumaNode = sysCPU.NumaNode
 			} else {
@@ -188,14 +233,19 @@ func NewLeaser(opts LeaserOpts) (*CPULeaser, error) {
 
 	cl.cpus = make([]CPUInfo, len(leaseableCPUs))
 
-	processors := make(map[int]struct{}, 0)
+	cl.nodes = make(map[int]*numaNode)
 	for i, cpu := range leaseableCPUs {
 		cl.cpus[i] = cpu
 		cl.load[cpu.Processor] = 0
-		processors[cpu.NumaNode] = struct{}{}
+		if cl.nodes[cpu.NumaNode] == nil {
+			cl.nodes[cpu.NumaNode] = &numaNode{cores: make(map[int][]int)}
+		}
+		node := cl.nodes[cpu.NumaNode]
+		node.cpus++
+		node.cores[cpu.CoreID] = append(node.cores[cpu.CoreID], cpu.Processor)
 	}
-	cl.numaNodes = len(processors)
-	log.Debugf("NewLeaser with %d processors and %d cores", cl.numaNodes, len(cl.cpus))
+	log.Debugf("NewLeaser with %d NUMA nodes and %d logical CPUs", len(cl.nodes), len(cl.cpus))
+
 	return cl, nil
 }
 
@@ -242,44 +292,54 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 		numCPUs = len(l.cpus)
 	}
 
-	// Put all CPUs in a priority queue.
-	pq := priority_queue.New[CPUInfo]()
-	for _, cpuInfo := range l.cpus {
-		numTasks := l.load[cpuInfo.Processor]
-		// we want the least loaded cpus first, so give the
-		// cpus with more tasks a more negative score.
-		pq.Push(cpuInfo, float64(-1*numTasks))
-	}
-
-	// Get the set of CPUs, in order of load (incr).
-	leastLoaded := pq.GetAllOrdered()
-
-	// Find the numa node with the largest number of cores in the first
-	// numCPUs CPUs.
-	numaCount := make(map[int]int, l.numaNodes)
-	for i := 0; i < numCPUs; i++ {
-		c := leastLoaded[i]
-		numaCount[c.NumaNode]++
-	}
-	selectedNode := -1
-	numCores := 0
-	for numaNode, coreCount := range numaCount {
-		if coreCount > numCores {
-			selectedNode = numaNode
-			numCores = coreCount
+	// Prefer nodes that can satisfy the request, then the lowest load per core.
+	selectedNode, selectedLoad := -1, 0
+	for id, node := range l.nodes {
+		load := 0
+		for _, cpus := range node.cores {
+			for _, cpu := range cpus {
+				load += l.load[cpu]
+			}
+		}
+		best := l.nodes[selectedNode]
+		if best == nil || min(numCPUs, node.cpus) > min(numCPUs, best.cpus) ||
+			(min(numCPUs, node.cpus) == min(numCPUs, best.cpus) &&
+				(load*len(best.cores) < selectedLoad*len(node.cores) ||
+					(load*len(best.cores) == selectedLoad*len(node.cores) && id < selectedNode))) {
+			selectedNode, selectedLoad = id, load
 		}
 	}
-
-	// Now filter the set of CPUs to just the selected numaNode.
+	q := &coreHeap{cpuLoad: l.load}
+	if node := l.nodes[selectedNode]; node != nil {
+		q.cores = make([]leaseCore, 0, len(node.cores))
+		for _, cpus := range node.cores {
+			c := leaseCore{cpus: slices.Clone(cpus)}
+			for _, cpu := range cpus {
+				c.load += l.load[cpu]
+			}
+			slices.SortFunc(c.cpus, func(a, b int) int {
+				if d := cmp.Compare(l.load[a], l.load[b]); d != 0 {
+					return d
+				}
+				return cmp.Compare(a, b)
+			})
+			q.cores = append(q.cores, c)
+		}
+	}
+	heap.Init(q)
 	leaseSet := make([]int, 0, numCPUs)
-	for _, c := range leastLoaded {
-		if c.NumaNode != selectedNode {
-			continue
-		}
-		leaseSet = append(leaseSet, c.Processor)
-		l.load[c.Processor] += 1
-		if len(leaseSet) == numCPUs {
-			break
+	for len(leaseSet) < numCPUs && q.Len() > 0 {
+		c := &q.cores[0]
+		cpu := c.cpus[0]
+		leaseSet = append(leaseSet, cpu)
+		l.load[cpu]++
+		c.cpus = c.cpus[1:]
+		c.load++
+		c.used++
+		if len(c.cpus) == 0 {
+			heap.Pop(q)
+		} else {
+			heap.Fix(q, 0)
 		}
 	}
 
