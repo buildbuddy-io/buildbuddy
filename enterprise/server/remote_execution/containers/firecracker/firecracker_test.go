@@ -5825,3 +5825,164 @@ func TestFirecrackerGenericSnapshotRebuild(t *testing.T) {
 		return err == nil
 	}, time.Minute, 100*time.Millisecond)
 }
+
+func TestFirecrackerExec_VEXT4Enabled_CopiesOutputsAndLeavesInputsUnchanged(t *testing.T) {
+	flags.Set(t, "executor.firecracker_vext4_enabled", true)
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
+	workDir := testfs.MakeDirAll(t, testfs.MakeTempDir(t), "work")
+	// large takes several blocks and ends in the middle of a block.
+	large := strings.Repeat("0123456789abcdef", 3*4096/16) + "partial block"
+	unchanged := strings.Repeat("unchanged\n", 1000)
+	testfs.WriteAllFileContents(t, workDir, map[string]string{
+		"in/large":     large,
+		"in/unchanged": unchanged,
+		"in/small":     "hello\n",
+		"in/empty":     "",
+	})
+	// Input files are hard links to files in the file cache, so the same file
+	// can be in the workspace at several paths.
+	err := os.Link(filepath.Join(workDir, "in/large"), filepath.Join(workDir, "in/large-link"))
+	require.NoError(t, err)
+	err = os.Symlink("small", filepath.Join(workDir, "in/symlink"))
+	require.NoError(t, err)
+	// The command first prints the size of the workspace device, modulo the
+	// size of a block group (128 MiB). A VEXT4 image is a whole number of block
+	// groups, unlike an image from mke2fs, so 0 shows that the guest got a
+	// VEXT4 image.
+	//
+	// The command then reads the inputs and changes them. It overwrites bytes
+	// in the middle of a block, replaces a file and removes a file. Only the
+	// guest must see these changes.
+	cmd := &repb.Command{
+		Arguments: []string{"sh", "-ec", `
+			device=$(awk '$2 == "/workspace" { print $1 }' /proc/mounts)
+			sectors=$(cat /sys/class/block/${device#/dev/}/size)
+			echo $(( sectors * 512 % (128 * 1024 * 1024) ))
+			cat in/small
+			readlink in/symlink
+			stat -c %s in/empty
+			printf XY | dd of=in/large bs=1 seek=4100 conv=notrunc 2>/dev/null
+			printf new > in/small
+			rm in/empty
+			mkdir -p out/dir
+			cat in/large > out/dir/large
+			cat in/large-link > out/dir/large-link
+			ln in/unchanged out/dir/unchanged-link
+		`},
+		OutputDirectories: []string{"out"},
+	}
+	cfg := getExecutorConfig(t)
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:            1,
+			MemSizeMb:          minMemSizeMB,
+			NetworkMode:        fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb:  100,
+			GuestKernelVersion: cfg.DefaultGuestKernelVersion,
+			FirecrackerVersion: cfg.FirecrackerVersion,
+			GuestApiVersion:    cfg.GuestAPIVersion,
+		},
+		ExecutorConfig: cfg,
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := c.Remove(ctx)
+		require.NoError(t, err)
+	})
+	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+	require.NoError(t, err)
+	err = c.Create(ctx, workDir)
+	require.NoError(t, err)
+
+	res := c.Exec(ctx, cmd, nil /*=stdio*/)
+	require.NoError(t, res.Error)
+
+	require.Equal(t, "", string(res.Stderr))
+	require.Equal(t, 0, res.ExitCode)
+	require.Equal(t, "0\nhello\nsmall\n0\n", string(res.Stdout))
+	wantLarge := large[:4100] + "XY" + large[4102:]
+	gotLarge := testfs.ReadFileAsString(t, workDir, "out/dir/large")
+	require.Equal(t, wantLarge, gotLarge)
+	// Both paths are the same inode in the image, so the write to in/large
+	// also shows at in/large-link.
+	gotLargeLink := testfs.ReadFileAsString(t, workDir, "out/dir/large-link")
+	require.Equal(t, wantLarge, gotLargeLink)
+	// The hard link adds no data blocks to the image, so the file data is
+	// still virtual when the outputs are copied. The copy is only correct if
+	// it reads the image through VBD.
+	gotUnchangedLink := testfs.ReadFileAsString(t, workDir, "out/dir/unchanged-link")
+	require.Equal(t, unchanged, gotUnchangedLink)
+	hostLarge := testfs.ReadFileAsString(t, workDir, "in/large")
+	require.Equal(t, large, hostLarge)
+	hostSmall := testfs.ReadFileAsString(t, workDir, "in/small")
+	require.Equal(t, "hello\n", hostSmall)
+	hostEmptyExists := testfs.Exists(t, workDir, "in/empty")
+	require.True(t, hostEmptyExists)
+}
+
+func TestFirecrackerExec_VEXT4EnabledAndVMRecycled_GuestSeesNewWorkspace(t *testing.T) {
+	flags.Set(t, "executor.firecracker_vext4_enabled", true)
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
+	workDir := testfs.MakeDirAll(t, testfs.MakeTempDir(t), "work")
+	testfs.WriteFile(t, workDir, "input", "first\n")
+	// The command checks for the output before it writes the output. In a
+	// second run, the output only exists at that point if the guest still has
+	// the first workspace.
+	cmd := &repb.Command{
+		Arguments: []string{"sh", "-ec", "cat input; if [ -e output ]; then echo stale output; fi; touch output"},
+		Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+			{Name: "recycle-runner", Value: "true"},
+			{Name: platform.SnapshotSavePolicyPropertyName, Value: platform.AlwaysSaveSnapshot},
+		}},
+		OutputFiles: []string{"output"},
+	}
+	cfg := getExecutorConfig(t)
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:            1,
+			MemSizeMb:          minMemSizeMB,
+			NetworkMode:        fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb:  100,
+			GuestKernelVersion: cfg.DefaultGuestKernelVersion,
+			FirecrackerVersion: cfg.FirecrackerVersion,
+			GuestApiVersion:    cfg.GuestAPIVersion,
+		},
+		ExecutorConfig: cfg,
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := c.Remove(ctx)
+		require.NoError(t, err)
+	})
+	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+	require.NoError(t, err)
+	err = c.Create(ctx, workDir)
+	require.NoError(t, err)
+	res := c.Exec(ctx, cmd, nil /*=stdio*/)
+	require.NoError(t, res.Error)
+	require.Equal(t, "first\n", string(res.Stdout))
+	err = c.Pause(ctx)
+	require.NoError(t, err)
+	// Change the workspace for the next task, as the runner does while the VM
+	// is paused.
+	testfs.WriteFile(t, workDir, "input", "second\n")
+	err = os.Remove(filepath.Join(workDir, "output"))
+	require.NoError(t, err)
+	err = c.Unpause(ctx)
+	require.NoError(t, err)
+
+	res = c.Exec(ctx, cmd, nil /*=stdio*/)
+	require.NoError(t, res.Error)
+
+	require.Equal(t, "second\n", string(res.Stdout))
+}
