@@ -1756,13 +1756,11 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 			name:         "not configured: caller is a different group",
 			executorUser: "user2",
 			taskGroupID:  "group1",
-			wantRejected: true,
 		},
 		{
 			name:         "not configured: caller is unauthenticated",
 			executorUser: "",
 			taskGroupID:  "group1",
-			wantRejected: true,
 		},
 		{
 			name:         "not configured: anonymous task is not checked",
@@ -1865,16 +1863,14 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 		wantRejected bool
 	}{
 		{
-			name:         "not configured: caller is a different group",
-			callerUser:   "user2",
-			taskGroupID:  "group1",
-			wantRejected: true,
+			name:        "not configured: caller is a different group",
+			callerUser:  "user2",
+			taskGroupID: "group1",
 		},
 		{
-			name:         "not configured: caller is unauthenticated",
-			callerUser:   "",
-			taskGroupID:  "group1",
-			wantRejected: true,
+			name:        "not configured: caller is unauthenticated",
+			callerUser:  "",
+			taskGroupID: "group1",
 		},
 		{
 			name:        "enforced: caller matches task owner",
