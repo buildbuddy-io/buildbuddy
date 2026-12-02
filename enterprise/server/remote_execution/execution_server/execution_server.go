@@ -971,7 +971,7 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 					return nil, err
 				}
 			} else {
-				if err := qm.Allow(ctx, quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos), 0, false /* force */); err != nil {
+				if err := qm.Allow(ctx, quota.RemoteExecutionCPUUsecNamespace, 0, false /* force */); err != nil {
 					return nil, err
 				}
 			}
@@ -1957,8 +1957,8 @@ func (s *ExecutionServer) updateUsage(ctx context.Context, executeResponse *repb
 
 		// If quota is exceeded, the next execution will be blocked.
 		if qm := s.env.GetQuotaManager(); qm != nil {
-			namespace := quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)
-			withinQuota, err := qm.RecordUsage(ctx, namespace, counts.CPUNanos, false /* force */)
+			usec := counts.CPUNanos / int64(time.Microsecond)
+			withinQuota, err := qm.RecordUsage(ctx, quota.RemoteExecutionCPUUsecNamespace, usec, false /* force */)
 			if err != nil {
 				log.CtxWarningf(ctx, "Failed to record CPU time quota usage: %s", err)
 			} else if !withinQuota {
@@ -2034,19 +2034,20 @@ func (s *ExecutionServer) updateUsageAndQuotaFromStoredExecution(ctx context.Con
 
 		// If quota is exceeded, the next execution will be blocked.
 		if qm := s.env.GetQuotaManager(); qm != nil {
-			namespace := quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)
-			quantity := counts.CPUNanos
+			namespace := quota.RemoteExecutionCPUUsecNamespace
+			nanos := counts.CPUNanos
 			force := false
 			if platform.IsCIRunnerCommand(cmd) {
 				// The merged StoredExecution includes snapshot saving, so charge execution
 				// and pause time together.
 				totalDuration := executionDuration + time.Duration(max(execution.GetPauseDurationUsec(), 0))*time.Microsecond
 				namespace = quota.RemoteRunnerComputeNamespace
-				quantity = int64(fixedComputeUnits(execution) * float64(totalDuration.Nanoseconds()))
+				nanos = int64(fixedComputeUnits(execution) * float64(totalDuration.Nanoseconds()))
 				force = enableWorkflowsQuota.Get(ctx)
 			}
-			if quantity > 0 {
-				withinQuota, err := qm.RecordUsage(ctx, namespace, quantity, force)
+			usec := nanos / int64(time.Microsecond)
+			if usec > 0 {
+				withinQuota, err := qm.RecordUsage(ctx, namespace, usec, force)
 				if err != nil {
 					log.CtxWarningf(ctx, "Failed to record execution quota usage for %q: %s", namespace, err)
 				} else if !withinQuota {

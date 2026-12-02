@@ -3289,8 +3289,8 @@ var (
 )
 
 func TestExecute_ComputeQuota(t *testing.T) {
-	const quotaNanos = int64(10 * time.Second)
-	cpuQuotaKey := quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)
+	const quotaUsec = int64(10 * time.Second / time.Microsecond)
+	cpuQuotaKey := quota.RemoteExecutionCPUUsecNamespace
 	for _, tc := range []struct {
 		name                 string
 		isRemoteRunner       bool
@@ -3301,41 +3301,41 @@ func TestExecute_ComputeQuota(t *testing.T) {
 		props                map[string]string
 		firstSelfHosted      bool
 		secondSelfHosted     bool
-		wantComputeNanos     int64
-		wantCPUNanos         int64
+		wantComputeUsec      int64
+		wantCPUUsec          int64
 		wantSecondRejected   bool
 	}{
 		{
 			name: "runner execution fits but pause exceeds quota", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 4 * time.Second, pauseDuration: 2 * time.Second,
-			wantComputeNanos: int64(12 * time.Second), wantSecondRejected: true,
+			wantComputeUsec: (12 * time.Second).Microseconds(), wantSecondRejected: true,
 		},
 		{
 			name: "runner execution alone exceeds quota", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 6 * time.Second,
-			wantComputeNanos:  int64(12 * time.Second), wantSecondRejected: true,
+			wantComputeUsec:   (12 * time.Second).Microseconds(), wantSecondRejected: true,
 		},
 		{
 			name: "execution and pause stay within quota", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 2 * time.Second, pauseDuration: 2 * time.Second,
-			wantComputeNanos: int64(8 * time.Second),
+			wantComputeUsec: (8 * time.Second).Microseconds(),
 		},
 		{
 			name: "execution and pause exactly reach quota", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 3 * time.Second, pauseDuration: 2 * time.Second,
-			wantComputeNanos: int64(10 * time.Second),
+			wantComputeUsec: (10 * time.Second).Microseconds(),
 		},
 		{
 			name: "memory determines compute units", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 2 * time.Second, pauseDuration: time.Second,
-			props:            map[string]string{"EstimatedMemory": "10GiB"},
-			wantComputeNanos: int64(12 * time.Second), wantSecondRejected: true,
+			props:           map[string]string{"EstimatedMemory": "10GiB"},
+			wantComputeUsec: (12 * time.Second).Microseconds(), wantSecondRejected: true,
 		},
 		{
 			name: "CPU request determines compute units", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 2 * time.Second, pauseDuration: time.Second,
-			props:            map[string]string{"EstimatedCPU": "4"},
-			wantComputeNanos: int64(12 * time.Second), wantSecondRejected: true,
+			props:           map[string]string{"EstimatedCPU": "4"},
+			wantComputeUsec: (12 * time.Second).Microseconds(), wantSecondRejected: true,
 		},
 		{
 			name: "self hosted usage does not exhaust quota", isRemoteRunner: true, secondIsRemoteRunner: true,
@@ -3346,7 +3346,7 @@ func TestExecute_ComputeQuota(t *testing.T) {
 		{
 			name: "self hosted runner allowed after hosted quota exhausted", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 6 * time.Second, pauseDuration: 2 * time.Second,
-			secondSelfHosted: true, wantComputeNanos: int64(16 * time.Second),
+			secondSelfHosted: true, wantComputeUsec: (16 * time.Second).Microseconds(),
 			wantSecondRejected: false,
 		},
 		{
@@ -3354,7 +3354,7 @@ func TestExecute_ComputeQuota(t *testing.T) {
 			isRemoteRunner:       false,
 			secondIsRemoteRunner: false,
 			executionDuration:    6 * time.Second, cpuNanos: int64(12 * time.Second),
-			wantCPUNanos:       int64(12 * time.Second),
+			wantCPUUsec:        (12 * time.Second).Microseconds(),
 			wantSecondRejected: true,
 		},
 		{
@@ -3362,26 +3362,26 @@ func TestExecute_ComputeQuota(t *testing.T) {
 			isRemoteRunner:       false,
 			secondIsRemoteRunner: false,
 			executionDuration:    6 * time.Second, pauseDuration: 10 * time.Second, cpuNanos: int64(8 * time.Second),
-			wantCPUNanos: int64(8 * time.Second),
+			wantCPUUsec: (8 * time.Second).Microseconds(),
 		},
 		{
 			name:                 "RBE allowed after runner compute quota exhausted",
 			isRemoteRunner:       true,
 			secondIsRemoteRunner: false,
-			executionDuration:    6 * time.Second, wantComputeNanos: int64(12 * time.Second),
+			executionDuration:    6 * time.Second, wantComputeUsec: (12 * time.Second).Microseconds(),
 			wantSecondRejected: false,
 		},
 		{
 			name:                 "runner allowed after RBE CPU quota exhausted",
 			isRemoteRunner:       false,
 			secondIsRemoteRunner: true,
-			executionDuration:    6 * time.Second, cpuNanos: int64(12 * time.Second), wantCPUNanos: int64(12 * time.Second),
+			executionDuration:    6 * time.Second, cpuNanos: int64(12 * time.Second), wantCPUUsec: (12 * time.Second).Microseconds(),
 			wantSecondRejected: false,
 		},
 		{
 			name: "runner uses fixed compute rather than actual CPU time", isRemoteRunner: true, secondIsRemoteRunner: true,
 			executionDuration: 2 * time.Second, pauseDuration: 2 * time.Second, cpuNanos: int64(20 * time.Second),
-			wantComputeNanos: int64(8 * time.Second),
+			wantComputeUsec: (8 * time.Second).Microseconds(),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3390,8 +3390,8 @@ func TestExecute_ComputeQuota(t *testing.T) {
 			env, conn, _ := setupEnv(t)
 			configureExperiments(t, env, map[string]bool{"remote_execution.flush_executions_after_cleanup": true})
 			qm := newFakeQuotaManager()
-			qm.limits[workflowComputeQuotaKey] = quotaNanos
-			qm.limits[cpuQuotaKey] = quotaNanos
+			qm.limits[workflowComputeQuotaKey] = quotaUsec
+			qm.limits[cpuQuotaKey] = quotaUsec
 			env.SetQuotaManager(qm)
 			client := repb.NewExecutionClient(conn)
 			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "US1")
@@ -3441,8 +3441,8 @@ func TestExecute_ComputeQuota(t *testing.T) {
 					assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), failed[0].GetStage())
 					assert.Equal(t, int32(codes.ResourceExhausted), failed[0].GetStatusCode())
 					assert.Contains(t, failed[0].GetStatusMessage(), "quota exceeded")
-					assert.Equal(t, tc.wantComputeNanos, qm.Recorded(workflowComputeQuotaKey))
-					assert.Equal(t, tc.wantCPUNanos, qm.Recorded(cpuQuotaKey))
+					assert.Equal(t, tc.wantComputeUsec, qm.Recorded(workflowComputeQuotaKey))
+					assert.Equal(t, tc.wantCPUUsec, qm.Recorded(cpuQuotaKey))
 					continue
 				}
 				require.NoError(t, err, "execution %d should be accepted", run+1)
@@ -3488,9 +3488,9 @@ func TestExecute_ComputeQuota(t *testing.T) {
 					}
 				}
 				if run == 0 {
-					assert.Equal(t, tc.wantComputeNanos, qm.Recorded(workflowComputeQuotaKey))
-					assert.Equal(t, tc.wantCPUNanos, qm.Recorded(cpuQuotaKey))
-					if tc.wantComputeNanos > 0 {
+					assert.Equal(t, tc.wantComputeUsec, qm.Recorded(workflowComputeQuotaKey))
+					assert.Equal(t, tc.wantCPUUsec, qm.Recorded(cpuQuotaKey))
+					if tc.wantComputeUsec > 0 {
 						assert.Equal(t, 1, qm.RecordCount(workflowComputeQuotaKey), "execution and pause must be charged in one call")
 					}
 				}
