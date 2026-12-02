@@ -1685,8 +1685,7 @@ func TestStreamingChunkMappingRPCsUnimplemented(t *testing.T) {
 	require.Equal(t, gcodes.Unimplemented, gstatus.Code(err))
 }
 
-// treeCacheSpy records tree cache traffic. Tree cache entries are identified
-// by their instance name.
+// Tree cache entries are identified by their instance name.
 type treeCacheSpy struct {
 	interfaces.Cache
 
@@ -1818,8 +1817,6 @@ func getTree(ctx context.Context, t *testing.T, casClient repb.ContentAddressabl
 	}
 }
 
-// subtreeDirCount returns the dir count recorded in the pointer to the tree
-// cache blob with the given hash.
 func (c *treeCacheSpy) subtreeDirCount(t *testing.T, blobHash string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1991,9 +1988,7 @@ func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
 	}
 }
 
-// seedProvider is an experiment flag provider that serves a mutable
-// cache.tree_cache_seed and counts how often it's evaluated. Other flags get
-// their defaults.
+// Serves a mutable cache.tree_cache_seed and counts its evaluations.
 type seedProvider struct {
 	mu    sync.Mutex
 	seed  string
@@ -2178,36 +2173,32 @@ func setupSplitSkipFetch(t *testing.T) *skipFetchFixture {
 	idx := slices.IndexFunc(spy.pointerRNs, func(rn *rspb.ResourceName) bool {
 		return rn.GetCacheType() == rspb.CacheType_AC && rn.GetDigest().GetHash() == wPointer.GetHash()
 	})
-	var meta *capb.TreeCachePointer
+	var ptr *capb.TreeCachePointer
 	if idx >= 0 {
-		meta = spy.pointers[idx]
+		ptr = spy.pointers[idx]
 	}
 	spy.mu.Unlock()
 	require.GreaterOrEqual(t, idx, 0, "expected a tree cache pointer for w")
-	require.NotEmpty(t, meta.GetTreeCacheChildren(), "expected w's entry to be split")
+	require.NotEmpty(t, ptr.GetTreeCacheChildren(), "expected w's entry to be split")
 	f.splitRootBlob = spy.blobRN(idx)
-	f.splitChildBlob = meta.GetTreeCacheChildren()[0]
+	f.splitChildBlob = ptr.GetTreeCacheChildren()[0]
 	return f
 }
 
-// lastPointerMetadata returns the metadata of the latest pointer written for
-// the directory with the given digest.
-func (c *treeCacheSpy) lastPointerMetadata(t *testing.T, dirHash, seed string) *capb.TreeCachePointer {
-	ptr, err := digest.Compute(strings.NewReader(dirHash+seed), repb.DigestFunction_SHA256)
+func (c *treeCacheSpy) lastPointer(t *testing.T, dirHash, seed string) *capb.TreeCachePointer {
+	key, err := digest.Compute(strings.NewReader(dirHash+seed), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i, meta := range slices.Backward(c.pointers) {
-		if c.pointerRNs[i].GetDigest().GetHash() == ptr.GetHash() {
-			return meta
+	for i, ptr := range slices.Backward(c.pointers) {
+		if c.pointerRNs[i].GetDigest().GetHash() == key.GetHash() {
+			return ptr
 		}
 	}
 	require.FailNow(t, "no pointer for directory", dirHash)
 	return nil
 }
 
-// waitForPointerWrites waits until at least n pointers have been written for
-// the directory with the given digest.
 func (c *treeCacheSpy) waitForPointerWrites(t *testing.T, dirHash, seed string, n int) {
 	ptr, err := digest.Compute(strings.NewReader(dirHash+seed), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
@@ -2230,8 +2221,7 @@ func (c *treeCacheSpy) pointerCount() int {
 	return len(c.pointers)
 }
 
-// countTreeDirs returns the number of directories in a GetTree response,
-// counting duplicates.
+// Counts duplicates.
 func countTreeDirs(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient, rootDigest *repb.Digest) int {
 	stream, err := casClient.GetTree(ctx, &repb.GetTreeRequest{RootDigest: rootDigest})
 	require.NoError(t, err)
@@ -2291,8 +2281,8 @@ func setupSharedSplitTree(t *testing.T) (ctx context.Context, spy *treeCacheSpy,
 func TestTreeCachePointerDirCount_SharedSplitChildCountedOnce(t *testing.T) {
 	ctx, spy, casClient, root, top, seed := setupSharedSplitTree(t)
 
-	meta := spy.lastPointerMetadata(t, top.GetHash(), seed)
-	require.Len(t, meta.GetTreeCacheChildren(), 1, "the split child appears under two paths but is stored once")
+	ptr := spy.lastPointer(t, top.GetHash(), seed)
+	require.Len(t, ptr.GetTreeCacheChildren(), 1, "the split child appears under two paths but is stored once")
 	// The root directory is not part of the cached entry.
-	assert.Equal(t, countTreeDirs(ctx, t, casClient, root)-1, int(meta.GetDirCount()))
+	assert.Equal(t, countTreeDirs(ctx, t, casClient, root)-1, int(ptr.GetDirCount()))
 }

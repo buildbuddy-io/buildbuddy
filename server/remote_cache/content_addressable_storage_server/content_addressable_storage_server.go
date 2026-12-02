@@ -746,8 +746,6 @@ func unmarshalTreeCache(data []byte) (*capb.TreeCache, int, error) {
 	return treeCache, len(data), nil
 }
 
-// readTreeCacheContents reads a TreeCache blob and its split children, and
-// returns all of their directories and the number of bytes read.
 func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Context, treeCacheRN *digest.ResourceName) ([]*capb.DirectoryWithDigest, int, error) {
 	treeCache, bytesRead, err := s.readTreeCache(ctx, treeCacheRN.ToProto())
 	if err != nil {
@@ -793,26 +791,21 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 }
 
 type treeCacheHit struct {
-	rn *digest.ResourceName
-	// If set, the client gets this tree as a digest instead of its directories.
+	rn           *digest.ResourceName
 	sendAsDigest bool
 	// nil if the contents weren't read, which only happens when sendAsDigest is set.
 	dirs []*capb.DirectoryWithDigest
 }
 
-// worthSendingAsDigest returns whether a cached subtree with dirCount
-// directories is big enough to send to the client as a digest instead of
-// inline.
 func worthSendingAsDigest(dirCount int) bool {
 	return dirCount >= *getTreeSubtreeMinDirCount
 }
 
-// checkTreeCacheBlobsExist checks that a TreeCache blob and its split children
-// exist without reading them: pointers and blobs are evicted independently.
-func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.Context, treeCacheRN *digest.ResourceName, meta *capb.TreeCachePointer) error {
-	rns := make([]*rspb.ResourceName, 0, 1+len(meta.GetTreeCacheChildren()))
+// Pointers and blobs are evicted independently.
+func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.Context, treeCacheRN *digest.ResourceName, ptr *capb.TreeCachePointer) error {
+	rns := make([]*rspb.ResourceName, 0, 1+len(ptr.GetTreeCacheChildren()))
 	rns = append(rns, treeCacheRN.ToProto())
-	rns = append(rns, meta.GetTreeCacheChildren()...)
+	rns = append(rns, ptr.GetTreeCacheChildren()...)
 	missing, err := s.cache.FindMissing(ctx, rns)
 	if err != nil {
 		return err
@@ -823,9 +816,7 @@ func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.C
 	return nil
 }
 
-// readTreeCachePointer returns the CAS resource name of the TreeCache blob that
-// a tree cache pointer refers to, and the pointer's metadata, which is nil for
-// pointers written by older servers.
+// The returned pointer is nil for pointers written by older servers.
 func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName) (*digest.ResourceName, *capb.TreeCachePointer, error) {
 	pointerBuf, err := s.cache.Get(ctx, treeCachePointer.ToProto())
 	if err != nil {
@@ -849,10 +840,7 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 	return treeCacheRN, nil, nil
 }
 
-// lookupCachedTreeNode returns the cached tree that a tree cache pointer refers
-// to, or a NotFoundError. The hit is sent to the client as a digest only if
-// digestAllowed, and its contents are left unread only if it is sent as a
-// digest and skipReadAllowed (which implies digestAllowed).
+// skipReadAllowed implies digestAllowed.
 func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed bool) (*treeCacheHit, error) {
 	levelLabel := fmt.Sprintf("%d", min(level, 12))
 	miss := func() (*treeCacheHit, error) {
@@ -863,7 +851,7 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 		return nil, status.NotFoundErrorf("tree-cache-not-found")
 	}
 
-	treeCacheRN, meta, err := s.readTreeCachePointer(ctx, treeCachePointer)
+	treeCacheRN, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer)
 	if err != nil {
 		return miss()
 	}
@@ -871,10 +859,8 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 	bytesRead := 0
 	contentsStatus := "skipped"
 
-	// Fast path: metadata exists, we can skip reading, and the dir is big enough to send as a digest.
-	// In this case, ensure all the children exist, but don't read anything.
-	if meta != nil && skipReadAllowed && worthSendingAsDigest(int(meta.GetDirCount())) {
-		if err := s.checkTreeCacheBlobsExist(ctx, treeCacheRN, meta); err != nil {
+	if ptr != nil && skipReadAllowed && worthSendingAsDigest(int(ptr.GetDirCount())) {
+		if err := s.checkTreeCacheBlobsExist(ctx, treeCacheRN, ptr); err != nil {
 			return miss()
 		}
 		hit.sendAsDigest = true
@@ -885,7 +871,7 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 		hit.sendAsDigest = digestAllowed && worthSendingAsDigest(len(hit.dirs))
 		contentsStatus = "read"
 
-		if meta == nil && skipReadAllowed && hit.sendAsDigest {
+		if ptr == nil && skipReadAllowed && hit.sendAsDigest {
 			contentsStatus = "read_no_metadata"
 		}
 	}
@@ -1052,9 +1038,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	type fetchResult struct {
 		// If the root node of the tree was found in the TreeCache, this value
 		// will be non-nil and contain the CAS RN of the whole tree.
-		cachedRoot *digest.ResourceName
-		// If set, cachedRoot is sent to the client as a digest instead of its
-		// directories.
+		cachedRoot   *digest.ResourceName
 		sendAsDigest bool
 		// The trees that should be sent directly to the client (they are not
 		// part of a cached subtree).  Note that when cachedRoot is set, this
