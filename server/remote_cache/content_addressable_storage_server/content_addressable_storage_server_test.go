@@ -1685,7 +1685,8 @@ func TestStreamingChunkMappingRPCsUnimplemented(t *testing.T) {
 	require.Equal(t, gcodes.Unimplemented, gstatus.Code(err))
 }
 
-// Tree cache entries are identified by their instance name.
+// treeCacheSpy records tree cache traffic. Tree cache entries are identified
+// by their instance name.
 type treeCacheSpy struct {
 	interfaces.Cache
 
@@ -1944,7 +1945,7 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	require.Len(t, want.subtrees, 1)
 
-	// Rewrite every pointer exactly as master writes it.
+	// Rewrite every pointer exactly as the legacy path writes it.
 	f.spy.mu.Lock()
 	for i, rn := range f.spy.pointerRNs {
 		buf, err := proto.Marshal(&repb.ActionResult{
@@ -1966,9 +1967,11 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	assert.Equal(t, pointers, f.spy.pointerCount(), "legacy pointers are not rewritten")
 }
 
-// A server from before TreeCachePointer reads pointers as ActionResults. This
-// applies that read path's hit check (the pre-TreeCachePointer
-// readTreeCachePointer) to pointers written by GetTree.
+// Tests a rollback scenario where newer servers have written TreeCachePointer protos, but
+// an older server tries to read them as ActionResult protos.
+// This test reproduces the old code path in GetTree that reads the ActionResults - it's the best we
+// can do to simulate the rollback scenario. This test can be deleted when the ActionResult path is
+// removed.
 func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
 	f := setupSkipFetch(t)
 
@@ -2221,7 +2224,7 @@ func (c *treeCacheSpy) pointerCount() int {
 	return len(c.pointers)
 }
 
-// Counts duplicates.
+// Counts the number of directores in a tree, including duplicates.
 func countTreeDirs(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient, rootDigest *repb.Digest) int {
 	stream, err := casClient.GetTree(ctx, &repb.GetTreeRequest{RootDigest: rootDigest})
 	require.NoError(t, err)

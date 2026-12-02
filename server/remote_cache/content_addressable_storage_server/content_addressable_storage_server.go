@@ -801,7 +801,8 @@ func worthSendingAsDigest(dirCount int) bool {
 	return dirCount >= *getTreeSubtreeMinDirCount
 }
 
-// Pointers and blobs are evicted independently.
+// Checks that the tree cache blob and all of its children exist.
+// They can be evicted independently; if any is missing the entire tree cache is considered missing.
 func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.Context, treeCacheRN *digest.ResourceName, ptr *capb.TreeCachePointer) error {
 	rns := make([]*rspb.ResourceName, 0, 1+len(ptr.GetTreeCacheChildren()))
 	rns = append(rns, treeCacheRN.ToProto())
@@ -816,7 +817,8 @@ func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.C
 	return nil
 }
 
-// The returned pointer is nil for pointers written by older servers.
+// Reads a pointer (TreeCachePointer proto) from the cache.
+// Currently contains a fallback for legacy cache entries, which were stored as ActionResults.
 func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName) (*digest.ResourceName, *capb.TreeCachePointer, error) {
 	pointerBuf, err := s.cache.Get(ctx, treeCachePointer.ToProto())
 	if err != nil {
@@ -840,7 +842,10 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 	return treeCacheRN, nil, nil
 }
 
-// skipReadAllowed implies digestAllowed.
+// Fetches a tree cache entry, returning a treeCacheHit if it (and all of its children) exist.
+// If allowed (by skipReadAllowed), and if the cached directory is large enough, the contents are
+// not actually read, and a digest is returned instead. Otherwise, the blob is read and returned in
+// the hit.
 func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed bool) (*treeCacheHit, error) {
 	levelLabel := fmt.Sprintf("%d", min(level, 12))
 	miss := func() (*treeCacheHit, error) {
@@ -859,12 +864,16 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 	bytesRead := 0
 	contentsStatus := "skipped"
 
+	// Fast path: we can skip reading, and this is large enough to return as a digest. Check for
+	// existence and, if all blobs exist, return without actually reading the blob.
 	if ptr != nil && skipReadAllowed && worthSendingAsDigest(int(ptr.GetDirCount())) {
 		if err := s.checkTreeCacheBlobsExist(ctx, treeCacheRN, ptr); err != nil {
 			return miss()
 		}
 		hit.sendAsDigest = true
 	} else {
+		// Slow path: read the full blob - either it is too small to use a digest, or the caller
+		// has required a read.
 		if hit.dirs, bytesRead, err = s.readTreeCacheContents(ctx, treeCacheRN); err != nil {
 			return miss()
 		}

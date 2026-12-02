@@ -270,14 +270,17 @@ message TreeCache {
   repeated resource.ResourceName tree_cache_children = 2;
 }
 
-// A tree cache AC pointer. Older servers wrote ActionResults instead.
+// A pointer to a tree cache digest, stored in the AC.
 message TreeCachePointer {
-  // Field 1 is reserved in ActionResult, so an ActionResult never sets this.
+  // The digest of the TreeCache (in the CAS)
   build.bazel.remote.execution.v2.Digest tree_cache_digest = 1;
 
-  // Directories a read of this entry returns; split children counted once.
+  // Number of directories a read of this entry returns
   int64 dir_count = 2;
 
+  // The tree_cache_children of the pointed-to TreeCache blob.
+  // It is stored separately here so readers of the pointer can check for
+  // existence without reading the entire TreeCache blob, which may be large.
   repeated resource.ResourceName tree_cache_children = 3;
 }
 
