@@ -211,6 +211,7 @@ func computeNumCPUs(milliCPU int64, allowOverhead bool) int {
 
 type Options struct {
 	disableOverhead bool
+	numaNode        *int
 }
 
 type Option func(*Options)
@@ -218,6 +219,13 @@ type Option func(*Options)
 func WithNoOverhead() Option {
 	return func(o *Options) {
 		o.disableOverhead = true
+	}
+}
+
+// WithNumaNode leases the least loaded CPUs on the given NUMA node.
+func WithNumaNode(node int) Option {
+	return func(o *Options) {
+		o.numaNode = &node
 	}
 }
 
@@ -234,53 +242,9 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 		}
 	}
 
-	// Overhead is extra room rather than a requirement, so never ask for more
-	// CPUs than can be leased.
-	numCPUs := min(computeNumCPUs(milliCPU, !options.disableOverhead), len(l.cpus))
-	// If the CPU leaser is disabled; return all CPUs.
-	if !*cpuLeaserEnable {
-		numCPUs = len(l.cpus)
-	}
-
-	// Put all CPUs in a priority queue.
-	pq := priority_queue.New[CPUInfo]()
-	for _, cpuInfo := range l.cpus {
-		numTasks := l.load[cpuInfo.Processor]
-		// we want the least loaded cpus first, so give the
-		// cpus with more tasks a more negative score.
-		pq.Push(cpuInfo, float64(-1*numTasks))
-	}
-
-	// Get the set of CPUs, in order of load (incr).
-	leastLoaded := pq.GetAllOrdered()
-
-	// Find the numa node with the largest number of cores in the first
-	// numCPUs CPUs.
-	numaCount := make(map[int]int, l.numaNodes)
-	for i := 0; i < numCPUs; i++ {
-		c := leastLoaded[i]
-		numaCount[c.NumaNode]++
-	}
-	selectedNode := -1
-	numCores := 0
-	for numaNode, coreCount := range numaCount {
-		if coreCount > numCores {
-			selectedNode = numaNode
-			numCores = coreCount
-		}
-	}
-
-	// Now filter the set of CPUs to just the selected numaNode.
-	leaseSet := make([]int, 0, numCPUs)
-	for _, c := range leastLoaded {
-		if c.NumaNode != selectedNode {
-			continue
-		}
-		leaseSet = append(leaseSet, c.Processor)
-		l.load[c.Processor] += 1
-		if len(leaseSet) == numCPUs {
-			break
-		}
+	selectedNode, leaseSet := l.selectCPUs(milliCPU, options)
+	for _, cpu := range leaseSet {
+		l.load[cpu] += 1
 	}
 
 	// If the CPULeaser is enabled, actually track the lease.
@@ -313,6 +277,64 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 	return selectedNode, leaseSet, func() {
 		l.release(taskID)
 	}
+}
+
+// selectNumaNode returns the NUMA node with the most CPUs in cpus.
+func (l *CPULeaser) selectNumaNode(cpus []CPUInfo) int {
+	numaCount := make(map[int]int, l.numaNodes)
+	for _, c := range cpus {
+		numaCount[c.NumaNode]++
+	}
+	selectedNode := -1
+	numCores := 0
+	for numaNode, coreCount := range numaCount {
+		if coreCount > numCores {
+			selectedNode = numaNode
+			numCores = coreCount
+		}
+	}
+	return selectedNode
+}
+
+// selectCPUs returns the least loaded CPUs on a single NUMA node.
+func (l *CPULeaser) selectCPUs(milliCPU int64, options *Options) (int, []int) {
+	// Overhead is extra room rather than a requirement, so never ask for more
+	// CPUs than can be leased.
+	numCPUs := min(computeNumCPUs(milliCPU, !options.disableOverhead), len(l.cpus))
+	// If the CPU leaser is disabled; return all CPUs.
+	if !*cpuLeaserEnable {
+		numCPUs = len(l.cpus)
+	}
+
+	// Put all CPUs in a priority queue.
+	pq := priority_queue.New[CPUInfo]()
+	for _, cpuInfo := range l.cpus {
+		numTasks := l.load[cpuInfo.Processor]
+		// we want the least loaded cpus first, so give the
+		// cpus with more tasks a more negative score.
+		pq.Push(cpuInfo, float64(-1*numTasks))
+	}
+
+	// Get the set of CPUs, in order of load (incr).
+	leastLoaded := pq.GetAllOrdered()
+
+	selectedNode := l.selectNumaNode(leastLoaded[:numCPUs])
+	if options.numaNode != nil {
+		selectedNode = *options.numaNode
+	}
+
+	// Now filter the set of CPUs to just the selected numaNode.
+	leaseSet := make([]int, 0, numCPUs)
+	for _, c := range leastLoaded {
+		if c.NumaNode != selectedNode {
+			continue
+		}
+		leaseSet = append(leaseSet, c.Processor)
+		if len(leaseSet) == numCPUs {
+			break
+		}
+	}
+	return selectedNode, leaseSet
 }
 
 func (l *CPULeaser) release(taskID string) {

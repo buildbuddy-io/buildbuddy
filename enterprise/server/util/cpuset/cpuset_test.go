@@ -353,6 +353,37 @@ func TestNumaNodeFairness(t *testing.T) {
 	assert.Equal(t, len(cpus3), 4)
 }
 
+func TestWithNumaNode(t *testing.T) {
+	flags.Set(t, "executor.cpu_leaser.enable", true)
+	flags.Set(t, "executor.cpu_leaser.overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:128-131")
+
+	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
+	require.NoError(t, err)
+	// Load node 1 more heavily than node 0.
+	_, busy, cancelBusy := cs.Acquire(2000, uuid.New(), cpuset.WithNumaNode(1))
+	defer cancelBusy()
+	require.Len(t, busy, 2)
+	for _, cpu := range busy {
+		require.Contains(t, []int{128, 129, 130, 131}, cpu)
+	}
+
+	// The requested node is used even though node 0 is less loaded, and the
+	// least loaded CPUs on it are chosen.
+	task := uuid.New()
+	node, cpus, cancel := cs.Acquire(2000, task, cpuset.WithNoOverhead(), cpuset.WithNumaNode(1))
+	assert.Equal(t, 1, node)
+	assert.Len(t, cpus, 2)
+	for _, cpu := range cpus {
+		assert.Contains(t, []int{128, 129, 130, 131}, cpu)
+		assert.NotContains(t, busy, cpu)
+	}
+
+	cancel()
+	assert.NotContains(t, cs.TestOnlyGetOpenLeases(), task)
+}
+
 func TestNumaNodesAreNotSplit(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.enable", true)
 	flags.Set(t, "executor.cpu_leaser.overhead", 0)

@@ -83,6 +83,7 @@ import (
 	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
+	dto "github.com/prometheus/client_model/go"
 )
 
 const (
@@ -5589,11 +5590,30 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	t.Run("pooled", func(t *testing.T) {
 		flags.Set(t, "executor.firecracker_generic_vm_pool_max_size", 1)
 		// The executor starts the pool without task credentials.
+		restores := func() uint64 {
+			m := &dto.Metric{}
+			require.NoError(t, metrics.FirecrackerGenericVMPoolRestoreDurationUsec.Write(m))
+			return m.GetHistogram().GetSampleCount()
+		}
+		restoresBefore := restores()
 		poolOpts := firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig(1, off)}
 		t.Cleanup(firecracker.StartGenericVMPool(context.Background(), env, experiments, poolOpts))
 		hits := func() float64 {
 			return testmetrics.CounterValueForLabels(t, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: metrics.HitStatusLabel})
 		}
+		t.Run("lease", func(t *testing.T) {
+			require.Eventually(t, func() bool { return restores() > restoresBefore }, 30*time.Second, 10*time.Millisecond)
+			leaser := env.GetCPULeaser().(*cpuset.CPULeaser)
+			require.Eventually(t, func() bool { return len(leaser.TestOnlyGetOpenLeases()) == 0 }, 30*time.Second, 10*time.Millisecond, "idle VM must not hold a lease")
+			hitsBefore := hits()
+			c := newContainer(t, ctx, busyboxImage, "", 1, off)
+			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
+			require.Equal(t, hitsBefore+1, hits())
+			require.NotEmpty(t, leaser.TestOnlyGetOpenLeases(), "adoption must lease CPUs")
+			require.NoError(t, c.Remove(ctx))
+			// Refilling the pool may hold a lease until its restore finishes.
+			require.Eventually(t, func() bool { return len(leaser.TestOnlyGetOpenLeases()) == 0 }, 30*time.Second, 10*time.Millisecond, "removal must release the adopted lease")
+		})
 		for _, tc := range []struct {
 			name, check string
 			mode        fcpb.NetworkMode

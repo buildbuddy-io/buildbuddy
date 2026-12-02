@@ -3143,7 +3143,8 @@ func newPooledGenericVM(ctx context.Context, env environment.Env, experiments []
 		}
 	}
 	log.CtxDebugf(ctx, "Fetched pooled VM snapshot chunks in %s", time.Since(start))
-	// The adopting task leases its own CPUs.
+	// Idle VMs use no CPU, so don't count them as load. Adoption leases CPUs on
+	// the same NUMA node.
 	v.releaseCPUs()
 	v.releaseCPUs = nil
 	return v, nil
@@ -3189,9 +3190,22 @@ func (c *FirecrackerContainer) adoptPooledVM(ctx context.Context) (bool, error) 
 	c.vmConfig.GuestKernelVersion = v.vmConfig.GuestKernelVersion
 	c.postCompletionStats = nil
 	c.network.(*usernet.Network).SetExternalNetworking(externalNetworkingEnabled(c.vmConfig.NetworkMode))
-	if err := c.setupCgroup(ctx); err != nil {
-		log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
-		return false, c.resetFailedRestore(ctx)
+	// Keep the restored VM's NUMA node, so its memory isn't migrated.
+	numaNode, cpus, release := c.env.GetCPULeaser().Acquire(c.vmConfig.NumCpus*1000, uuid.New(), cpuset.WithNoOverhead(), cpuset.WithNumaNode(int(v.cgroupSettings.GetNumaNode())))
+	c.releaseCPUs = release
+	c.cgroupSettings.CpusetCpus = toInt32s(cpus)
+	c.cgroupSettings.NumaNode = new(int32(numaNode))
+	if !*debugDisableCgroup {
+		if err := os.MkdirAll(c.cgroupPath(), 0755); err != nil {
+			log.CtxWarningf(ctx, "Failed to create cgroup for pooled VM: %s", err)
+			return false, c.resetFailedRestore(ctx)
+		}
+		settings := c.cgroupSettings.CloneVT()
+		settings.NumaNode = nil
+		if err := cgroup.Setup(ctx, c.cgroupPath(), settings, c.blockDevice); err != nil {
+			log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
+			return false, c.resetFailedRestore(ctx)
+		}
 	}
 	c.createFromSnapshot = true
 	adopted = true
