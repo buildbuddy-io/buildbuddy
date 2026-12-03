@@ -16,6 +16,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
+	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/prometheus/client_golang/prometheus"
@@ -317,7 +318,7 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 	// Anonymous guest pages without a mapping policy use the allocating thread's policy.
 	if h.numaNode != nil {
 		if err := preferNUMANode(*h.numaNode); err != nil {
-			log.CtxWarningf(ctx, "Continuing without NUMA placement: %s", err)
+			alert.CtxUnexpectedEvent(ctx, "uffd_numa_placement_failed", "Continuing without NUMA placement: %s", err)
 		}
 	}
 
