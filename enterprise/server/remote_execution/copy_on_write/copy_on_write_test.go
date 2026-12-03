@@ -1108,7 +1108,9 @@ func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
 	const chunkSize = 4096
 	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
+	flags.Set(t, "executor.mmap_memory_bytes", 64*1024*1024)
 	flags.Set(t, "executor.uffd_mmap_lru_bytes", int64(2*chunkSize))
+	require.NoError(t, resources.Configure(true /*=mmapLRUEnabled*/))
 	copy_on_write.ResetUFFDLRUForTest()
 	t.Cleanup(copy_on_write.ResetUFFDLRUForTest)
 	copy_on_write.ResetMmmapedBytesMetricForTest()
@@ -1171,10 +1173,9 @@ func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
 	s := newStore()
 	_, release := acquire(s, 0)
 	release()
-	release() // idempotent
 	require.Equal(t, float64(chunkSize), mappedBytes(), "released chunk should stay mapped")
 
-	// Evicting a pinned chunk must not unmap it until it is released.
+	// Evicting a chunk mid-copy must not unmap it until it is released.
 	addr0, release0 := acquire(s, 0)
 	_, release = acquire(s, 1)
 	release()
@@ -1188,7 +1189,9 @@ func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
 	require.Equal(t, float64(0), mappedBytes())
 
 	// Without a budget, chunks are unmapped after every copy.
+	flags.Set(t, "executor.mmap_memory_bytes", 64*1024*1024)
 	flags.Set(t, "executor.uffd_mmap_lru_bytes", int64(0))
+	require.NoError(t, resources.Configure(true /*=mmapLRUEnabled*/))
 	s = newStore()
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	_, release = acquire(s, 0)
@@ -1260,7 +1263,9 @@ func BenchmarkAcquireUFFDChunk(b *testing.B) {
 		{name: "LRUEnabled", lruBytes: 128 * 1024 * 1024},
 	} {
 		b.Run(tc.name+"/SingleVM", func(b *testing.B) {
+			flags.Set(b, "executor.mmap_memory_bytes", 64*1024*1024)
 			flags.Set(b, "executor.uffd_mmap_lru_bytes", tc.lruBytes)
+			require.NoError(b, resources.Configure(true /*=mmapLRUEnabled*/))
 			copy_on_write.ResetUFFDLRUForTest()
 			b.Cleanup(copy_on_write.ResetUFFDLRUForTest)
 
@@ -1277,7 +1282,9 @@ func BenchmarkAcquireUFFDChunk(b *testing.B) {
 		})
 
 		b.Run(tc.name+"/ConcurrentVMs", func(b *testing.B) {
+			flags.Set(b, "executor.mmap_memory_bytes", 64*1024*1024)
 			flags.Set(b, "executor.uffd_mmap_lru_bytes", tc.lruBytes)
+			require.NoError(b, resources.Configure(true /*=mmapLRUEnabled*/))
 			copy_on_write.ResetUFFDLRUForTest()
 			b.Cleanup(copy_on_write.ResetUFFDLRUForTest)
 

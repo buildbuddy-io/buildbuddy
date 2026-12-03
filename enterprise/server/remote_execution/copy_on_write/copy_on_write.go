@@ -57,7 +57,6 @@ const (
 )
 
 var (
-	uffdMmapLRUBytes      = flag.Int64("executor.uffd_mmap_lru_bytes", 0, "Bytes of memory snapshot chunks to keep mapped between UFFD page faults, across all VMs. Pinned chunks may exceed this temporarily. Zero unmaps chunks after every fault.")
 	maxEagerFetchesPerSec = flag.Int("executor.snaploader_max_eager_fetches_per_sec", 1000, "Max number of chunks snaploader can eagerly fetch in the background per second.")
 	eagerFetchConcurrency = flag.Int("executor.snaploader_eager_fetch_concurrency", 32, "Max number of goroutines allowed to run concurrently when eagerly fetching chunks.")
 
@@ -299,11 +298,10 @@ func (c *COWStore) GetRelativeOffsetFromChunkStart(offset uintptr) uintptr {
 	return chunkRelativeAddress
 }
 
-// AcquireUFFDChunk maps the chunk containing offset and pins it until release
-// is called after the copy. Chunks without an LRU are unmapped on release.
+// AcquireUFFDChunk maps the chunk containing offset for a UFFD copy. The chunk
+// stays locked until release; it then stays mapped only if an LRU tracks it.
 func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, release func(), err error) {
 	defer c.updateUsageSummary("AcquireUFFDChunk", time.Now())
-
 	start := c.ChunkStartOffset(int64(offset))
 	c.eagerFetchNextChunks(start)
 	unlock := c.chunkLock.RLock(start)
@@ -312,60 +310,36 @@ func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, r
 	c.storeLock.RUnlock()
 	size = c.calculateChunkSize(start)
 	if m == nil {
-		var once sync.Once
-		return memoryAddress(c.zeroBuf), size, func() { once.Do(unlock) }, nil
+		return memoryAddress(c.zeroBuf), size, unlock, nil
 	}
-	size = min(size, m.sizeBytes)
-
+	// Holding m.mu keeps the chunk from being unmapped mid-copy.
 	m.mu.Lock()
-	err = m.initMap()
-	if err == nil {
-		if m.lru != nil {
-			// Refresh recency, and re-add a chunk evicted while it was pinned.
-			m.lru.Add(m)
-		}
-		m.uffdPins++
-		addr = memoryAddress(m.data)
-	}
-	m.mu.Unlock()
-	if err != nil {
+	if err := m.initMap(); err != nil {
+		m.mu.Unlock()
 		unlock()
 		return 0, 0, nil, err
 	}
-
-	var once sync.Once
-	return addr, size, func() {
-		once.Do(func() {
-			m.releaseUFFDPin()
-			unlock()
-		})
+	if m.lru != nil {
+		// Refresh recency, and re-add a chunk the LRU evicted while it was locked.
+		m.lru.Add(m)
+	}
+	return memoryAddress(m.data), size, func() {
+		if m.lru == nil || !m.lru.contains(m) {
+			if unmapped, err := m.unmap(); err != nil {
+				log.Warningf("Failed to unmap UFFD source chunk: %s", err)
+			} else if unmapped && m.lru != nil {
+				m.lru.Remove(m)
+			}
+		}
+		m.mu.Unlock()
+		unlock()
 	}, nil
-}
-
-func (m *Mmap) releaseUFFDPin() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.uffdPins--
-	if m.uffdPins > 0 {
-		return
-	}
-	// Keep the mapping while an LRU still tracks it.
-	if m.lru != nil && m.lru.contains(m) {
-		return
-	}
-	unmapped, err := m.unmap()
-	if err != nil {
-		log.Warningf("unmap UFFD source chunk: %s", err)
-	}
-	if unmapped && m.lru != nil {
-		m.lru.Remove(m)
-	}
 }
 
 var getUFFDLRU = sync.OnceValues(newUFFDLRU)
 
 func newUFFDLRU() (*MmapLRU, error) {
-	lru, err := NewMmapLRU(*uffdMmapLRUBytes)
+	lru, err := NewMmapLRU(resources.GetAllocatedUFFDMmapRAMBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -1134,7 +1108,7 @@ func GetSharedMmapLRU(dataDir string) (*MmapLRU, error) {
 	}
 	// Memory chunks get a separate budget so they don't evict disk chunks.
 	// Without one, UFFD unmaps each chunk after every fault.
-	if *uffdMmapLRUBytes > 0 {
+	if resources.GetAllocatedUFFDMmapRAMBytes() > 0 {
 		return getUFFDLRU()
 	}
 	return nil, nil
@@ -1175,7 +1149,6 @@ type Mmap struct {
 	source     snaputil.ChunkSource
 	fetched    bool
 	closed     bool
-	uffdPins   int
 	lazyDigest *repb.Digest
 }
 
@@ -1437,10 +1410,6 @@ func (m *Mmap) Unmap() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.uffdPins > 0 {
-		return status.FailedPreconditionErrorf("cannot unmap chunk at offset %d while %d UFFD copies are active", m.Offset, m.uffdPins)
-	}
-
 	unmapped, err := m.unmap()
 	if err != nil {
 		return err
@@ -1462,9 +1431,6 @@ func (m *Mmap) setLRU(lru *MmapLRU) error {
 		m.lru.Remove(m)
 	}
 	m.lru = lru
-	if m.uffdPins > 0 {
-		return status.FailedPreconditionErrorf("cannot unmap chunk at offset %d while %d UFFD copies are active", m.Offset, m.uffdPins)
-	}
 	_, err := m.unmap()
 	return err
 }
@@ -1696,9 +1662,9 @@ func (ml *MmapLRU) processEviction(m *Mmap) {
 	lruContains := ml.lru.Contains(ml.key(m))
 	ml.mu.Unlock()
 
-	if lruContains || m.uffdPins > 0 {
-		// m was re-mapped by another goroutine or is pinned for a UFFD copy
-		// before we could process this eviction - don't unmap.
+	if lruContains {
+		// m was re-mapped by another goroutine before we could process this
+		// eviction - don't unmap.
 		return
 	}
 
