@@ -41,6 +41,7 @@ var Sync = pebble.Sync
 var ErrNotFound = pebble.ErrNotFound
 
 var NewCache = pebble.NewCache
+var NewCacheWithShards = pebble.NewCacheWithShards
 var WithFlushedWAL = pebble.WithFlushedWAL
 var Peek = pebble.Peek
 var DefaultFS = vfs.Default
@@ -52,6 +53,7 @@ const (
 )
 
 type FormatMajorVersion = pebble.FormatMajorVersion
+type Cache = pebble.Cache
 type Options = pebble.Options
 type WriteOptions = pebble.WriteOptions
 type IterOptions = pebble.IterOptions
