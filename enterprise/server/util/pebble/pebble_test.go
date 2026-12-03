@@ -1,12 +1,16 @@
 package pebble_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
+	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
@@ -141,4 +145,65 @@ func TestRatchetDB(t *testing.T) {
 
 	err = revertedDB.Close()
 	require.NoError(t, err)
+}
+
+func TestClockProMetrics(t *testing.T) {
+	// Read back several times more data than the block cache holds, so the
+	// cache fills and its cold hand evicts. Memtables reserve their size from
+	// the block cache, so keep them small next to it.
+	const cacheSize = 8 << 20
+	c := pebble.NewCacheWithShards(cacheSize, 2)
+	defer c.Unref()
+	db, err := pebble.Open(testfs.MakeTempDir(t), "test", &pebble.Options{Cache: c, MemTableSize: 1 << 20})
+	require.NoError(t, err)
+	defer db.Close()
+	val := make([]byte, 1024)
+	const n = 32 << 10
+	key := func(i int) []byte { return []byte(fmt.Sprintf("key-%06d", i)) }
+	for i := range n {
+		require.NoError(t, db.Set(key(i), val, pebble.NoSync))
+	}
+	require.NoError(t, db.Flush())
+	for range 2 {
+		for i := range n {
+			_, closer, err := db.Get(key(i))
+			require.NoError(t, err)
+			require.NoError(t, closer.Close())
+		}
+	}
+
+	s := c.ClockProStats()
+	require.Equal(t, 2, s.Shards)
+	require.Positive(t, s.ColdEvictions)
+	require.GreaterOrEqual(t, s.StepsCold, s.ColdEvictions)
+	require.Positive(t, s.CountTest, "evicted blocks are remembered as test pages")
+	require.LessOrEqual(t, s.SizeHot+s.SizeCold, int64(cacheSize))
+	require.LessOrEqual(t, s.ColdTarget, int64(cacheSize))
+
+	const cacheName = "clockpro_test"
+	nameLabel := prometheus.Labels{metrics.CacheNameLabel: cacheName}
+	handLabel := func(hand string) prometheus.Labels {
+		return prometheus.Labels{metrics.CacheNameLabel: cacheName, metrics.BlockCacheClockHandLabel: hand}
+	}
+	pageLabel := func(pageType string) prometheus.Labels {
+		return prometheus.Labels{metrics.CacheNameLabel: cacheName, metrics.BlockCachePageTypeLabel: pageType}
+	}
+	pebble.UpdateBlockCacheMetrics(cacheName, s, pebble.ClockProStats{})
+	require.Equal(t, float64(s.StepsCold), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("cold")))
+	require.Equal(t, float64(s.StepsHot), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("hot")))
+	require.Equal(t, float64(s.StepsTest), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("test")))
+	require.Equal(t, float64(s.ColdEvictions), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockColdEvictionsCount, nameLabel))
+	require.Equal(t, float64(s.SizeHot), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockSizeBytes, pageLabel("hot")))
+	require.Equal(t, float64(s.SizeCold), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockSizeBytes, pageLabel("cold")))
+	require.Equal(t, float64(s.SizeTest), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockSizeBytes, pageLabel("test")))
+	require.Equal(t, float64(s.CountTest), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockEntries, pageLabel("test")))
+	require.Equal(t, float64(s.ColdTarget), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockColdTargetBytes, nameLabel))
+
+	// Counters export the change since the previous snapshot.
+	later := s
+	later.StepsCold += 5
+	later.ColdEvictions += 3
+	pebble.UpdateBlockCacheMetrics(cacheName, later, s)
+	require.Equal(t, float64(s.StepsCold+5), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("cold")))
+	require.Equal(t, float64(s.ColdEvictions+3), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockColdEvictionsCount, nameLabel))
 }

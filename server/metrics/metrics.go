@@ -49,6 +49,15 @@ const (
 	// Cache name: Custom name to describe the cache, like "pebble-cache".
 	CacheNameLabel = "cache_name"
 
+	// Hand of the pebble block cache's CLOCK-Pro replacement policy: `cold`,
+	// `hot`, or `test`.
+	BlockCacheClockHandLabel = "hand"
+
+	// Page type in the pebble block cache's CLOCK-Pro replacement policy:
+	// `hot`, `cold`, or `test` (non-resident "ghost" entries that remember
+	// recently evicted blocks).
+	BlockCachePageTypeLabel = "page_type"
+
 	// FindMissing purpose: which internal code path originated a FindMissing
 	// lookup (see repb.FindMissingBlobsRequest.Purpose), e.g. "ATIME_UPDATE".
 	PurposeLabel = "purpose"
@@ -4182,6 +4191,63 @@ var (
 	}, []string{
 		CacheNameLabel,
 		CacheHitMissStatus,
+	})
+
+	PebbleCachePebbleBlockCacheClockStepsCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_steps_count",
+		Help:      "Entries passed by each hand of the block cache's CLOCK-Pro replacement policy. The hands move while holding a shard's write lock.",
+	}, []string{
+		CacheNameLabel,
+		BlockCacheClockHandLabel,
+	})
+
+	PebbleCachePebbleBlockCacheClockColdEvictionsCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_cold_evictions_count",
+		Help:      "Blocks evicted from the block cache by its CLOCK-Pro cold hand. Cold-hand steps per cold eviction is about 1 normally; much higher means evictions walk long runs of hot and test entries while holding a shard's write lock, and block cache lookups on that shard wait.",
+	}, []string{
+		CacheNameLabel,
+	})
+
+	// #### Examples
+	//
+	// ```promql
+	// # Entries the cold hand passes per eviction
+	// sum by (pod_name) (rate(buildbuddy_remote_cache_pebble_cache_pebble_block_cache_clock_steps_count{hand="cold"}[5m]))
+	//   /
+	// sum by (pod_name) (rate(buildbuddy_remote_cache_pebble_cache_pebble_block_cache_clock_cold_evictions_count[5m]))
+	// ```
+
+	PebbleCachePebbleBlockCacheClockSizeBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_size_bytes",
+		Help:      "Bytes in the block cache by CLOCK-Pro page type. Test pages hold no data: their bytes are the sizes of the evicted blocks they remember.",
+	}, []string{
+		CacheNameLabel,
+		BlockCachePageTypeLabel,
+	})
+
+	PebbleCachePebbleBlockCacheClockEntries = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_entries",
+		Help:      "Entries in the block cache by CLOCK-Pro page type.",
+	}, []string{
+		CacheNameLabel,
+		BlockCachePageTypeLabel,
+	})
+
+	PebbleCachePebbleBlockCacheClockColdTargetBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_cold_target_bytes",
+		Help:      "The block cache's adaptive CLOCK-Pro cold target: how many bytes it aims to keep in cold pages. It grows when evicted blocks are requested again while still remembered as test pages, and shrinks as test pages expire.",
+	}, []string{
+		CacheNameLabel,
 	})
 
 	PebbleCachePebbleTableCacheRequestsCount = promauto.NewCounterVec(prometheus.CounterOpts{
