@@ -3,27 +3,12 @@
   "graphTooltip": 1,
   "panels": [
     {
-      "gridPos": {
-        "h": 9,
-        "w": 24,
-        "x": 0,
-        "y": 0
-      },
-      "id": 1,
-      "options": {
-        "content": "**What this watches:** PR #14218, and the new tree cache seed that comes after it. Gray dashed lines are the same time `compare` ago. Set `compare` far enough back to be before the change (for example, `2w` by the second week).\n\n**Release day:** the skip change should do nothing yet. Dedupe (#14307, already on by flag) likely ships in the same release, so bytes written or read may drop. Skipping is off, so \"What happened on a hit\" shows only `read`, even for old entries. A brief dip in hit rate during the rolling deploy is possible: old servers treat new-format entries as misses.\n\n**Step 1, skipping on for everyone:** big hits on old entries switch from `read` to `read_no_metadata`, so old-format share should start near 100%. It may fall slowly as new entries are written under the old seed. Little else should change.\n\n**Step 2, ramp the seed:** a new seed starts with an empty cache, so hit rate falls and writes rise first. Then hit rate should climb back while skipped goes up, and old-format share and bytes read go down.\n\n**Rollback:** remove the seed flag entry. Old entries still work until they are evicted. Never reuse a seed retired because its contents were bad.",
-        "mode": "markdown"
-      },
-      "title": "",
-      "type": "text"
-    },
-    {
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 9
+        "y": 0
       },
       "id": 2,
       "panels": [],
@@ -50,7 +35,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 10
+        "y": 1
       },
       "id": 3,
       "options": {
@@ -101,7 +86,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 10
+        "y": 1
       },
       "id": 4,
       "options": {
@@ -152,7 +137,7 @@
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 10
+        "y": 1
       },
       "id": 5,
       "options": {
@@ -203,7 +188,7 @@
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 10
+        "y": 1
       },
       "id": 6,
       "options": {
@@ -254,7 +239,7 @@
         "h": 4,
         "w": 4,
         "x": 16,
-        "y": 10
+        "y": 1
       },
       "id": 7,
       "options": {
@@ -305,7 +290,7 @@
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 10
+        "y": 1
       },
       "id": 8,
       "options": {
@@ -342,7 +327,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 5
       },
       "id": 9,
       "panels": [],
@@ -431,7 +416,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 15
+        "y": 6
       },
       "id": 10,
       "options": {
@@ -548,7 +533,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 15
+        "y": 6
       },
       "id": 11,
       "options": {
@@ -676,7 +661,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 15
       },
       "id": 12,
       "options": {
@@ -826,7 +811,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 24
+        "y": 15
       },
       "id": 13,
       "options": {
@@ -954,7 +939,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 33
+        "y": 24
       },
       "id": 14,
       "options": {
@@ -1082,7 +1067,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 33
+        "y": 24
       },
       "id": 15,
       "options": {
@@ -1156,7 +1141,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 42
+        "y": 33
       },
       "id": 16,
       "panels": [],
@@ -1245,7 +1230,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 43
+        "y": 34
       },
       "id": 17,
       "options": {
@@ -1362,7 +1347,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 43
+        "y": 34
       },
       "id": 18,
       "options": {
@@ -1490,7 +1475,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 52
+        "y": 43
       },
       "id": 19,
       "options": {
@@ -1629,7 +1614,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 52
+        "y": 43
       },
       "id": 20,
       "options": {
@@ -1757,7 +1742,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 61
+        "y": 52
       },
       "id": 21,
       "options": {
@@ -1885,7 +1870,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 61
+        "y": 52
       },
       "id": 22,
       "options": {
@@ -2013,7 +1998,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 70
+        "y": 61
       },
       "id": 23,
       "options": {
@@ -2163,7 +2148,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 70
+        "y": 61
       },
       "id": 24,
       "options": {
@@ -2215,7 +2200,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 79
+        "y": 70
       },
       "id": 25,
       "panels": [],
@@ -2303,7 +2288,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 71
       },
       "id": 26,
       "options": {
@@ -2431,7 +2416,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 71
       },
       "id": 27,
       "options": {
@@ -2581,7 +2566,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 89
+        "y": 80
       },
       "id": 28,
       "options": {
@@ -2709,7 +2694,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 89
+        "y": 80
       },
       "id": 29,
       "options": {
@@ -2837,7 +2822,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 98
+        "y": 89
       },
       "id": 30,
       "options": {
@@ -2954,7 +2939,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 98
+        "y": 89
       },
       "id": 31,
       "options": {
@@ -3071,7 +3056,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 107
+        "y": 98
       },
       "id": 32,
       "options": {
@@ -3188,7 +3173,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 107
+        "y": 98
       },
       "id": 33,
       "options": {
