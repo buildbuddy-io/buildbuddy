@@ -10,325 +10,6 @@
         "x": 0,
         "y": 0
       },
-      "id": 2,
-      "panels": [],
-      "title": "At a glance",
-      "type": "row"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Falls at each ramp step, then should recover.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "unit": "percentunit"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 0,
-        "y": 1
-      },
-      "id": 3,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}])) / sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-          "legendFormat": "",
-          "range": true,
-          "refId": "A"
-        }
-      ],
-      "title": "Tree cache hit rate",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Predicted 15-20% of all hits at full ramp.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "unit": "percentunit"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 4,
-        "y": 1
-      },
-      "id": 4,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "(sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"skipped\"}[${window}])) or vector(0)) / sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-          "legendFormat": "",
-          "range": true,
-          "refId": "A"
-        }
-      ],
-      "title": "Hits that skipped the read",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Big hits still on old entries. Goes toward 0 as the ramp finishes. No data until the skip flag is on.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "unit": "percentunit"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 8,
-        "y": 1
-      },
-      "id": 5,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "(sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"read_no_metadata\"}[${window}])) or vector(0)) / ((sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"skipped\"}[${window}])) or vector(0)) + (sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"read_no_metadata\"}[${window}])) or vector(0)) > 0)",
-          "legendFormat": "",
-          "range": true,
-          "refId": "A"
-        }
-      ],
-      "title": "Old-format share of skippable hits",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "1 = same as before. Predicted 0.25-0.30 at full ramp. Includes changes in traffic.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "unit": "percentunit"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 12,
-        "y": 1
-      },
-      "id": 6,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_bytes_transferred{region=\"${region}\", job=\"buildbuddy-app\", op=\"read\"}[${window}])) / sum(rate(buildbuddy_remote_cache_tree_cache_bytes_transferred{region=\"${region}\", job=\"buildbuddy-app\", op=\"read\"}[${window}] offset ${compare}))",
-          "legendFormat": "",
-          "range": true,
-          "refId": "A"
-        }
-      ],
-      "title": "Tree cache bytes read vs before",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "99% of GetTree calls finish within this time.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 16,
-        "y": 1
-      },
-      "id": 7,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(grpc_server_handling_seconds_bucket{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}])))",
-          "legendFormat": "",
-          "range": true,
-          "refId": "A"
-        }
-      ],
-      "title": "GetTree p99",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Share of GetTree calls that did not return OK.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "unit": "percentunit"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 4,
-        "x": 20,
-        "y": 1
-      },
-      "id": 8,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "(sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\", grpc_code!=\"OK\"}[${window}])) or vector(0)) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}]))",
-          "legendFormat": "",
-          "range": true,
-          "refId": "A"
-        }
-      ],
-      "title": "GetTree error rate",
-      "type": "stat"
-    },
-    {
-      "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 5
-      },
       "id": 9,
       "panels": [],
       "title": "Release health",
@@ -416,7 +97,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 6
+        "y": 1
       },
       "id": 10,
       "options": {
@@ -533,7 +214,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 6
+        "y": 1
       },
       "id": 11,
       "options": {
@@ -661,7 +342,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 15
+        "y": 10
       },
       "id": 12,
       "options": {
@@ -811,7 +492,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 15
+        "y": 10
       },
       "id": 13,
       "options": {
@@ -939,7 +620,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 19
       },
       "id": 14,
       "options": {
@@ -1067,7 +748,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 24
+        "y": 19
       },
       "id": 15,
       "options": {
@@ -1141,7 +822,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 33
+        "y": 28
       },
       "id": 16,
       "panels": [],
@@ -1230,7 +911,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 34
+        "y": 29
       },
       "id": 17,
       "options": {
@@ -1347,7 +1028,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 34
+        "y": 29
       },
       "id": 18,
       "options": {
@@ -1475,7 +1156,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 43
+        "y": 38
       },
       "id": 19,
       "options": {
@@ -1614,7 +1295,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 43
+        "y": 38
       },
       "id": 20,
       "options": {
@@ -1742,7 +1423,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 52
+        "y": 47
       },
       "id": 21,
       "options": {
@@ -1870,7 +1551,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 52
+        "y": 47
       },
       "id": 22,
       "options": {
@@ -1998,7 +1679,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 61
+        "y": 56
       },
       "id": 23,
       "options": {
@@ -2148,7 +1829,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 61
+        "y": 56
       },
       "id": 24,
       "options": {
@@ -2200,7 +1881,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 70
+        "y": 65
       },
       "id": 25,
       "panels": [],
@@ -2288,7 +1969,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 71
+        "y": 66
       },
       "id": 26,
       "options": {
@@ -2416,7 +2097,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 71
+        "y": 66
       },
       "id": 27,
       "options": {
@@ -2566,7 +2247,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 75
       },
       "id": 28,
       "options": {
@@ -2694,7 +2375,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 75
       },
       "id": 29,
       "options": {
@@ -2822,7 +2503,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 89
+        "y": 84
       },
       "id": 30,
       "options": {
@@ -2939,7 +2620,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 89
+        "y": 84
       },
       "id": 31,
       "options": {
@@ -3056,7 +2737,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 98
+        "y": 93
       },
       "id": 32,
       "options": {
@@ -3173,7 +2854,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 98
+        "y": 93
       },
       "id": 33,
       "options": {
