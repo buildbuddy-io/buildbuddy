@@ -507,7 +507,7 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 		}
 	}()
 
-	if !r.PlatformProperties.RecycleRunner {
+	if !r.PlatformProperties.RecycleRunner && r.PlatformProperties.WorkloadIsolationType != string(platform.FirecrackerContainerType) {
 		// If the container is not recyclable, then use `Run` to walk through
 		// the entire container lifecycle in a single step.
 		// TODO: Remove this `Run` method and call lifecycle methods directly.
@@ -555,7 +555,7 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 		return commandutil.ErrorResult(status.InternalErrorf("unexpected runner state %d; this should never happen", s))
 	}
 
-	if _, ok := persistentworker.Key(r.PlatformProperties, command.GetArguments()); ok {
+	if _, ok := persistentworker.Key(r.PlatformProperties, command.GetArguments()); ok && r.PlatformProperties.RecycleRunner {
 		return r.sendPersistentWorkRequest(ctx, command)
 	}
 
@@ -1725,6 +1725,13 @@ func (p *pool) TryRecycle(ctx context.Context, r interfaces.Runner, finishedClea
 	}()
 
 	if !cr.PlatformProperties.RecycleRunner {
+		if cr.PlatformProperties.WorkloadIsolationType == string(platform.FirecrackerContainerType) {
+			// The result is already published. Wait here so the scheduler keeps
+			// the task's resource reservation until the VM has been removed.
+			if err := cr.removeContainer(ctx); err != nil {
+				log.CtxErrorf(ctx, "Failed to remove Firecracker VM: %s", err)
+			}
+		}
 		return
 	}
 	p.mu.Lock()
