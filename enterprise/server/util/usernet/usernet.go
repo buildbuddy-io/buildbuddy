@@ -228,7 +228,7 @@ func newNetwork(ctx context.Context, gatewayCIDR string, enableExternalNetworkin
 		}
 	}()
 
-	n.netns, err = networking.CreateUniqueNetNamespace(ctx)
+	n.netns, err = networking.CreateAnonymousNetNamespace(ctx)
 	if err != nil {
 		return nil, status.WrapError(err, "create net namespace")
 	}
