@@ -1906,7 +1906,7 @@ export default class InvocationActionCardComponent extends React.Component<Props
                             </div>
                             {runnerMetadata?.persistentWorkerKey && (
                               <>
-                                <div className="metadata-title">Persistent worker stats</div>
+                                <div className="metadata-title">Persistent worker</div>
                                 <div>
                                   <div>
                                     Status:{" "}
