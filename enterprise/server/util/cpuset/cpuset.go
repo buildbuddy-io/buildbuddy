@@ -47,6 +47,8 @@ type CPULeaser struct {
 	leases []lease
 	load   map[int]int
 	nodes  map[int]*numaNode
+	// nextNode is the first node to try when nodes tie, so ties rotate.
+	nextNode int
 }
 
 type CPUInfo struct {
@@ -338,9 +340,12 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 		if d == 0 && best != nil {
 			d = cmp.Compare(load*len(best.cores), selectedLoad*len(node.cores))
 		}
-		if best == nil || d < 0 || (d == 0 && id < selectedNode) {
+		if best == nil || d < 0 || (d == 0 && l.beforeInRotation(id, selectedNode)) {
 			selectedNode, selectedLoad, selectedLoads, selectedSum = id, load, loads, sum
 		}
+	}
+	if options.numaNode == nil {
+		l.nextNode = selectedNode + 1
 	}
 	q := &coreHeap{cpuLoad: l.load}
 	if node := l.nodes[selectedNode]; node != nil {
@@ -406,6 +411,15 @@ func (l *CPULeaser) Acquire(milliCPU int64, taskID string, opts ...any) (int, []
 	return selectedNode, leaseSet, func() {
 		l.release(taskID)
 	}
+}
+
+// beforeInRotation reports whether node a comes before node b counting up
+// from l.nextNode and wrapping around.
+func (l *CPULeaser) beforeInRotation(a, b int) bool {
+	if aw, bw := a < l.nextNode, b < l.nextNode; aw != bw {
+		return bw
+	}
+	return a < b
 }
 
 func (l *CPULeaser) release(taskID string) {

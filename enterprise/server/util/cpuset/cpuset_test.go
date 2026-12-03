@@ -352,6 +352,39 @@ func TestNumaNodeFairness(t *testing.T) {
 	assert.Equal(t, len(cpus3), 4)
 }
 
+func TestTiedNumaNodesRotate(t *testing.T) {
+	flags.Set(t, "executor.cpu_leaser.enable", true)
+	flags.Set(t, "executor.cpu_leaser.overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.cpuset", "")
+
+	var topology []cpuset.CPUInfo
+	for i, node := range []int{2, 5, 7} {
+		for cpu := 4 * i; cpu < 4*(i+1); cpu++ {
+			topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: cpu, NumaNode: node})
+		}
+	}
+	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+	require.NoError(t, err)
+	// Released leases leave every node idle, so each acquire is a tie.
+	acquire := func(opts ...any) int {
+		node, _, release := cs.Acquire(1000, uuid.New(), opts...)
+		release()
+		return node
+	}
+	var nodes []int
+	for range 2 {
+		nodes = append(nodes, acquire())
+	}
+	// Pinned acquires don't move the rotation.
+	require.Equal(t, 2, acquire(cpuset.WithNumaNode(2)))
+	require.Equal(t, -1, acquire(cpuset.WithNumaNode(3)))
+	for range 3 {
+		nodes = append(nodes, acquire())
+	}
+	assert.Equal(t, []int{2, 5, 7, 2, 5}, nodes)
+}
+
 func TestWithNumaNode(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.enable", true)
 	flags.Set(t, "executor.cpu_leaser.overhead", 0)
