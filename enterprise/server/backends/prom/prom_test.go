@@ -216,8 +216,8 @@ func TestQueryRetry(t *testing.T) {
 			wantCalls:   4,
 		},
 		{
-			name:      "500 is not retried",
-			failures:  []int{http.StatusInternalServerError},
+			name:        "500 is not retried",
+			failures:    []int{http.StatusInternalServerError},
 			wantErrType: promapi.ErrServer,
 			wantErrMsg:  "server error: 500",
 			wantCalls:   1,
