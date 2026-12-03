@@ -1640,6 +1640,7 @@ export default class InvocationActionCardComponent extends React.Component<Props
     const digest = parseActionDigest(this.props.search.get("actionDigest") ?? "");
     if (!digest) return <></>;
     const vmMetadata = this.getAuxiliaryMetadata(firecracker.VMMetadata);
+    const runnerMetadata = this.getAuxiliaryMetadata(execution_stats.ExecutionAuxiliaryMetadata)?.runnerMetadata;
     const executionId = this.getExecutionId();
     const platformOverrides = this.getPlatformOverrides();
     const spawnResourceUsage = this.renderSpawnResourceUsage();
@@ -1903,6 +1904,20 @@ export default class InvocationActionCardComponent extends React.Component<Props
                             <div className="metadata-detail">
                               {this.state.actionResult.executionMetadata.executorId}
                             </div>
+                            {runnerMetadata?.persistentWorkerKey && (
+                              <>
+                                <div className="metadata-title">Persistent worker</div>
+                                <div>
+                                  <div>
+                                    Status:{" "}
+                                    {Number(runnerMetadata.taskNumber) > 1
+                                      ? "Warm (reused existing worker)"
+                                      : "Cold (started new worker)"}
+                                  </div>
+                                  <div>Task number: {Number(runnerMetadata.taskNumber)}</div>
+                                </div>
+                              </>
+                            )}
                             {vmMetadata && (
                               <>
                                 <div className="metadata-title">VM ID</div>
