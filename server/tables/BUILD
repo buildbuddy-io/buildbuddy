@@ -6,6 +6,7 @@ go_library(
     importpath = "github.com/buildbuddy-io/buildbuddy/server/tables",
     visibility = ["//visibility:public"],
     deps = [
+        "//proto:api_key_go_proto",
         "//proto:capability_go_proto",
         "//proto:group_go_proto",
         "//proto:usage_go_proto",
