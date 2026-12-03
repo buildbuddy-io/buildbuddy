@@ -824,6 +824,16 @@ func TestIPRulesRBE(t *testing.T) {
 	ctx = metadata.AppendToOutgoingContext(t.Context(),
 		authutil.APIKeyHeader, rbe.APIKey1,
 		authutil.ClientIdentityHeaderName, blockedIdentity,
+		"X-Forwarded-For", allowedIP,
+	)
+	_, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{
+		BlobDigests: []*repb.Digest{{Hash: strings.Repeat("a", 64), SizeBytes: 1}},
+	})
+	require.NoError(t, err, "RBE requests from blocked client at allowedIP should succeed")
+
+	ctx = metadata.AppendToOutgoingContext(t.Context(),
+		authutil.APIKeyHeader, rbe.APIKey1,
+		authutil.ClientIdentityHeaderName, blockedIdentity,
 		"X-Forwarded-For", blockedIP,
 	)
 	_, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{
