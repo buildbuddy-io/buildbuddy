@@ -766,7 +766,7 @@ func TestIPRulesRefresh(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		return findMissingFrom(ipB) == nil && status.IsPermissionDeniedError(findMissingFrom(ipA))
-	}, 45*time.Second, 100*time.Millisecond)
+	}, 30*time.Second, 100*time.Millisecond)
 }
 
 func TestIPRulesRBE(t *testing.T) {
