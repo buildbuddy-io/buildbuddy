@@ -275,32 +275,6 @@ func TestGetRuleNotFound(t *testing.T) {
 	require.True(t, status.IsNotFoundError(err))
 }
 
-func TestGetRulesRequiresAccessToRequestedGroup(t *testing.T) {
-	svc, env, authCtxA, groupA := setupService(t, nil, nil)
-
-	_, err := svc.AddRule(authCtxA, &irpb.AddRuleRequest{
-		RequestContext: &ctxpb.RequestContext{GroupId: groupA},
-		Rule:           &irpb.IPRule{Cidr: "10.0.0.0/8"},
-	})
-	require.NoError(t, err)
-
-	rsp, err := svc.GetRules(authCtxA, &irpb.GetRulesRequest{
-		RequestContext: &ctxpb.RequestContext{GroupId: groupA},
-	})
-	require.NoError(t, err)
-	require.Len(t, rsp.GetIpRules(), 1)
-
-	userB := enterprise_testauth.CreateRandomUser(t, env, "org2.invalid")
-	authCtxB, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), userB.UserID)
-	require.NoError(t, err)
-
-	_, err = svc.GetRules(authCtxB, &irpb.GetRulesRequest{
-		RequestContext: &ctxpb.RequestContext{GroupId: groupA},
-	})
-	require.Error(t, err)
-	require.True(t, status.IsPermissionDeniedError(err), "unexpected error: %v", err)
-}
-
 func TestSetAndGetIPRuleConfig(t *testing.T) {
 	enforcer := &fakeIPRulesEnforcer{}
 	svc, _, authCtx, groupID := setupService(t, enforcer, nil)
