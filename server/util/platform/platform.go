@@ -155,6 +155,7 @@ const (
 	LinuxOperatingSystemName    = "linux"
 	defaultOperatingSystemName  = LinuxOperatingSystemName
 	DarwinOperatingSystemName   = "darwin"
+	MacOSOperatingSystemName    = "macos"
 	WindowsOperatingSystemName  = "windows"
 
 	CPUArchitecturePropertyName = "Arch"
@@ -457,6 +458,24 @@ const (
 	SandboxContainerType     ContainerType = "sandbox"
 )
 
+// NormalizeOS returns the canonical name for a platform operating system.
+func NormalizeOS(os string) string {
+	os = strings.ToLower(strings.TrimSpace(os))
+	if os == DarwinOperatingSystemName {
+		return MacOSOperatingSystemName
+	}
+	return os
+}
+
+// SchedulingOS normalizes the OS and preserves the existing macOS scheduler wire value and Redis pool keys.
+func SchedulingOS(os string) string {
+	os = NormalizeOS(os)
+	if os == MacOSOperatingSystemName {
+		return DarwinOperatingSystemName
+	}
+	return os
+}
+
 // ParseProperties parses the client provided properties into a struct.
 //
 // Within the executor, the returned properties should only be used *after*
@@ -593,7 +612,7 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 
 	return &Properties{
 		UseGenericSnapshot:        boolProp(m, UseGenericSnapshotPropertyName, false),
-		OS:                        strings.ToLower(stringProp(m, OperatingSystemPropertyName, defaultOperatingSystemName)),
+		OS:                        NormalizeOS(stringProp(m, OperatingSystemPropertyName, defaultOperatingSystemName)),
 		Arch:                      strings.ToLower(stringProp(m, CPUArchitecturePropertyName, defaultCPUArchitecture)),
 		Pool:                      strings.ToLower(pool),
 		PoolType:                  poolType,

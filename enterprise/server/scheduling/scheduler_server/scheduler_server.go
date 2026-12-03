@@ -168,9 +168,6 @@ const (
 	// How often we revalidate credentials for an open registration stream.
 	checkRegistrationCredentialsInterval = 5 * time.Minute
 
-	// Platform property value corresponding with the darwin (Mac) operating system.
-	darwinOperatingSystemName = "darwin"
-
 	// Platform property value corresponding with the Windows operating system.
 	windowsOperatingSystemName = "windows"
 
@@ -380,7 +377,7 @@ func (h *executorHandle) setRegistration(r *scpb.ExecutionNode) {
 }
 
 func (h *executorHandle) nodePoolKey(node *scpb.ExecutionNode) nodePoolKey {
-	key := nodePoolKey{os: node.GetOsFamily(), arch: node.GetArch(), pool: node.GetPool()}
+	key := nodePoolKey{os: platform.SchedulingOS(node.GetOsFamily()), arch: node.GetArch(), pool: node.GetPool()}
 	if h.scheduler.enableUserOwnedExecutors {
 		key.groupID = h.groupID
 	}
@@ -1190,7 +1187,7 @@ func (np *nodePool) NodeCount(ctx context.Context, taskSize *scpb.TaskSize, isol
 	defer np.mu.Unlock()
 
 	if len(np.nodes) == 0 {
-		return 0, status.UnavailableErrorf("No registered executors in pool %q with os %q with arch %q.", np.key.pool, np.key.os, np.key.arch)
+		return 0, status.UnavailableErrorf("No registered executors in pool %q with os %q with arch %q.", np.key.pool, platform.NormalizeOS(np.key.os), np.key.arch)
 	}
 
 	// Track resource constraints separately from isolation type constraints so
@@ -1208,10 +1205,10 @@ func (np *nodePool) NodeCount(ctx context.Context, taskSize *scpb.TaskSize, isol
 	}
 
 	if fitCount == 0 {
-		return 0, errTaskSizeTooLarge(np.key.pool, np.key.os, np.key.arch, taskSize)
+		return 0, errTaskSizeTooLarge(np.key.pool, platform.NormalizeOS(np.key.os), np.key.arch, taskSize)
 	}
 	if compatibleCount == 0 {
-		return 0, errIsolationTypeUnsupported(np.key.pool, np.key.os, np.key.arch, isolationType)
+		return 0, errIsolationTypeUnsupported(np.key.pool, platform.NormalizeOS(np.key.os), np.key.arch, isolationType)
 	}
 
 	return compatibleCount, nil
@@ -1742,14 +1739,14 @@ func (s *SchedulerServer) getPoolOverrideFromExperiments(ctx context.Context, os
 }
 
 func (s *SchedulerServer) GetPoolInfo(ctx context.Context, os, arch, requestedPool, originalPool, workflowID string, poolType platform.PoolType) (*interfaces.PoolInfo, error) {
-	poolInfo, err := s.getPoolInfo(ctx, os, arch, requestedPool, workflowID, poolType)
+	poolInfo, err := s.getPoolInfo(ctx, platform.NormalizeOS(os), arch, requestedPool, workflowID, poolType)
 	if err != nil {
 		return nil, err
 	}
 	// Now that we know the pool we would normally route to, feed that into the
 	// experiment context and use that to potentially reroute to a different
 	// pool.
-	if override := s.getPoolOverrideFromExperiments(ctx, os, arch, poolInfo, originalPool); override != nil {
+	if override := s.getPoolOverrideFromExperiments(ctx, platform.SchedulingOS(os), arch, poolInfo, originalPool); override != nil {
 		return override, nil
 	}
 
@@ -1783,8 +1780,8 @@ func (s *SchedulerServer) getPoolInfo(ctx context.Context, os, arch, requestedPo
 	user, err := s.env.GetAuthenticator().AuthenticatedUser(ctx)
 	if err != nil {
 		if s.env.GetAuthenticator().AnonymousUsageEnabled(ctx) {
-			if s.forceUserOwnedDarwinExecutors && os == darwinOperatingSystemName {
-				return nil, status.FailedPreconditionErrorf("Darwin remote build execution is not enabled for anonymous requests.")
+			if s.forceUserOwnedDarwinExecutors && os == platform.MacOSOperatingSystemName {
+				return nil, status.FailedPreconditionErrorf("macOS remote build execution is not enabled for anonymous requests.")
 			}
 			if s.forceUserOwnedWindowsExecutors && os == windowsOperatingSystemName {
 				return nil, status.FailedPreconditionErrorf("Windows remote build execution is not enabled for anonymous requests.")
@@ -1807,7 +1804,7 @@ func (s *SchedulerServer) getPoolInfo(ctx context.Context, os, arch, requestedPo
 	if user.GetUseGroupOwnedExecutors() && poolType != platform.PoolTypeShared {
 		return selfHostedPool, nil
 	}
-	if s.forceUserOwnedDarwinExecutors && os == darwinOperatingSystemName {
+	if s.forceUserOwnedDarwinExecutors && os == platform.MacOSOperatingSystemName {
 		return selfHostedPool, nil
 	}
 	if s.forceUserOwnedWindowsExecutors && os == windowsOperatingSystemName {
@@ -2594,7 +2591,7 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 			log.CtxInfof(ctx, "LeaseTask task successfully claimed by executor %q", executorID)
 
 			key = nodePoolKey{
-				os:      task.metadata.GetOs(),
+				os:      platform.SchedulingOS(task.metadata.GetOs()),
 				arch:    task.metadata.GetArch(),
 				pool:    task.metadata.GetPool(),
 				groupID: task.metadata.GetExecutorGroupId(),
@@ -2927,7 +2924,7 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 	ctx = log.EnrichContext(ctx, log.ExecutionIDKey, enqueueRequest.GetTaskId())
 
 	groupID := enqueueRequest.GetSchedulingMetadata().GetExecutorGroupId()
-	os := enqueueRequest.GetSchedulingMetadata().GetOs()
+	os := platform.SchedulingOS(enqueueRequest.GetSchedulingMetadata().GetOs())
 	arch := enqueueRequest.GetSchedulingMetadata().GetArch()
 	pool := enqueueRequest.GetSchedulingMetadata().GetPool()
 	hostnamePattern := enqueueRequest.GetSchedulingMetadata().GetHostnamePattern()
@@ -3770,7 +3767,8 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 	executors := make([]*scpb.Executor, len(registeredNodes))
 	for i, regNode := range registeredNodes {
 		node := regNode.GetRegistration()
-		isDarwinExecutor := strings.EqualFold(node.OsFamily, platform.DarwinOperatingSystemName)
+		node.OsFamily = platform.NormalizeOS(node.GetOsFamily())
+		isMacOSExecutor := node.OsFamily == platform.MacOSOperatingSystemName
 		isWindowsExecutor := strings.EqualFold(node.OsFamily, platform.WindowsOperatingSystemName)
 		executors[i] = &scpb.Executor{
 			Node: node,
@@ -3778,7 +3776,7 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 				groupID == *sharedExecutorPoolGroupID ||
 				(s.enableUserOwnedExecutors &&
 					(g.UseGroupOwnedExecutors ||
-						(s.forceUserOwnedDarwinExecutors && isDarwinExecutor) ||
+						(s.forceUserOwnedDarwinExecutors && isMacOSExecutor) ||
 						(s.forceUserOwnedWindowsExecutors && isWindowsExecutor))),
 			LastCheckInTime: regNode.GetLastPingTime(),
 		}

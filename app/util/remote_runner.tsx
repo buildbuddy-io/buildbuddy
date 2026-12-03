@@ -48,7 +48,11 @@ export function triggerRemoteRun(
     platformProps = new Map<string, string>();
   }
 
-  if (!platformProps.has("container-image") && platformProps.get("OSFamily") !== "darwin") {
+  if (
+    !platformProps.has("container-image") &&
+    platformProps.get("OSFamily") !== "darwin" &&
+    platformProps.get("OSFamily") !== "macos"
+  ) {
     platformProps.set("container-image", DEFAULT_CONTAINER_IMAGE);
   }
 

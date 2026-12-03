@@ -507,7 +507,7 @@ executors.
    file called `buildbuddy.yaml` at the root of your repo. See the
    [Example config](#example-config) for a starting point.
 
-3. Set `os: "darwin"` on the workflow action that you would like to build
+3. Set `os: "macos"` on the workflow action that you would like to build
    on macOS. For Apple silicon (ARM-based) Macs, add `arch: "arm64"` as
    well. Note: if you copy another action as a starting point, be sure to
    give the new action a unique name:
@@ -515,7 +515,7 @@ executors.
 ```yaml title="buildbuddy.yaml"
 actions:
   - name: "Test all targets (Mac)"
-    os: "darwin" # <-- add this line
+    os: "macos" # <-- add this line
     arch: "arm64" # <-- add this line for Apple silicon (ARM-based) Macs only
     triggers:
       push:
@@ -568,12 +568,12 @@ A named group of Bazel commands that run when triggered.
   in GitHub.
 - **`triggers`** ([`Triggers`](#triggers)): The triggers that should cause this action to be run.
 - **`os`** (`string`): The operating system on which to run the workflow.
-  Defaults to `"linux"`. `"darwin"` (macOS) is also supported, but
+  Defaults to `"linux"`. `"macos"` (also accepted as `"darwin"`) is supported, but
   requires using self-hosted Mac executors running on a dedicated
   `workflows` pool.
 - **`arch`** (`string`): The CPU architecture of the workflow runner.
   Defaults to `"amd64"`. `"arm64"` is also supported when running under
-  `os: "darwin"`, but requires using self-hosted Apple silicon (ARM-based)
+  `os: "macos"`, but requires using self-hosted Apple silicon (ARM-based)
   Mac executors running on a dedicated `workflows` pool.
 - **`pool`** (`string`): The executor pool name for running workflows.
   This option has no effect unless `self_hosted: true` is also specified.

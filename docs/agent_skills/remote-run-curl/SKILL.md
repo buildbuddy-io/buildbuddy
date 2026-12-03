@@ -88,7 +88,7 @@ https://app.buildbuddy.io/api/v1/GetInvocation
 Environment variables can be set on the remote runner with the `env` field. It expects a map as input.
 
 Other configuration can be set in the `platform_properties` field, which is also a map.
-Valid values of `OSFamily` are `linux` and `darwin`.
+Valid values of `OSFamily` are `linux` and `macos`.
 Valid values of `Arch` are `amd64` and `arm64`.
 The `container-image` field expects a docker URL like `docker://<URL>`.
 
