@@ -25,6 +25,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/capabilities_server_proxy"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/clientidentity"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/content_addressable_storage_server_proxy"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/ip_rules_enforcer"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/local_crypter"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/test/integration/remote_execution/rbetest"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -711,7 +712,7 @@ func TestIPRulesRefresh(t *testing.T) {
 	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
 	require.NoError(t, claims.Init())
 	flags.Set(t, "auth.ip_rules.enable", true)
-	flags.Set(t, "auth.ip_rules.cache_ttl", time.Second)
+	flags.Set(t, "auth.ip_rules.cache_ttl", 10*time.Minute)
 	flags.Set(t, "auth.trust_xforwardedfor_header", true)
 	flags.Set(t, "app.client_identity.client", "cache-proxy")
 	flags.Set(t, "app.client_identity.key", "key")
@@ -732,7 +733,15 @@ func TestIPRulesRefresh(t *testing.T) {
 	adminCtx := rbe.WithUserID(t.Context(), rbe.UserID1)
 
 	enableIPRules(t, bbs, adminCtx, rbe.GroupID1, ipA)
-	cas := rbe.AddCacheProxy().GetContentAddressableStorageClient()
+	fakeClock := clockwork.NewFakeClock()
+	cas := rbe.AddCacheProxyWithOptions(&rbetest.CacheProxyOptions{
+		EnvModifier: func(env *testenv.TestEnv) {
+			realClock := env.GetClock()
+			env.SetClock(fakeClock)
+			require.NoError(t, ip_rules_enforcer.Register(env))
+			env.SetClock(realClock)
+		},
+	}).GetContentAddressableStorageClient()
 
 	findMissingFrom := func(ip string) error {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -764,9 +773,11 @@ func TestIPRulesRefresh(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	fakeClock.BlockUntil(1)
+	fakeClock.Advance(6 * time.Minute)
 	require.Eventually(t, func() bool {
 		return findMissingFrom(ipB) == nil && status.IsPermissionDeniedError(findMissingFrom(ipA))
-	}, 30*time.Second, 100*time.Millisecond)
+	}, 10*time.Second, 100*time.Millisecond)
 }
 
 func TestIPRulesRBE(t *testing.T) {

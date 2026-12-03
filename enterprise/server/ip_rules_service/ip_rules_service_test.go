@@ -386,7 +386,6 @@ func TestGetIPRules_ClientIdentityWithoutUser_ReturnsRules(t *testing.T) {
 	require.Len(t, rsp.GetIpRules(), 1)
 	require.Equal(t, "1.2.3.4/32", rsp.GetIpRules()[0].GetCidr())
 
-	enterprise_testenv.AddClientIdentity(t, env.(*testenv.TestEnv), "qux")
 	ctx = contextWithClientIdentity(t, context.Background(), env.GetClientIdentityService(), "qux")
 	_, err = svc.GetIPRules(ctx, &irpb.GetRulesRequest{
 		RequestContext: &ctxpb.RequestContext{GroupId: groupID},
