@@ -365,6 +365,28 @@ func TestGetIPRules_TwoClientsPermitted_AllowedAndRejected(t *testing.T) {
 	require.True(t, status.IsInvalidArgumentError(err))
 }
 
+func TestGetIPRules_ClientIdentityWithoutUser_ReturnsRules(t *testing.T) {
+	flags.Set(t, "auth.ip_rules.permitted_clients", []string{"cache-proxy"})
+
+	svc, env, authCtx, groupID := setupService(t, nil, nil)
+	enterprise_testenv.AddClientIdentity(t, env.(*testenv.TestEnv), "cache-proxy")
+	setGroupEnforcement(t, authCtx, env, groupID, true)
+
+	_, err := svc.AddRule(authCtx, &irpb.AddRuleRequest{
+		RequestContext: &ctxpb.RequestContext{GroupId: groupID},
+		Rule:           &irpb.IPRule{Cidr: "1.2.3.4/32"},
+	})
+	require.NoError(t, err)
+
+	ctx := contextWithClientIdentity(t, context.Background(), env.GetClientIdentityService(), "cache-proxy")
+	rsp, err := svc.GetIPRules(ctx, &irpb.GetRulesRequest{
+		RequestContext: &ctxpb.RequestContext{GroupId: groupID},
+	})
+	require.NoError(t, err)
+	require.Len(t, rsp.GetIpRules(), 1)
+	require.Equal(t, "1.2.3.4/32", rsp.GetIpRules()[0].GetCidr())
+}
+
 func TestGetIPRules_EnforcementDisabled_ReturnsEmpty(t *testing.T) {
 	flags.Set(t, "auth.ip_rules.permitted_clients", []string{"foo"})
 
