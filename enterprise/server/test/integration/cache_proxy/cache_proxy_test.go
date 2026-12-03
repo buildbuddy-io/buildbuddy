@@ -706,6 +706,69 @@ func TestIPRules(t *testing.T) {
 	require.Error(t, err, "Requests from blockedIP should fail")
 }
 
+func TestIPRulesRefresh(t *testing.T) {
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
+	flags.Set(t, "auth.ip_rules.enable", true)
+	flags.Set(t, "auth.ip_rules.cache_ttl", time.Second)
+	flags.Set(t, "auth.trust_xforwardedfor_header", true)
+	flags.Set(t, "app.client_identity.client", "cache-proxy")
+	flags.Set(t, "app.client_identity.key", "key")
+	flags.Set(t, "auth.ip_rules.permitted_clients", []string{"cache-proxy"})
+
+	rbe := rbetest.NewRBETestEnv(t)
+	backend := rbe.AddBuildBuddyServer()
+
+	flags.Set(t, "auth.ip_rules.remote.target", backend.GRPCAddress())
+
+	const ipA = "1.2.3.4"
+	const ipB = "9.9.9.9"
+
+	backendConn, err := grpc_client.DialSimple(backend.GRPCAddress())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, backendConn.Close()) })
+	bbs := bbspb.NewBuildBuddyServiceClient(backendConn)
+	adminCtx := rbe.WithUserID(t.Context(), rbe.UserID1)
+
+	enableIPRules(t, bbs, adminCtx, rbe.GroupID1, ipA)
+	cas := rbe.AddCacheProxy().GetContentAddressableStorageClient()
+
+	findMissingFrom := func(ip string) error {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		ctx = metadata.AppendToOutgoingContext(ctx,
+			authutil.APIKeyHeader, rbe.APIKey1,
+			"X-Forwarded-For", ip,
+		)
+		_, err := cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{
+			BlobDigests: []*repb.Digest{{Hash: strings.Repeat("a", 64), SizeBytes: 1}},
+		})
+		return err
+	}
+	require.NoError(t, findMissingFrom(ipA))
+	require.True(t, status.IsPermissionDeniedError(findMissingFrom(ipB)))
+
+	adminCtx = metadata.AppendToOutgoingContext(adminCtx, "X-Forwarded-For", ipA)
+	rsp, err := bbs.GetIPRules(adminCtx, &iprpb.GetRulesRequest{
+		RequestContext: &ctxpb.RequestContext{GroupId: rbe.GroupID1},
+	})
+	require.NoError(t, err)
+	require.Len(t, rsp.GetIpRules(), 1)
+	_, err = bbs.UpdateIPRule(adminCtx, &iprpb.UpdateRuleRequest{
+		RequestContext: &ctxpb.RequestContext{GroupId: rbe.GroupID1},
+		Rule: &iprpb.IPRule{
+			IpRuleId: rsp.GetIpRules()[0].GetIpRuleId(),
+			Cidr:     ipB + "/32",
+		},
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return findMissingFrom(ipB) == nil && status.IsPermissionDeniedError(findMissingFrom(ipA))
+	}, 45*time.Second, 100*time.Millisecond)
+}
+
 func TestIPRulesRBE(t *testing.T) {
 	// The proxy enforces IP rules only on requests it authenticated, which
 	// requires ES256 JWTs from the backend.
