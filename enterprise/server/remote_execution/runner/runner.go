@@ -1693,9 +1693,11 @@ func (p *pool) remove(r *taskRunner) {
 
 func (p *pool) finalize(ctx context.Context, r *taskRunner) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.remove(r)
-	r.RemoveInBackground(ctx)
+	p.mu.Unlock()
+	if err := r.RemoveWithTimeout(ctx); err != nil {
+		log.CtxErrorf(ctx, "Failed to remove runner %s: %s", r, err)
+	}
 }
 
 // TryRecycle either adds r back to the pool if appropriate, or removes it,
@@ -1725,13 +1727,6 @@ func (p *pool) TryRecycle(ctx context.Context, r interfaces.Runner, finishedClea
 	}()
 
 	if !cr.PlatformProperties.RecycleRunner {
-		if cr.PlatformProperties.WorkloadIsolationType == string(platform.FirecrackerContainerType) {
-			// The result is already published. Wait here so the scheduler keeps
-			// the task's resource reservation until the VM has been removed.
-			if err := cr.removeContainer(ctx); err != nil {
-				log.CtxErrorf(ctx, "Failed to remove Firecracker VM: %s", err)
-			}
-		}
 		return
 	}
 	p.mu.Lock()
