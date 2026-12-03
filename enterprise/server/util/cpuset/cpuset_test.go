@@ -352,6 +352,70 @@ func TestNumaNodeFairness(t *testing.T) {
 	assert.Equal(t, len(cpus3), 4)
 }
 
+func TestTiedNumaNodesRotate(t *testing.T) {
+	flags.Set(t, "executor.cpu_leaser.enable", true)
+	flags.Set(t, "executor.cpu_leaser.overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.cpuset", "")
+
+	var topology []cpuset.CPUInfo
+	for i, node := range []int{2, 5, 7} {
+		for cpu := 4 * i; cpu < 4*(i+1); cpu++ {
+			topology = append(topology, cpuset.CPUInfo{Processor: cpu, CoreID: cpu, NumaNode: node})
+		}
+	}
+	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: topology})
+	require.NoError(t, err)
+	// Released leases leave every node idle, so each acquire is a tie.
+	acquire := func(opts ...any) int {
+		node, _, release := cs.Acquire(1000, uuid.New(), opts...)
+		release()
+		return node
+	}
+	var nodes []int
+	for range 2 {
+		nodes = append(nodes, acquire())
+	}
+	// Pinned acquires don't move the rotation.
+	require.Equal(t, 2, acquire(cpuset.WithNumaNode(2)))
+	require.Equal(t, -1, acquire(cpuset.WithNumaNode(3)))
+	for range 3 {
+		nodes = append(nodes, acquire())
+	}
+	assert.Equal(t, []int{2, 5, 7, 2, 5}, nodes)
+}
+
+func TestWithNumaNode(t *testing.T) {
+	flags.Set(t, "executor.cpu_leaser.enable", true)
+	flags.Set(t, "executor.cpu_leaser.overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.min_overhead", 0)
+	flags.Set(t, "executor.cpu_leaser.cpuset", "0:0-3,1:128-131")
+
+	cs, err := cpuset.NewLeaser(cpuset.LeaserOpts{SystemCPUs: getTestCPUs()})
+	require.NoError(t, err)
+	// Load node 1 more heavily than node 0.
+	_, busy, cancelBusy := cs.Acquire(2000, uuid.New(), cpuset.WithNumaNode(1))
+	defer cancelBusy()
+	require.Len(t, busy, 2)
+	for _, cpu := range busy {
+		require.Contains(t, []int{128, 129, 130, 131}, cpu)
+	}
+
+	// The requested node is used even though node 0 is less loaded, and the
+	// least loaded CPUs on it are chosen.
+	task := uuid.New()
+	node, cpus, cancel := cs.Acquire(2000, task, cpuset.WithNoOverhead(), cpuset.WithNumaNode(1))
+	assert.Equal(t, 1, node)
+	assert.Len(t, cpus, 2)
+	for _, cpu := range cpus {
+		assert.Contains(t, []int{128, 129, 130, 131}, cpu)
+		assert.NotContains(t, busy, cpu)
+	}
+
+	cancel()
+	assert.NotContains(t, cs.TestOnlyGetOpenLeases(), task)
+}
+
 func TestNumaNodesAreNotSplit(t *testing.T) {
 	flags.Set(t, "executor.cpu_leaser.enable", true)
 	flags.Set(t, "executor.cpu_leaser.overhead", 0)
