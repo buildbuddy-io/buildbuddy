@@ -703,7 +703,7 @@ func TestIPRules(t *testing.T) {
 	_, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{
 		BlobDigests: []*repb.Digest{{Hash: strings.Repeat("a", 64), SizeBytes: 1}},
 	})
-	require.Error(t, err, "Requests from blockedIP should fail")
+	require.True(t, status.IsPermissionDeniedError(err), "Requests from blockedIP should fail with PermissionDenied, got: %v", err)
 }
 
 func TestIPRulesRefresh(t *testing.T) {
@@ -776,6 +776,7 @@ func TestIPRulesRBE(t *testing.T) {
 	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
 	require.NoError(t, claims.Init())
 	flags.Set(t, "auth.ip_rules.enable", true)
+	flags.Set(t, "auth.ip_rules.permitted_clients", []string{"cache-proxy"})
 	flags.Set(t, "auth.trust_xforwardedfor_header", true)
 	flags.Set(t, "app.client_identity.client", "cache-proxy")
 	flags.Set(t, "app.client_identity.key", "key")
@@ -828,7 +829,7 @@ func TestIPRulesRBE(t *testing.T) {
 	_, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{
 		BlobDigests: []*repb.Digest{{Hash: strings.Repeat("a", 64), SizeBytes: 1}},
 	})
-	require.Error(t, err, "RBE requests from blocked client should fail")
+	require.True(t, status.IsPermissionDeniedError(err), "RBE requests from blocked client should fail with PermissionDenied, got: %v", err)
 }
 
 func BenchmarkActionCacheTTLFullBuildWithProxyAppLatency(b *testing.B) {
