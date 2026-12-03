@@ -212,7 +212,7 @@ func layoutWith(inodes inodeList, groups, inodesPerGroup uint64) (*blockLayout, 
 		}
 		leafBlocks := divCeil(uint64(len(in.extents)), maxLeafExtents)
 		if leafBlocks > maxInodeExtents {
-			return nil, fmt.Errorf("%s: file of %d bytes needs more extents than an image can hold", in.hostPath, in.size)
+			return nil, fmt.Errorf("%s: file of %d bytes needs more extents than an image can hold", in.path, in.size)
 		}
 		for range leafBlocks {
 			block, err := a.contiguous(1)
@@ -239,7 +239,7 @@ func (l *blockLayout) groupUsedBlocks(g uint64) bitset {
 }
 
 // inodesUsedInGroup returns how many inodes of the group are in use.
-// treeWalker numbers the inodes in the order that it visits them, so each
+// treeBuilder numbers the inodes in the order that they are added, so each
 // group fills up before the next one starts.
 func (l *blockLayout) inodesUsedInGroup(usedInodes, g uint64) uint64 {
 	if usedInodes <= g*l.inodesPerGroup {

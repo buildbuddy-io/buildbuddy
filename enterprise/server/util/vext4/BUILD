@@ -14,6 +14,14 @@ go_library(
     ],
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vext4",
     target_compatible_with = ["@platforms//os:linux"],
+    deps = select({
+        "@io_bazel_rules_go//go/platform:linux": [
+            "//proto:remote_execution_go_proto",
+            "//server/cache/dirtools",
+            "//server/remote_cache/digest",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 go_test(
@@ -40,6 +48,8 @@ go_test(
             ":vext4",
             "//enterprise/server/remote_execution/vbd",
             "//enterprise/server/util/ext4",
+            "//proto:remote_execution_go_proto",
+            "//server/remote_cache/digest",
             "//server/testutil/testfs",
             "@com_github_stretchr_testify//require",
             "@org_golang_x_sys//unix",
