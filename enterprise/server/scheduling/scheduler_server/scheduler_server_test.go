@@ -1708,16 +1708,14 @@ func scheduleTaskForGroup(ctx context.Context, t *testing.T, env environment.Env
 	return req.GetTaskId()
 }
 
-// configureLeaseTaskGroupCheck configures the task access check enforcement
-// experiment for the given env: enforcement is on or off by default, with a
-// targeting rule that turns it off for the excluded task owner groups.
-func configureLeaseTaskGroupCheck(t *testing.T, env *testenv.TestEnv, enforce bool, excludedGroupIDs []string) {
+// configureLeaseTaskGroupCheck installs an experiment that can exempt task owner groups.
+func configureLeaseTaskGroupCheck(t *testing.T, enforce bool, excludedGroupIDs []string) {
 	defaultVariant := "off"
 	if enforce {
 		defaultVariant = "on"
 	}
 	fp := newTestFlagProvider(t, map[string]memprovider.InMemoryFlag{
-		checkTaskAccessExperiment: {
+		taskAccessCheck.Name(): {
 			State:          memprovider.Enabled,
 			DefaultVariant: defaultVariant,
 			Variants:       map[string]any{"on": true, "off": false},
@@ -1729,7 +1727,8 @@ func configureLeaseTaskGroupCheck(t *testing.T, env *testenv.TestEnv, enforce bo
 			}),
 		},
 	})
-	env.SetExperimentFlagProvider(fp)
+	expflag.SetFlagProvider(fp)
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
 }
 
 func TestLeaseTask_GroupCheck(t *testing.T) {
@@ -1740,7 +1739,8 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// Experiment config, or nil if the experiment is not configured.
-		experiment *experiment
+		experiment     *experiment
+		disableViaFlag bool
 		// User the executor authenticates as, or "" for an unauthenticated
 		// executor.
 		executorUser string
@@ -1756,16 +1756,24 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 			name:         "not configured: caller is a different group",
 			executorUser: "user2",
 			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
 			name:         "not configured: caller is unauthenticated",
 			executorUser: "",
 			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
 			name:         "not configured: anonymous task is not checked",
 			executorUser: "user2",
 			taskGroupID:  interfaces.AuthAnonymousUser,
+		},
+		{
+			name:           "disabled via server flag without flagd",
+			disableViaFlag: true,
+			executorUser:   "user2",
+			taskGroupID:    "group1",
 		},
 		{
 			name:         "not enforced: caller is a different group",
@@ -1814,10 +1822,13 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
-			if test.experiment != nil {
-				configureLeaseTaskGroupCheck(t, env, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			if test.disableViaFlag {
+				flags.Set(t, "remote_execution.task_access_check", false)
 			}
+			if test.experiment != nil {
+				configureLeaseTaskGroupCheck(t, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			}
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 			executorCtx := context.Background()
 			if test.executorUser != "" {
 				executorCtx = authenticatedContext(t, env, test.executorUser)
@@ -1855,7 +1866,8 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// Experiment config, or nil if the experiment is not configured.
-		experiment *experiment
+		experiment     *experiment
+		disableViaFlag bool
 		// User the re-enqueue request authenticates as, or "" for an
 		// unauthenticated request.
 		callerUser   string
@@ -1863,14 +1875,22 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 		wantRejected bool
 	}{
 		{
-			name:        "not configured: caller is a different group",
-			callerUser:  "user2",
-			taskGroupID: "group1",
+			name:         "not configured: caller is a different group",
+			callerUser:   "user2",
+			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
-			name:        "not configured: caller is unauthenticated",
-			callerUser:  "",
-			taskGroupID: "group1",
+			name:         "not configured: caller is unauthenticated",
+			callerUser:   "",
+			taskGroupID:  "group1",
+			wantRejected: true,
+		},
+		{
+			name:           "disabled via server flag without flagd",
+			disableViaFlag: true,
+			callerUser:     "user2",
+			taskGroupID:    "group1",
 		},
 		{
 			name:        "enforced: caller matches task owner",
@@ -1906,10 +1926,13 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
-			if test.experiment != nil {
-				configureLeaseTaskGroupCheck(t, env, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			if test.disableViaFlag {
+				flags.Set(t, "remote_execution.task_access_check", false)
 			}
+			if test.experiment != nil {
+				configureLeaseTaskGroupCheck(t, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			}
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 			callerCtx := context.Background()
 			if test.callerUser != "" {
 				callerCtx = authenticatedContext(t, env, test.callerUser)
