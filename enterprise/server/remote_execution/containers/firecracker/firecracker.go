@@ -111,6 +111,7 @@ var (
 	genericVMPoolMaxSize                  = flag.Int("executor.firecracker_generic_vm_pool_max_size", 0, "Max VMs per generic snapshot shape to restore ahead of time, so that tasks only need to attach their container root. Each pool grows when tasks arrive faster than it can restore VMs, and shrinks as demand falls. 0 disables pooling.")
 	genericVMPoolIdleTTL                  = flag.Duration("executor.firecracker_generic_vm_pool_idle_ttl", 30*time.Minute, "Replace pooled generic VMs idle for longer than this. Pooled VMs hard-link their snapshot's chunks, so this bounds how long they keep disk space that the file cache has already evicted, including chunks of snapshots that have since been rebuilt.")
 	genericVMPoolMaxRestores              = flag.Int("executor.firecracker_generic_vm_pool_max_concurrent_restores", 8, "Max pooled generic VMs restored at once, across all shapes.")
+	uploadVMLogsOnSuccess                 = flag.Bool("executor.firecracker_upload_vm_logs_on_success", false, "Upload VM logs for successful actions. Failed actions always include VM logs.", flag.Internal)
 	enableGenericSnapshots                = flag.Bool("executor.firecracker_enable_generic_snapshots", false, "Build generic snapshots on startup for each shape that fits on the executor. Actions with use-generic-snapshot are rounded up to the smallest shape that fits them.")
 	requireACWriteForLocalSnapshots       = flag.Bool("executor.firecracker_require_ac_write_for_local_snapshots", false, "Require action cache write capability to save task snapshots locally.")
 	genericErofsRoot                      = flag.Bool("executor.firecracker_generic_erofs_root", true, "Give generic snapshot VMs a read-only EROFS container root under an overlay whose writes go to a sparse ext4 scratch disk.", flag.Internal)
@@ -3936,11 +3937,13 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetadata.SavedLocalSnapshot = c.shouldSaveLocalSnapshot(ctx)
 		result.VMMetadata.SavedRemoteSnapshot = c.shouldSaveRemoteSnapshot(ctx)
 
-		// Attach VM logs to the result
-		if result.AuxiliaryLogs == nil {
-			result.AuxiliaryLogs = map[string][]byte{}
+		logTail := c.vmLog.Tail()
+		if *uploadVMLogsOnSuccess || result.Error != nil || result.ExitCode != 0 {
+			if result.AuxiliaryLogs == nil {
+				result.AuxiliaryLogs = map[string][]byte{}
+			}
+			result.AuxiliaryLogs[vmLogTailFileName] = logTail
 		}
-		result.AuxiliaryLogs[vmLogTailFileName] = c.vmLog.Tail()
 
 		execDuration := time.Since(start)
 		log.CtxDebugf(ctx, "Exec took %s", execDuration)
@@ -3949,7 +3952,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		c.observeStageDuration("task_lifecycle", timeSinceContainerInit)
 		c.observeStageDuration("exec", execDuration)
 		c.emitCOWAndUFFDMetrics(stage) // Emit metrics for the current stage, even if it failed.
-		c.emitFirecrackerErrorMetric(result, string(result.AuxiliaryLogs[vmLogTailFileName]))
+		c.emitFirecrackerErrorMetric(result, string(logTail))
 	}()
 
 	if c.fsLayout == nil {

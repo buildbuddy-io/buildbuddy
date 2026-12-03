@@ -477,6 +477,52 @@ func TestFirecrackerRunSimple(t *testing.T) {
 	assertCommandResult(t, expectedResult, res)
 }
 
+func TestFirecrackerVMLogs(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	cfg := getExecutorConfig(t)
+	for _, uploadOnSuccess := range []bool{true, false} {
+		t.Run(fmt.Sprintf("upload_on_success=%t", uploadOnSuccess), func(t *testing.T) {
+			flags.Set(t, "executor.firecracker_upload_vm_logs_on_success", uploadOnSuccess)
+			for _, tc := range []struct {
+				name      string
+				args      []string
+				exitCode  int
+				wantError bool
+			}{
+				{name: "success", args: []string{"sh", "-c", "echo stdout; echo stderr >&2"}},
+				{name: "nonzero exit", args: []string{"sh", "-c", "exit 7"}, exitCode: 7},
+				{name: "execution error", args: []string{"/nonexistent-command"}, wantError: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					workDir := testfs.MakeTempDir(t)
+					c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, firecracker.ContainerOpts{
+						ContainerImage: busyboxImage, ExecutorConfig: cfg,
+						VMConfiguration: &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 256, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_OFF},
+					})
+					require.NoError(t, err)
+					result := c.Run(ctx, &repb.Command{Arguments: tc.args}, workDir, oci.Credentials{})
+					if tc.wantError {
+						require.Error(t, result.Error)
+					} else {
+						require.NoError(t, result.Error)
+						require.Equal(t, tc.exitCode, result.ExitCode)
+					}
+					if uploadOnSuccess || tc.wantError || tc.exitCode != 0 {
+						assert.NotEmpty(t, result.AuxiliaryLogs["vm_log_tail.txt"])
+					} else {
+						assert.NotContains(t, result.AuxiliaryLogs, "vm_log_tail.txt")
+					}
+					if tc.name == "success" {
+						assert.Equal(t, "stdout\n", string(result.Stdout))
+						assert.Equal(t, "stderr\n", string(result.Stderr))
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestFirecrackerRunVFS(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})
