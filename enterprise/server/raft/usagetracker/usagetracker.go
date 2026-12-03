@@ -49,7 +49,7 @@ var (
 	numGCSDeleteWorkers                = flag.Int("cache.raft.num_gcs_delete_worker", 32, "Number of parallel GCS blob deletion workers (per partition).")
 	gcsDeleteBufferSize                = flag.Int("cache.raft.gcs_delete_buffer_size", 10000, "Buffer up to this many GCS deletion requests")
 	gcsDeleteDrainTimeout              = flag.Duration("cache.raft.gcs_delete_drain_timeout", 10*time.Second, "Max time to spend draining buffered GCS deletes on shutdown.")
-	atimeIndexBuildRateLimit           = flag.Int("cache.raft.atime_index_build_rate_limit", 20_000, "Maximum number of records to scan per second (per partition) while building the partition's atime index. The index is not built if this is not positive.")
+	atimeIndexBuildRateLimit           = flag.Int("cache.raft.atime_index_build_rate_limit", 20_000, "Maximum number of records to scan per second (per partition) while building the partition's atime index. Must be positive: eviction needs the index.")
 	atimeIndexVerifyRateLimit          = flag.Int("cache.raft.atime_index_verify_rate_limit", 1000, "Maximum number of records to scan per second (per partition) when verifying the partition's atime index after it is built. The index is not verified if this is not positive.")
 )
 
@@ -432,7 +432,8 @@ func (pu *partitionUsage) evictColdest(ctx context.Context, limiter *rate.Limite
 
 	workers := semaphore.NewWeighted(int64(max(pu.numDeleteWorkers, 1)))
 	var batch []*evictionKeyMeta
-	// send blocks while every delete worker is busy.
+	// send blocks while every delete worker is busy. It returns false if the
+	// context is canceled.
 	send := func() bool {
 		if err := limiter.WaitN(ctx, len(batch)); err != nil {
 			return false
@@ -508,7 +509,7 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 		candidate := &evictionCandidate{
 			keyBytes:        bytes.Clone(objectKey),
 			storageMetadata: md.GetStorageMetadata(),
-			// The entry counts toward the partition's size too.
+			// The index entry counts toward the partition's size too.
 			sizeBytes: int64(proto.Size(md) + len(objectKey) + len(indexKey)),
 			atime:     time.UnixMicro(md.GetLastAccessUsec()),
 		}
@@ -775,6 +776,9 @@ func New(
 	fileStorer filestore.Store,
 	hasLocalRange func(key []byte) bool,
 ) (*Tracker, error) {
+	if *atimeIndexBuildRateLimit <= 0 {
+		return nil, status.FailedPreconditionErrorf("cache.raft.atime_index_build_rate_limit must be positive, got %d", *atimeIndexBuildRateLimit)
+	}
 	ut := &Tracker{
 		gossipManager: gossipManager,
 		node:          node,
