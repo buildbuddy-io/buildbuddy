@@ -1,10 +1,15 @@
 package uffd
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/stretchr/testify/require"
@@ -416,4 +421,129 @@ func TestZero_RejectsInvalidProgress(t *testing.T) {
 	err := h.copyZeroes(0 /*=uffd*/, faultingAddress, mapping)
 	require.Error(t, err)
 	require.Contains(t, h.removedAddresses, int64(faultingAddress))
+}
+
+func TestNUMABinding(t *testing.T) {
+	// This test requires userfaultfd and memory-policy syscalls, which remote
+	// test sandboxes may disallow. Run the test binary directly on a NUMA host.
+	var allowed [16]uint64
+	_, _, errno := unix.Syscall6(unix.SYS_GET_MEMPOLICY, 0, uintptr(unsafe.Pointer(&allowed[0])), 1024, 0, unix.MPOL_F_MEMS_ALLOWED, 0)
+	if errno == unix.EPERM || errno == unix.ENOSYS {
+		t.Skipf("memory policy unavailable: %s", errno)
+	}
+	require.Zero(t, errno)
+	var nodes []int32
+	for n := range int32(1024) {
+		if allowed[n/64]&(uint64(1)<<(n%64)) != 0 {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) < 2 {
+		t.Skipf("need at least 2 allowed NUMA nodes, have %d", len(nodes))
+	}
+	for nodeIndex, node := range nodes {
+		t.Run(fmt.Sprintf("node%d", node), func(t *testing.T) {
+			// MPOL_PREFERRED falls back to other nodes when this one is short on memory.
+			if free := numaNodeFreeBytes(t, node); free < 256<<20 {
+				t.Skipf("node %d has only %d bytes free", node, free)
+			}
+			fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC, 0, 0)
+			if errno == unix.EPERM || errno == unix.ENOSYS {
+				t.Skipf("userfaultfd unavailable: %s", errno)
+			}
+			require.Zero(t, errno)
+			defer unix.Close(int(fd))
+
+			type result struct {
+				placements []int32
+				err        error
+			}
+			done := make(chan result, 1)
+			go func() {
+				placements, err := copyPagesOnNUMANode(fd, node, nodes[(nodeIndex+1)%len(nodes)])
+				done <- result{placements, err}
+			}()
+			res := <-done
+			require.NoError(t, res.err)
+			for i, actual := range res.placements {
+				require.Equal(t, node, actual, "destination page %d", i)
+			}
+		})
+	}
+}
+
+// copyPagesOnNUMANode must run on its own goroutine because it leaves a memory
+// policy on its locked OS thread. It returns the node of each destination page.
+func copyPagesOnNUMANode(fd uintptr, node, otherNode int32) ([]int32, error) {
+	// Start with a different policy so this checks that the preference is applied.
+	if err := preferNUMANode(otherNode); err != nil {
+		return nil, err
+	}
+	if err := preferNUMANode(node); err != nil {
+		return nil, err
+	}
+	api := struct{ API, Features, Ioctls uint64 }{API: 0xAA}
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, 0xc018aa3f, uintptr(unsafe.Pointer(&api))); errno != 0 { // UFFDIO_API
+		return nil, fmt.Errorf("UFFDIO_API: %w", errno)
+	}
+	src, err := unix.Mmap(-1, 0, 32*os.Getpagesize(), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Munmap(src)
+	for i := range src {
+		src[i] = 42
+	}
+	dst, err := unix.Mmap(-1, 0, len(src), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Munmap(dst)
+	addr := uintptr(unsafe.Pointer(&dst[0]))
+	reg := struct{ Start, Len, Mode, Ioctls uint64 }{Start: uint64(addr), Len: uint64(len(dst)), Mode: 1}
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, 0xc020aa00, uintptr(unsafe.Pointer(&reg))); errno != 0 { // UFFDIO_REGISTER
+		return nil, fmt.Errorf("UFFDIO_REGISTER: %w", errno)
+	}
+	h, err := NewHandler(&node)
+	if err != nil {
+		return nil, err
+	}
+	copied, err := h.resolvePageFault(fd, uint64(addr), uint64(uintptr(unsafe.Pointer(&src[0]))), uint64(len(src)))
+	if err != nil {
+		return nil, err
+	}
+	if copied != int64(len(src)) || !bytes.Equal(src, dst) {
+		return nil, fmt.Errorf("copied %d of %d bytes or contents differ", copied, len(src))
+	}
+	var placements []int32
+	for offset := 0; offset < len(dst); offset += os.Getpagesize() {
+		var actual int32
+		if _, _, errno := unix.Syscall6(unix.SYS_GET_MEMPOLICY, uintptr(unsafe.Pointer(&actual)), 0, 0, addr+uintptr(offset), unix.MPOL_F_NODE|unix.MPOL_F_ADDR, 0); errno != 0 {
+			return nil, fmt.Errorf("get_mempolicy: %w", errno)
+		}
+		placements = append(placements, actual)
+	}
+	return placements, nil
+}
+
+func numaNodeFreeBytes(t *testing.T, node int32) int64 {
+	b, err := os.ReadFile(fmt.Sprintf("/sys/devices/system/node/node%d/meminfo", node))
+	require.NoError(t, err)
+	for line := range strings.SplitSeq(string(b), "\n") {
+		fields := strings.Fields(line)
+		// Lines look like "Node 0 MemFree:  123456 kB".
+		if len(fields) == 5 && fields[2] == "MemFree:" {
+			kb, err := strconv.ParseInt(fields[3], 10, 64)
+			require.NoError(t, err)
+			return kb << 10
+		}
+	}
+	require.FailNow(t, "MemFree not found", "node %d", node)
+	return 0
+}
+
+func TestNewHandler_InvalidNUMANode(t *testing.T) {
+	node := int32(-1)
+	_, err := NewHandler(&node)
+	require.ErrorContains(t, err, "negative NUMA node")
 }
