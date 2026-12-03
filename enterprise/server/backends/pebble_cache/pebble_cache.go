@@ -315,6 +315,9 @@ type PebbleCache struct {
 	oldMetrics       pebble.Metrics
 	metricsCollector *pebble.MetricsCollector
 
+	blockCache         *pebble.Cache
+	oldClockProMetrics pebble.ClockProStats
+
 	minGCSFileSizeBytes     int64
 	gcsTTLDays              int64
 	gcsAtimeUpdateThreshold time.Duration
@@ -787,6 +790,7 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 		bufferPool:                  bytebufferpool.VariableSize(CompressorBufSizeBytes),
 		minBytesAutoZstdCompression: *opts.MinBytesAutoZstdCompression,
 		metricsCollector:            mc,
+		blockCache:                  pebbleOptions.Cache,
 		includeMetadataSize:         opts.IncludeMetadataSize,
 		minGCSFileSizeBytes:         *opts.MinGCSFileSizeBytes,
 		gcsTTLDays:                  *opts.GCSTTLDays,
@@ -3746,6 +3750,10 @@ func (p *PebbleCache) updatePebbleMetrics() error {
 
 	p.metricsCollector.UpdateMetrics(m, om, p.name)
 	p.oldMetrics = *m
+
+	s := p.blockCache.ClockProStats()
+	pebble.UpdateBlockCacheMetrics(p.name, s, p.oldClockProMetrics)
+	p.oldClockProMetrics = s
 
 	return nil
 }
