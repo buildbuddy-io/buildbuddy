@@ -1534,7 +1534,7 @@ func TestFirecracker_SnapshotSave_ACWriteCapability(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.requireACWriteForLocal {
-				flags.Set(t, "executor.firecracker_require_ac_write_local_snapshots", true)
+				flags.Set(t, "executor.firecracker_require_ac_write_for_local_snapshots", true)
 			}
 			ctx := context.Background()
 			env := getTestEnv(ctx, t, envOpts{})
