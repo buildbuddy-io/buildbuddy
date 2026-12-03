@@ -32,7 +32,6 @@ replace (
 	github.com/lni/dragonboat/v4 => github.com/buildbuddy-io/dragonboat/v4 v4.0.2
 	github.com/lni/goutils v1.4.0 => github.com/buildbuddy-io/goutils v1.4.1
 	github.com/lni/vfs => github.com/buildbuddy-io/vfs v0.2.3
-	github.com/throttled/throttled/v2 => github.com/buildbuddy-io/throttled/v2 v2.9.2-0.20261112212402-a2ed2a3f1825
 	kythe.io => github.com/buildbuddy-io/kythe v0.0.72
 )
 
@@ -163,7 +162,6 @@ require (
 	github.com/smacker/go-tree-sitter v0.0.0-20240827094217-dd81d9e9be82
 	github.com/stretchr/testify v1.12.1
 	github.com/tebeka/selenium v0.9.9
-	github.com/throttled/throttled/v2 v2.12.0
 	github.com/tink-crypto/tink-go-awskms/v2 v2.1.0
 	github.com/tink-crypto/tink-go-gcpkms/v2 v2.2.0
 	github.com/tink-crypto/tink-go/v2 v2.3.0

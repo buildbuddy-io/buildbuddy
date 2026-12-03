@@ -2,9 +2,11 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
+	"math/bits"
 	"strings"
 	"sync"
 	"time"
@@ -16,15 +18,23 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/quota"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/go-redis/redis/v8"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/throttled/throttled/v2"
-	"github.com/throttled/throttled/v2/store/goredisstore.v8"
 
 	snpb "github.com/buildbuddy-io/buildbuddy/proto/server_notification"
 )
 
 var (
 	quotaManagerEnabled = flag.Bool("app.enable_quota_management", false, "If set, quota management will be enabled")
+
+	redisCASScript = redis.NewScript(`
+local v = redis.call('get', KEYS[1])
+if v == false or v ~= ARGV[1] then
+  return 0
+end
+redis.call('setex', KEYS[1], ARGV[3], ARGV[2])
+return 1
+`)
 )
 
 const (
@@ -165,46 +175,168 @@ type Bucket interface {
 }
 
 type rateLimitedBucket struct {
-	config      *bucketConfig
-	rateLimiter *throttled.GCRARateLimiterCtx
+	config                  *bucketConfig
+	rdb                     redis.UniversalClient
+	keyPrefix               string
+	period                  time.Duration
+	numRequests             int64
+	delayVariationTolerance time.Duration
 }
 
 func (b *rateLimitedBucket) Config() bucketConfig {
 	return *b.config
 }
 
-func (b *rateLimitedBucket) Allow(ctx context.Context, key string, quantity int64, recordUsageOverages bool) (bool, error) {
-	if quantity > math.MaxInt {
-		return false, status.InternalErrorf("quantity (%d) exceeds the limit", quantity)
+// scaleDuration computes ceil(quantity * period / numRequests) using 128-bit
+// arithmetic to avoid intermediate overflow and sub-nanosecond truncation.
+func scaleDuration(quantity int64, period time.Duration, numRequests int64) (time.Duration, error) {
+	if quantity == 0 {
+		return 0, nil
 	}
-	limitExceeded, _, err := b.rateLimiter.RateLimitCtx(ctx, key, int(quantity), recordUsageOverages)
-	return !limitExceeded, err
+	hi, lo := bits.Mul64(uint64(quantity), uint64(period))
+	den := uint64(numRequests)
+	if hi >= den {
+		return 0, status.InternalErrorf("scaled duration overflows int64")
+	}
+	q, rem := bits.Div64(hi, lo, den)
+	if q > math.MaxInt64 || (rem > 0 && q == math.MaxInt64) {
+		return 0, status.InternalErrorf("scaled duration overflows int64")
+	}
+	if rem > 0 {
+		q++
+	}
+	return time.Duration(q), nil
+}
+
+func ttlSeconds(ttl time.Duration) int64 {
+	s := int64(ttl / time.Second)
+	if ttl%time.Second > 0 {
+		s++
+	}
+	if s < 1 {
+		return 1
+	}
+	return s
+}
+
+func (b *rateLimitedBucket) getWithTime(ctx context.Context, key string) (int64, bool, time.Time, error) {
+	pipe := b.rdb.Pipeline()
+	timeCmd := pipe.Time(ctx)
+	getCmd := pipe.Get(ctx, key)
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return 0, false, time.Time{}, err
+	}
+
+	now, err := timeCmd.Result()
+	if err != nil {
+		return 0, false, time.Time{}, err
+	}
+	v, err := getCmd.Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, false, now, nil
+	}
+	if err != nil {
+		return 0, false, time.Time{}, err
+	}
+	return v, true, now, nil
+}
+
+func (b *rateLimitedBucket) setIfNotExistsWithTTL(ctx context.Context, key string, value int64, ttl time.Duration) (bool, error) {
+	return b.rdb.SetNX(ctx, key, value, max(ttl, time.Second)).Result()
+}
+
+func (b *rateLimitedBucket) compareAndSwapWithTTL(ctx context.Context, key string, old, newVal int64, ttl time.Duration) (bool, error) {
+	swapped, err := redisCASScript.Run(ctx, b.rdb, []string{key}, old, newVal, ttlSeconds(ttl)).Int64()
+	if err != nil {
+		return false, err
+	}
+	return swapped == 1, nil
+}
+
+func (b *rateLimitedBucket) Allow(ctx context.Context, key string, quantity int64, recordUsageOverages bool) (bool, error) {
+	if quantity < 0 {
+		return false, status.InvalidArgumentErrorf("quantity (%d) must be non-negative", quantity)
+	}
+	if b.rdb == nil {
+		return false, status.InternalError("redis client not configured")
+	}
+	increment, err := scaleDuration(quantity, b.period, b.numRequests)
+	if err != nil {
+		return false, err
+	}
+
+	redisKey := b.keyPrefix + key
+	for range maxRedisRetry {
+		tatVal, found, now, err := b.getWithTime(ctx, redisKey)
+		if err != nil {
+			return false, err
+		}
+
+		tat := now
+		if found {
+			tat = time.Unix(0, tatVal)
+		}
+
+		var newTat time.Time
+		if now.After(tat) {
+			newTat = now.Add(increment)
+		} else {
+			newTat = tat.Add(increment)
+		}
+
+		allowAt := newTat.Add(-b.delayVariationTolerance)
+		limited := now.Before(allowAt)
+		if limited && !recordUsageOverages {
+			return false, nil
+		}
+		if quantity == 0 {
+			return !limited, nil
+		}
+
+		ttl := newTat.Sub(now)
+		var updated bool
+		if !found {
+			updated, err = b.setIfNotExistsWithTTL(ctx, redisKey, newTat.UnixNano(), ttl)
+		} else {
+			updated, err = b.compareAndSwapWithTTL(ctx, redisKey, tatVal, newTat.UnixNano(), ttl)
+		}
+		if err != nil {
+			return false, err
+		}
+		if updated {
+			return !limited, nil
+		}
+	}
+
+	return false, status.InternalErrorf("failed to store updated rate limit data for key %s after %d attempts", key, maxRedisRetry)
 }
 
 type bucketFactory func(environment.Env, *bucketConfig) (Bucket, error)
 
 func createGCRABucket(env environment.Env, config *bucketConfig) (Bucket, error) {
-	prefix := strings.Join([]string{redisQuotaKeyPrefix, config.namespace, config.name, ""}, ":")
-	store, err := goredisstore.NewCtx(env.GetDefaultRedisClient(), prefix)
-	if err != nil {
-		return nil, status.InternalErrorf("unable to init redis store: %s", err)
+	if config.numRequests <= 0 {
+		return nil, status.InvalidArgumentErrorf("bucket.numRequests (%d) must be positive", config.numRequests)
+	}
+	if config.periodDurationUsec <= 0 || config.periodDurationUsec > math.MaxInt64/int64(time.Microsecond) {
+		return nil, status.InvalidArgumentErrorf("bucket.periodDurationUsec (%d) is invalid or overflows", config.periodDurationUsec)
+	}
+	if config.maxBurst < 0 || config.maxBurst == math.MaxInt64 {
+		return nil, status.InvalidArgumentErrorf("bucket.maxBurst (%d) is invalid", config.maxBurst)
 	}
 
 	period := time.Duration(config.periodDurationUsec) * time.Microsecond
-	quota := throttled.RateQuota{
-		MaxRate:  throttled.PerDuration(int(config.numRequests), period),
-		MaxBurst: int(config.maxBurst),
-	}
-
-	rateLimiter, err := throttled.NewGCRARateLimiterCtx(store, quota)
+	dvt, err := scaleDuration(config.maxBurst+1, period, config.numRequests)
 	if err != nil {
-		return nil, status.InternalErrorf("unable to create GCRARateLimiter: %s", err)
+		return nil, status.InvalidArgumentErrorf("bucket delay variation tolerance overflows: %s", err)
 	}
-	rateLimiter.SetMaxCASAttemptsLimit(maxRedisRetry)
 
 	return &rateLimitedBucket{
-		config:      config,
-		rateLimiter: rateLimiter,
+		config:                  config,
+		rdb:                     env.GetDefaultRedisClient(),
+		keyPrefix:               strings.Join([]string{redisQuotaKeyPrefix, config.namespace, config.name, ""}, ":"),
+		period:                  period,
+		numRequests:             config.numRequests,
+		delayVariationTolerance: dvt,
 	}, nil
 }
 

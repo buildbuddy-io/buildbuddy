@@ -15,9 +15,8 @@ go_library(
         "//server/util/log",
         "//server/util/quota",
         "//server/util/status",
+        "@com_github_go_redis_redis_v8//:redis",
         "@com_github_prometheus_client_golang//prometheus",
-        "@com_github_throttled_throttled_v2//:throttled",
-        "@com_github_throttled_throttled_v2//store/goredisstore.v8:goredisstore_v8",
     ],
 )
 

@@ -330,7 +330,6 @@ use_repo(
     "com_github_smacker_go_tree_sitter",
     "com_github_stretchr_testify",
     "com_github_tebeka_selenium",
-    "com_github_throttled_throttled_v2",
     "com_github_tink_crypto_tink_go_awskms_v2",
     "com_github_tink_crypto_tink_go_gcpkms_v2",
     "com_github_tink_crypto_tink_go_v2",

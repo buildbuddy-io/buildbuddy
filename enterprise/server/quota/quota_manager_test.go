@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -543,15 +544,121 @@ func TestCreateGCRABucket_VeryLargePeriod(t *testing.T) {
 	env := testenv.GetTestEnv(t)
 	env.SetDefaultRedisClient(redisHandle.Client())
 
-	overflowConfig := &bucketConfig{
-		namespace:          "test-namespace",
-		name:               "test-bucket-overflow",
-		numRequests:        1,
-		periodDurationUsec: 1e16, // will overflow when converted to nanoseconds
-		maxBurst:           0,
-	}
+	for _, periodUsec := range []int64{1e16, 2e16} {
+		overflowConfig := &bucketConfig{
+			namespace:          "test-namespace",
+			name:               "test-bucket-overflow",
+			numRequests:        1,
+			periodDurationUsec: periodUsec, // overflows when converted to nanoseconds
+			maxBurst:           0,
+		}
 
-	// make sure this doesn't panic
-	_, err := createGCRABucket(env, overflowConfig)
-	require.ErrorContains(t, err, "unable to create GCRARateLimiter: invalid RateQuota throttled.RateQuota")
+		// make sure this doesn't panic
+		_, err := createGCRABucket(env, overflowConfig)
+		require.ErrorContains(t, err, "bucket.periodDurationUsec")
+	}
+}
+
+func TestCreateGCRABucket_SubNanosecondAndFractionalRates(t *testing.T) {
+	rdb := testredis.Start(t).Client()
+	env := testenv.GetTestEnv(t)
+	env.SetDefaultRedisClient(rdb)
+	ctx := t.Context()
+
+	t.Run("sub-nanosecond emission interval", func(t *testing.T) {
+		// 720e12 compute-ns / 1h = 0.005 ns per unit (200 compute-units sustained),
+		// with a 180e12 burst (15 minutes of wall-clock DVT).
+		bucket, err := createGCRABucket(env, &bucketConfig{
+			namespace:          "test",
+			name:               "subns",
+			numRequests:        720e12,
+			periodDurationUsec: time.Hour.Microseconds(),
+			maxBurst:           180e12,
+		})
+		require.NoError(t, err)
+
+		allowed, err := bucket.Allow(ctx, "k", 180e12, false /* recordUsageOverages */)
+		require.NoError(t, err)
+		require.True(t, allowed)
+
+		// Exceeding the 15m burst by 50s of compute should be rejected.
+		allowed, err = bucket.Allow(ctx, "k", 10e12, false /* recordUsageOverages */)
+		require.NoError(t, err)
+		require.False(t, allowed)
+
+		// Recording 360e12 (100 compute-hours) should advance TAT by exactly 30m.
+		before, err := rdb.Get(ctx, "quota:test:subns:k").Int64()
+		require.NoError(t, err)
+		withinQuota, err := bucket.Allow(ctx, "k", 360e12, true /* recordUsageOverages */)
+		require.NoError(t, err)
+		require.False(t, withinQuota)
+		after, err := rdb.Get(ctx, "quota:test:subns:k").Int64()
+		require.NoError(t, err)
+		require.Equal(t, int64(30*time.Minute), after-before)
+
+		// Read-only peek sees the overage.
+		allowed, err = bucket.Allow(ctx, "k", 0, false /* recordUsageOverages */)
+		require.NoError(t, err)
+		require.False(t, allowed)
+
+		// A positive quantity whose exact increment is < 1ns rounds up to 1ns.
+		before = after
+		withinQuota, err = bucket.Allow(ctx, "k", 1, true /* recordUsageOverages */)
+		require.NoError(t, err)
+		require.False(t, withinQuota)
+		after, err = rdb.Get(ctx, "quota:test:subns:k").Int64()
+		require.NoError(t, err)
+		require.Equal(t, int64(1), after-before)
+	})
+
+	t.Run("fractional emission interval without truncation", func(t *testing.T) {
+		// 600e9 bytes / 1000s = 1.666... ns/byte (integer division would truncate to 1 ns/byte).
+		bucket, err := createGCRABucket(env, &bucketConfig{
+			namespace:          "test",
+			name:               "frac",
+			numRequests:        600e9,
+			periodDurationUsec: (1000 * time.Second).Microseconds(),
+			maxBurst:           600e9,
+		})
+		require.NoError(t, err)
+
+		allowed, err := bucket.Allow(ctx, "k", 300e9, false /* recordUsageOverages */)
+		require.NoError(t, err)
+		require.True(t, allowed)
+
+		before, err := rdb.Get(ctx, "quota:test:frac:k").Int64()
+		require.NoError(t, err)
+		allowed, err = bucket.Allow(ctx, "k", 300e9, false /* recordUsageOverages */)
+		require.NoError(t, err)
+		require.True(t, allowed)
+		after, err := rdb.Get(ctx, "quota:test:frac:k").Int64()
+		require.NoError(t, err)
+		require.Equal(t, int64(500*time.Second), after-before)
+	})
+
+	t.Run("overflow and invalid quantity guards", func(t *testing.T) {
+		_, err := createGCRABucket(env, &bucketConfig{
+			namespace:          "test",
+			name:               "dvt-overflow",
+			numRequests:        1,
+			periodDurationUsec: time.Hour.Microseconds(),
+			maxBurst:           math.MaxInt64 - 1,
+		})
+		require.Error(t, err)
+
+		bucket, err := createGCRABucket(env, &bucketConfig{
+			namespace:          "test",
+			name:               "qty-overflow",
+			numRequests:        1,
+			periodDurationUsec: time.Hour.Microseconds(),
+			maxBurst:           1,
+		})
+		require.NoError(t, err)
+
+		_, err = bucket.Allow(ctx, "k", -1, false /* recordUsageOverages */)
+		require.Error(t, err)
+
+		_, err = bucket.Allow(ctx, "k", math.MaxInt64, false /* recordUsageOverages */)
+		require.Error(t, err)
+	})
 }
