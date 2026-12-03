@@ -776,7 +776,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Skipped should rise. Old-format should fall toward 0. With skipping on for everyone, old-format starts near 100% and falls as the seed ramps. It counts hits, so it is not exactly the seed percent.",
+      "description": "skipped / (skipped + read_no_metadata), over 15 minutes. Only counts requests with skipping turned on. Rises as old-format entries are replaced. Blank when there are no such hits.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -854,24 +854,13 @@
             "uid": "vm"
           },
           "editorMode": "code",
-          "expr": "(sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"skipped\"}[${window}])) or vector(0)) / sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-          "legendFormat": "Skipped, share of all hits",
+          "expr": "(sum(increase(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"skipped\"}[15m])) or vector(0)) / (sum(increase(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=~\"skipped|read_no_metadata\"}[15m])) > 0)",
+          "legendFormat": "Skipped, share of skippable hits",
           "range": true,
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "(sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"read_no_metadata\"}[${window}])) or vector(0)) / ((sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"skipped\"}[${window}])) or vector(0)) + (sum(rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"read_no_metadata\"}[${window}])) or vector(0)) > 0)",
-          "legendFormat": "Old-format, share of skippable hits",
-          "range": true,
-          "refId": "B"
         }
       ],
-      "title": "Ramp progress",
+      "title": "Ramp progress: share of skippable hits that were skipped",
       "type": "timeseries"
     },
     {
