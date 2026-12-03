@@ -427,7 +427,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	txnCoordinator := txn.NewCoordinator(s, apiClient, clock)
 	s.txnCoordinator = txnCoordinator
 
-	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer)
+	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer, s.hasLocalRange)
 
 	if *enableDriver {
 		s.driverQueue = driver.NewQueue(s, s.sender, cfg.GossipManager, nhLog, apiClient, clock, env.GetExperimentFlagProvider())
@@ -1296,6 +1296,15 @@ func (s *Store) GetRange(rangeID uint64) *rfpb.RangeDescriptor {
 		alert.UnexpectedEvent("range_missing_partition_id", "range %d descriptor is missing partition_id (derivable as %q from start key)", rangeID, keys.PartitionIDFromRangeStart(rd.GetStart()))
 	}
 	return rd
+}
+
+// hasLocalRange reports whether this store has an open replica of the range
+// that contains key.
+func (s *Store) hasLocalRange(key []byte) bool {
+	s.rangeMu.RLock()
+	defer s.rangeMu.RUnlock()
+	_, found := s.rangeMap.Lookup(key)
+	return found
 }
 
 func (s *Store) UpdateRange(rd *rfpb.RangeDescriptor, r *replica.Replica) {
