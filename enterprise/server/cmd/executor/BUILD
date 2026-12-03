@@ -442,6 +442,7 @@ container_image(
             # debian packages
             "@debian13//tini/%s" % arch,
             "@debian13//coreutils/%s" % arch,
+            "@debian13//bash/%s" % arch,
             "@debian13//grep/%s" % arch,
             "@debian13//tar/%s" % arch,
             "@debian13//dash/%s" % arch,

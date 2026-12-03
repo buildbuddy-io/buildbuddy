@@ -118,6 +118,7 @@ apt.install(
         # executor packages
         "tini",
         "coreutils",
+        "bash",
         "grep",
         "tar",
         "dash",
