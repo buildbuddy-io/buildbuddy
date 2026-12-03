@@ -189,7 +189,7 @@ func (p *ClientConnPool) GetReadyConnection() (*grpc.ClientConn, error) {
 
 func (p *ClientConnPool) Invoke(ctx context.Context, method string, args any, reply any, opts ...grpc.CallOption) error {
 	conn := p.getConn()
-	gauge := metrics.PendingClientRPCsPerConnection.WithLabelValues(p.targetForLogging, p.id, method, conn.index)
+	gauge := metrics.PendingClientRPCsPerConnection.WithLabelValues(p.targetForLogging, p.id, conn.index)
 	gauge.Inc()
 	conn.pending.Add(1)
 	defer func() {
@@ -211,7 +211,7 @@ func (p *ClientConnPool) NewStream(ctx context.Context, desc *grpc.StreamDesc, m
 	)
 	defer cancel()
 	conn := p.getConn()
-	gauge := metrics.PendingClientRPCsPerConnection.WithLabelValues(p.targetForLogging, p.id, method, conn.index)
+	gauge := metrics.PendingClientRPCsPerConnection.WithLabelValues(p.targetForLogging, p.id, conn.index)
 	decFn := sync.OnceFunc(func() {
 		gauge.Dec()
 		conn.pending.Add(-1)

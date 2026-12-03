@@ -49,6 +49,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/usernet"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vfs_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vsock"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -106,6 +107,9 @@ var (
 	firecrackerVMDockerInsecureRegistries = flag.Slice("executor.firecracker_vm_docker_insecure_registries", []string{}, "Tell Docker to communicate over HTTP with these URLs. Only used if InitDockerd is set to true.")
 	firecrackerVMResolvConfPath           = flag.String("executor.firecracker_vm_resolv_conf", "", "Path to a resolv.conf file to use inside firecracker VMs. If empty, VMs use default nameservers (8.8.8.8, 8.8.4.4, 1.1.1.1).")
 	enableLinux6_18                       = flag.Bool("executor.firecracker_enable_linux_6_18", false, "Enable the 6.18 guest kernel for firecracker microVMs. x86_64 only.", flag.Internal)
+	genericVMPoolMaxSize                  = flag.Int("executor.firecracker_generic_vm_pool_max_size", 0, "Max VMs per generic snapshot shape to restore ahead of time, so that tasks only need to attach their container root. Each pool grows when tasks arrive faster than it can restore VMs, and shrinks as demand falls. 0 disables pooling.")
+	genericVMPoolIdleTTL                  = flag.Duration("executor.firecracker_generic_vm_pool_idle_ttl", 30*time.Minute, "Replace pooled generic VMs idle for longer than this. Pooled VMs hard-link their snapshot's chunks, so this bounds how long they keep disk space that the file cache has already evicted, including chunks of snapshots that have since been rebuilt.")
+	genericVMPoolMaxRestores              = flag.Int("executor.firecracker_generic_vm_pool_max_concurrent_restores", 8, "Max pooled generic VMs restored at once, across all shapes.")
 	enableGenericSnapshots                = flag.Bool("executor.firecracker_enable_generic_snapshots", false, "Build generic snapshots on startup for each shape that fits on the executor. Actions with use-generic-snapshot are rounded up to the smallest shape that fits them.")
 	genericErofsRoot                      = flag.Bool("executor.firecracker_generic_erofs_root", true, "Give generic snapshot VMs a read-only EROFS container root under an overlay whose writes go to a sparse ext4 scratch disk.", flag.Internal)
 	enablePCI                             = flag.Bool("executor.firecracker_enable_pci", true, "Enable PCI for firecracker VMs. Should only be enabled if firecracker version is v1.14.4+.", flag.Internal)
@@ -245,6 +249,9 @@ const (
 
 	// Timeout when mounting/unmounting the workspace within the guest.
 	mountTimeout = 1 * time.Minute
+
+	// Timeout when waiting for dockerd to initialize within the guest.
+	dockerdInitTimeout = 30 * time.Second
 
 	// How long to allow for the VM to be finalized (paused, outputs copied, etc.)
 	finalizationTimeout = 10 * time.Second
@@ -576,6 +583,35 @@ type Provider struct {
 
 	// genericRebuilds rebuilds generic snapshots, keyed by configuration hash.
 	genericRebuilds singleflight.Group[string, struct{}]
+
+	// poolsCtx is done once the executor starts shutting down.
+	poolsCtx    context.Context
+	cancelPools context.CancelFunc
+	poolsMu     sync.Mutex
+	stopPools   []func()
+}
+
+// startGenericVMPool starts a VM pool for the generic snapshot, unless the
+// executor is shutting down.
+func (p *Provider) startGenericVMPool(experiments []string, opts ContainerOpts) {
+	p.poolsMu.Lock()
+	defer p.poolsMu.Unlock()
+	if p.poolsCtx.Err() != nil {
+		return
+	}
+	p.stopPools = append(p.stopPools, StartGenericVMPool(p.poolsCtx, p.env, experiments, opts))
+}
+
+// shutdownGenericVMPools stops building snapshots and removes pooled VMs.
+func (p *Provider) shutdownGenericVMPools(ctx context.Context) error {
+	p.poolsMu.Lock()
+	p.cancelPools()
+	stops := p.stopPools
+	p.poolsMu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
+	return nil
 }
 
 // NewProvider returns a Firecracker provider. It builds any generic snapshots
@@ -628,6 +664,8 @@ func NewProvider(ctx context.Context, env environment.Env, buildRoot, cacheRoot,
 		marshalledDNSOverrides: dns,
 		hostResolvConf:         hostResolvConf,
 	}
+	p.poolsCtx, p.cancelPools = context.WithCancel(env.GetServerContext())
+	env.GetHealthChecker().RegisterShutdownFunction(p.shutdownGenericVMPools)
 	if err := p.buildGenericSnapshots(ctx, cgroupParent); err != nil {
 		return nil, status.WrapError(err, "build generic snapshots")
 	}
@@ -732,6 +770,13 @@ func (p *Provider) buildGenericSnapshot(ctx context.Context, cgroupParent string
 		return
 	}
 	log.CtxInfof(ctx, "Built %d vCPU generic snapshot in %s", vmConfig.GetNumCpus(), time.Since(start))
+	p.startGenericVMPool(experiments, ContainerOpts{
+		VMConfiguration:        vmConfig,
+		CgroupParent:           cgroupParent,
+		ExecutorConfig:         p.executorConfig,
+		MarshalledDNSOverrides: p.marshalledDNSOverrides,
+		HostResolvConf:         p.hostResolvConf,
+	})
 }
 
 // rebuildGenericSnapshot builds c's generic snapshot in the background.
@@ -739,7 +784,12 @@ func (p *Provider) rebuildGenericSnapshot(c *FirecrackerContainer, cgroupParent 
 	hash := c.snapshotKeySet.GetWriteKey().GetConfigurationHash()
 	experiments := c.task.GetExperiments()
 	vmConfig := c.vmConfig.CloneVT()
-	go p.genericRebuilds.Do(p.env.GetServerContext(), hash, func(ctx context.Context) (struct{}, error) {
+	go p.genericRebuilds.Do(p.poolsCtx, hash, func(ctx context.Context) (struct{}, error) {
+		vmConfig.InitDockerd = false
+		vmConfig.EnableDockerdTcp = false
+		// Match the startup build, since network mode isn't in the snapshot key.
+		vmConfig.NetworkMode = fcpb.NetworkMode_NETWORK_MODE_LOCAL
+		vmConfig.BootArgs = getBootArgs(vmConfig, true /*=genericSnapshot*/)
 		p.buildGenericSnapshot(ctx, cgroupParent, experiments, vmConfig)
 		return struct{}{}, nil
 	})
@@ -800,7 +850,7 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	enableLogging := platform.IsTrue(platform.FindEffectiveValue(args.Task.GetExecutionTask(), "debug-enable-vm-logs"))
 	// Generic VMs use userspace networking, which doesn't support IPv6.
 	// Snapshots are built without logging, so VMs with logging never match one.
-	if !props.UseGenericSnapshot || props.RecycleRunner || props.InitDockerd || props.EnableVFS ||
+	if !props.UseGenericSnapshot || props.RecycleRunner || props.EnableVFS ||
 		props.NetworkEnableIPv6 || props.OverrideSnapshotKey != nil || enableLogging || *debugTerminal {
 		return nil, status.FailedPreconditionError("task can't use a generic snapshot")
 	}
@@ -818,6 +868,8 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	vmConfig := genericVMConfig(ctx, shape, networkMode)
 	vmConfig.ScratchDiskSizeMb = int64(float64(sizeEstimate.GetEstimatedFreeDiskBytes()) / 1e6)
 	vmConfig.BootArgs = getBootArgs(vmConfig, true /*=genericSnapshot*/)
+	vmConfig.InitDockerd = props.InitDockerd
+	vmConfig.EnableDockerdTcp = props.EnableDockerdTCP
 	// The host memory limit is computed from the scheduled size, which the
 	// guest's memory exceeds, so the guest enforces that size instead.
 	cgroupSettings := args.Task.GetSchedulingMetadata().GetCgroupSettings().CloneVT()
@@ -945,6 +997,13 @@ type FirecrackerContainer struct {
 	rootStore               *copy_on_write.COWStore
 	rootVBD                 *vbd.FS
 	memorySnapshotExportVBD *vbd.FS
+	// workspaceStore serves the workspace image when the workspace is VEXT4.
+	// Otherwise it's nil.
+	workspaceStore *vext4.Store
+	// workspaceVBD is the VBD mount for workspaceStore. The workspace drive
+	// points at it until we detach the workspace in Pause, Remove, or the next
+	// Exec.
+	workspaceVBD *vbd.FS
 
 	uffdHandler *uffd.Handler
 	memoryStore *copy_on_write.COWStore
@@ -1322,6 +1381,8 @@ func (c *FirecrackerContainer) genericSnapshotKey() (*fcpb.SnapshotKey, error) {
 	config.ScratchDiskSizeMb = 0
 	// Only the host side of the network depends on the network mode.
 	config.NetworkMode = fcpb.NetworkMode_NETWORK_MODE_UNSPECIFIED
+	config.InitDockerd = false
+	config.EnableDockerdTcp = false
 	configurationDigest, err := digest.ComputeForMessage(config, repb.DigestFunction_SHA256)
 	if err != nil {
 		return nil, err
@@ -1948,6 +2009,96 @@ func (c *FirecrackerContainer) createWorkspaceImage(ctx context.Context, workspa
 	return nil
 }
 
+// createVEXT4WorkspaceImage creates a VEXT4 image from the action working dir
+// and mounts it with VBD. The image file at imagePath only contains metadata.
+// File contents are served from workspaceDir when the guest reads them.
+// Returns the image size in bytes.
+func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, workspaceDir, imagePath string) (int64, error) {
+	ctx, span := tracing.StartSpan(ctx)
+	defer span.End()
+
+	start := time.Now()
+	defer func() {
+		c.observeStageDuration("create_workspace_image", time.Since(start))
+	}()
+
+	// The previous workspace is normally detached in Pause. But if Exec is
+	// called twice in a row, it's still attached, so detach it now.
+	if err := c.detachVEXT4Workspace(ctx); err != nil {
+		return 0, status.WrapError(err, "detach previous workspace")
+	}
+	if err := os.RemoveAll(imagePath); err != nil {
+		return 0, status.WrapError(err, "delete existing workspace disk image")
+	}
+	store, err := vext4.DirectoryToImage(ctx, workspaceDir, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+	if err != nil {
+		return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
+	}
+	d, err := vbd.New(store)
+	if err != nil {
+		store.Close()
+		return 0, err
+	}
+	mountPath := filepath.Join(c.getChroot(), workspaceDriveID+vbdMountDirSuffix)
+	// Use vmCtx since the VBD stays mounted after Exec returns.
+	if err := d.Mount(c.vmCtx, mountPath); err != nil {
+		store.Close()
+		return 0, status.WrapError(err, "mount workspace VBD")
+	}
+	c.workspaceStore = store
+	c.workspaceVBD = d
+	return store.SizeBytes()
+}
+
+// detachVEXT4Workspace points the workspace drive at an empty file, then
+// unmounts the workspace VBD. It's a no-op if the workspace isn't VEXT4 or is
+// already detached.
+//
+// The VM must be running, and the guest should have already unmounted the
+// workspace.
+func (c *FirecrackerContainer) detachVEXT4Workspace(ctx context.Context) error {
+	if c.workspaceVBD == nil {
+		return nil
+	}
+	start := time.Now()
+	defer func() {
+		log.CtxDebugf(ctx, "Detached VEXT4 workspace image in %s", time.Since(start))
+	}()
+	// Firecracker has the VBD file open while it's the workspace drive, and we
+	// can't unmount the VBD while it's open. So point the drive at the empty
+	// file first.
+	if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
+		return err
+	}
+	return c.unmountWorkspaceVBD(ctx)
+}
+
+// unmountWorkspaceVBD unmounts the workspace VBD and closes the image store.
+// It's a no-op if the VBD isn't mounted.
+//
+// The VM must not have the VBD file open.
+func (c *FirecrackerContainer) unmountWorkspaceVBD(ctx context.Context) error {
+	if c.workspaceVBD == nil {
+		return nil
+	}
+	// Unmounting can hang if another mount namespace has a copy of the mount,
+	// so don't wait longer than finalizationTimeout.
+	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
+	defer cancel()
+	err := c.workspaceVBD.Unmount(ctx)
+	// Clear the VBD even if unmounting failed, since it's not safe to call
+	// Unmount twice.
+	c.workspaceVBD = nil
+	if closeErr := c.workspaceStore.Close(); closeErr != nil {
+		log.CtxWarningf(ctx, "Failed to close VEXT4 workspace image: %s", closeErr)
+	}
+	c.workspaceStore = nil
+	if err != nil {
+		return status.WrapError(err, "unmount workspace VBD")
+	}
+	return nil
+}
+
 func (c *FirecrackerContainer) convertToCOW(ctx context.Context, filePath, chunkDir string, concurrency int) (*copy_on_write.COWStore, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -2023,8 +2174,27 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	}
 
 	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
-	if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
-		return status.WrapError(err, "failed to create workspace image")
+	// chrootRelativeImagePath is the file that backs the workspace drive.
+	chrootRelativeImagePath := workspaceFSName
+	var imageSizeBytes int64
+	if execution_experiments.FirecrackerVEXT4Enabled.Get(ctx) {
+		sizeBytes, err := c.createVEXT4WorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path)
+		if err != nil {
+			return status.WrapError(err, "failed to create workspace image")
+		}
+		imageSizeBytes = sizeBytes
+		// The VM has to read the image through VBD, since the image file
+		// doesn't contain any file data.
+		chrootRelativeImagePath = filepath.Join(workspaceDriveID+vbdMountDirSuffix, vbd.FileName)
+	} else {
+		if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
+			return status.WrapError(err, "failed to create workspace image")
+		}
+		info, err := os.Stat(workspaceExt4Path)
+		if err != nil {
+			return status.UnavailableErrorf("stat workspace image: %s", err)
+		}
+		imageSizeBytes = info.Size()
 	}
 
 	conn, err := c.vmExecConn(ctx)
@@ -2037,16 +2207,11 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	// The only way to tell if the VM booted seems to be monitoring its stdout.
 	// Instead we'll just wait for the vm exec server to start above, which
 	// happens after boot.
-	chrootRelativeImagePath := workspaceFSName
 	if err := c.machine.UpdateGuestDrive(ctx, workspaceDriveID, chrootRelativeImagePath); err != nil {
 		return status.UnavailableErrorf("error updating workspace drive attached to snapshot: %s", err)
 	}
 
-	info, err := os.Stat(workspaceExt4Path)
-	if err != nil {
-		return status.UnavailableErrorf("stat workspace image: %s", err)
-	}
-	if err := c.mountWorkspace(ctx, execClient, info.Size()); err != nil {
+	if err := c.mountWorkspace(ctx, execClient, imageSizeBytes); err != nil {
 		// Translate deadline-exceeded to unavailable so the caller retries.
 		if status.IsDeadlineExceededError(err) {
 			return status.UnavailableErrorf("failed to remount workspace after update: %v", err)
@@ -2149,11 +2314,13 @@ func getBootArgs(vmConfig *fcpb.VMConfiguration, genericSnapshot bool) string {
 	if networkingEnabled(vmConfig.NetworkMode) {
 		initArgs = append(initArgs, "-set_default_route")
 	}
-	if vmConfig.InitDockerd {
-		initArgs = append(initArgs, "-init_dockerd")
-	}
-	if vmConfig.EnableDockerdTcp {
-		initArgs = append(initArgs, "-enable_dockerd_tcp")
+	if !genericSnapshot {
+		if vmConfig.InitDockerd {
+			initArgs = append(initArgs, "-init_dockerd")
+		}
+		if vmConfig.EnableDockerdTcp {
+			initArgs = append(initArgs, "-enable_dockerd_tcp")
+		}
 	}
 	if snaputil.IsChunkedSnapshotSharingEnabled() {
 		initArgs = append(initArgs, "-enable_rootfs")
@@ -2332,6 +2499,15 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 	defer span.End()
 
 	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
+	if c.workspaceVBD != nil {
+		// The workspace is VEXT4, so read the image through VBD. The image
+		// file is missing any file data that the guest didn't write.
+		vbdFilePath, err := c.workspaceVBD.FilePath()
+		if err != nil {
+			return err
+		}
+		workspaceExt4Path = vbdFilePath
+	}
 
 	start := time.Now()
 	defer func() {
@@ -2445,7 +2621,7 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 	if c.uffdHandler != nil {
 		return status.InternalErrorf("uffd handler is already running")
 	}
-	h, err := uffd.NewHandler(execution_experiments.FirecrackerFaultCopyWindowBytes.Get(ctx))
+	h, err := uffd.NewHandler()
 	if err != nil {
 		return status.WrapError(err, "create uffd handler")
 	}
@@ -2776,8 +2952,11 @@ func (c *FirecrackerContainer) createFromGenericSnapshot(ctx context.Context) (r
 			}
 		}
 	}()
-	restored := false
-	if c.hasGenericSnapshot() {
+	restored, err := c.adoptPooledVM(ctx)
+	if err != nil {
+		return err
+	}
+	if !restored && c.hasGenericSnapshot() {
 		if err := c.restoreGenericSnapshot(ctx); err != nil {
 			if ctx.Err() != nil {
 				return err
@@ -2800,6 +2979,344 @@ func (c *FirecrackerContainer) createFromGenericSnapshot(ctx context.Context) (r
 		}
 	}
 	return c.attachContainerRoot(ctx)
+}
+
+// genericVMPools maps each generic snapshot's configuration hash to its
+// *genericVMPool.
+var genericVMPools sync.Map
+
+// genericVMPoolDecay is how quickly a pool's target size falls after a burst.
+const genericVMPoolDecay = 5 * time.Minute
+
+// genericVMRestoreSlots limits concurrent pooled VM restores across shapes.
+var genericVMRestoreSlots = sync.OnceValue(func() chan struct{} {
+	return make(chan struct{}, max(1, *genericVMPoolMaxRestores))
+})
+
+// vmDemand estimates how many VMs a pool needs: the most takes seen within
+// one restore time, so a burst is covered while its replacements restore.
+// The estimate rises immediately and decays exponentially.
+type vmDemand struct {
+	restore time.Duration // moving average, including waits for a slot
+	takes   []time.Time   // takes within the last restore time
+	peak    float64
+	peakAt  time.Time
+}
+
+func (d *vmDemand) take(now time.Time) {
+	d.takes = append(d.takes, now)
+	i := 0
+	for now.Sub(d.takes[i]) > d.restore {
+		i++
+	}
+	d.takes = d.takes[i:]
+	d.peak = max(d.decayedPeak(now), float64(len(d.takes)))
+	d.peakAt = now
+}
+
+func (d *vmDemand) restored(dur time.Duration) {
+	d.restore += (dur - d.restore) / 10
+}
+
+func (d *vmDemand) decayedPeak(now time.Time) float64 {
+	return d.peak * math.Exp(-now.Sub(d.peakAt).Seconds()/genericVMPoolDecay.Seconds())
+}
+
+// target returns how many VMs the pool should hold, idle or restoring.
+func (d *vmDemand) target(now time.Time, maxSize int) int {
+	return min(int(math.Floor(d.decayedPeak(now)))+1, maxSize)
+}
+
+type genericVMPool struct {
+	mu        sync.Mutex
+	idle      []idleVM // oldest first
+	restoring int
+	failures  int       // consecutive failed restores
+	retryAt   time.Time // no restores start before this, after a failure
+	gen       int       // incremented when the generic snapshot is rebuilt
+	demand    vmDemand
+	wake      chan struct{}
+}
+
+type idleVM struct {
+	vm         *FirecrackerContainer
+	restoredAt time.Time
+}
+
+func (v idleVM) expired(now time.Time) bool {
+	return v.vm.vmCtx.Err() != nil || now.Sub(v.restoredAt) >= *genericVMPoolIdleTTL
+}
+
+// take removes the newest unexpired idle VM from the pool, or returns nil if
+// there is none. resize removes expired VMs.
+func (p *genericVMPool) take() *FirecrackerContainer {
+	p.mu.Lock()
+	// Read the time under the lock, so takes are recorded in order.
+	now := time.Now()
+	p.demand.take(now)
+	var v *FirecrackerContainer
+	for i, idle := range slices.Backward(p.idle) {
+		if !idle.expired(now) {
+			v = idle.vm
+			p.idle = slices.Delete(p.idle, i, i+1)
+			break
+		}
+	}
+	p.mu.Unlock()
+	p.signal()
+	return v
+}
+
+// drain removes the idle VMs and discards restores in progress, after the
+// generic snapshot is rebuilt.
+func (p *genericVMPool) drain() {
+	p.mu.Lock()
+	p.gen++
+	p.failures = 0
+	p.retryAt = time.Time{}
+	idle := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	removePooledVMs(idle)
+	p.signal()
+}
+
+func recordGenericVMPoolTake(hit bool) {
+	result := metrics.MissStatusLabel
+	if hit {
+		result = metrics.HitStatusLabel
+	}
+	metrics.FirecrackerGenericVMPoolTakes.With(prometheus.Labels{metrics.CacheHitMissStatus: result}).Inc()
+}
+
+func (p *genericVMPool) signal() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+// resize restores or removes VMs to match the pool's target size, until ctx is
+// done.
+func (p *genericVMPool) resize(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) {
+	for ctx.Err() == nil {
+		p.mu.Lock()
+		now := time.Now()
+		var extra []idleVM
+		p.idle = slices.DeleteFunc(p.idle, func(v idleVM) bool {
+			if v.expired(now) {
+				extra = append(extra, v)
+				return true
+			}
+			return false
+		})
+		target := p.demand.target(now, *genericVMPoolMaxSize)
+		n := min(max(len(p.idle)+p.restoring-target, 0), len(p.idle))
+		extra = append(extra, p.idle[:n]...)
+		p.idle = slices.Clone(p.idle[n:])
+		need := 0
+		if !now.Before(p.retryAt) {
+			need = max(target-len(p.idle)-p.restoring, 0)
+		}
+		p.restoring += need
+		p.mu.Unlock()
+		removePooledVMs(extra)
+		for range need {
+			go p.restore(ctx, env, experiments, opts)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.wake:
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (p *genericVMPool) restore(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) {
+	start := time.Now()
+	p.mu.Lock()
+	gen := p.gen
+	p.mu.Unlock()
+	v, err := func() (*FirecrackerContainer, error) {
+		select {
+		case genericVMRestoreSlots() <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		defer func() { <-genericVMRestoreSlots() }()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return newPooledGenericVM(ctx, env, experiments, opts)
+	}()
+	if err != nil && ctx.Err() == nil && !status.IsNotFoundError(err) {
+		log.CtxWarningf(ctx, "Failed to restore pooled generic VM: %s", err)
+	}
+	// After ctx is done, the shutdown loop removes idle VMs.
+	p.mu.Lock()
+	if v != nil && gen != p.gen {
+		// Restored from the snapshot that was rebuilt. Remove it before
+		// decrementing restoring, so stop waits for it.
+		p.mu.Unlock()
+		v.Remove(context.Background())
+		v = nil
+		p.mu.Lock()
+	}
+	p.restoring--
+	if err != nil && gen == p.gen {
+		p.failures++
+		p.retryAt = time.Now().Add(min(time.Second<<min(p.failures-1, 6), time.Minute))
+	} else if v != nil {
+		p.failures = 0
+		p.retryAt = time.Time{}
+		p.idle = append(p.idle, idleVM{vm: v, restoredAt: time.Now()})
+		p.demand.restored(time.Since(start))
+		metrics.FirecrackerGenericVMPoolRestoreDurationUsec.Observe(float64(time.Since(start).Microseconds()))
+	}
+	p.mu.Unlock()
+	p.signal()
+}
+
+func removePooledVMs(vms []idleVM) {
+	for _, v := range vms {
+		v.vm.Remove(context.Background())
+	}
+}
+
+// StartGenericVMPool keeps VMs restored from the generic snapshot for
+// experiments and opts until ctx is done or stop is called, sized by recent
+// demand up to executor.firecracker_generic_vm_pool_max_size. stop returns
+// after the pooled VMs are removed.
+func StartGenericVMPool(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) (stop func()) {
+	if *genericVMPoolMaxSize <= 0 {
+		return func() {}
+	}
+	opts.GenericSnapshot = true
+	// NewContainer computes the snapshot key without starting a VM.
+	v, err := NewContainer(ctx, env, &repb.ExecutionTask{Experiments: experiments}, opts)
+	if err != nil {
+		log.CtxWarningf(ctx, "Failed to start generic VM pool: %s", err)
+		return func() {}
+	}
+	hash := v.snapshotKeySet.GetWriteKey().GetConfigurationHash()
+	v.Remove(ctx)
+	p := &genericVMPool{
+		demand: vmDemand{restore: 100 * time.Millisecond},
+		wake:   make(chan struct{}, 1),
+	}
+	if existing, loaded := genericVMPools.LoadOrStore(hash, p); loaded {
+		existing.(*genericVMPool).drain()
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.resize(ctx, env, experiments, opts)
+		genericVMPools.CompareAndDelete(hash, p)
+		for {
+			p.mu.Lock()
+			idle, restoring := p.idle, p.restoring
+			p.idle = nil
+			p.mu.Unlock()
+			removePooledVMs(idle)
+			if restoring == 0 {
+				return
+			}
+			<-p.wake
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// newPooledGenericVM restores a VM from the generic snapshot for experiments
+// and opts, and waits until vmexec is ready.
+func newPooledGenericVM(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) (*FirecrackerContainer, error) {
+	v, err := NewContainer(ctx, env, &repb.ExecutionTask{Experiments: experiments}, opts)
+	if err != nil {
+		return nil, err
+	}
+	if !v.hasGenericSnapshot() {
+		v.Remove(context.WithoutCancel(ctx))
+		return nil, status.NotFoundError("generic snapshot not built")
+	}
+	if err := v.restoreGenericSnapshot(ctx); err != nil {
+		v.Remove(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	if _, err := v.vmExecConn(ctx); err != nil {
+		v.Remove(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	// Link every chunk, so the VM survives cache eviction while pooled.
+	start := time.Now()
+	for _, s := range []*copy_on_write.COWStore{v.memoryStore, v.rootStore, v.scratchStore} {
+		if s == nil {
+			continue
+		}
+		if err := s.FetchAll(); err != nil {
+			v.Remove(context.WithoutCancel(ctx))
+			return nil, status.WrapError(err, "fetch snapshot chunks")
+		}
+	}
+	log.CtxDebugf(ctx, "Fetched pooled VM snapshot chunks in %s", time.Since(start))
+	// The adopting task leases its own CPUs.
+	v.releaseCPUs()
+	v.releaseCPUs = nil
+	return v, nil
+}
+
+// adoptPooledVM takes over a pooled VM restored from c's generic snapshot, if
+// one is available, and reports whether it did. The VM's chroot takes the
+// container image pulled into c's chroot.
+func (c *FirecrackerContainer) adoptPooledVM(ctx context.Context) (bool, error) {
+	p, ok := genericVMPools.Load(c.snapshotKeySet.GetWriteKey().GetConfigurationHash())
+	if !ok {
+		return false, nil
+	}
+	adopted := false
+	defer func() { recordGenericVMPoolTake(adopted) }()
+	v := p.(*genericVMPool).take()
+	if v == nil {
+		return false, nil
+	}
+	if err := os.Rename(filepath.Join(c.getChroot(), containerFSName), filepath.Join(v.getChroot(), containerFSName)); err != nil && !os.IsNotExist(err) {
+		log.CtxWarningf(ctx, "Failed to move container image into pooled VM chroot: %s", err)
+		v.Remove(context.Background())
+		return false, nil
+	}
+	if err := os.RemoveAll(filepath.Dir(c.getChroot())); err != nil {
+		log.CtxWarningf(ctx, "Failed to remove chroot: %s", err)
+	}
+	c.id, c.snapshotID, c.vmIdx, c.rmOnce, c.rmErr = v.id, v.snapshotID, v.vmIdx, v.rmOnce, nil
+	c.vmLog, c.network, c.machine, c.snapshot = v.vmLog, v.network, v.machine, v.snapshot
+	// New image I/O needs task credentials, but must retain the VM's lifetime.
+	vmCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(v.vmCtx, func() { cancel(context.Cause(v.vmCtx)) })
+	c.vmCtx = vmCtx
+	c.cancelVmCtx = func(cause error) {
+		v.cancelVmCtx(cause)
+		cancel(context.Cause(v.vmCtx))
+		stop()
+	}
+	c.uffdHandler, c.memoryStore = v.uffdHandler, v.memoryStore
+	c.rootStore, c.rootVBD, c.scratchStore, c.scratchVBD = v.rootStore, v.rootVBD, v.scratchStore, v.scratchVBD
+	// The task didn't dial vmexec, so it reports no dial stats.
+	c.vmExec.conn, c.vmExec.ready = v.vmExec.conn, v.vmExec.ready
+	c.vmConfig.GuestKernelVersion = v.vmConfig.GuestKernelVersion
+	c.postCompletionStats = nil
+	c.network.(*usernet.Network).SetExternalNetworking(externalNetworkingEnabled(c.vmConfig.NetworkMode))
+	if err := c.setupCgroup(ctx); err != nil {
+		log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
+		return false, c.resetFailedRestore(ctx)
+	}
+	c.createFromSnapshot = true
+	adopted = true
+	return true, nil
 }
 
 func (c *FirecrackerContainer) hasGenericSnapshot() bool {
@@ -2825,7 +3342,7 @@ func (c *FirecrackerContainer) resetFailedRestore(ctx context.Context) error {
 	if err := os.MkdirAll(c.getChroot(), 0755); err != nil {
 		return status.UnavailableErrorf("create chroot dir: %s", err)
 	}
-	if err := os.Rename(savedImage, image); err != nil && !os.IsNotExist(err) {
+	if err := os.Rename(savedImage, filepath.Join(c.getChroot(), containerFSName)); err != nil && !os.IsNotExist(err) {
 		return status.UnavailableErrorf("restore container image: %s", err)
 	}
 	return nil
@@ -2882,8 +3399,23 @@ func (c *FirecrackerContainer) attachContainerRoot(ctx context.Context) error {
 	if _, err := crand.Read(entropy); err != nil {
 		return err
 	}
-	mountCtx, cancel := context.WithTimeout(ctx, mountTimeout)
+	timeout := mountTimeout
+	if c.vmConfig.InitDockerd {
+		timeout += dockerdInitTimeout
+	}
+	mountCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var dockerd *vmxpb.Dockerd
+	if c.vmConfig.InitDockerd {
+		dockerDaemonConfig, err := getDockerDaemonConfig()
+		if err != nil {
+			return status.UnavailableErrorf("get Docker daemon config: %s", err)
+		}
+		dockerd = &vmxpb.Dockerd{
+			DaemonJson: dockerDaemonConfig,
+			EnableTcp:  c.vmConfig.EnableDockerdTcp,
+		}
+	}
 	rsp, err := vmxpb.NewExecClient(conn).Initialize(mountCtx, &vmxpb.InitializeRequest{
 		Entropy:                  entropy,
 		MountContainerRoot:       true,
@@ -2892,9 +3424,13 @@ func (c *FirecrackerContainer) attachContainerRoot(ctx context.Context) error {
 		MemoryLimitBytes:         c.guestMemoryLimitBytes,
 		ClearArpCache:            true,
 		UnixTimestampNanoseconds: time.Now().UnixNano(),
+		Dockerd:                  dockerd,
 	})
 	if err != nil {
 		if status.IsDeadlineExceededError(err) && ctx.Err() == nil {
+			if strings.Contains(err.Error(), "docker") {
+				return status.UnavailableErrorf("init dockerd: %s", err)
+			}
 			return status.UnavailableErrorf("mount container root: %s", err)
 		}
 		return err
@@ -3016,7 +3552,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 	// configuration. goinit will fall back to default nameservers if unavailable.
 	metadata["resolv_conf"] = c.hostResolvConf
 
-	if c.vmConfig.InitDockerd {
+	if c.vmConfig.InitDockerd && !c.genericSnapshot {
 		dockerDaemonConfig, err := getDockerDaemonConfig()
 		if err != nil {
 			return status.UnavailableErrorf("get Docker daemon config: %s", err)
@@ -3801,6 +4337,10 @@ func (c *FirecrackerContainer) unmountAllVBDs(ctx context.Context, fromRemove bo
 		}
 		c.memorySnapshotExportVBD = nil
 	}
+	if err := c.unmountWorkspaceVBD(ctx); err != nil {
+		logErr("workspace", err)
+		lastErr = err
+	}
 	return lastErr
 }
 
@@ -3899,7 +4439,16 @@ func (c *FirecrackerContainer) pauseWithSnapshotDetails(ctx context.Context, sna
 
 	// Before taking a snapshot, set the workspace drive to point to an empty
 	// file, so that we don't have to persist the workspace contents.
-	if shouldSaveSnapshot {
+	//
+	// If the workspace is VEXT4, detach it here either way. We don't detach in
+	// Exec because that would delay the task result. It's fine if the
+	// workspace files were already cleaned up, since the guest unmounted the
+	// workspace during Exec and won't read from it again.
+	if c.workspaceVBD != nil {
+		if err := c.detachVEXT4Workspace(ctx); err != nil {
+			return status.WrapError(err, "detach workspace")
+		}
+	} else if shouldSaveSnapshot {
 		if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
 			return status.WrapError(err, "update workspace drive to empty file")
 		}

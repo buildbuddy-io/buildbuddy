@@ -9,6 +9,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/exptest"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/testredis"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
@@ -770,7 +771,7 @@ func TestCgroupSettings(t *testing.T) {
 			EstimatedMilliCpu:    1000,
 			EstimatedMemoryBytes: 800e6,
 		}
-		actual := tasksize.GetCgroupSettings(ctx, env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{})
+		actual := tasksize.GetCgroupSettings(ctx, env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{}, false /*=selfHosted*/)
 		expected := &scpb.CgroupSettings{
 			CpuWeight:          proto.Int64(39),
 			CpuQuotaLimitUsec:  proto.Int64(30 * 100 * 1e3),
@@ -788,7 +789,7 @@ func TestCgroupSettings(t *testing.T) {
 		100_000: 3906,
 	} {
 		size := &scpb.TaskSize{EstimatedMilliCpu: mcpu}
-		settings := tasksize.GetCgroupSettings(ctx, env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{})
+		settings := tasksize.GetCgroupSettings(ctx, env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{}, false /*=selfHosted*/)
 		assert.Equal(t, int64(weight), settings.GetCpuWeight())
 	}
 }
@@ -800,7 +801,54 @@ func TestCgroupSettings_AdditionalPIDsLimit(t *testing.T) {
 	flags.Set(t, "remote_execution.pids_limit", 10_000)
 	flags.Set(t, "remote_execution.additional_pids_limit_per_cpu", 200)
 	size := &scpb.TaskSize{EstimatedMilliCpu: 1500}
-	settings := tasksize.GetCgroupSettings(ctx, env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{})
+	settings := tasksize.GetCgroupSettings(ctx, env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{}, false /*=selfHosted*/)
 	const wantPidsMax = 10_300 // 10K base limit + (1.5*200 = 300) CPU-based limit
 	assert.Equal(t, int64(10_300), settings.GetPidsMax())
+}
+
+func TestCgroupSettings_MemoryLimit(t *testing.T) {
+	const (
+		defaultLimit = int64(45 * tasksize.GiB)
+		higherLimit  = int64(64 * tasksize.GiB)
+	)
+	env := testenv.GetTestEnv(t)
+	exptest.Setup(t, env)
+
+	evaluator := func(flag memprovider.InMemoryFlag, ctx openfeature.FlattenedContext) (any, openfeature.ProviderResolutionDetail) {
+		variant := flag.DefaultVariant
+		switch {
+		case ctx["self_hosted"] == true || ctx["group_id"] == "GRexempt":
+			variant = "exempt"
+		case ctx["group_id"] == "GRhigher":
+			variant = "higher"
+		}
+		return flag.Variants[variant], openfeature.ProviderResolutionDetail{Variant: variant}
+	}
+	provider := memprovider.NewInMemoryProvider(map[string]memprovider.InMemoryFlag{
+		"remote_execution.memory_limit_bytes": {
+			State:            memprovider.Enabled,
+			DefaultVariant:   "default",
+			Variants:         map[string]any{"default": int(defaultLimit), "higher": int(higherLimit), "exempt": 0},
+			ContextEvaluator: &evaluator,
+		},
+	})
+	require.NoError(t, openfeature.SetProviderAndWait(provider))
+
+	size := &scpb.TaskSize{EstimatedMemoryBytes: 10 * tasksize.GiB}
+	settingsForGroup := func(groupID string, selfHosted bool) *scpb.CgroupSettings {
+		return tasksize.GetCgroupSettings(t.Context(), env.GetExperimentFlagProvider(), size, &scpb.SchedulingMetadata{
+			TaskGroupId: groupID,
+		}, selfHosted)
+	}
+
+	// The default and higher-limit groups use their experiment values.
+	require.Equal(t, defaultLimit, settingsForGroup("GRdefault", false /*=selfHosted*/).GetMemoryLimitBytes())
+	require.Equal(t, higherLimit, settingsForGroup("GRhigher", false /*=selfHosted*/).GetMemoryLimitBytes())
+
+	// Zero in the exempt variant leaves the field unset, so the executor
+	// skips writing memory.max for that task.
+	require.Nil(t, settingsForGroup("GRexempt", false /*=selfHosted*/).MemoryLimitBytes)
+
+	// Self-hosted executions skip the limit even when their group has one.
+	require.Nil(t, settingsForGroup("GRhigher", true /*=selfHosted*/).MemoryLimitBytes)
 }

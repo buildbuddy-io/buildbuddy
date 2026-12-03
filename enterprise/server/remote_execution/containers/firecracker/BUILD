@@ -67,6 +67,7 @@ go_library(
         "//enterprise/server/util/ext4",
         "//enterprise/server/util/oci",
         "//enterprise/server/util/usernet",
+        "//enterprise/server/util/vext4",
         "//enterprise/server/util/vfs_server",
         "//enterprise/server/util/vsock",
         "//enterprise/vmsupport:bundle",
@@ -159,6 +160,8 @@ go_test(
     srcs = ["firecracker_test.go"],
     args = [
         "--executor.enable_remote_snapshot_sharing=true",
+        # Run every test with VEXT4 workspace images.
+        "--executor.firecracker_vext4_enabled=true",
         # Uncomment to test the 6.18 kernel.
         # TODO: turn this on by default once the 6.18 kernel is used everywhere
         # "--executor.firecracker_enable_linux_6_18=true",

@@ -7,10 +7,10 @@ import (
 	"flag"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/ip_rules_enforcer"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remoteauth/publickeys"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
@@ -23,7 +23,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/subdomain"
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/jonboulle/clockwork"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -54,8 +53,6 @@ var (
 	jwtCacheTTL         = flag.Duration("auth.remote.jwt_cache_ttl", time.Minute, "TTL for locally cached JWTs. If this is <= 0, TTL-based expiry is disabled and cached JWTs are only evicted by LRU size limits.")
 	jwtExpirationBuffer = flag.Duration("auth.remote.jwt_expiration_buffer", time.Minute, "Discard remote-auth minted JWTs if they're within this time buffer of their expiration time.")
 	useES256SignedJWTs  = flag.Bool("auth.remote.use_es256_jwts", true, "Request and use ES-256 signed JWTs from the remote auth service.")
-	keyRefreshInterval  = flag.Duration("auth.remote.key_refresh_interval", time.Minute, "How long to wait between asynchronous refreshes of cached ES256 public keys.")
-	getKeysTimeout      = flag.Duration("auth.remote.get_keys_timeout", 10*time.Second, "Timeout for GetPublicKeys RPCs.")
 
 	cacheAuthFailures = expflag.Bool("auth.remote.cache_auth_failures", false, "If true, briefly cache Unauthenticated and PermissionDenied results from the remote auth service, so that repeated requests with an invalid API key don't each result in an Authenticate RPC.")
 )
@@ -100,26 +97,27 @@ func NewWithTarget(env environment.Env, conn grpc.ClientConnInterface) (*RemoteA
 		return nil, err
 	}
 	client := authpb.NewAuthServiceClient(conn)
-	provider := &keyProvider{
-		ctx:    env.GetServerContext(),
-		client: client,
-		clock:  env.GetClock(),
-		quit:   make(chan struct{}),
-	}
+	publicKeys := publickeys.NewProvider(env.GetServerContext(), client, env.GetClock())
 
 	// Fetch the initial keys
-	if err := provider.refreshES256PublicKeys(); err != nil {
+	if err := publicKeys.Refresh(); err != nil {
 		return nil, status.WrapError(err, "Error fetching initial JWT ES256 keys")
 	}
 
-	claimsParser, err := claims.NewClaimsParser(provider.provide)
+	claimsParser, err := claims.NewClaimsParser(func(ctx context.Context) ([]claims.VerificationKey, error) {
+		return verificationKeys(ctx, publicKeys)
+	})
 	if err != nil {
 		return nil, err
 	}
-	if *keyRefreshInterval <= 0 {
-		return nil, status.InvalidArgumentError("auth.remote.key_refresh_interval must be positive")
+	if *useES256SignedJWTs {
+		if len(publicKeys.Keys()) == 0 {
+			log.Warningf("GetPublicKeys returned OK with no keys")
+		}
+		if err := publicKeys.Start(); err != nil {
+			return nil, err
+		}
 	}
-	provider.startRefresher(*keyRefreshInterval)
 	return &RemoteAuthenticator{
 		authClient:          authpb.NewAuthServiceClient(conn),
 		cache:               cache,
@@ -128,26 +126,19 @@ func NewWithTarget(env environment.Env, conn grpc.ClientConnInterface) (*RemoteA
 		jwtExpirationBuffer: *jwtExpirationBuffer,
 		claimsParser:        claimsParser,
 		clock:               env.GetClock(),
-		keyProvider:         provider,
+		publicKeys:          publicKeys,
 	}, nil
 }
 
 func (a *RemoteAuthenticator) Stop() {
-	a.keyProvider.stop()
+	a.publicKeys.Stop()
 }
 
-type keyProvider struct {
-	ctx    context.Context
-	client authpb.AuthServiceClient
-	clock  clockwork.Clock
-	mu     sync.RWMutex
-	keys   []string
-	quit   chan struct{}
-}
-
-func (kp *keyProvider) provide(ctx context.Context) ([]claims.VerificationKey, error) {
+// verificationKeys returns the keys to verify JWTs from the remote auth
+// service with.
+func verificationKeys(ctx context.Context, publicKeys *publickeys.Provider) ([]claims.VerificationKey, error) {
 	if *useES256SignedJWTs {
-		return kp.getES256PublicKeys(ctx), nil
+		return publicKeys.Keys(), nil
 	}
 	defaultKeys, err := claims.DefaultKeyProvider(ctx)
 	if err != nil {
@@ -155,74 +146,6 @@ func (kp *keyProvider) provide(ctx context.Context) ([]claims.VerificationKey, e
 		return nil, status.WrapError(err, "Error fetching JWT keys")
 	}
 	return defaultKeys, nil
-}
-
-func (kp *keyProvider) getES256PublicKeys(ctx context.Context) []claims.VerificationKey {
-	if !*useES256SignedJWTs {
-		return []claims.VerificationKey{}
-	}
-	kp.mu.RLock()
-	defer kp.mu.RUnlock()
-	keys := make([]claims.VerificationKey, len(kp.keys))
-	for i, k := range kp.keys {
-		keys[i] = claims.VerificationKey{Key: k, SigningMethod: jwt.SigningMethodES256}
-	}
-	return keys
-}
-
-func (kp *keyProvider) startRefresher(refreshInterval time.Duration) {
-	if *useES256SignedJWTs {
-		go kp.refreshLoop(refreshInterval)
-	}
-}
-
-func (kp *keyProvider) stop() {
-	close(kp.quit)
-}
-
-// Periodically refreshes ES256 public keys in the background.
-func (kp *keyProvider) refreshLoop(refreshInterval time.Duration) {
-	ticker := kp.clock.NewTicker(refreshInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-kp.quit:
-			return
-		case <-ticker.Chan():
-			if err := kp.refreshES256PublicKeys(); err != nil {
-				log.Warningf("Error asynchronously refreshing ES256 public keys: %v", err)
-			}
-		}
-	}
-}
-
-func (kp *keyProvider) refreshES256PublicKeys() error {
-	keys, err := kp.fetchES256PublicKeys()
-	if err == nil {
-		kp.mu.Lock()
-		kp.keys = keys
-		kp.mu.Unlock()
-	}
-	return err
-}
-
-func (kp *keyProvider) fetchES256PublicKeys() ([]string, error) {
-	ctx, cancel := context.WithTimeout(kp.ctx, *getKeysTimeout)
-	defer cancel()
-	req := authpb.GetPublicKeysRequest{}
-	resp, err := kp.client.GetPublicKeys(ctx, &req)
-	if err != nil {
-		log.Warningf("Error fetching ES256 public keys: %v", err)
-		return []string{}, err
-	}
-	keys := make([]string, len(resp.GetPublicKeys()))
-	for i, key := range resp.GetPublicKeys() {
-		keys[i] = key.GetKey()
-	}
-	if len(keys) == 0 {
-		log.CtxWarningf(ctx, "GetPublicKeys returned OK with no keys")
-	}
-	return keys, nil
 }
 
 // The claims cache must be keyed by subdomain and API key to avoid keys
@@ -249,7 +172,7 @@ type RemoteAuthenticator struct {
 	jwtExpirationBuffer time.Duration
 	claimsParser        *claims.ClaimsParser
 	clock               clockwork.Clock
-	keyProvider         *keyProvider
+	publicKeys          *publickeys.Provider
 }
 
 // Unsupported in the remote authenticator.
@@ -379,7 +302,16 @@ func (a *RemoteAuthenticator) TrustedJWTFromAuthContext(ctx context.Context) str
 }
 
 func (a *RemoteAuthenticator) AuthContextFromTrustedJWT(ctx context.Context, jwt string) context.Context {
-	return context.WithValue(ctx, authutil.ContextTokenStringKey, jwt)
+	// Also store the JWT's claims in the returned context so that
+	// AuthenticatedUser works on it, like it does for contexts returned by
+	// AuthenticatedGRPCContext. The JWT is trusted, so if its claims can't be
+	// parsed (e.g. it expired), still return a context containing the JWT.
+	c, err := a.claimsParser.Parse(ctx, jwt)
+	if err != nil {
+		log.CtxDebugf(ctx, "Error parsing claims from trusted JWT: %s", err)
+		return context.WithValue(ctx, authutil.ContextTokenStringKey, jwt)
+	}
+	return authContext(ctx, jwt, c)
 }
 
 func (a *RemoteAuthenticator) authenticate(ctx context.Context) (string, error) {

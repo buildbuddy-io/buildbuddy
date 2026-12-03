@@ -302,10 +302,7 @@ func (c *COWStore) GetRelativeOffsetFromChunkStart(offset uintptr) uintptr {
 // AcquireUFFDChunk maps the chunk containing offset and pins it until release
 // is called after the copy. Chunks without an LRU are unmapped on release.
 func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, release func(), err error) {
-	startTime := time.Now()
-	defer func() {
-		c.updateUsageSummary("AcquireUFFDChunk", startTime)
-	}()
+	defer c.updateUsageSummary("AcquireUFFDChunk", time.Now())
 
 	start := c.ChunkStartOffset(int64(offset))
 	c.eagerFetchNextChunks(start)
@@ -884,6 +881,17 @@ func (s *COWStore) eagerFetchChunksInBackground() {
 			return nil
 		})
 	}
+}
+
+// FetchAll fetches every chunk without mapping it, so the store no longer
+// depends on the cache.
+func (s *COWStore) FetchAll() error {
+	for _, c := range s.SortedChunks() {
+		if err := s.fetchChunk(c.Offset); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *COWStore) fetchChunk(offset int64) error {

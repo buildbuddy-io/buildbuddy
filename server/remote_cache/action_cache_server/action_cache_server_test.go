@@ -674,6 +674,66 @@ func TestUserPrefixIsolatesGroups(t *testing.T) {
 	require.True(t, status.IsNotFoundError(err), "group B must not see group A's AC entry; got: %v", err)
 }
 
+func TestGetActionResult_EvictedStdoutOrStderr(t *testing.T) {
+	// Empty blobs are never uploaded, so an empty stdout or stderr must not
+	// make the result a miss.
+	emptyDigest := &repb.Digest{Hash: digest.EmptySha256, SizeBytes: 0}
+	for _, test := range []struct {
+		name          string
+		evictedDigest func(*repb.ActionResult) *repb.Digest
+		setDigests    func(ar *repb.ActionResult, d *repb.Digest)
+	}{
+		{
+			name:          "stdout",
+			evictedDigest: (*repb.ActionResult).GetStdoutDigest,
+			setDigests: func(ar *repb.ActionResult, d *repb.Digest) {
+				ar.StdoutDigest = d
+				ar.StderrDigest = emptyDigest
+			},
+		},
+		{
+			name:          "stderr",
+			evictedDigest: (*repb.ActionResult).GetStderrDigest,
+			setDigests: func(ar *repb.ActionResult, d *repb.Digest) {
+				ar.StdoutDigest = emptyDigest
+				ar.StderrDigest = d
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			te := testenv.GetTestEnv(t)
+			clientConn := runACServer(ctx, t, te)
+			acClient := repb.NewActionCacheClient(clientConn)
+			bsClient := bspb.NewByteStreamClient(clientConn)
+
+			outputDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, []byte("output"))
+			require.NoError(t, err)
+			ar := &repb.ActionResult{}
+			test.setDigests(ar, outputDigest)
+			actionDigest := &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1024}
+			_, err = acClient.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{
+				ActionDigest:   actionDigest,
+				DigestFunction: repb.DigestFunction_SHA256,
+				ActionResult:   ar,
+			})
+			require.NoError(t, err)
+
+			getReq := &repb.GetActionResultRequest{ActionDigest: actionDigest, DigestFunction: repb.DigestFunction_SHA256}
+			got, err := acClient.GetActionResult(ctx, getReq)
+			require.NoError(t, err)
+			require.Empty(t, cmp.Diff(outputDigest, test.evictedDigest(got), protocmp.Transform()))
+
+			cacheCtx, err := prefix.AttachUserPrefixToContext(ctx, te.GetAuthenticator())
+			require.NoError(t, err)
+			require.NoError(t, te.GetCache().Delete(cacheCtx, digest.NewCASResourceName(outputDigest, "", repb.DigestFunction_SHA256).ToProto()))
+
+			_, err = acClient.GetActionResult(ctx, getReq)
+			require.True(t, status.IsNotFoundError(err), "expected NotFound after evicting %s, got: %v", test.name, err)
+		})
+	}
+}
+
 func runACServer(ctx context.Context, t *testing.T, env *testenv.TestEnv) *grpc.ClientConn {
 	casServer, err := content_addressable_storage_server.NewContentAddressableStorageServer(env)
 	if err != nil {

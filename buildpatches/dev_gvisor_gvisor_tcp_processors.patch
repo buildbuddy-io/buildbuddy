@@ -1,0 +1,31 @@
+--- a/pkg/tcpip/transport/tcp/protocol.go
++++ b/pkg/tcpip/transport/tcp/protocol.go
+@@ -585,7 +585,19 @@
+ 	return newProtocol(s, ccCubic, nil)
+ }
+ 
++// NewProtocolWithProcessors is like NewProtocol but starts n segment
++// processor goroutines instead of GOMAXPROCS.
++func NewProtocolWithProcessors(n int) func(*stack.Stack) stack.TransportProtocol {
++	return func(s *stack.Stack) stack.TransportProtocol {
++		return newProtocolWithProcessors(s, ccReno, nil, n)
++	}
++}
++
+ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportProtocol {
++	return newProtocolWithProcessors(s, cc, probe, runtime.GOMAXPROCS(0))
++}
++
++func newProtocolWithProcessors(s *stack.Stack, cc string, probe TCPProbeFunc, nProcessors int) stack.TransportProtocol {
+ 	rng := s.SecureRNG()
+ 	var seqnumSecret [16]byte
+ 	var tsOffsetSecret [16]byte
+@@ -623,7 +635,7 @@
+ 		tsOffsetSecret:             tsOffsetSecret,
+ 		probe:                      probe,
+ 	}
+-	p.dispatcher.init(s.InsecureRNG(), runtime.GOMAXPROCS(0))
++	p.dispatcher.init(s.InsecureRNG(), nProcessors)
+ 	return &p
+ }
+ 
