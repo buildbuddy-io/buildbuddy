@@ -507,7 +507,7 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 		}
 	}()
 
-	if !r.PlatformProperties.RecycleRunner && r.PlatformProperties.WorkloadIsolationType != string(platform.FirecrackerContainerType) {
+	if !r.PlatformProperties.RecycleRunner {
 		// If the container is not recyclable, then use `Run` to walk through
 		// the entire container lifecycle in a single step.
 		// TODO: Remove this `Run` method and call lifecycle methods directly.
@@ -555,7 +555,7 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 		return commandutil.ErrorResult(status.InternalErrorf("unexpected runner state %d; this should never happen", s))
 	}
 
-	if _, ok := persistentworker.Key(r.PlatformProperties, command.GetArguments()); ok && r.PlatformProperties.RecycleRunner {
+	if _, ok := persistentworker.Key(r.PlatformProperties, command.GetArguments()); ok {
 		return r.sendPersistentWorkRequest(ctx, command)
 	}
 

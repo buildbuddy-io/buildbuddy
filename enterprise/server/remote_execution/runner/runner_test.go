@@ -1748,30 +1748,19 @@ func TestRun_ContainerPanic_PropagatesOriginalPanic(t *testing.T) {
 }
 
 func TestFirecrackerDeferredCleanup(t *testing.T) {
-	for _, failure := range []string{"", "create", "exec", "cancel", "exit"} {
-		t.Run(failure, func(t *testing.T) {
+	for name, result := range map[string]*interfaces.CommandResult{
+		"ok":     {Stdout: []byte("output")},
+		"error":  commandutil.ErrorResult(status.UnavailableError("run failed")),
+		"cancel": commandutil.ErrorResult(context.Canceled),
+		"exit":   {ExitCode: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
 			flags.Set(t, "executor.enable_firecracker", true)
 			env := newTestEnv(t)
 			cfg := noLimitsCfg()
 			ctr := NewFakeContainer()
 			ctr.Isolation = "firecracker"
-			if failure == "create" {
-				ctr.CreateError = status.UnavailableError("create failed")
-			}
-			executed := false
-			ctr.ExecFunc = func(ctx context.Context) *interfaces.CommandResult {
-				executed = true
-				if failure == "exec" {
-					return commandutil.ErrorResult(status.UnavailableError("exec failed"))
-				}
-				if failure == "cancel" {
-					return commandutil.ErrorResult(context.Canceled)
-				}
-				if failure == "exit" {
-					return &interfaces.CommandResult{ExitCode: 1}
-				}
-				return &interfaces.CommandResult{Stdout: []byte("output")}
-			}
+			ctr.Result = result
 			started := make(chan error, 1)
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
@@ -1788,17 +1777,7 @@ func TestFirecrackerDeferredCleanup(t *testing.T) {
 			}
 			r, err := pool.Get(ctx, task)
 			require.NoError(t, err)
-			res := r.Run(ctx, &repb.IOStats{})
-			if failure == "exit" {
-				require.NoError(t, res.Error)
-				require.Equal(t, 1, res.ExitCode)
-			} else if failure == "" {
-				require.NoError(t, res.Error)
-				require.Equal(t, []byte("output"), res.Stdout)
-			} else {
-				require.Error(t, res.Error)
-			}
-			require.Equal(t, failure != "create", executed)
+			require.Same(t, result, r.Run(ctx, &repb.IOStats{}))
 			select {
 			case <-started:
 				t.Fatal("cleanup started before finalization")
@@ -1871,7 +1850,7 @@ func TestRunnerCleanupLifecycle(t *testing.T) {
 			res := r.Run(ctx, &repb.IOStats{})
 			require.NoError(t, res.Error)
 			want := "Exec"
-			if tc.isolation == "none" && !tc.recycle {
+			if !tc.recycle {
 				want = "Run"
 			}
 			require.Equal(t, want, string(res.Stdout))
