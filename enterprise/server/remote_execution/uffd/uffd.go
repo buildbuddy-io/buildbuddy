@@ -599,6 +599,7 @@ func (h *Handler) copyDataFromMemorySnapshot(uffd uintptr, memoryStore *copy_on_
 	// Find the memory data in the store that should be used to handle the page fault
 	faultStoreOffset := guestMemoryAddrToStoreOffset(faultingAddress, *mapping)
 	chunkStartOffset := memoryStore.ChunkStartOffset(int64(faultStoreOffset))
+	partiallyMapped := *snaputil.EnableBalloon && memoryStore.PartiallyMapped(chunkStartOffset)
 	chunkAddr, chunkSize, release, err := memoryStore.AcquireUFFDChunk(faultStoreOffset)
 	if err != nil {
 		return status.WrapError(err, "acquire backing chunk")
@@ -616,7 +617,7 @@ func (h *Handler) copyDataFromMemorySnapshot(uffd uintptr, memoryStore *copy_on_
 	if int64(relOffset)+int64(os.Getpagesize()) > chunkSize {
 		return status.InternalErrorf("UFFD fault at store offset %d exceeds backing chunk size %d", faultStoreOffset, chunkSize)
 	}
-	if *snaputil.EnableBalloon && memoryStore.PartiallyMapped(chunkStartOffset) {
+	if partiallyMapped {
 		// If the chunk is partially mapped (i.e. contains some removed
 		// pages), only page fault in 1 page at a time
 		// because holes and data must be handled differently and chunk-level

@@ -1101,27 +1101,18 @@ func concatBytes(chunks ...[]byte) []byte {
 	return out
 }
 
-func TestSharedUFFDMapping(t *testing.T) {
+func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("reading /proc/self/mem is not supported on %q", runtime.GOOS)
 	}
-	copy_on_write.ResetUFFDMappingCacheForTest()
+	const chunkSize = 4096
 	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
-	flags.Set(t, "executor.uffd_mapping_cache_bytes", int64(4096))
-	var releases []func()
-	t.Cleanup(func() {
-		for _, rel := range releases {
-			rel()
-		}
-		copy_on_write.ResetUFFDMappingCacheForTest()
-	})
-	track := func(rel func()) func() {
-		var once sync.Once
-		wrapped := func() { once.Do(rel) }
-		releases = append(releases, wrapped)
-		return wrapped
-	}
+	flags.Set(t, "executor.uffd_mmap_lru_bytes", int64(2*chunkSize))
+	copy_on_write.ResetUFFDLRUForTest()
+	t.Cleanup(copy_on_write.ResetUFFDLRUForTest)
+	copy_on_write.ResetMmmapedBytesMetricForTest()
+
 	ctx := t.Context()
 	env := testenv.GetTestEnv(t)
 	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1_000_000, false)
@@ -1129,108 +1120,80 @@ func TestSharedUFFDMapping(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, fc.Close()) })
 	fc.WaitForDirectoryScanToComplete()
 	env.SetFileCache(fc)
-	data := bytes.Repeat([]byte{42}, 4096)
-	d, err := digest.Compute(bytes.NewReader(data), repb.DigestFunction_BLAKE3)
-	require.NoError(t, err)
-	path := filepath.Join(testfs.MakeTempDir(t), "chunk")
-	require.NoError(t, os.WriteFile(path, data, 0644))
-	require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d}, path))
-	var closedStore *copy_on_write.COWStore
-	newStore := func(d *repb.Digest) *copy_on_write.COWStore {
+
+	const numChunks = 3
+	data := make([][]byte, numChunks)
+	digests := make([]*repb.Digest, numChunks)
+	for i := range numChunks {
+		data[i] = bytes.Repeat([]byte{byte(i + 1)}, chunkSize)
+		d, err := digest.Compute(bytes.NewReader(data[i]), repb.DigestFunction_BLAKE3)
+		require.NoError(t, err)
+		digests[i] = d
+		path := filepath.Join(testfs.MakeTempDir(t), "chunk")
+		require.NoError(t, os.WriteFile(path, data[i], 0644))
+		require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d}, path))
+	}
+	newStore := func() *copy_on_write.COWStore {
 		dir := filepath.Join(testfs.MakeTempDir(t), snaputil.MemoryFileName)
 		require.NoError(t, os.Mkdir(dir, 0755))
-		m, err := copy_on_write.NewLazyMmap(ctx, env, dir, 0, d, "", false, nil)
+		lru, err := copy_on_write.GetSharedMmapLRU(dir)
 		require.NoError(t, err)
-		s, err := copy_on_write.NewCOWStore(ctx, env, "memory", []*copy_on_write.Mmap{m}, copy_on_write.COWOptions{DataDir: dir, ChunkSizeBytes: 4096, TotalSizeBytes: 4096})
+		chunks := make([]*copy_on_write.Mmap, numChunks)
+		for i, d := range digests {
+			chunks[i], err = copy_on_write.NewLazyMmap(ctx, env, dir, int64(i*chunkSize), d, "", false, lru)
+			require.NoError(t, err)
+		}
+		s, err := copy_on_write.NewCOWStore(ctx, env, "memory", chunks, copy_on_write.COWOptions{DataDir: dir, ChunkSizeBytes: chunkSize, TotalSizeBytes: numChunks * chunkSize})
 		require.NoError(t, err)
-		t.Cleanup(func() {
-			if s != closedStore {
-				require.NoError(t, s.Close())
-			}
-		})
+		s.StopEagerFetch()
 		return s
 	}
-	a, b := newStore(d), newStore(d)
-	addr, _, releaseA, err := a.AcquireUFFDChunk(0)
-	require.NoError(t, err)
-	releaseA = track(releaseA)
-	other, _, releaseB, err := b.AcquireUFFDChunk(0)
-	require.NoError(t, err)
-	releaseB = track(releaseB)
-	require.Equal(t, addr, other)
-	var eg errgroup.Group
-	for range 16 {
-		eg.Go(func() error {
-			got, _, release, err := b.AcquireUFFDChunk(0)
-			if err != nil {
-				return err
-			}
-			defer release()
-			if got != addr {
-				return fmt.Errorf("mapping was not shared: got %x, want %x", got, addr)
-			}
-			return nil
-		})
+	mappedBytes := func() float64 {
+		return testmetrics.GaugeValueForLabels(t, metrics.COWSnapshotMemoryMappedBytes, prometheus.Labels{metrics.FileName: snaputil.MemoryFileName})
 	}
-	require.NoError(t, eg.Wait())
-	releaseA()
-	require.NoError(t, a.Close())
-	closedStore = a
-	// Closing the originating store must not invalidate another VM's pointer.
 	mem, err := os.Open("/proc/self/mem")
 	require.NoError(t, err)
 	defer mem.Close()
 	read := func(addr uintptr) []byte {
-		buf := make([]byte, 4096)
+		buf := make([]byte, chunkSize)
 		_, err := mem.ReadAt(buf, int64(addr))
 		require.NoError(t, err)
 		return buf
 	}
-	require.Equal(t, data, read(other))
-	// A second digest puts the cache over budget while the first is pinned.
-	d2, err := digest.Compute(bytes.NewReader(bytes.Repeat([]byte{43}, 4096)), repb.DigestFunction_BLAKE3)
-	require.NoError(t, err)
-	path += "-second"
-	require.NoError(t, os.WriteFile(path, bytes.Repeat([]byte{43}, 4096), 0644))
-	require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d2}, path))
-	c := newStore(d2)
-	_, _, releaseC, err := c.AcquireUFFDChunk(0)
-	require.NoError(t, err)
-	releaseC = track(releaseC)
-	require.Equal(t, int64(8192), copy_on_write.UFFDMappingCacheBytesForTest())
-	releaseC()
-	require.Equal(t, int64(4096), copy_on_write.UFFDMappingCacheBytesForTest(), "idle chunk must be evicted while the other chunk is pinned")
-	require.Equal(t, data, read(other))
-	releaseB()
-	// A COW write must not modify the shared immutable mapping.
-	_, err = b.WriteAt([]byte{99}, 0)
-	require.NoError(t, err)
-	dirty, _, releaseDirty, err := b.AcquireUFFDChunk(0)
-	require.NoError(t, err)
-	releaseDirty = track(releaseDirty)
-	// Concurrent acquires or UnmapChunk on a dirty chunk must not unmap it while pinned.
-	dirty2, _, releaseDirty2, err := b.AcquireUFFDChunk(0)
-	require.NoError(t, err)
-	releaseDirty2 = track(releaseDirty2)
-	require.Error(t, b.UnmapChunk(0))
-	releaseDirty()
-	releaseDirty() // idempotent
-	require.Equal(t, byte(99), read(dirty2)[0])
-	releaseDirty2()
-	require.NoError(t, b.UnmapChunk(0))
-	require.Equal(t, dirty, dirty2)
-	fresh := newStore(d)
-	original, _, releaseOriginal, err := fresh.AcquireUFFDChunk(0)
-	require.NoError(t, err)
-	releaseOriginal = track(releaseOriginal)
-	require.Equal(t, data, read(original))
-	// A hit must not bypass the caller's artifact lookup.
-	require.True(t, fc.DeleteFile(ctx, &repb.FileNode{Digest: d}))
-	_, _, _, err = newStore(d).AcquireUFFDChunk(0)
-	require.Error(t, err)
-	flags.Set(t, "executor.uffd_mapping_cache_bytes", int64(0))
-	releaseOriginal()
-	require.Equal(t, int64(0), copy_on_write.UFFDMappingCacheBytesForTest())
+	acquire := func(s *copy_on_write.COWStore, i int) (uintptr, func()) {
+		addr, size, release, err := s.AcquireUFFDChunk(uintptr(i * chunkSize))
+		require.NoError(t, err)
+		require.Equal(t, int64(chunkSize), size)
+		require.Equal(t, data[i], read(addr))
+		return addr, release
+	}
+
+	s := newStore()
+	_, release := acquire(s, 0)
+	release()
+	release() // idempotent
+	require.Equal(t, float64(chunkSize), mappedBytes(), "released chunk should stay mapped")
+
+	// Evicting a pinned chunk must not unmap it until it is released.
+	addr0, release0 := acquire(s, 0)
+	_, release = acquire(s, 1)
+	release()
+	_, release = acquire(s, 2)
+	release()
+	require.Equal(t, data[0], read(addr0))
+	release0()
+	require.Eventually(t, func() bool { return mappedBytes() == 2*chunkSize }, 10*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, s.Close())
+	require.Equal(t, float64(0), mappedBytes())
+
+	// Without a budget, chunks are unmapped after every copy.
+	flags.Set(t, "executor.uffd_mmap_lru_bytes", int64(0))
+	s = newStore()
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	_, release = acquire(s, 0)
+	release()
+	require.Equal(t, float64(0), mappedBytes())
 }
 
 func BenchmarkAcquireUFFDChunk(b *testing.B) {
@@ -1269,9 +1232,11 @@ func BenchmarkAcquireUFFDChunk(b *testing.B) {
 	newStore := func(tb testing.TB) *copy_on_write.COWStore {
 		dir := filepath.Join(testfs.MakeTempDir(tb), snaputil.MemoryFileName)
 		require.NoError(tb, os.Mkdir(dir, 0755))
+		lru, err := copy_on_write.GetSharedMmapLRU(dir)
+		require.NoError(tb, err)
 		chunks := make([]*copy_on_write.Mmap, numChunks)
 		for i, d := range digests {
-			m, err := copy_on_write.NewLazyMmap(ctx, env, dir, int64(i)*chunkSizeBytes, d, "", false, nil)
+			m, err := copy_on_write.NewLazyMmap(ctx, env, dir, int64(i)*chunkSizeBytes, d, "", false, lru)
 			require.NoError(tb, err)
 			require.NoError(tb, m.Fetch())
 			chunks[i] = m
@@ -1288,16 +1253,16 @@ func BenchmarkAcquireUFFDChunk(b *testing.B) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		cacheBytes int64
+		name     string
+		lruBytes int64
 	}{
-		{name: "CacheDisabled", cacheBytes: 0},
-		{name: "CacheEnabled", cacheBytes: 128 * 1024 * 1024},
+		{name: "LRUDisabled", lruBytes: 0},
+		{name: "LRUEnabled", lruBytes: 128 * 1024 * 1024},
 	} {
 		b.Run(tc.name+"/SingleVM", func(b *testing.B) {
-			copy_on_write.ResetUFFDMappingCacheForTest()
-			b.Cleanup(copy_on_write.ResetUFFDMappingCacheForTest)
-			flags.Set(b, "executor.uffd_mapping_cache_bytes", tc.cacheBytes)
+			flags.Set(b, "executor.uffd_mmap_lru_bytes", tc.lruBytes)
+			copy_on_write.ResetUFFDLRUForTest()
+			b.Cleanup(copy_on_write.ResetUFFDLRUForTest)
 
 			store := newStore(b)
 			b.ResetTimer()
@@ -1312,9 +1277,9 @@ func BenchmarkAcquireUFFDChunk(b *testing.B) {
 		})
 
 		b.Run(tc.name+"/ConcurrentVMs", func(b *testing.B) {
-			copy_on_write.ResetUFFDMappingCacheForTest()
-			b.Cleanup(copy_on_write.ResetUFFDMappingCacheForTest)
-			flags.Set(b, "executor.uffd_mapping_cache_bytes", tc.cacheBytes)
+			flags.Set(b, "executor.uffd_mmap_lru_bytes", tc.lruBytes)
+			copy_on_write.ResetUFFDLRUForTest()
+			b.Cleanup(copy_on_write.ResetUFFDLRUForTest)
 
 			stores := make([]*copy_on_write.COWStore, numVMs)
 			for i := range stores {

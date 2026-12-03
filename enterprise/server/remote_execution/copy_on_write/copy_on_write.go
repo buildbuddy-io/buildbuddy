@@ -1,7 +1,6 @@
 package copy_on_write
 
 import (
-	"container/list"
 	"context"
 	"fmt"
 	"io"
@@ -58,7 +57,7 @@ const (
 )
 
 var (
-	uffdMappingCacheBytes = flag.Int64("executor.uffd_mapping_cache_bytes", 0, "Bytes of immutable UFFD source mappings to retain. Active copies may temporarily exceed this budget; zero disables sharing.")
+	uffdMmapLRUBytes      = flag.Int64("executor.uffd_mmap_lru_bytes", 0, "Bytes of memory snapshot chunks to keep mapped between UFFD page faults, across all VMs. Pinned chunks may exceed this temporarily. Zero unmaps chunks after every fault.")
 	maxEagerFetchesPerSec = flag.Int("executor.snaploader_max_eager_fetches_per_sec", 1000, "Max number of chunks snaploader can eagerly fetch in the background per second.")
 	eagerFetchConcurrency = flag.Int("executor.snaploader_eager_fetch_concurrency", 32, "Max number of goroutines allowed to run concurrently when eagerly fetching chunks.")
 
@@ -165,7 +164,8 @@ type COWStore struct {
 	// Chunk offsets to be eagerly fetched. This is using a bounded stack data
 	// structure so that if the buffer is full, a new item can still be appended,
 	// evicting the least recently added chunk.
-	eagerFetchStack  *boundedstack.BoundedStack[int64]
+	// Read without locks by page fault handlers, so it must be atomic.
+	eagerFetchStack  atomic.Pointer[boundedstack.BoundedStack[int64]]
 	eagerFetchEg     *errgroup.Group
 	eagerFetchChunks int
 	quitOnce         sync.Once
@@ -267,13 +267,13 @@ func NewCOWStore(ctx context.Context, env environment.Env, name string, chunks [
 		chunkSizeBytes:               opts.ChunkSizeBytes,
 		totalSizeBytes:               opts.TotalSizeBytes,
 		ioBlockSize:                  int64(stat.Sys().(*syscall.Stat_t).Blksize),
-		eagerFetchStack:              eagerFetchStack,
 		eagerFetchEg:                 &errgroup.Group{},
 		eagerFetchChunks:             eagerFetchChunks,
 		quitChan:                     make(chan struct{}),
 		chunkOperationToUsageSummary: make(map[string]usageSummary, 0),
 		mmapLRU:                      lru,
 	}
+	s.eagerFetchStack.Store(eagerFetchStack)
 
 	// Stores that manage their own LRU (opts.MaxMmappedChunks > 0) are expected to be accessed
 	// sequentially. If chunks are accessed once in order,
@@ -299,12 +299,12 @@ func (c *COWStore) GetRelativeOffsetFromChunkStart(offset uintptr) uintptr {
 	return chunkRelativeAddress
 }
 
-// AcquireUFFDChunk pins a source mapping until release is called after the copy.
-// Immutable chunks share mappings by digest; dirty chunks remain private.
+// AcquireUFFDChunk maps the chunk containing offset and pins it until release
+// is called after the copy. Chunks without an LRU are unmapped on release.
 func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, release func(), err error) {
 	startTime := time.Now()
 	defer func() {
-		c.updateUsageSummary("GetPageAddress", startTime)
+		c.updateUsageSummary("AcquireUFFDChunk", startTime)
 	}()
 
 	start := c.ChunkStartOffset(int64(offset))
@@ -319,196 +319,68 @@ func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, r
 		return memoryAddress(c.zeroBuf), size, func() { once.Do(unlock) }, nil
 	}
 	size = min(size, m.sizeBytes)
+
 	m.mu.Lock()
-	if m.closed {
-		err = status.InternalError("store is closed")
-	} else if *uffdMappingCacheBytes > 0 && !m.dirty && m.shareable && m.lazyDigest != nil {
-		// Resolve access using this store's context even when the shared mapping exists.
-		err = m.fetch(m.path())
-		if err == nil {
-			addr, release, err = uffdMappings.acquire(digest.NewKey(m.lazyDigest), m.path(), m.sizeBytes)
+	err = m.initMap()
+	if err == nil {
+		if m.lru != nil {
+			// Refresh recency, and re-add a chunk evicted while it was pinned.
+			m.lru.Add(m)
 		}
-	} else {
-		err = m.initMap()
-		if err == nil {
-			m.uffdPins++
-			addr = memoryAddress(m.data)
-			release = func() {
-				m.mu.Lock()
-				m.uffdPins--
-				var unmapErr error
-				if m.uffdPins == 0 {
-					var unmapped bool
-					unmapped, unmapErr = m.unmap()
-					if unmapped && m.lru != nil {
-						m.lru.Remove(m)
-					}
-				}
-				m.mu.Unlock()
-				if unmapErr != nil {
-					log.Warningf("unmap UFFD source: %s", unmapErr)
-				}
-			}
-		}
+		m.uffdPins++
+		addr = memoryAddress(m.data)
 	}
 	m.mu.Unlock()
 	if err != nil {
 		unlock()
 		return 0, 0, nil, err
 	}
+
 	var once sync.Once
-	unpin := release
 	return addr, size, func() {
 		once.Do(func() {
-			unpin()
+			m.releaseUFFDPin()
 			unlock()
 		})
 	}, nil
 }
 
-type uffdMapping struct {
-	key  digest.Key
-	data []byte
-	refs int
-	idle *list.Element
-}
-
-// Only idle mappings are eligible for eviction.
-type uffdMappingCache struct {
-	sync.Mutex
-	entries map[digest.Key]*uffdMapping
-	idle    list.List
-	bytes   int64
-}
-
-var uffdMappings = uffdMappingCache{entries: make(map[digest.Key]*uffdMapping)}
-
-func (c *uffdMappingCache) acquire(key digest.Key, path string, size int64) (uintptr, func(), error) {
-	c.Lock()
-	if m := c.entries[key]; m != nil {
-		addr, release, evicted := c.pinLocked(m)
-		c.Unlock()
-		metrics.COWSnapshotUFFDMappingCacheRequests.With(prometheus.Labels{
-			metrics.CacheHitMissStatus: metrics.HitStatusLabel,
-		}).Inc()
-		unmapUFFDSlices(evicted)
-		return addr, release, nil
+func (m *Mmap) releaseUFFDPin() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.uffdPins--
+	if m.uffdPins > 0 {
+		return
 	}
-	c.Unlock()
-
-	metrics.COWSnapshotUFFDMappingCacheRequests.With(prometheus.Labels{
-		metrics.CacheHitMissStatus: metrics.MissStatusLabel,
-	}).Inc()
-
-	data, err := mmapReadOnly(path, size)
+	// Keep the mapping while an LRU still tracks it.
+	if m.lru != nil && m.lru.contains(m) {
+		return
+	}
+	unmapped, err := m.unmap()
 	if err != nil {
-		return 0, nil, err
+		log.Warningf("unmap UFFD source chunk: %s", err)
 	}
-
-	c.Lock()
-	m := c.entries[key]
-	var duplicate []byte
-	if m == nil {
-		m = &uffdMapping{key: key, data: data}
-		c.entries[key] = m
-		c.bytes += size
-		updateMmappedBytesMetric(size, snaputil.MemoryFileName)
-	} else {
-		duplicate = data
+	if unmapped && m.lru != nil {
+		m.lru.Remove(m)
 	}
-	addr, release, evicted := c.pinLocked(m)
-	c.Unlock()
-
-	if duplicate != nil {
-		evicted = append(evicted, duplicate)
-	}
-	unmapUFFDSlices(evicted)
-	return addr, release, nil
 }
 
-func (c *uffdMappingCache) pinLocked(m *uffdMapping) (uintptr, func(), [][]byte) {
-	if m.idle != nil {
-		c.idle.Remove(m.idle)
-		m.idle = nil
-	}
-	m.refs++
-	evicted := c.trimLocked()
-	var once sync.Once
-	return memoryAddress(m.data), func() {
-		once.Do(func() {
-			c.Lock()
-			m.refs--
-			if m.refs == 0 {
-				m.idle = c.idle.PushFront(m)
-			}
-			evicted := c.trimLocked()
-			c.Unlock()
-			unmapUFFDSlices(evicted)
-		})
-	}, evicted
-}
+var getUFFDLRU = sync.OnceValues(newUFFDLRU)
 
-func (c *uffdMappingCache) trimLocked() [][]byte {
-	var evicted [][]byte
-	for c.bytes > *uffdMappingCacheBytes && c.idle.Len() > 0 {
-		e := c.idle.Back()
-		m := e.Value.(*uffdMapping)
-		c.idle.Remove(e)
-		delete(c.entries, m.key)
-		size := int64(len(m.data))
-		c.bytes -= size
-		updateMmappedBytesMetric(-size, snaputil.MemoryFileName)
-		metrics.COWSnapshotUFFDMappingCacheEvictions.Inc()
-		evicted = append(evicted, m.data)
-	}
-	return evicted
-}
-
-func mmapReadOnly(path string, size int64) ([]byte, error) {
-	f, err := os.Open(path)
+func newUFFDLRU() (*MmapLRU, error) {
+	lru, err := NewMmapLRU(*uffdMmapLRUBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() != size {
-		return nil, status.InternalErrorf("snapshot chunk size: got %d, want %d", info.Size(), size)
-	}
-	return syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	lru.isShared = true
+	return lru, nil
 }
 
-func unmapUFFDSlices(slices [][]byte) {
-	for _, data := range slices {
-		if err := syscall.Munmap(data); err != nil {
-			log.Warningf("unmap shared UFFD source: %s", err)
-		}
+func ResetUFFDLRUForTest() {
+	if ml, err := getUFFDLRU(); err == nil {
+		ml.Close()
 	}
-}
-
-func UFFDMappingCacheBytesForTest() int64 {
-	uffdMappings.Lock()
-	defer uffdMappings.Unlock()
-	return uffdMappings.bytes
-}
-
-func ResetUFFDMappingCacheForTest() {
-	uffdMappings.Lock()
-	var evicted [][]byte
-	for uffdMappings.idle.Len() > 0 {
-		e := uffdMappings.idle.Back()
-		m := e.Value.(*uffdMapping)
-		uffdMappings.idle.Remove(e)
-		delete(uffdMappings.entries, m.key)
-		size := int64(len(m.data))
-		uffdMappings.bytes -= size
-		updateMmappedBytesMetric(-size, snaputil.MemoryFileName)
-		evicted = append(evicted, m.data)
-	}
-	uffdMappings.Unlock()
-	unmapUFFDSlices(evicted)
+	getUFFDLRU = sync.OnceValues(newUFFDLRU)
 }
 
 // SortedChunks returns all chunks sorted by offset.
@@ -807,7 +679,7 @@ func (s *COWStore) StopEagerFetch() {
 		close(s.quitChan)
 		s.eagerFetchEg.Wait()
 	})
-	s.eagerFetchStack = nil
+	s.eagerFetchStack.Store(nil)
 }
 
 // DisableLRUEviction disables LRU-driven unmapping for this store.
@@ -967,12 +839,13 @@ func (s *COWStore) initDirtyChunk(offset int64, size int64) (ogChunk *Mmap, newC
 }
 
 func (s *COWStore) eagerFetchNextChunks(offset int64) {
-	if s.eagerFetchStack == nil {
+	stack := s.eagerFetchStack.Load()
+	if stack == nil {
 		return
 	}
 	currentOffset := offset + s.chunkSizeBytes
 	for i := 0; i < s.eagerFetchChunks; i++ {
-		s.eagerFetchStack.Push(currentOffset)
+		stack.Push(currentOffset)
 		currentOffset += s.chunkSizeBytes
 	}
 }
@@ -990,8 +863,9 @@ func (s *COWStore) eagerFetchChunksInBackground() {
 		cancel()
 	}()
 
+	stack := s.eagerFetchStack.Load()
 	for {
-		offset, err := s.eagerFetchStack.Recv(ctx)
+		offset, err := stack.Recv(ctx)
 		if err != nil {
 			break // context canceled
 		}
@@ -1247,10 +1121,13 @@ func getFileSize(filePath string) (totalSizeBytes int64, err error) {
 // GetSharedMmapLRU returns the shared LRU instance to be used for the mmap,
 // if applicable.
 func GetSharedMmapLRU(dataDir string) (*MmapLRU, error) {
-	// We constrain UFFD memory usage by only allowing one chunk to be mapped
-	// at once, so don't use the shared LRU for UFFD.
 	if filepath.Base(dataDir) != snaputil.MemoryFileName {
 		return getSharedLRU()
+	}
+	// Memory chunks get a separate budget so they don't evict disk chunks.
+	// Without one, UFFD unmaps each chunk after every fault.
+	if *uffdMmapLRUBytes > 0 {
+		return getUFFDLRU()
 	}
 	return nil, nil
 }
@@ -1290,7 +1167,6 @@ type Mmap struct {
 	source     snaputil.ChunkSource
 	fetched    bool
 	closed     bool
-	shareable  bool
 	uffdPins   int
 	lazyDigest *repb.Digest
 }
@@ -1314,7 +1190,6 @@ func NewLazyMmap(ctx context.Context, env environment.Env, dataDir string, offse
 		sizeBytes:          digest.GetSizeBytes(),
 		data:               nil,
 		fetched:            false,
-		shareable:          true,
 		source:             snaputil.ChunkSourceUnmapped,
 		dataDir:            dataDir,
 		lazyDigest:         digest,
@@ -1534,7 +1409,6 @@ func (m *Mmap) WriteAt(p []byte, off int64) (n int, err error) {
 	if err := checkBounds("write", int64(len(m.data)), p, off); err != nil {
 		return 0, err
 	}
-	m.shareable = false
 	m.lazyDigest = nil
 	copy(m.data[int(off):int(off)+len(p)], p)
 	return len(p), nil
@@ -1780,6 +1654,12 @@ func (ml *MmapLRU) Remove(m *Mmap) {
 	ml.mu.Lock()
 	defer ml.mu.Unlock()
 	ml.lru.Remove(ml.key(m))
+}
+
+func (ml *MmapLRU) contains(m *Mmap) bool {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	return ml.lru.Contains(ml.key(m))
 }
 
 func (ml *MmapLRU) Close() error {
