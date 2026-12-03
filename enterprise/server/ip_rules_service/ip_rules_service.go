@@ -133,7 +133,14 @@ func (s *Service) SetIPRuleConfig(ctx context.Context, req *irpb.SetRulesConfigR
 }
 
 func (s *Service) GetRules(ctx context.Context, req *irpb.GetRulesRequest) (*irpb.GetRulesResponse, error) {
-	rules, err := s.loadRulesFromDB(ctx, req.GetRequestContext().GetGroupId())
+	if err := s.checkAccess(ctx, req.GetRequestContext().GetGroupId()); err != nil {
+		return nil, err
+	}
+	return s.getRules(ctx, req.GetRequestContext().GetGroupId())
+}
+
+func (s *Service) getRules(ctx context.Context, groupID string) (*irpb.GetRulesResponse, error) {
+	rules, err := s.loadRulesFromDB(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +180,7 @@ func (s *Service) GetIPRules(ctx context.Context, req *irpb.GetRulesRequest) (*i
 			if !g.EnforceIPRules {
 				return &irpb.GetRulesResponse{}, nil
 			}
-			return s.GetRules(ctx, req)
+			return s.getRules(ctx, groupID)
 		}
 	}
 
