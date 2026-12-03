@@ -376,6 +376,29 @@ func TestGetSet(t *testing.T) {
 	}
 }
 
+func TestBlockCacheShards(t *testing.T) {
+	te := testenv.GetTestEnv(t)
+	te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
+	ctx := getAnonContext(t, te)
+
+	options := &pebble_cache.Options{
+		RootDirectory:       testfs.MakeTempDir(t),
+		MaxSizeBytes:        1_000_000_000,
+		BlockCacheSizeBytes: 64 << 20,
+		BlockCacheShards:    7,
+	}
+	pc, err := pebble_cache.NewPebbleCache(te, options)
+	require.NoError(t, err)
+	require.NoError(t, pc.Start())
+	defer pc.Stop()
+
+	r, buf := testdigest.RandomCASResourceBuf(t, 1000)
+	require.NoError(t, pc.Set(ctx, r, buf))
+	rbuf, err := pc.Get(ctx, r)
+	require.NoError(t, err)
+	require.Equal(t, buf, rbuf)
+}
+
 func TestPresenceCache(t *testing.T) {
 	// The default configuration enables the presence cache without overrides.
 	te := testenv.GetTestEnv(t)
