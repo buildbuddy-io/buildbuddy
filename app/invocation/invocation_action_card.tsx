@@ -1905,8 +1905,12 @@ export default class InvocationActionCardComponent extends React.Component<Props
                               {this.state.actionResult.executionMetadata.executorId}
                             </div>
                             {/* The executor only sets a persistent worker key on the runner when the action
-                                ran on a persistent worker. The worker stays alive while the runner is reused,
-                                so any task after the first one finds the worker already warm. */}
+                                ran on a persistent worker. The runner pool only recycles a runner after its
+                                worker handles a request without error, so a task number above 1 means the
+                                worker was already running. The number can be higher than the count of requests
+                                the worker has handled, because it also counts tasks that took the recycled
+                                runner and then failed before reaching the worker, such as while downloading
+                                inputs. */}
                             {runnerMetadata?.persistentWorkerKey && (
                               <>
                                 <div className="metadata-title">Persistent worker stats</div>
