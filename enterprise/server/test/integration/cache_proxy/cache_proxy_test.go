@@ -659,6 +659,11 @@ func TestAtimeUpdateAuth(t *testing.T) {
 }
 
 func TestIPRules(t *testing.T) {
+	// The proxy enforces IP rules only on requests it authenticated, which
+	// requires ES256 JWTs from the backend.
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
 	flags.Set(t, "auth.ip_rules.enable", true)
 	flags.Set(t, "auth.trust_xforwardedfor_header", true)
 	flags.Set(t, "app.client_identity.client", "cache-proxy")
@@ -702,6 +707,11 @@ func TestIPRules(t *testing.T) {
 }
 
 func TestIPRulesRBE(t *testing.T) {
+	// The proxy enforces IP rules only on requests it authenticated, which
+	// requires ES256 JWTs from the backend.
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
 	flags.Set(t, "auth.ip_rules.enable", true)
 	flags.Set(t, "auth.trust_xforwardedfor_header", true)
 	flags.Set(t, "app.client_identity.client", "cache-proxy")
