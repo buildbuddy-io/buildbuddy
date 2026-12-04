@@ -253,6 +253,7 @@ func TestGetEventLogChunk_RunLogs(t *testing.T) {
 
 	blobstore := mockstore.New()
 	env.SetBlobstore(blobstore)
+	env.SetKeyValStore(newTestKeyValStore(t))
 
 	// Mock run logs.
 	blobPath := eventlog.GetRunLogPathFromInvocationId(testID)
@@ -342,6 +343,18 @@ func (s *testKeyValStore) ReplaceSuffix(ctx context.Context, key string, expecte
 	}
 	s.replaceSuffixCount.Add(1)
 	return nil
+}
+
+// testBlobstore wraps Mockstore to count blob existence checks.
+type testBlobstore struct {
+	*mockstore.Mockstore
+
+	existsCount atomic.Int64
+}
+
+func (s *testBlobstore) BlobExists(ctx context.Context, blobName string) (bool, error) {
+	s.existsCount.Add(1)
+	return s.Mockstore.BlobExists(ctx, blobName)
 }
 
 // waitForWrites waits until the store has recorded the given number of Set
@@ -445,4 +458,87 @@ func TestEventLogWriterSuffixWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, rsp.GetLive())
 	require.Equal(t, "1\n3\n4\n", string(rsp.GetBuffer()))
+}
+
+func TestGetEventLogChunk_LiveChunkAfterManyStoredChunks_DoesNotCheckEarlierChunks(t *testing.T) {
+	ctx := t.Context()
+	testID := "7a1e5c0b-3f6d-4b8e-9c2a-5d4f1e0b6a39"
+	kv := newTestKeyValStore(t)
+	blobstore := &testBlobstore{Mockstore: mockstore.New()}
+	env := testenv.GetTestEnv(t)
+	env.SetBlobstore(blobstore)
+	env.SetKeyValStore(kv)
+	env.SetInvocationDB(&mockinvocationdb.MockInvocationDB{DB: map[string]*tables.Invocation{
+		testID: newInProgressInvocation(testID),
+	}})
+	path := eventlog.GetEventLogPathFromInvocationIdAndAttempt(testID, 1)
+	w, err := eventlog.NewEventLogWriter(ctx, blobstore, kv, nil, "unused-pubsub-channel", path, 80, 10)
+	require.NoError(t, err)
+	defer w.Close(ctx)
+	// Write more than half a chunk of text each time. From the second write
+	// on, the writer has more than a chunk of unstored text, so it stores
+	// everything before the latest write as a new chunk.
+	const storedChunks = 8
+	text := []byte(strings.Repeat(strings.Repeat("x", 49)+"\n", 22_000))
+	for range storedChunks + 1 {
+		_, err := w.Write(ctx, text)
+		require.NoError(t, err)
+	}
+	waitForWrites(t, kv, 1, storedChunks)
+	blobstore.existsCount.Store(0)
+
+	rsp, err := eventlog.GetEventLogChunk(ctx, env, &elpb.GetEventLogChunkRequest{
+		InvocationId: testID,
+		ChunkId:      chunkstore.ChunkIndexAsStringId(storedChunks),
+		MinLines:     100,
+	})
+
+	require.NoError(t, err)
+	require.True(t, rsp.GetLive())
+	// GetEventLogChunk checks for the chunk before the live chunk, which is
+	// stored, and then for the live chunk, which isn't.
+	existsCount := blobstore.existsCount.Load()
+	require.Equal(t, int64(2), existsCount)
+}
+
+func TestGetEventLogChunk_LiveChunkIsAlreadyStored_ReturnsStoredChunk(t *testing.T) {
+	ctx := t.Context()
+	testID := "c94b2d17-6e8a-4f03-b5d1-2a7c9e4f8d60"
+	kv := newTestKeyValStore(t)
+	blobstore := mockstore.New()
+	env := testenv.GetTestEnv(t)
+	env.SetBlobstore(blobstore)
+	env.SetKeyValStore(kv)
+	env.SetInvocationDB(&mockinvocationdb.MockInvocationDB{DB: map[string]*tables.Invocation{
+		testID: newInProgressInvocation(testID),
+	}})
+	path := eventlog.GetEventLogPathFromInvocationIdAndAttempt(testID, 1)
+	w, err := eventlog.NewEventLogWriter(ctx, blobstore, kv, nil, "unused-pubsub-channel", path, 80, 10)
+	require.NoError(t, err)
+	defer w.Close(ctx)
+	// Write more than half a chunk of text each time. From the second write
+	// on, the writer has more than a chunk of unstored text, so it stores
+	// everything before the latest write as a new chunk.
+	const storedChunks = 2
+	text := []byte(strings.Repeat(strings.Repeat("x", 49)+"\n", 22_000))
+	for range storedChunks + 1 {
+		_, err := w.Write(ctx, text)
+		require.NoError(t, err)
+	}
+	waitForWrites(t, kv, 1, storedChunks)
+	// Store the live chunk in blobstore directly. The writer stores a chunk
+	// before it replaces the live chunk in the key-value store, so readers can
+	// see this state.
+	blobstore.Set(chunkstore.ChunkName(path, storedChunks), []byte("stored\n"))
+
+	rsp, err := eventlog.GetEventLogChunk(ctx, env, &elpb.GetEventLogChunkRequest{
+		InvocationId: testID,
+		ChunkId:      chunkstore.ChunkIndexAsStringId(storedChunks),
+		MinLines:     100,
+	})
+
+	require.NoError(t, err)
+	require.False(t, rsp.GetLive())
+	require.Equal(t, "stored\n", string(rsp.GetBuffer()))
+	require.Equal(t, chunkstore.ChunkIndexAsStringId(storedChunks+1), rsp.GetNextChunkId())
 }

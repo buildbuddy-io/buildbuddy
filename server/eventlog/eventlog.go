@@ -117,6 +117,34 @@ func GetEventLogChunk(ctx context.Context, env environment.Env, req *elpb.GetEve
 
 	c := chunkstore.New(env.GetBlobstore(), &chunkstore.ChunkstoreOptions{})
 
+	// If the log is still being written, read the live chunk and start
+	// looking for the last stored chunk at the chunk before it. The
+	// invocation row doesn't say which chunk was stored last, so
+	// GetLastChunkId would otherwise check for every stored chunk, and the
+	// GetEventLog handler calls GetEventLogChunk for every update it sends.
+	// The writer stores each chunk before it starts the next live chunk, so
+	// the chunk before the live chunk is always stored. GetLastChunkId still
+	// checks for chunks after that one, since the writer may have stored
+	// more by now.
+	var liveChunk *elpb.LiveEventLogChunk
+	if inProgress {
+		liveChunk = &elpb.LiveEventLogChunk{}
+		if err := getLiveChunk(ctx, env.GetKeyValStore(), eventLogPath, liveChunk); status.IsNotFoundError(err) {
+			liveChunk = nil
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	if liveChunk != nil {
+		liveChunkIndex, err := chunkstore.ChunkIdAsUint16Index(liveChunk.ChunkId)
+		if err != nil {
+			return nil, status.InternalErrorf("parse live chunk ID %q: %s", liveChunk.ChunkId, err)
+		}
+		if liveChunkIndex > 0 {
+			scanFromChunkId = chunkstore.ChunkIndexAsStringId(liveChunkIndex - 1)
+		}
+	}
+
 	// Check that expected logs exist.
 	lastChunkId, err := c.GetLastChunkId(ctx, eventLogPath, scanFromChunkId)
 	// TODO(zoey): this should check for the status.NotFoundError, as that is the
@@ -138,17 +166,12 @@ func GetEventLogChunk(ctx context.Context, env environment.Env, req *elpb.GetEve
 		if inProgress {
 			// If the invocation is in progress and the chunk requested is not on
 			// disk, check the cache to see if the live chunk is being requested.
-			liveChunk := &elpb.LiveEventLogChunk{}
-			if err := getLiveChunk(ctx, env.GetKeyValStore(), eventLogPath, liveChunk); err == nil {
-				if req.ChunkId == liveChunk.ChunkId {
-					return &elpb.GetEventLogChunkResponse{
-						Buffer:      liveChunk.Buffer,
-						NextChunkId: liveChunk.ChunkId,
-						Live:        true,
-					}, nil
-				}
-			} else if !status.IsNotFoundError(err) {
-				return nil, err
+			if liveChunk != nil && req.ChunkId == liveChunk.ChunkId {
+				return &elpb.GetEventLogChunkResponse{
+					Buffer:      liveChunk.Buffer,
+					NextChunkId: liveChunk.ChunkId,
+					Live:        true,
+				}, nil
 			}
 			// If the invocation is in progress, logs may be written in the future.
 			// Return an empty chunk with NextChunkId set to 0.
@@ -191,35 +214,12 @@ func GetEventLogChunk(ctx context.Context, env environment.Env, req *elpb.GetEve
 			// disk when we populated lastChunkIndex above. We should check to see if
 			// the client requested the chunk cached in redis, and return it if they
 			// did.
-			if inProgress {
-				// If the invocation is in progress and the chunk requested is not on
-				// disk, check the cache to see if the live chunk is being requested.
-				liveChunk := &elpb.LiveEventLogChunk{}
-				if err := getLiveChunk(ctx, env.GetKeyValStore(), eventLogPath, liveChunk); err == nil {
-					// TODO(zoey): there is a potential race condition here where we
-					// retrieve the last chunk ID on disk, then one or more live chunks
-					// are written to disk and stored in the database, and then we
-					// retrieve the new live chunk here. If the client requested a chunk
-					// which was written to disk after we retrieved the last chunk ID,
-					// the conditional below will fail and we will fall through to
-					// returning an empty response with the last chunk ID we retrieved
-					// above. This will result in an unnecessary reconnection by the
-					// client to attempt to retrieve that chunk again. Instead, we should
-					// do this check FIRST, and then check if the requested chunk ID is
-					// less than the live chunk ID. If it is, we should validate it as a
-					// fetchable chunk.
-					//
-					// The same logic applies for when we check the live chunk above.
-					if chunkstore.ChunkIndexAsStringId(startIndex) == liveChunk.ChunkId {
-						return &elpb.GetEventLogChunkResponse{
-							Buffer:      liveChunk.Buffer,
-							NextChunkId: liveChunk.ChunkId,
-							Live:        true,
-						}, nil
-					}
-				} else if !status.IsNotFoundError(err) {
-					return nil, err
-				}
+			if liveChunk != nil && chunkstore.ChunkIndexAsStringId(startIndex) == liveChunk.ChunkId {
+				return &elpb.GetEventLogChunkResponse{
+					Buffer:      liveChunk.Buffer,
+					NextChunkId: liveChunk.ChunkId,
+					Live:        true,
+				}, nil
 			}
 
 			// If out-of-bounds, return an empty chunk with PreviousChunkId set to the
