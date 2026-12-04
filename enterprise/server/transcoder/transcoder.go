@@ -27,34 +27,6 @@ const (
 	CompressorBufSizeBytes = 4e6 // 4 MB
 )
 
-// NewFileRecord returns the file record for the blob named by rn.
-func NewFileRecord(rn *rspb.ResourceName, partitionID, groupID string, encryptionMetadata *sgpb.EncryptionMetadata) (*sgpb.FileRecord, error) {
-	digestFunction := rn.GetDigestFunction()
-	if digestFunction == repb.DigestFunction_UNKNOWN {
-		digestFunction = repb.DigestFunction_SHA256
-	}
-	if err := digest.Validate(rn.GetDigest(), digestFunction); err != nil {
-		return nil, err
-	}
-
-	var encryption *sgpb.Encryption
-	if encryptionMetadata != nil {
-		encryption = &sgpb.Encryption{KeyId: encryptionMetadata.GetEncryptionKeyId()}
-	}
-	return &sgpb.FileRecord{
-		Isolation: &sgpb.Isolation{
-			CacheType:          rn.GetCacheType(),
-			RemoteInstanceName: rn.GetInstanceName(),
-			PartitionId:        partitionID,
-			GroupId:            groupID,
-		},
-		Digest:         rn.GetDigest(),
-		DigestFunction: digestFunction,
-		Compressor:     rn.GetCompressor(),
-		Encryption:     encryption,
-	}, nil
-}
-
 // Transcoder applies the storage-independent layers of blob reads and writes:
 // compression, encryption, and the metadata that describes a stored blob.
 type Transcoder struct {

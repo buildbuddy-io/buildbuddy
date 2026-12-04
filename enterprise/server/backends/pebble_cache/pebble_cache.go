@@ -1856,7 +1856,30 @@ func (p *PebbleCache) activeEncryption(ctx context.Context) (*sgpb.EncryptionMet
 }
 
 func (p *PebbleCache) makeFileRecord(groupID string, encryptionMetadata *sgpb.EncryptionMetadata, rn *rspb.ResourceName) (*sgpb.FileRecord, error) {
-	return transcoder.NewFileRecord(rn, p.lookupPartitionID(rn.GetInstanceName(), groupID), groupID, encryptionMetadata)
+	digestFunction := rn.GetDigestFunction()
+	if digestFunction == repb.DigestFunction_UNKNOWN {
+		digestFunction = repb.DigestFunction_SHA256
+	}
+	if err := digest.Validate(rn.GetDigest(), digestFunction); err != nil {
+		return nil, err
+	}
+
+	var encryption *sgpb.Encryption
+	if encryptionMetadata != nil {
+		encryption = &sgpb.Encryption{KeyId: encryptionMetadata.GetEncryptionKeyId()}
+	}
+	return &sgpb.FileRecord{
+		Isolation: &sgpb.Isolation{
+			CacheType:          rn.GetCacheType(),
+			RemoteInstanceName: rn.GetInstanceName(),
+			PartitionId:        p.lookupPartitionID(rn.GetInstanceName(), groupID),
+			GroupId:            groupID,
+		},
+		Digest:         rn.GetDigest(),
+		DigestFunction: digestFunction,
+		Compressor:     rn.GetCompressor(),
+		Encryption:     encryption,
+	}, nil
 }
 
 func (p *PebbleCache) lookupFileMetadataAndVersion(ctx context.Context, db pebble.IPebbleDB, key filestore.PebbleKey, fileMetadata *sgpb.FileMetadata) (filestore.PebbleKeyVersion, error) {
