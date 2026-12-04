@@ -413,6 +413,22 @@ genrule(
     outs = ["scrubbed.out"],
     cmd = "echo scrubbed > $@ # old",
 )
+sh_test(
+    name = "timeout_test",
+    srcs = ["timeout_test.sh"],
+)
+genrule(
+    name = "remotable",
+    outs = ["remotable.out"],
+    cmd = "echo remotable > $@",
+)
+genrule(
+    name = "cacheable",
+    outs = ["cacheable.out"],
+    cmd = "echo cacheable > $@",
+)
+-- pkg/timeout_test.sh --
+echo "Test passed"
 -- scrubbing.cfg --
 rules {
   matcher { label: ".*//pkg:salted" }
@@ -443,6 +459,22 @@ genrule(
     outs = ["scrubbed.out"],
     cmd = "echo scrubbed > $@ # new",
 )
+sh_test(
+    name = "timeout_test",
+    srcs = ["timeout_test.sh"],
+)
+genrule(
+    name = "remotable",
+    outs = ["remotable.out"],
+    cmd = "echo remotable > $@",
+    tags = ["no-remote-exec"],
+)
+genrule(
+    name = "cacheable",
+    outs = ["cacheable.out"],
+    cmd = "echo cacheable > $@",
+    tags = ["no-cache"],
+)
 -- scrubbing.cfg --
 rules {
   matcher { label: ".*//pkg:salted" }
@@ -455,8 +487,8 @@ rules {
   }
 }
 `,
-			baselineArgs:  []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
-			changedArgs:   []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
+			baselineArgs:  []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg", "--test_timeout=60"},
+			changedArgs:   []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg", "--test_timeout=120"},
 			diskCache:     true,
 			bazelVersions: []string{"8.1.0"},
 		},
