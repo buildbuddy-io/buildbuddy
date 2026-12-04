@@ -87,6 +87,7 @@ type fakeContainer struct {
 	CreateError                error
 	PauseError                 error
 	UnpauseError               error
+	RemoveFunc                 func(context.Context)
 	RemoveError                error
 	Removed                    chan struct{}
 	Result                     *interfaces.CommandResult
@@ -150,6 +151,9 @@ func (c *fakeContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
 }
 
 func (c *fakeContainer) Remove(ctx context.Context) error {
+	if c.RemoveFunc != nil {
+		c.RemoveFunc(ctx)
+	}
 	close(c.Removed)
 	return c.RemoveError
 }
@@ -1741,4 +1745,140 @@ func TestRun_ContainerPanic_PropagatesOriginalPanic(t *testing.T) {
 	}()
 
 	require.Equal(t, "test-container-panic", recovered)
+}
+
+func TestFirecrackerDeferredCleanup(t *testing.T) {
+	for name, result := range map[string]*interfaces.CommandResult{
+		"ok":     {Stdout: []byte("output")},
+		"error":  commandutil.ErrorResult(status.UnavailableError("run failed")),
+		"cancel": commandutil.ErrorResult(context.Canceled),
+		"exit":   {ExitCode: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			flags.Set(t, "executor.enable_firecracker", true)
+			env := newTestEnv(t)
+			cfg := noLimitsCfg()
+			ctr := NewFakeContainer()
+			ctr.Isolation = "firecracker"
+			ctr.Result = result
+			started := make(chan error, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			ctr.RemoveFunc = func(ctx context.Context) { started <- ctx.Err(); <-release }
+			cfg.ContainerProvider = providerFunc(func(context.Context, *container.Init) (container.CommandContainer, error) { return ctr, nil })
+			pool := newRunnerPool(t, env, cfg)
+			ctx, cancel := context.WithCancel(withAuthenticatedUser(t, t.Context(), env, "US1"))
+			defer cancel()
+			task := newTask()
+			task.ExecutionTask.Command.Platform.Properties = []*repb.Platform_Property{
+				{Name: "workload-isolation-type", Value: "firecracker"},
+				{Name: recycleRunnerPropertyName, Value: "false"},
+			}
+			r, err := pool.Get(ctx, task)
+			require.NoError(t, err)
+			require.Same(t, result, r.Run(ctx, &repb.IOStats{}))
+			select {
+			case <-started:
+				t.Fatal("cleanup started before finalization")
+			default:
+			}
+			cancel()
+			done := make(chan struct{})
+			go func() { pool.TryRecycle(ctx, r, false); close(done) }()
+			select {
+			case err := <-started:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("cleanup did not start")
+			}
+			select {
+			case <-done:
+				t.Fatal("finalization returned before VM cleanup")
+			default:
+			}
+			unblock()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("finalization did not finish")
+			}
+			pool.Wait()
+			require.Zero(t, pool.RunnerCount())
+		})
+	}
+}
+
+func TestRunnerCleanupLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name, isolation              string
+		recycle, snapshots, workflow bool
+	}{
+		{name: "bare one-shot", isolation: "none"},
+		{name: "firecracker one-shot", isolation: "firecracker"},
+		{name: "firecracker workflow one-shot", isolation: "firecracker", workflow: true},
+		{name: "bare recycled", isolation: "none", recycle: true},
+		{name: "firecracker recycled", isolation: "firecracker", recycle: true},
+		{name: "firecracker snapshot", isolation: "firecracker", recycle: true, snapshots: true},
+		{name: "workflow snapshot", isolation: "firecracker", recycle: true, snapshots: true, workflow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.enable_firecracker", tc.isolation == "firecracker")
+			flags.Set(t, "executor.enable_local_snapshot_sharing", tc.snapshots)
+			flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
+			env := newTestEnv(t)
+			cfg := noLimitsCfg()
+			ctr := NewFakeContainer()
+			ctr.Isolation = tc.isolation
+			ctr.Result = &interfaces.CommandResult{Stdout: []byte("Run")}
+			ctr.ExecFunc = func(context.Context) *interfaces.CommandResult {
+				return &interfaces.CommandResult{Stdout: []byte("Exec")}
+			}
+			cfg.ContainerProvider = providerFunc(func(context.Context, *container.Init) (container.CommandContainer, error) { return ctr, nil })
+			pool := newRunnerPool(t, env, cfg)
+			ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+			task := newTask()
+			task.ExecutionTask.Command.Platform.Properties = []*repb.Platform_Property{
+				{Name: "workload-isolation-type", Value: tc.isolation},
+				{Name: recycleRunnerPropertyName, Value: fmt.Sprint(tc.recycle)},
+			}
+			if tc.workflow {
+				task.ExecutionTask.Command.Platform.Properties = append(task.ExecutionTask.Command.Platform.Properties, &repb.Platform_Property{Name: "workflow-id", Value: "WF1"})
+			}
+			r, err := pool.Get(ctx, task)
+			require.NoError(t, err)
+			res := r.Run(ctx, &repb.IOStats{})
+			require.NoError(t, res.Error)
+			want := "Exec"
+			if !tc.recycle {
+				want = "Run"
+			}
+			require.Equal(t, want, string(res.Stdout))
+			require.False(t, ctr.Paused)
+			select {
+			case <-ctr.Removed:
+				t.Fatal("removed before finalization")
+			default:
+			}
+			pool.TryRecycle(ctx, r, true)
+			require.Equal(t, tc.recycle, ctr.Paused)
+			if tc.recycle && !tc.snapshots {
+				require.Equal(t, 1, pool.PausedRunnerCount())
+				reused, err := pool.Get(ctx, task)
+				require.NoError(t, err)
+				require.Same(t, r, reused)
+				require.NoError(t, reused.PrepareForTask(ctx))
+				require.NoError(t, reused.Run(ctx, &repb.IOStats{}).Error)
+				require.False(t, ctr.Paused)
+			} else {
+				pool.Wait()
+				require.Zero(t, pool.RunnerCount())
+				select {
+				case <-ctr.Removed:
+				default:
+					t.Fatal("container not removed")
+				}
+			}
+		})
+	}
 }
