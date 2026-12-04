@@ -473,7 +473,9 @@ func (sm *Replica) installPreparedTransaction(txid []byte, txn pebble.Batch, loc
 	sm.acquireLocks(txn, txid)
 
 	if lockMappedRange {
-		sm.mappedRangeLockingTXID = txid
+		// Copy: txid may alias a pebble iterator's key buffer, which is reused
+		// after the iterator moves.
+		sm.mappedRangeLockingTXID = bytes.Clone(txid)
 	}
 
 	sm.prepared[string(txid)] = txn
@@ -713,6 +715,7 @@ func (sm *Replica) clearInMemoryReplicaState() {
 	}
 	sm.prepared = make(map[string]pebble.Batch)
 	sm.lockedKeys = make(map[string][]byte)
+	sm.mappedRangeLockingTXID = nil
 	sm.lastAppliedIndex = 0
 }
 
