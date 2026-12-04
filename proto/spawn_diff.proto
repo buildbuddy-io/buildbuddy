@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package spawn_diff;
 
+import "google/protobuf/duration.proto";
 import "proto/spawn.proto";
 
 message DiffResult {
@@ -50,6 +51,17 @@ message Diff {
     IntDiff exit_code = 11;
     DictDiff exec_properties = 12;
     DigestDiff action_digest = 13;
+    // Only set for test spawns.
+    DurationDiff timeout = 14;
+    // Whether the spawn may be executed remotely, e.g. false with the
+    // "no-remote-exec" tag.
+    BoolDiff remotable = 15;
+    // Whether the spawn's result may be cached, e.g. false with the "no-cache"
+    // tag or --cache_test_results=no.
+    BoolDiff cacheable = 16;
+    // Whether the spawn's result may be cached remotely, e.g. false with the
+    // "no-remote-cache" tag. Not set if cacheable changed.
+    BoolDiff remote_cacheable = 17;
   }
 }
 
@@ -103,4 +115,14 @@ message DigestDiff {
 message IntDiff {
   int32 old = 1;
   int32 new = 2;
+}
+
+message BoolDiff {
+  bool old = 1;
+  bool new = 2;
+}
+
+message DurationDiff {
+  google.protobuf.Duration old = 1;
+  google.protobuf.Duration new = 2;
 }

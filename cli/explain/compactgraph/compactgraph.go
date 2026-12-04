@@ -20,6 +20,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protodelim"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	spawnproto "github.com/buildbuddy-io/buildbuddy/proto/spawn"
 )
@@ -538,9 +539,9 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 	diff.Diff = &spawn_diff.SpawnDiff_Modified{Modified: m}
 
 	// The action digest covers everything that determines whether the spawn is a cache hit: its arguments, environment,
-	// platform, output paths and input paths and contents. If it is unchanged, any differences in these as recorded in
-	// the execution log didn't result in a cache miss (e.g. because they have been scrubbed from the cache key with
-	// --experimental_remote_scrubbing_config) and shouldn't be reported.
+	// platform, output paths, input paths and contents, timeout and execution requirements. If it is unchanged, any
+	// differences in these as recorded in the execution log didn't result in a cache miss (e.g. because they have been
+	// scrubbed from the cache key with --experimental_remote_scrubbing_config) and shouldn't be reported.
 	digestsKnown := old.Digest != nil && new.Digest != nil
 	if digestsKnown && old.Digest.GetHash() == new.Digest.GetHash() && slices.EqualFunc(old.Outputs, new.Outputs, func(a, b Input) bool { return a.Path() == b.Path() }) {
 		localChange = diffOutputs(old, new, m, oldResolveSymlinks, newResolveSymlinks)
@@ -556,6 +557,36 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 	if execPropertiesDiff != nil {
 		localChange = true
 		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_ExecProperties{ExecProperties: execPropertiesDiff}})
+	}
+	if old.Timeout != new.Timeout {
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Timeout{Timeout: &spawn_diff.DurationDiff{
+			Old: durationpb.New(old.Timeout),
+			New: durationpb.New(new.Timeout),
+		}}})
+	}
+	if old.Remotable != new.Remotable {
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Remotable{Remotable: &spawn_diff.BoolDiff{
+			Old: old.Remotable,
+			New: new.Remotable,
+		}}})
+	}
+	if old.Cacheable != new.Cacheable {
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Cacheable{Cacheable: &spawn_diff.BoolDiff{
+			Old: old.Cacheable,
+			New: new.Cacheable,
+		}}})
+	} else if old.RemoteCacheable != new.RemoteCacheable && new.Mnemonic != testRunnerXmlGeneration {
+		// A spawn that isn't cacheable isn't remote cacheable either, so this is only reported if it's not implied.
+		// Bazel 7 marks the XML generation spawn as not remote cacheable if the test failed, which is a consequence
+		// of a change to the test spawn rather than a change to the XML generation spawn itself.
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_RemoteCacheable{RemoteCacheable: &spawn_diff.BoolDiff{
+			Old: old.RemoteCacheable,
+			New: new.RemoteCacheable,
+		}}})
 	}
 	inputPathsDiff, inputContentsDiff := diffInputSets(old.Inputs, new.Inputs, oldResolveSymlinks, newResolveSymlinks)
 	if inputPathsDiff != nil {
@@ -643,7 +674,7 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 
 	if digestsKnown && old.Digest.GetHash() != new.Digest.GetHash() && len(m.Diffs) == 0 {
 		// The action digest changed even though nothing it covers did according to the execution log, e.g. due to a
-		// salt in --experimental_remote_scrubbing_config.
+		// change to --experimental_remote_scrubbing_config.
 		localChange = true
 		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_ActionDigest{
 			ActionDigest: &spawn_diff.DigestDiff{
