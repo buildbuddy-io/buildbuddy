@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
@@ -61,17 +60,11 @@ func TestVBD(t *testing.T) {
 		require.NoError(t, backing.Truncate(4096))
 		require.NoError(t, v.AddFile(ctx, "workspace", &FileBlockDevice{backing}))
 		require.Error(t, v.AddFile(ctx, "workspace", &FileBlockDevice{backing}))
-		f, err := os.Open(filepath.Join(dir, "workspace"))
-		require.NoError(t, err)
-		shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		require.Error(t, v.RemoveFile(shortCtx, "workspace"), "open file should not be removed")
-		cancel()
-		require.NoError(t, f.Close())
 		got, err := os.ReadFile(filepath.Join(dir, "workspace"))
 		require.NoError(t, err)
 		require.Len(t, got, 4096)
 		require.Equal(t, content, string(got[:len(content)]))
-		require.NoError(t, v.RemoveFile(ctx, "workspace"))
+		v.RemoveFile("workspace")
 		_, err = os.Stat(filepath.Join(dir, "workspace"))
 		require.True(t, os.IsNotExist(err))
 		require.NoError(t, backing.Close())
@@ -178,7 +171,7 @@ func BenchmarkWorkspaceVBD(b *testing.B) {
 					_, statErr := os.Stat(filePath)
 					var unmountErr error
 					if reuse {
-						unmountErr = scratch.RemoveFile(ctx, "workspace")
+						scratch.RemoveFile("workspace")
 					} else {
 						unmountErr = workspace.Unmount(ctx)
 					}

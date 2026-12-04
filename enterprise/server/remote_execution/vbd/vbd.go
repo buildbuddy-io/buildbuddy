@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -138,27 +137,14 @@ func (f *FS) AddFile(ctx context.Context, name string, file BlockDevice) error {
 	return nil
 }
 
-// RemoveFile removes a device added with AddFile. It waits until the ctx is
-// done for open handles to be released, and fails if any remain.
-func (f *FS) RemoveFile(ctx context.Context, name string) error {
+// RemoveFile removes a device after its users have closed it.
+func (f *FS) RemoveFile(name string) {
 	inode := f.root.GetChild(name)
-	if inode == nil {
-		return nil
-	}
-	if n, ok := inode.Operations().(*Node); ok {
-		// The kernel sends RELEASE asynchronously after close().
-		for n.openHandles.Load() > 0 {
-			select {
-			case <-ctx.Done():
-				return status.UnavailableErrorf("vbd file %q is still open", name)
-			case <-time.After(time.Millisecond):
-			}
-		}
-	}
 	f.root.RmChild(name)
 	f.root.NotifyEntry(name)
-	inode.ForgetPersistent()
-	return nil
+	if inode != nil {
+		inode.ForgetPersistent()
+	}
 }
 
 func (f *FS) Unmount(ctx context.Context) error {
@@ -221,9 +207,8 @@ func (f *FS) unmount(ctx context.Context) error {
 
 type Node struct {
 	fusefs.Inode
-	fs          *FS
-	file        BlockDevice
-	openHandles atomic.Int64
+	fs   *FS
+	file BlockDevice
 }
 
 var _ fusefs.NodeOpener = (*Node)(nil)
@@ -235,7 +220,6 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uint3
 		log.CtxErrorf(ctx, "open root dir: not supported")
 		return nil, 0, syscall.EOPNOTSUPP
 	}
-	n.openHandles.Add(1)
 	// A vfork child closing an inherited FD must not wait on its FUSE-serving parent.
 	return &fileHandle{file: n.file}, fuse.FOPEN_NOFLUSH, 0
 }
@@ -274,12 +258,10 @@ func (n *Node) Setattr(ctx context.Context, fh fusefs.FileHandle, in *fuse.SetAt
 }
 
 type fileHandle struct {
-	node *Node
 	file BlockDevice
 }
 
 var _ fusefs.FileReader = (*fileHandle)(nil)
-var _ fusefs.FileReleaser = (*fileHandle)(nil)
 var _ fusefs.FileWriter = (*fileHandle)(nil)
 var _ fusefs.FileFsyncer = (*fileHandle)(nil)
 
@@ -294,11 +276,6 @@ func (h *fileHandle) Write(ctx context.Context, p []byte, off int64) (uint32, sy
 		return uint32(n), syscall.EIO
 	}
 	return uint32(n), 0
-}
-
-func (h *fileHandle) Release(ctx context.Context) syscall.Errno {
-	h.node.openHandles.Add(-1)
-	return fusefs.OK
 }
 
 func (h *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
