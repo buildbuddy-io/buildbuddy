@@ -137,7 +137,12 @@ func (r *runnerService) createAction(ctx context.Context, req *rnpb.RunRequest, 
 			Value: req.GetOs(),
 		})
 	}
-	if archProp := getExecProperty(req.GetExecProperties(), platform.CPUArchitecturePropertyName); archProp != "" {
+	os = platform.NormalizeOS(os)
+	archProp, err := platform.RequestedArch(req.GetExecProperties())
+	if err != nil {
+		return nil, err
+	}
+	if archProp != "" {
 		arch = archProp
 	} else if arch != "" {
 		req.ExecProperties = append(req.GetExecProperties(), &repb.Platform_Property{
