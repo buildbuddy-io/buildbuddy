@@ -2422,21 +2422,11 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 
-	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
-	if c.workspaceStore != nil {
-		// The workspace is VEXT4, so read the image through VBD. The image
-		// file is missing any file data that the guest didn't write.
-		workspaceExt4Path = filepath.Join(c.getChroot(), workspaceVBDPath())
-	}
-
 	start := time.Now()
 	defer func() {
 		log.CtxDebugf(ctx, "copyOutputsToWorkspace took %s", time.Since(start))
 		c.observeStageDuration("copy_outputs", time.Since(start))
 	}()
-	if exists, err := disk.FileExists(ctx, workspaceExt4Path); err != nil || !exists {
-		return status.FailedPreconditionErrorf("workspacefs path %q not found", workspaceExt4Path)
-	}
 	if exists, err := disk.FileExists(ctx, c.actionWorkingDir); err != nil || !exists {
 		return status.FailedPreconditionErrorf("actionWorkingDir path %q not found", c.actionWorkingDir)
 	}
@@ -2448,8 +2438,31 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 	defer os.RemoveAll(wsDir) // clean up
 
 	outputPaths := workspacePathsToExtract(c.task)
-	if err := ext4.ImageToDirectory(ctx, workspaceExt4Path, wsDir, outputPaths); err != nil {
-		return err
+	if c.workspaceStore != nil && ext4.GoExtractorEnabled() {
+		size, err := c.workspaceStore.SizeBytes()
+		if err != nil {
+			return err
+		}
+		if err := ext4.ImageReaderToDirectory(ctx, c.workspaceStore, size, wsDir, outputPaths); err != nil {
+			return err
+		}
+	} else {
+		workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
+		if c.workspaceVBD != nil {
+			// The workspace is VEXT4, so read the image through VBD. The image
+			// file is missing any file data that the guest didn't write.
+			vbdFilePath, err := c.workspaceVBD.FilePath()
+			if err != nil {
+				return err
+			}
+			workspaceExt4Path = vbdFilePath
+		}
+		if exists, err := disk.FileExists(ctx, workspaceExt4Path); err != nil || !exists {
+			return status.FailedPreconditionErrorf("workspacefs path %q not found", workspaceExt4Path)
+		}
+		if err := ext4.ImageToDirectory(ctx, workspaceExt4Path, wsDir, outputPaths); err != nil {
+			return err
+		}
 	}
 
 	root, err := os.OpenRoot(c.actionWorkingDir)
