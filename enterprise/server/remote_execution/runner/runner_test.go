@@ -1819,6 +1819,7 @@ func TestRunnerCleanupLifecycle(t *testing.T) {
 		{name: "firecracker workflow one-shot", isolation: "firecracker", workflow: true},
 		{name: "bare recycled", isolation: "none", recycle: true},
 		{name: "firecracker recycled", isolation: "firecracker", recycle: true},
+		{name: "workflow recycled", isolation: "firecracker", recycle: true, workflow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			flags.Set(t, "executor.enable_firecracker", tc.isolation == "firecracker")
