@@ -352,6 +352,25 @@ func TestExecPropertiesChange(t *testing.T) {
 	}, d.GetExecProperties().GetNewChanged())
 }
 
+func TestActionDigest(t *testing.T) {
+	spawnDiffs := diffLogs(t, "action_digest", "8.1.0")
+	// //pkg:scrubbed isn't reported since its args only changed in a way that doesn't affect its action digest.
+	require.Len(t, spawnDiffs, 1)
+
+	sd := spawnDiffs[0]
+	assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/salted.out$", sd.PrimaryOutput)
+	assert.Equal(t, "//pkg:salted", sd.TargetLabel)
+	assert.Equal(t, "Genrule", sd.Mnemonic)
+	// //pkg:downstream has the same action digest since //pkg:salted produced the same output.
+	assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
+	require.Len(t, sd.GetModified().GetDiffs(), 1)
+	d := sd.GetModified().GetDiffs()[0].GetActionDigest()
+	require.NotNil(t, d)
+	assert.NotEmpty(t, d.GetOld().GetHash())
+	assert.NotEmpty(t, d.GetNew().GetHash())
+	assert.NotEqual(t, d.GetOld().GetHash(), d.GetNew().GetHash())
+}
+
 func TestTransitiveInvalidation(t *testing.T) {
 	spawnDiffs := diffLogs(t, "transitive_invalidation", "8.0.0")
 	require.Len(t, spawnDiffs, 2)

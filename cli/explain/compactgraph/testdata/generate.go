@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/bazelbuild/rules_go/go/runfiles"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -286,11 +288,13 @@ func main() {
 		}
 	}
 	for _, tc := range []struct {
-		name          string
-		baseline      string
-		baselineArgs  []string
-		changes       string
-		changedArgs   []string
+		name         string
+		baseline     string
+		baselineArgs []string
+		changes      string
+		changedArgs  []string
+		// Whether to share a disk cache between the two builds, which results in action digests being logged.
+		diskCache     bool
 		bazelVersions []string
 	}{
 		{
@@ -384,6 +388,76 @@ genrule(
 `,
 			baselineArgs:  []string{"--remote_default_exec_properties=old_and_new=old"},
 			changedArgs:   []string{"--remote_default_exec_properties=old_and_new=new"},
+			bazelVersions: []string{"8.1.0"},
+		},
+		{
+			// The salt changes the action digest of //pkg:salted without changing anything else in the log, whereas the
+			// arg replacement keeps the action digest of //pkg:scrubbed the same despite a change in its arguments.
+			name: "action_digest",
+			baseline: `
+-- MODULE.bazel --
+-- pkg/BUILD --
+genrule(
+    name = "salted",
+    outs = ["salted.out"],
+    cmd = "echo salted > $@",
+)
+genrule(
+    name = "downstream",
+    srcs = [":salted"],
+    outs = ["downstream.out"],
+    cmd = "cat $< > $@",
+)
+genrule(
+    name = "scrubbed",
+    outs = ["scrubbed.out"],
+    cmd = "echo scrubbed > $@ # old",
+)
+-- scrubbing.cfg --
+rules {
+  matcher { label: ".*//pkg:salted" }
+  transform { salt: "old" }
+}
+rules {
+  matcher { label: ".*//pkg:scrubbed" }
+  transform {
+    arg_replacements { source: "# (old|new)" target: "" }
+  }
+}
+`,
+			changes: `
+-- pkg/BUILD --
+genrule(
+    name = "salted",
+    outs = ["salted.out"],
+    cmd = "echo salted > $@",
+)
+genrule(
+    name = "downstream",
+    srcs = [":salted"],
+    outs = ["downstream.out"],
+    cmd = "cat $< > $@",
+)
+genrule(
+    name = "scrubbed",
+    outs = ["scrubbed.out"],
+    cmd = "echo scrubbed > $@ # new",
+)
+-- scrubbing.cfg --
+rules {
+  matcher { label: ".*//pkg:salted" }
+  transform { salt: "new" }
+}
+rules {
+  matcher { label: ".*//pkg:scrubbed" }
+  transform {
+    arg_replacements { source: "# (old|new)" target: "" }
+  }
+}
+`,
+			baselineArgs:  []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
+			changedArgs:   []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
+			diskCache:     true,
 			bazelVersions: []string{"8.1.0"},
 		},
 		{
@@ -1127,11 +1201,21 @@ param_file(
 			}
 			defer os.RemoveAll(tmpDir)
 
+			var diskCacheArgs []string
+			if tc.diskCache {
+				diskCache, err := os.MkdirTemp("", "explain-disk-cache-*")
+				if err != nil {
+					log.Fatalf("Failed to create disk cache dir: %s", err)
+				}
+				defer os.RemoveAll(diskCache)
+				diskCacheArgs = []string{"--disk_cache=" + diskCache}
+			}
+
 			extractTxtar(tmpDir, tc.baseline)
-			collectLog(bazelisk, tc.baselineArgs, tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_old.pb.zstd"), bazelVersion)
+			collectLog(bazelisk, slices.Concat(tc.baselineArgs, diskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_old.pb.zstd"), bazelVersion)
 
 			extractTxtar(tmpDir, tc.changes)
-			collectLog(bazelisk, tc.changedArgs, tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_new.pb.zstd"), bazelVersion)
+			collectLog(bazelisk, slices.Concat(tc.changedArgs, diskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_new.pb.zstd"), bazelVersion)
 		}
 	}
 }
@@ -1158,7 +1242,10 @@ func collectLog(bazelisk string, args []string, projectDir, logPath, bazelVersio
 		"--output_base="+outputBase,
 		"test", "//...",
 	)
-	cmd.Args = append(cmd.Args, args...)
+	for _, arg := range args {
+		// Allow tests to reference files in the workspace via absolute paths.
+		cmd.Args = append(cmd.Args, strings.ReplaceAll(arg, "%workspace%", projectDir))
+	}
 	cmd.Args = append(
 		cmd.Args,
 		"--java_runtime_version=remotejdk_21",

@@ -467,6 +467,9 @@ func writeSingleDiff(w io.Writer, diff *spawn_diff.Diff) {
 	case *spawn_diff.Diff_ExecProperties:
 		_, _ = fmt.Fprintln(w, "  exec properties changed:")
 		writeDictDiff(w, d.ExecProperties)
+	case *spawn_diff.Diff_ActionDigest:
+		_, _ = fmt.Fprintln(w, "  action digest changed for a reason not recorded in the execution log (e.g. a salt in --experimental_remote_scrubbing_config):")
+		_, _ = fmt.Fprintf(w, "    %s/%d -> %s/%d\n", d.ActionDigest.GetOld().GetHash(), d.ActionDigest.GetOld().GetSizeBytes(), d.ActionDigest.GetNew().GetHash(), d.ActionDigest.GetNew().GetSizeBytes())
 	case *spawn_diff.Diff_Args:
 		_, _ = fmt.Fprintln(w, "  args changed:")
 		writeListDiff(w, d.Args)
