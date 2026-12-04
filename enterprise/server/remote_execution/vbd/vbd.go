@@ -200,7 +200,8 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uint3
 		log.CtxErrorf(ctx, "open root dir: not supported")
 		return nil, 0, syscall.EOPNOTSUPP
 	}
-	return &fileHandle{file: n.file}, 0, 0
+	// A vfork child closing an inherited FD must not wait on its FUSE-serving parent.
+	return &fileHandle{file: n.file}, fuse.FOPEN_NOFLUSH, 0
 }
 
 func (n *Node) Getattr(ctx context.Context, _ fusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
