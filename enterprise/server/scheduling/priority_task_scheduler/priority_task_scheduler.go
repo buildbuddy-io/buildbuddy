@@ -699,6 +699,9 @@ func (q *PriorityTaskScheduler) runTask(ctx context.Context, st *repb.ScheduledT
 	ctx = q.propagateExecutionTaskValuesToContext(ctx, execTask)
 	if u, err := auth.UserFromTrustedJWT(ctx); err == nil {
 		ctx = log.EnrichContext(ctx, "group_id", u.GetGroupID())
+		if u.GetUserID() != "" {
+			ctx = log.EnrichContext(ctx, "user_id", u.GetUserID())
+		}
 	}
 	clientStream, err := q.publishOperation(ctx, execTask.GetExecutionId())
 	if err != nil {
