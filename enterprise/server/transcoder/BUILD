@@ -15,7 +15,6 @@ go_library(
         "//server/environment",
         "//server/interfaces",
         "//server/remote_cache/digest",
-        "//server/util/authutil",
         "//server/util/bytebufferpool",
         "//server/util/compression",
         "//server/util/ioutil",

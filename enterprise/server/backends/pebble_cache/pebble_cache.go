@@ -1852,7 +1852,17 @@ func (p *PebbleCache) lookupPartitionID(remoteInstanceName, groupID string) stri
 // activeEncryption selects the key metadata for file records and encryptors so
 // that a write uses the same key for both. It returns nil if encryption is disabled.
 func (p *PebbleCache) activeEncryption(ctx context.Context) (*sgpb.EncryptionMetadata, error) {
-	return p.transcoder.ActiveEncryption(ctx)
+	if !authutil.EncryptionEnabled(ctx, p.env.GetAuthenticator()) {
+		return nil, nil
+	}
+	if p.env.GetCrypter() == nil {
+		return nil, status.FailedPreconditionError("encryption requested, but crypter not available")
+	}
+	ak, err := p.env.GetCrypter().ActiveKey(ctx)
+	if err != nil {
+		return nil, status.UnavailableErrorf("encryption key not available: %s", err)
+	}
+	return ak, nil
 }
 
 func (p *PebbleCache) makeFileRecord(groupID string, encryptionMetadata *sgpb.EncryptionMetadata, rn *rspb.ResourceName) (*sgpb.FileRecord, error) {

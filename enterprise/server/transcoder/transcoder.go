@@ -8,7 +8,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
-	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bytebufferpool"
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
 	"github.com/buildbuddy-io/buildbuddy/server/util/ioutil"
@@ -44,22 +43,6 @@ func New(env environment.Env, clock clockwork.Clock, name string) *Transcoder {
 		name:       name,
 		bufferPool: bytebufferpool.VariableSize(CompressorBufSizeBytes),
 	}
-}
-
-// ActiveEncryption selects the key metadata for file records and encryptors so
-// that a write uses the same key for both. It returns nil if encryption is disabled.
-func (t *Transcoder) ActiveEncryption(ctx context.Context) (*sgpb.EncryptionMetadata, error) {
-	if !authutil.EncryptionEnabled(ctx, t.env.GetAuthenticator()) {
-		return nil, nil
-	}
-	if t.env.GetCrypter() == nil {
-		return nil, status.FailedPreconditionError("encryption requested, but crypter not available")
-	}
-	ak, err := t.env.GetCrypter().ActiveKey(ctx)
-	if err != nil {
-		return nil, status.UnavailableErrorf("encryption key not available: %s", err)
-	}
-	return ak, nil
 }
 
 // NewWriter wraps wcm in the storage-independent layers of the write path:
