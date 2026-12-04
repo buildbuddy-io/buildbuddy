@@ -36,6 +36,7 @@ import (
 	"context"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
+	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 
 	expb "github.com/buildbuddy-io/buildbuddy/proto/experiments"
 )
@@ -54,6 +55,7 @@ var (
 
 	FirecrackerGuestKvmClock = register(expflag.Bool("executor.firecracker_guest_kvm_clock", false, "If true, boot Firecracker guests with kvm-clock as the clocksource instead of the TSC, and stop passing tsc=reliable."))
 	SnapshotSalt             = register(expflag.String("executor.firecracker_snapshot_salt", "", "Can be set to invalidate all existing Firecracker snapshots, forcing new workloads to start from a clean VM."))
+	FirecrackerVEXT4Enabled  = register(expflag.Bool("executor.firecracker_vext4_enabled", false, "If true, serve each Firecracker workspace disk as a virtual ext4 (VEXT4) image. The executor writes only the filesystem metadata to the image file, and serves file contents to the VM from the workspace directory when the guest reads them, instead of copying the workspace into an image with mke2fs.", flag.Internal))
 )
 
 type protoGetter interface {

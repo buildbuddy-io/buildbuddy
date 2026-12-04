@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1098,4 +1099,216 @@ func concatBytes(chunks ...[]byte) []byte {
 		out = append(out, c...)
 	}
 	return out
+}
+
+func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("reading /proc/self/mem is not supported on %q", runtime.GOOS)
+	}
+	const chunkSize = 4096
+	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
+	flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
+	flags.Set(t, "executor.mmap_memory_bytes", 64*1024*1024)
+	flags.Set(t, "executor.uffd_mmap_lru_bytes", int64(2*chunkSize))
+	require.NoError(t, resources.Configure(true /*=mmapLRUEnabled*/))
+	copy_on_write.ResetUFFDLRUForTest()
+	t.Cleanup(copy_on_write.ResetUFFDLRUForTest)
+	copy_on_write.ResetMmmapedBytesMetricForTest()
+
+	ctx := t.Context()
+	env := testenv.GetTestEnv(t)
+	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1_000_000, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, fc.Close()) })
+	fc.WaitForDirectoryScanToComplete()
+	env.SetFileCache(fc)
+
+	const numChunks = 3
+	data := make([][]byte, numChunks)
+	digests := make([]*repb.Digest, numChunks)
+	for i := range numChunks {
+		data[i] = bytes.Repeat([]byte{byte(i + 1)}, chunkSize)
+		d, err := digest.Compute(bytes.NewReader(data[i]), repb.DigestFunction_BLAKE3)
+		require.NoError(t, err)
+		digests[i] = d
+		path := filepath.Join(testfs.MakeTempDir(t), "chunk")
+		require.NoError(t, os.WriteFile(path, data[i], 0644))
+		require.NoError(t, fc.AddFile(ctx, &repb.FileNode{Digest: d}, path))
+	}
+	newStore := func() *copy_on_write.COWStore {
+		dir := filepath.Join(testfs.MakeTempDir(t), snaputil.MemoryFileName)
+		require.NoError(t, os.Mkdir(dir, 0755))
+		lru, err := copy_on_write.GetSharedMmapLRU(dir)
+		require.NoError(t, err)
+		chunks := make([]*copy_on_write.Mmap, numChunks)
+		for i, d := range digests {
+			chunks[i], err = copy_on_write.NewLazyMmap(ctx, env, dir, int64(i*chunkSize), d, "", false, lru)
+			require.NoError(t, err)
+		}
+		s, err := copy_on_write.NewCOWStore(ctx, env, "memory", chunks, copy_on_write.COWOptions{DataDir: dir, ChunkSizeBytes: chunkSize, TotalSizeBytes: numChunks * chunkSize})
+		require.NoError(t, err)
+		s.StopEagerFetch()
+		return s
+	}
+	mappedBytes := func() float64 {
+		return testmetrics.GaugeValueForLabels(t, metrics.COWSnapshotMemoryMappedBytes, prometheus.Labels{metrics.FileName: snaputil.MemoryFileName})
+	}
+	mem, err := os.Open("/proc/self/mem")
+	require.NoError(t, err)
+	defer mem.Close()
+	read := func(addr uintptr) []byte {
+		buf := make([]byte, chunkSize)
+		_, err := mem.ReadAt(buf, int64(addr))
+		require.NoError(t, err)
+		return buf
+	}
+	acquire := func(s *copy_on_write.COWStore, i int) (uintptr, func()) {
+		addr, size, release, err := s.AcquireUFFDChunk(uintptr(i * chunkSize))
+		require.NoError(t, err)
+		require.Equal(t, int64(chunkSize), size)
+		require.Equal(t, data[i], read(addr))
+		return addr, release
+	}
+
+	s := newStore()
+	_, release := acquire(s, 0)
+	release()
+	require.Equal(t, float64(chunkSize), mappedBytes(), "released chunk should stay mapped")
+
+	// Evicting a chunk mid-copy must not unmap it until it is released.
+	addr0, release0 := acquire(s, 0)
+	_, release = acquire(s, 1)
+	release()
+	_, release = acquire(s, 2)
+	release()
+	require.Equal(t, data[0], read(addr0))
+	release0()
+	require.Eventually(t, func() bool { return mappedBytes() == 2*chunkSize }, 10*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, s.Close())
+	require.Equal(t, float64(0), mappedBytes())
+
+	// Without a budget, chunks are unmapped after every copy.
+	flags.Set(t, "executor.mmap_memory_bytes", 64*1024*1024)
+	flags.Set(t, "executor.uffd_mmap_lru_bytes", int64(0))
+	require.NoError(t, resources.Configure(true /*=mmapLRUEnabled*/))
+	s = newStore()
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	_, release = acquire(s, 0)
+	release()
+	require.Equal(t, float64(0), mappedBytes())
+}
+
+func BenchmarkAcquireUFFDChunk(b *testing.B) {
+	flags.Set(b, "app.log_level", "error")
+	log.Configure()
+	flags.Set(b, "executor.enable_local_snapshot_sharing", true)
+	flags.Set(b, "executor.enable_remote_snapshot_sharing", false)
+
+	const (
+		chunkSizeBytes = 4000 * 1024 // same as firecracker.cowChunkSizeBytes
+		numChunks      = 16
+		windowBytes    = 256 * 1024
+		numVMs         = 8
+	)
+
+	ctx := b.Context()
+	env := testenv.GetTestEnv(b)
+	fc, err := filecache.NewFileCache(testfs.MakeTempDir(b), 256*1024*1024, false)
+	require.NoError(b, err)
+	b.Cleanup(func() { require.NoError(b, fc.Close()) })
+	fc.WaitForDirectoryScanToComplete()
+	env.SetFileCache(fc)
+
+	digests := make([]*repb.Digest, numChunks)
+	tmpDir := testfs.MakeTempDir(b)
+	for i := range numChunks {
+		data := bytes.Repeat([]byte{byte(i + 1)}, chunkSizeBytes)
+		d, err := digest.Compute(bytes.NewReader(data), repb.DigestFunction_BLAKE3)
+		require.NoError(b, err)
+		digests[i] = d
+		p := filepath.Join(tmpDir, fmt.Sprintf("chunk-%d", i))
+		require.NoError(b, os.WriteFile(p, data, 0644))
+		require.NoError(b, fc.AddFile(ctx, &repb.FileNode{Digest: d}, p))
+	}
+
+	newStore := func(tb testing.TB) *copy_on_write.COWStore {
+		dir := filepath.Join(testfs.MakeTempDir(tb), snaputil.MemoryFileName)
+		require.NoError(tb, os.Mkdir(dir, 0755))
+		lru, err := copy_on_write.GetSharedMmapLRU(dir)
+		require.NoError(tb, err)
+		chunks := make([]*copy_on_write.Mmap, numChunks)
+		for i, d := range digests {
+			m, err := copy_on_write.NewLazyMmap(ctx, env, dir, int64(i)*chunkSizeBytes, d, "", false, lru)
+			require.NoError(tb, err)
+			require.NoError(tb, m.Fetch())
+			chunks[i] = m
+		}
+		s, err := copy_on_write.NewCOWStore(ctx, env, "memory", chunks, copy_on_write.COWOptions{
+			DataDir:        dir,
+			ChunkSizeBytes: chunkSizeBytes,
+			TotalSizeBytes: numChunks * chunkSizeBytes,
+		})
+		require.NoError(tb, err)
+		s.StopEagerFetch()
+		tb.Cleanup(func() { require.NoError(tb, s.Close()) })
+		return s
+	}
+
+	for _, tc := range []struct {
+		name     string
+		lruBytes int64
+	}{
+		{name: "LRUDisabled", lruBytes: 0},
+		{name: "LRUEnabled", lruBytes: 128 * 1024 * 1024},
+	} {
+		b.Run(tc.name+"/SingleVM", func(b *testing.B) {
+			flags.Set(b, "executor.mmap_memory_bytes", 64*1024*1024)
+			flags.Set(b, "executor.uffd_mmap_lru_bytes", tc.lruBytes)
+			require.NoError(b, resources.Configure(true /*=mmapLRUEnabled*/))
+			copy_on_write.ResetUFFDLRUForTest()
+			b.Cleanup(copy_on_write.ResetUFFDLRUForTest)
+
+			store := newStore(b)
+			b.ResetTimer()
+			for i := range b.N {
+				off := uintptr((i * windowBytes) % (numChunks * chunkSizeBytes))
+				_, _, release, err := store.AcquireUFFDChunk(off)
+				if err != nil {
+					b.Fatal(err)
+				}
+				release()
+			}
+		})
+
+		b.Run(tc.name+"/ConcurrentVMs", func(b *testing.B) {
+			flags.Set(b, "executor.mmap_memory_bytes", 64*1024*1024)
+			flags.Set(b, "executor.uffd_mmap_lru_bytes", tc.lruBytes)
+			require.NoError(b, resources.Configure(true /*=mmapLRUEnabled*/))
+			copy_on_write.ResetUFFDLRUForTest()
+			b.Cleanup(copy_on_write.ResetUFFDLRUForTest)
+
+			stores := make([]*copy_on_write.COWStore, numVMs)
+			for i := range stores {
+				stores[i] = newStore(b)
+			}
+			var vmIdx atomic.Uint64
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				id := int(vmIdx.Add(1)-1) % numVMs
+				store := stores[id]
+				step := 0
+				for pb.Next() {
+					off := uintptr((step * windowBytes) % (numChunks * chunkSizeBytes))
+					step++
+					_, _, release, err := store.AcquireUFFDChunk(off)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					release()
+				}
+			})
+		})
+	}
 }

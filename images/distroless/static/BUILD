@@ -31,7 +31,7 @@ passwd(
             gecos = ["root"],
             gid = 0,
             home = "/root",
-            shell = "/bin/bash",
+            shell = "/usr/sbin/nologin",
             uid = 0,
             username = "root",
         ),

@@ -745,7 +745,7 @@ func applyLimits(ctx context.Context, efp interfaces.ExperimentFlagProvider, cmd
 
 // GetCgroupSettings returns cgroup settings for a task, based on server
 // and scheduled task size.
-func GetCgroupSettings(ctx context.Context, fp interfaces.ExperimentFlagProvider, size *scpb.TaskSize, metadata *scpb.SchedulingMetadata) *scpb.CgroupSettings {
+func GetCgroupSettings(ctx context.Context, fp interfaces.ExperimentFlagProvider, size *scpb.TaskSize, metadata *scpb.SchedulingMetadata, selfHosted bool) *scpb.CgroupSettings {
 	settings := &scpb.CgroupSettings{
 		PidsMax: proto.Int64(*pidLimit + (*additionalPIDsLimitPerCPU*size.GetEstimatedMilliCpu())/1000),
 
@@ -760,9 +760,13 @@ func GetCgroupSettings(ctx context.Context, fp interfaces.ExperimentFlagProvider
 		CpuQuotaLimitUsec:  proto.Int64((*cpuQuotaLimit).Microseconds()),
 		CpuQuotaPeriodUsec: proto.Int64((*cpuQuotaPeriod).Microseconds()),
 	}
-	// Ensure we use the group ID from the scheduling metadata rather than the caller's auth context, which can belong to the executor on some scheduling paths.
+	// The caller's auth context can belong to the executor. Use the task
+	// owner's group ID from scheduling metadata when evaluating the limit.
 	// WARNING: other fields auto-populated in the experiment context may refer to the executor's auth context, and not the task owner's.
-	limit := memoryLimitBytes.Get(ctx, experiments.WithContext("group_id", metadata.GetTaskGroupId()))
+	limit := memoryLimitBytes.Get(ctx,
+		experiments.WithContext("group_id", metadata.GetTaskGroupId()),
+		experiments.WithContext("self_hosted", selfHosted),
+	)
 	if limit > 0 {
 		settings.MemoryLimitBytes = proto.Int64(limit)
 	}

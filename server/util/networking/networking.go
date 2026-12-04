@@ -212,6 +212,7 @@ func DeleteNetNamespaces(ctx context.Context) error {
 // Namespace represents a network namespace that has been created.
 type Namespace struct {
 	name string
+	file *os.File
 }
 
 // CreateUniqueNetNamespace creates a new unique net namespace.
@@ -223,8 +224,33 @@ func CreateUniqueNetNamespace(ctx context.Context) (*Namespace, error) {
 	return &Namespace{name: name}, nil
 }
 
+// CreateAnonymousNetNamespace creates a namespace held alive by an open FD,
+// without a bind mount in /var/run/netns.
+func CreateAnonymousNetNamespace(ctx context.Context) (*Namespace, error) {
+	var ns *Namespace
+	errCh := make(chan error, 1)
+	go func() {
+		// Exit this thread rather than returning it to the runtime in the new namespace.
+		runtime.LockOSThread()
+		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+			errCh <- err
+			return
+		}
+		f, err := os.Open("/proc/thread-self/ns/net")
+		if err == nil {
+			ns = &Namespace{file: f}
+		}
+		errCh <- err
+	}()
+	err := <-errCh
+	return ns, err
+}
+
 // Path returns the full filesystem path of the provided network namespace.
 func (ns *Namespace) Path() string {
+	if ns.file != nil {
+		return fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), ns.file.Fd())
+	}
 	return "/var/run/netns/" + ns.name
 }
 
@@ -239,6 +265,9 @@ func (ns *Namespace) Path() string {
 // Deleting a namespace does not delete iptables rules on the host that were
 // responsible for routing traffic to/from the interfaces within the namespace.
 func (ns *Namespace) Delete(ctx context.Context) error {
+	if ns.file != nil {
+		return ns.file.Close()
+	}
 	return runCommand(ctx, "ip", "netns", "delete", ns.name)
 }
 

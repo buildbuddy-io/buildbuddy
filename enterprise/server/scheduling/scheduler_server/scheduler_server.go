@@ -81,6 +81,7 @@ var (
 	upgradePromptMaxLags     = flag.Map("remote_execution.upgrade_prompt_max_lags", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the maximum version lag (a semver-shaped diff, e.g. \"0.10.0\" tolerates at most 10 minor versions) an executor may fall behind the latest public release before GetExecutionNodes prompts an upgrade at that urgency.")
 	upgradePromptMinVersions = flag.Map("remote_execution.upgrade_prompt_min_versions", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the minimum version (semver) below which GetExecutionNodes prompts an upgrade at that urgency.")
 
+	taskAccessCheck              = expflag.Bool("remote_execution.task_access_check", true, "Reject lease and re-enqueue requests that do not authenticate as the task owner's group. When disabled, mismatches are only logged.")
 	signReservationJWTsWithES256 = expflag.Bool("remote_execution.sign_reservation_jwts_with_es256", false, "If true, sign the JWTs that task reservations carry with ES256 rather than HS256, so that executors can verify them with the app's public keys. Requires auth.jwt_es256_private_key.")
 )
 
@@ -582,7 +583,8 @@ func (h *executorHandle) EnqueueTaskReservation(ctx context.Context, req *scpb.E
 
 	// Apply cgroup settings based on the adjusted size.
 	if *cgroupSettingsEnabled && (req.GetSchedulingMetadata().GetOs() == "" || req.GetSchedulingMetadata().GetOs() == platform.LinuxOperatingSystemName) {
-		req.SchedulingMetadata.CgroupSettings = tasksize.GetCgroupSettings(ctx, h.env.GetExperimentFlagProvider(), req.GetTaskSize(), req.GetSchedulingMetadata())
+		selfHosted := h.scheduler.enableUserOwnedExecutors && h.GroupID() != h.scheduler.GetSharedExecutorPoolGroupID()
+		req.SchedulingMetadata.CgroupSettings = tasksize.GetCgroupSettings(ctx, h.env.GetExperimentFlagProvider(), req.GetTaskSize(), req.GetSchedulingMetadata(), selfHosted)
 	}
 
 	reqProto := &scpb.RegisterAndStreamWorkResponse{
@@ -2718,19 +2720,6 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 	return nil
 }
 
-// checkTaskAccessExperiment is a boolean experiment that controls whether
-// requests failing checkTaskAccess are rejected. It defaults to false, in
-// which case mismatches are only logged.
-const checkTaskAccessExperiment = "remote_execution.task_access_check"
-
-func (s *SchedulerServer) taskAccessCheckEnforced(ctx context.Context, taskGroupID string) bool {
-	fp := s.env.GetExperimentFlagProvider()
-	if fp == nil {
-		return false
-	}
-	return fp.Boolean(ctx, checkTaskAccessExperiment, false, experiments.WithContext("group_id", taskGroupID))
-}
-
 // checkTaskAccessLogInterval bounds how often checkTaskAccess logs about a
 // given task owner group.
 const checkTaskAccessLogInterval = time.Minute
@@ -2778,7 +2767,7 @@ func peerAddress(ctx context.Context) string {
 // presents the task owner's identity.
 //
 // Mismatches are always logged. A mismatch is only rejected if
-// checkTaskAccessExperiment is enabled for the task owner's group.
+// taskAccessCheck is enabled for the task owner's group.
 func (s *SchedulerServer) checkTaskAccess(ctx context.Context, task *persistedTask, executorID string) error {
 	taskGroupID := task.metadata.GetTaskGroupId()
 	if taskGroupID == "" || taskGroupID == interfaces.AuthAnonymousUser {
@@ -2794,7 +2783,7 @@ func (s *SchedulerServer) checkTaskAccess(ctx context.Context, task *persistedTa
 		return nil
 	}
 
-	enforced := s.taskAccessCheckEnforced(ctx, taskGroupID)
+	enforced := taskAccessCheck.Get(ctx, experiments.WithContext("group_id", taskGroupID))
 	if s.checkTaskAccessLogLimiter.allow(taskGroupID) {
 		if enforced {
 			log.CtxWarningf(ctx, "Rejected request from executor %q for task owned by group %q: %s", executorID, taskGroupID, mismatchErr)

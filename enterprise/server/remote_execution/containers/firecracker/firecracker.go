@@ -49,6 +49,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/usernet"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vfs_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vsock"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -93,6 +94,7 @@ import (
 )
 
 var (
+	uffdNUMABinding                       = flag.Bool("executor.firecracker_uffd_numa_binding", false, "Prefer the VM NUMA node for UFFD allocations.")
 	firecrackerCgroupVersion              = flag.String("executor.firecracker_cgroup_version", "", "Specifies the cgroup version for firecracker to use.")
 	debugStreamVMLogs                     = flag.Bool("executor.firecracker_debug_stream_vm_logs", false, "Stream firecracker VM logs to the terminal.")
 	debugTerminal                         = flag.Bool("executor.firecracker_debug_terminal", false, "Run an interactive terminal in the Firecracker VM connected to the executor's controlling terminal. For debugging only.")
@@ -109,7 +111,9 @@ var (
 	genericVMPoolMaxSize                  = flag.Int("executor.firecracker_generic_vm_pool_max_size", 0, "Max VMs per generic snapshot shape to restore ahead of time, so that tasks only need to attach their container root. Each pool grows when tasks arrive faster than it can restore VMs, and shrinks as demand falls. 0 disables pooling.")
 	genericVMPoolIdleTTL                  = flag.Duration("executor.firecracker_generic_vm_pool_idle_ttl", 30*time.Minute, "Replace pooled generic VMs idle for longer than this. Pooled VMs hard-link their snapshot's chunks, so this bounds how long they keep disk space that the file cache has already evicted, including chunks of snapshots that have since been rebuilt.")
 	genericVMPoolMaxRestores              = flag.Int("executor.firecracker_generic_vm_pool_max_concurrent_restores", 8, "Max pooled generic VMs restored at once, across all shapes.")
+	uploadVMLogsOnSuccess                 = flag.Bool("executor.firecracker_upload_vm_logs_on_success", false, "Upload VM logs for successful actions. Failed actions always include VM logs.", flag.Internal)
 	enableGenericSnapshots                = flag.Bool("executor.firecracker_enable_generic_snapshots", false, "Build generic snapshots on startup for each shape that fits on the executor. Actions with use-generic-snapshot are rounded up to the smallest shape that fits them.")
+	requireACWriteForLocalSnapshots       = flag.Bool("executor.firecracker_require_ac_write_for_local_snapshots", false, "Require action cache write capability to save task snapshots locally.")
 	genericErofsRoot                      = flag.Bool("executor.firecracker_generic_erofs_root", true, "Give generic snapshot VMs a read-only EROFS container root under an overlay whose writes go to a sparse ext4 scratch disk.", flag.Internal)
 	enablePCI                             = flag.Bool("executor.firecracker_enable_pci", true, "Enable PCI for firecracker VMs. Should only be enabled if firecracker version is v1.14.4+.", flag.Internal)
 	dnsOverrides                          = flag.Slice("executor.firecracker_dns_overrides", []*networking.DNSOverride{}, "DNS entries to override in the guest.")
@@ -996,6 +1000,13 @@ type FirecrackerContainer struct {
 	rootStore               *copy_on_write.COWStore
 	rootVBD                 *vbd.FS
 	memorySnapshotExportVBD *vbd.FS
+	// workspaceStore serves the workspace image when the workspace is VEXT4.
+	// Otherwise it's nil.
+	workspaceStore *vext4.Store
+	// workspaceVBD is the VBD mount for workspaceStore. The workspace drive
+	// points at it until we detach the workspace in Pause, Remove, or the next
+	// Exec.
+	workspaceVBD *vbd.FS
 
 	uffdHandler *uffd.Handler
 	memoryStore *copy_on_write.COWStore
@@ -1518,6 +1529,19 @@ func (c *FirecrackerContainer) getVMTask() *fcpb.VMMetadata_VMTask {
 	}
 }
 
+func checkSnapshotACWriteCapability(ctx context.Context, destination string) bool {
+	user, err := auth.UserFromTrustedJWT(ctx)
+	if err != nil {
+		log.CtxWarningf(ctx, "Skipping %s snapshot save: failed to read authenticated claims: %s", destination, err)
+		return false
+	}
+	if !user.HasCapability(cappb.Capability_CACHE_WRITE) {
+		log.CtxInfof(ctx, "Skipping %s snapshot save: missing AC write capability", destination)
+		return false
+	}
+	return true
+}
+
 func (c *FirecrackerContainer) shouldSaveRemoteSnapshot(ctx context.Context) bool {
 	if !c.supportsRemoteSnapshots || !c.recyclingEnabled {
 		return false
@@ -1529,13 +1553,7 @@ func (c *FirecrackerContainer) shouldSaveRemoteSnapshot(ctx context.Context) boo
 
 	// Remote snapshot saves require an authenticated caller with AC write
 	// permission, since manifests are stored in the action cache.
-	user, err := auth.UserFromTrustedJWT(ctx)
-	if err != nil {
-		log.CtxWarningf(ctx, "Skipping remote snapshot save: failed to read authenticated claims: %s", err)
-		return false
-	}
-	if !user.HasCapability(cappb.Capability_CACHE_WRITE) {
-		log.CtxInfof(ctx, "Skipping remote snapshot save: missing AC write capability")
+	if !checkSnapshotACWriteCapability(ctx, "remote") {
 		return false
 	}
 
@@ -1591,6 +1609,9 @@ func (c *FirecrackerContainer) shouldSaveLocalSnapshot(ctx context.Context) bool
 	// For RBE actions, we don't save another snapshot if one already exists.
 	taskPlatform := platform.GetProto(c.task.GetAction(), c.task.GetCommand())
 	if c.createFromSnapshot && !platform.AllowsRemoteSnapshots(c.task.GetCommand(), taskPlatform, c.task.GetPlatformOverrides()) {
+		return false
+	}
+	if *requireACWriteForLocalSnapshots && !checkSnapshotACWriteCapability(ctx, "local") {
 		return false
 	}
 
@@ -2001,6 +2022,96 @@ func (c *FirecrackerContainer) createWorkspaceImage(ctx context.Context, workspa
 	return nil
 }
 
+// createVEXT4WorkspaceImage creates a VEXT4 image from the action working dir
+// and mounts it with VBD. The image file at imagePath only contains metadata.
+// File contents are served from workspaceDir when the guest reads them.
+// Returns the image size in bytes.
+func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, workspaceDir, imagePath string) (int64, error) {
+	ctx, span := tracing.StartSpan(ctx)
+	defer span.End()
+
+	start := time.Now()
+	defer func() {
+		c.observeStageDuration("create_workspace_image", time.Since(start))
+	}()
+
+	// The previous workspace is normally detached in Pause. But if Exec is
+	// called twice in a row, it's still attached, so detach it now.
+	if err := c.detachVEXT4Workspace(ctx); err != nil {
+		return 0, status.WrapError(err, "detach previous workspace")
+	}
+	if err := os.RemoveAll(imagePath); err != nil {
+		return 0, status.WrapError(err, "delete existing workspace disk image")
+	}
+	store, err := vext4.DirectoryToImage(ctx, workspaceDir, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+	if err != nil {
+		return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
+	}
+	d, err := vbd.New(store)
+	if err != nil {
+		store.Close()
+		return 0, err
+	}
+	mountPath := filepath.Join(c.getChroot(), workspaceDriveID+vbdMountDirSuffix)
+	// Use vmCtx since the VBD stays mounted after Exec returns.
+	if err := d.Mount(c.vmCtx, mountPath); err != nil {
+		store.Close()
+		return 0, status.WrapError(err, "mount workspace VBD")
+	}
+	c.workspaceStore = store
+	c.workspaceVBD = d
+	return store.SizeBytes()
+}
+
+// detachVEXT4Workspace points the workspace drive at an empty file, then
+// unmounts the workspace VBD. It's a no-op if the workspace isn't VEXT4 or is
+// already detached.
+//
+// The VM must be running, and the guest should have already unmounted the
+// workspace.
+func (c *FirecrackerContainer) detachVEXT4Workspace(ctx context.Context) error {
+	if c.workspaceVBD == nil {
+		return nil
+	}
+	start := time.Now()
+	defer func() {
+		log.CtxDebugf(ctx, "Detached VEXT4 workspace image in %s", time.Since(start))
+	}()
+	// Firecracker has the VBD file open while it's the workspace drive, and we
+	// can't unmount the VBD while it's open. So point the drive at the empty
+	// file first.
+	if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
+		return err
+	}
+	return c.unmountWorkspaceVBD(ctx)
+}
+
+// unmountWorkspaceVBD unmounts the workspace VBD and closes the image store.
+// It's a no-op if the VBD isn't mounted.
+//
+// The VM must not have the VBD file open.
+func (c *FirecrackerContainer) unmountWorkspaceVBD(ctx context.Context) error {
+	if c.workspaceVBD == nil {
+		return nil
+	}
+	// Unmounting can hang if another mount namespace has a copy of the mount,
+	// so don't wait longer than finalizationTimeout.
+	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
+	defer cancel()
+	err := c.workspaceVBD.Unmount(ctx)
+	// Clear the VBD even if unmounting failed, since it's not safe to call
+	// Unmount twice.
+	c.workspaceVBD = nil
+	if closeErr := c.workspaceStore.Close(); closeErr != nil {
+		log.CtxWarningf(ctx, "Failed to close VEXT4 workspace image: %s", closeErr)
+	}
+	c.workspaceStore = nil
+	if err != nil {
+		return status.WrapError(err, "unmount workspace VBD")
+	}
+	return nil
+}
+
 func (c *FirecrackerContainer) convertToCOW(ctx context.Context, filePath, chunkDir string, concurrency int) (*copy_on_write.COWStore, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -2076,8 +2187,27 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	}
 
 	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
-	if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
-		return status.WrapError(err, "failed to create workspace image")
+	// chrootRelativeImagePath is the file that backs the workspace drive.
+	chrootRelativeImagePath := workspaceFSName
+	var imageSizeBytes int64
+	if execution_experiments.FirecrackerVEXT4Enabled.Get(ctx) {
+		sizeBytes, err := c.createVEXT4WorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path)
+		if err != nil {
+			return status.WrapError(err, "failed to create workspace image")
+		}
+		imageSizeBytes = sizeBytes
+		// The VM has to read the image through VBD, since the image file
+		// doesn't contain any file data.
+		chrootRelativeImagePath = filepath.Join(workspaceDriveID+vbdMountDirSuffix, vbd.FileName)
+	} else {
+		if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
+			return status.WrapError(err, "failed to create workspace image")
+		}
+		info, err := os.Stat(workspaceExt4Path)
+		if err != nil {
+			return status.UnavailableErrorf("stat workspace image: %s", err)
+		}
+		imageSizeBytes = info.Size()
 	}
 
 	conn, err := c.vmExecConn(ctx)
@@ -2090,16 +2220,11 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	// The only way to tell if the VM booted seems to be monitoring its stdout.
 	// Instead we'll just wait for the vm exec server to start above, which
 	// happens after boot.
-	chrootRelativeImagePath := workspaceFSName
 	if err := c.machine.UpdateGuestDrive(ctx, workspaceDriveID, chrootRelativeImagePath); err != nil {
 		return status.UnavailableErrorf("error updating workspace drive attached to snapshot: %s", err)
 	}
 
-	info, err := os.Stat(workspaceExt4Path)
-	if err != nil {
-		return status.UnavailableErrorf("stat workspace image: %s", err)
-	}
-	if err := c.mountWorkspace(ctx, execClient, info.Size()); err != nil {
+	if err := c.mountWorkspace(ctx, execClient, imageSizeBytes); err != nil {
 		// Translate deadline-exceeded to unavailable so the caller retries.
 		if status.IsDeadlineExceededError(err) {
 			return status.UnavailableErrorf("failed to remount workspace after update: %v", err)
@@ -2387,6 +2512,15 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 	defer span.End()
 
 	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
+	if c.workspaceVBD != nil {
+		// The workspace is VEXT4, so read the image through VBD. The image
+		// file is missing any file data that the guest didn't write.
+		vbdFilePath, err := c.workspaceVBD.FilePath()
+		if err != nil {
+			return err
+		}
+		workspaceExt4Path = vbdFilePath
+	}
 
 	start := time.Now()
 	defer func() {
@@ -2500,7 +2634,11 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 	if c.uffdHandler != nil {
 		return status.InternalErrorf("uffd handler is already running")
 	}
-	h, err := uffd.NewHandler()
+	var numaNode *int32
+	if *uffdNUMABinding {
+		numaNode = c.cgroupSettings.NumaNode
+	}
+	h, err := uffd.NewHandler(numaNode)
 	if err != nil {
 		return status.WrapError(err, "create uffd handler")
 	}
@@ -3126,7 +3264,8 @@ func newPooledGenericVM(ctx context.Context, env environment.Env, experiments []
 		}
 	}
 	log.CtxDebugf(ctx, "Fetched pooled VM snapshot chunks in %s", time.Since(start))
-	// The adopting task leases its own CPUs.
+	// Idle VMs use no CPU, so don't count them as load. Adoption leases CPUs on
+	// the same NUMA node.
 	v.releaseCPUs()
 	v.releaseCPUs = nil
 	return v, nil
@@ -3172,9 +3311,22 @@ func (c *FirecrackerContainer) adoptPooledVM(ctx context.Context) (bool, error) 
 	c.vmConfig.GuestKernelVersion = v.vmConfig.GuestKernelVersion
 	c.postCompletionStats = nil
 	c.network.(*usernet.Network).SetExternalNetworking(externalNetworkingEnabled(c.vmConfig.NetworkMode))
-	if err := c.setupCgroup(ctx); err != nil {
-		log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
-		return false, c.resetFailedRestore(ctx)
+	// Keep the restored VM's NUMA node, so its memory isn't migrated.
+	numaNode, cpus, release := c.env.GetCPULeaser().Acquire(c.vmConfig.NumCpus*1000, uuid.New(), cpuset.WithNoOverhead(), cpuset.WithNumaNode(int(v.cgroupSettings.GetNumaNode())))
+	c.releaseCPUs = release
+	c.cgroupSettings.CpusetCpus = toInt32s(cpus)
+	c.cgroupSettings.NumaNode = new(int32(numaNode))
+	if !*debugDisableCgroup {
+		if err := os.MkdirAll(c.cgroupPath(), 0755); err != nil {
+			log.CtxWarningf(ctx, "Failed to create cgroup for pooled VM: %s", err)
+			return false, c.resetFailedRestore(ctx)
+		}
+		settings := c.cgroupSettings.CloneVT()
+		settings.NumaNode = nil
+		if err := cgroup.Setup(ctx, c.cgroupPath(), settings, c.blockDevice); err != nil {
+			log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
+			return false, c.resetFailedRestore(ctx)
+		}
 	}
 	c.createFromSnapshot = true
 	adopted = true
@@ -3768,11 +3920,13 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetadata.SavedLocalSnapshot = c.shouldSaveLocalSnapshot(ctx)
 		result.VMMetadata.SavedRemoteSnapshot = c.shouldSaveRemoteSnapshot(ctx)
 
-		// Attach VM logs to the result
-		if result.AuxiliaryLogs == nil {
-			result.AuxiliaryLogs = map[string][]byte{}
+		logTail := c.vmLog.Tail()
+		if *uploadVMLogsOnSuccess || result.Error != nil || result.ExitCode != 0 {
+			if result.AuxiliaryLogs == nil {
+				result.AuxiliaryLogs = map[string][]byte{}
+			}
+			result.AuxiliaryLogs[vmLogTailFileName] = logTail
 		}
-		result.AuxiliaryLogs[vmLogTailFileName] = c.vmLog.Tail()
 
 		execDuration := time.Since(start)
 		log.CtxDebugf(ctx, "Exec took %s", execDuration)
@@ -3781,7 +3935,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		c.observeStageDuration("task_lifecycle", timeSinceContainerInit)
 		c.observeStageDuration("exec", execDuration)
 		c.emitCOWAndUFFDMetrics(stage) // Emit metrics for the current stage, even if it failed.
-		c.emitFirecrackerErrorMetric(result, string(result.AuxiliaryLogs[vmLogTailFileName]))
+		c.emitFirecrackerErrorMetric(result, string(logTail))
 	}()
 
 	if c.fsLayout == nil {
@@ -4199,6 +4353,10 @@ func (c *FirecrackerContainer) unmountAllVBDs(ctx context.Context, fromRemove bo
 		}
 		c.memorySnapshotExportVBD = nil
 	}
+	if err := c.unmountWorkspaceVBD(ctx); err != nil {
+		logErr("workspace", err)
+		lastErr = err
+	}
 	return lastErr
 }
 
@@ -4297,7 +4455,16 @@ func (c *FirecrackerContainer) pauseWithSnapshotDetails(ctx context.Context, sna
 
 	// Before taking a snapshot, set the workspace drive to point to an empty
 	// file, so that we don't have to persist the workspace contents.
-	if shouldSaveSnapshot {
+	//
+	// If the workspace is VEXT4, detach it here either way. We don't detach in
+	// Exec because that would delay the task result. It's fine if the
+	// workspace files were already cleaned up, since the guest unmounted the
+	// workspace during Exec and won't read from it again.
+	if c.workspaceVBD != nil {
+		if err := c.detachVEXT4Workspace(ctx); err != nil {
+			return status.WrapError(err, "detach workspace")
+		}
+	} else if shouldSaveSnapshot {
 		if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
 			return status.WrapError(err, "update workspace drive to empty file")
 		}

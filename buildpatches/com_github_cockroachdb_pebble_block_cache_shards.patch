@@ -1,0 +1,32 @@
+diff --git a/cache.go b/cache.go
+--- a/cache.go
++++ b/cache.go
+@@ -21,3 +21,9 @@
+ func NewCache(size int64) *cache.Cache {
+ 	return cache.New(size)
+ }
++
++// NewCacheWithShards is like NewCache, but with an explicit number of shards
++// instead of 4*GOMAXPROCS.
++func NewCacheWithShards(size int64, shards int) *cache.Cache {
++	return cache.NewWithShards(size, shards)
++}
+diff --git a/internal/cache/clockpro.go b/internal/cache/clockpro.go
+--- a/internal/cache/clockpro.go
++++ b/internal/cache/clockpro.go
+@@ -713,6 +713,15 @@
+ 	return newShards(size, m)
+ }
+ 
++// NewWithShards is like New, but with an explicit number of shards instead of
++// one derived from GOMAXPROCS.
++func NewWithShards(size int64, shards int) *Cache {
++	if shards <= 0 {
++		panic("pebble: cache shard count must be positive")
++	}
++	return newShards(size, shards)
++}
++
+ func newShards(size int64, shards int) *Cache {
+ 	c := &Cache{
+ 		maxSize: size,

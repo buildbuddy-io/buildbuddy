@@ -46,7 +46,7 @@ var (
 
 	trustedIDPCertFiles = flag.Slice("auth.saml.trusted_idp_cert_files", []string{}, "List of PEM-encoded trusted IDP certificates. Intended for testing and development only.")
 
-	perOrgSessionAudience = expflag.Bool("auth.saml.per_org_session_audience", false, "If true, the SAML audience includes the organization slug.")
+	perOrgSessionAudience = expflag.Bool("auth.saml.per_org_session_audience", true, "If true, the SAML audience includes the organization slug.")
 )
 
 const (

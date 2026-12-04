@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
+	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/prometheus/client_golang/prometheus"
@@ -153,6 +155,8 @@ type Handler struct {
 	// If these pages page fault again, they should be handled with UFFDIO_ZEROPAGE.
 	removedAddresses map[int64]struct{}
 
+	numaNode *int32
+
 	// faultResolver performs the userfaultfd ioctls.
 	faultResolver faultResolver
 }
@@ -162,9 +166,14 @@ type Handler struct {
 const copyWindowBytes = 256 * 1024
 
 // NewHandler returns a handler for page faults on a snapshot's guest memory.
-func NewHandler() (*Handler, error) {
+// A non-nil numaNode places guest pages on that host NUMA node when it has free memory.
+func NewHandler(numaNode *int32) (*Handler, error) {
+	if numaNode != nil && *numaNode < 0 {
+		return nil, status.InvalidArgumentError("negative NUMA node")
+	}
 	return &Handler{
 		removedAddresses: make(map[int64]struct{}),
+		numaNode:         numaNode,
 		faultResolver:    uffdFaultResolver{},
 	}, nil
 }
@@ -281,6 +290,21 @@ func (h *Handler) receiveSetupMsg(ctx context.Context) (*setupMessage, error) {
 	}, nil
 }
 
+// preferNUMANode must run on a dedicated goroutine. Leaving its OS thread
+// locked makes Go destroy the thread on exit rather than reuse its memory policy.
+func preferNUMANode(node int32) error {
+	runtime.LockOSThread()
+	mask := make([]uint64, int(node)/64+1)
+	mask[int(node)/64] = 1 << (uint(node) % 64)
+	// The kernel reads one bit fewer than maxnode, so add one as libnuma does.
+	_, _, errno := unix.Syscall6(unix.SYS_SET_MEMPOLICY, unix.MPOL_PREFERRED, uintptr(unsafe.Pointer(&mask[0])), uintptr(len(mask)*64+1), 0, 0, 0)
+	runtime.KeepAlive(mask)
+	if errno != 0 {
+		return status.WrapError(errno, "prefer NUMA node for UFFD allocations")
+	}
+	return nil
+}
+
 func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStore) (err error) {
 	// Get uffd sent from firecracker
 	setup, err := h.receiveSetupMsg(ctx)
@@ -290,6 +314,13 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 	uffd := setup.Uffd
 	mappings := setup.Mappings
 	defer syscall.Close(int(uffd))
+
+	// Anonymous guest pages without a mapping policy use the allocating thread's policy.
+	if h.numaNode != nil {
+		if err := preferNUMANode(*h.numaNode); err != nil {
+			alert.CtxUnexpectedEvent(ctx, "uffd_numa_placement_failed", "Continuing without NUMA placement: %s", err)
+		}
+	}
 
 	pollFDs := []unix.PollFd{
 		{Fd: int32(uffd), Events: C.POLLIN},
