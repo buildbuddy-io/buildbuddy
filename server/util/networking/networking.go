@@ -138,17 +138,16 @@ func getCommandLabel(args ...string) string {
 	if len(args) == 0 {
 		return ""
 	}
+	// For commands run in a network namespace, also include the label for the
+	// command executed in the namespace.
+	if args[0] == "nsenter" && len(args) > 3 {
+		return "nsenter NAMESPACE " + getCommandLabel(args[3:]...)
+	}
 	if args[0] == "ip" {
 		// 'ip' commands follow a syntax like 'ip OBJECT COMMAND', e.g. 'ip
 		// route add', 'ip link set', etc. - so we always report the first 3
 		// args.
-		label := strings.Join(args[:min(3, len(args))], " ")
-		// For 'ip netns exec' specifically, also include the label for the
-		// command executed in the namespace.
-		if label == "ip netns exec" && len(args) > 4 {
-			return label + " NAMESPACE " + getCommandLabel(args[4:]...)
-		}
-		return label
+		return strings.Join(args[:min(3, len(args))], " ")
 	}
 	// There are various iptables commands that we run, but for now just report
 	// 'iptables' and the flag indicating whether we're adding or deleting.
@@ -171,10 +170,10 @@ func runCommand(ctx context.Context, args ...string) error {
 	return err
 }
 
-// namespace prepends the provided command with 'ip netns exec "netNamespace"'
-// so that the provided command is run inside the network namespace.
+// namespace prepends the provided command with nsenter so that the provided
+// command is run inside the network namespace.
 func namespace(netns *Namespace, args ...string) []string {
-	return append([]string{"ip", "netns", "exec", netns.name}, args...)
+	return append([]string{"nsenter", "--net=" + netns.Path(), "--"}, args...)
 }
 
 // Deletes all of the executor net namespaces. These can be left behind if the
@@ -1040,7 +1039,7 @@ func (v *vethPair) Stats(ctx context.Context) (*repb.NetworkStats, error) {
 	// TODO: ideally we would directly report the stats from the namespaced end
 	// of the veth pair, since the namespaced end is what the action actually
 	// interfaces with. But this would require entering the net namespace, which
-	// would mean either (A) shelling out to `ip netns exec`, which adds several
+	// would mean either (A) shelling out to nsenter, which adds several
 	// ms of overhead (not ideal especially if we want to poll these metrics and
 	// show them in a graph), or (B) running some sort of persistent agent in
 	// the net namespace to collect the stats, which doesn't seem worth the
