@@ -509,6 +509,8 @@ image_layer(
     },
     symlinks = {
         "/usr/bin/sh": "/usr/bin/dash",
+        "/usr/bin/awk": "/usr/bin/mawk"
+        "/usr/bin/nawk": "/usr/bin/mawk"
         "/usr/sbin/iptables": "/usr/sbin/iptables-nft",
         "/usr/sbin/iptables-restore": "/usr/sbin/iptables-nft-restore",
         "/usr/sbin/iptables-save": "/usr/sbin/iptables-nft-save",
