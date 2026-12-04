@@ -285,7 +285,6 @@ func (s *CacheProxyRegistryServer) RegisterAndStreamHeartbeat(stream cppb.CacheP
 				log.CtxInfof(ctx, "Cache proxy %q (group %q) closed its registration stream", proxyID, groupID)
 				return nil
 			}
-			fillStatistics(req)
 			summary := req.GetSummary()
 			if summary == nil {
 				log.CtxInfof(ctx, "Rejecting cache proxy heartbeat from group %q: missing summary info", groupID)
@@ -381,27 +380,6 @@ func (s *CacheProxyRegistryServer) lookupStream(groupID, proxyID string) *regist
 	return s.streams[proxyKey{groupID, proxyID}]
 }
 
-// fillStatistics copies the top-level statistics into the summaries and details
-// that don't have their own, as sent by older cache proxies.
-// TODO(go/b/8433): remove once cloud cache proxies set summary.statistics.
-func fillStatistics(req *cppb.RegisterCacheProxyRequest) {
-	stats := req.GetStatistics()
-	if stats == nil {
-		return
-	}
-	if s := req.GetSummary(); s != nil && s.Statistics == nil {
-		s.Statistics = stats
-	}
-	if d := req.GetDetails(); d != nil {
-		if d.Statistics == nil {
-			d.Statistics = stats
-		}
-		if s := d.GetSummary(); s != nil && s.Statistics == nil {
-			s.Statistics = stats
-		}
-	}
-}
-
 func (s *CacheProxyRegistryServer) insertOrUpdateProxy(ctx context.Context, groupID string, summary *cppb.CacheProxySummary, stats *cppb.Statistics) error {
 	acl := perms.ToACLProto(nil /*=userID*/, groupID, perms.GROUP_WRITE|perms.GROUP_READ)
 
@@ -487,6 +465,7 @@ func (s *CacheProxyRegistryServer) GetCacheProxies(ctx context.Context, req *cpp
 			continue
 		}
 		summary.LastCheckInTime = reg.GetLastPingTime()
+		summary.Statistics = reg.GetStatistics()
 		proxies = append(proxies, &cppb.GetCacheProxiesResponse_CacheProxy{
 			Summary:         summary,
 			LastCheckInTime: reg.GetLastPingTime(),

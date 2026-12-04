@@ -61,7 +61,7 @@ message CacheProxySummary {
   // The last time this cache proxy checked in with the server.
   google.protobuf.Timestamp last_check_in_time = 12;
 
-  // Statistics about this cache proxy's performance.
+  // Statistics about this cache proxy's performance, as of its last check-in.
   Statistics statistics = 13;
 }
 
@@ -210,8 +210,8 @@ message GetCacheProxyRequest {
   // Whether to include the cache proxy's configured flags in the response.
   bool include_configured_flags = 4;
 
-  reserved 5;
-  reserved "include_statistics";
+  // Whether to include the cache proxy's statistics in the response.
+  bool include_statistics = 5;
 
   // If set, the cache proxy collects the requested profile and returns it in
   // details.profile. Requires org admin permissions.

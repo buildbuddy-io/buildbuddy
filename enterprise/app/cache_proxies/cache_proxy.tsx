@@ -110,6 +110,7 @@ export default class CacheProxyComponent extends React.Component<Props, State> {
         cache_proxy.GetCacheProxyRequest.create({
           selector: cache_proxy.CacheProxySelector.create({ proxyId: this.proxyId() }),
           includeConfiguredFlags: true,
+          includeStatistics: true,
         })
       );
       const host = response.details?.summary?.host;

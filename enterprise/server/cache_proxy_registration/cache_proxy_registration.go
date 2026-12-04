@@ -314,14 +314,18 @@ type profileResult struct {
 
 func detailsResponse(summary *cppb.CacheProxySummary, rsp *cppb.RegisterCacheProxyResponse, profile *pfpb.Profile) *cppb.RegisterCacheProxyRequest {
 	detailsReq := rsp.GetDetailsRequest()
-	// The server stores the top-level statistics from every message, so they
-	// must always be set to avoid clobbering the stored stats.
-	stats := collectStatistics()
-	details := &cppb.CacheProxyDetails{Profile: profile, Statistics: stats}
+	details := &cppb.CacheProxyDetails{Profile: profile}
 	if detailsReq.GetIncludeConfiguredFlags() {
 		if flags := configuredFlagsCache.Load(); flags != nil {
 			details.ConfiguredFlags = *flags
 		}
+	}
+	// The server stores the top-level statistics from every message, so they
+	// must always be set to avoid clobbering the stored stats.
+	// TODO(go/b/8433): remove once the server reads details.
+	stats := collectStatistics()
+	if detailsReq.GetIncludeStatistics() {
+		details.Statistics = stats
 	}
 	return &cppb.RegisterCacheProxyRequest{
 		Summary:    summary,
