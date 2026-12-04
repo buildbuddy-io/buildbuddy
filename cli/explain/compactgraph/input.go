@@ -581,6 +581,8 @@ type Spawn struct {
 	Tools          *InputSet
 	Outputs        []Input
 	ExitCode       int32
+	// The action digest, which is only known if a disk or remote cache was used.
+	Digest *spawn.Digest
 }
 
 const testRunnerXmlGeneration = "TestRunner (XML generation)"
@@ -721,6 +723,7 @@ func protoToSpawn(s *spawn.ExecLogEntry_Spawn, previousInputs map[uint32]Input, 
 		Tools:          previousInputs[s.ToolSetId].(*InputSet),
 		Outputs:        outputs,
 		ExitCode:       s.ExitCode,
+		Digest:         s.Digest,
 	}, outputPaths
 }
 

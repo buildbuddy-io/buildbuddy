@@ -537,6 +537,16 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 	m := &spawn_diff.Modified{}
 	diff.Diff = &spawn_diff.SpawnDiff_Modified{Modified: m}
 
+	// The action digest covers everything that determines whether the spawn is a cache hit: its arguments, environment,
+	// platform, output paths and input paths and contents. If it is unchanged, any differences in these as recorded in
+	// the execution log didn't result in a cache miss (e.g. because they have been scrubbed from the cache key with
+	// --experimental_remote_scrubbing_config) and shouldn't be reported.
+	digestsKnown := old.Digest != nil && new.Digest != nil
+	if digestsKnown && old.Digest.GetHash() == new.Digest.GetHash() && slices.EqualFunc(old.Outputs, new.Outputs, func(a, b Input) bool { return a.Path() == b.Path() }) {
+		localChange = diffOutputs(old, new, m, oldResolveSymlinks, newResolveSymlinks)
+		return
+	}
+
 	envDiff := diffDicts(old.Env, new.Env)
 	if envDiff != nil {
 		localChange = true
@@ -636,11 +646,30 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 		}})
 	}
 
+	if digestsKnown && old.Digest.GetHash() != new.Digest.GetHash() && len(m.Diffs) == 0 {
+		// The action digest changed even though nothing it covers did according to the execution log, e.g. due to a
+		// salt in --experimental_remote_scrubbing_config.
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_ActionDigest{
+			ActionDigest: &spawn_diff.DigestDiff{
+				Old: old.Digest,
+				New: new.Digest,
+			},
+		}})
+	}
+
 	// Do not report changes in the outputs of a spawn whose inputs changed.
 	if len(m.Diffs) > 0 {
 		return
 	}
 
+	localChange = diffOutputs(old, new, m, oldResolveSymlinks, newResolveSymlinks)
+	return
+}
+
+// diffOutputs adds diffs for the exit code and output contents of a spawn whose inputs didn't change and returns
+// whether there were any such changes.
+func diffOutputs(old, new *Spawn, m *spawn_diff.Modified, oldResolveSymlinks, newResolveSymlinks func(string) string) (localChange bool) {
 	if new.ExitCode != old.ExitCode {
 		// This action is flaky, always report it.
 		localChange = true
