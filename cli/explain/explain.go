@@ -412,11 +412,12 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 			for _, sd := range td.Modified.Diffs {
 				writeSingleDiff(w, sd)
 			}
-			if t := td.Modified.GetUncachedExecutionTime().AsDuration(); t > 0 {
-				_, _ = fmt.Fprintf(w, "  uncached execution time (including transitively invalidated spawns): %s\n", formatDuration(t))
-			}
 			if len(td.Modified.TransitivelyInvalidated) > 0 {
-				_, _ = fmt.Fprintf(w, "  transitively invalidated:\n")
+				if t := td.Modified.GetTransitivelyInvalidatedUncachedExecutionTime().AsDuration(); t > 0 {
+					_, _ = fmt.Fprintf(w, "  transitively invalidated (%s):\n", formatDuration(t))
+				} else {
+					_, _ = fmt.Fprintf(w, "  transitively invalidated:\n")
+				}
 				writeMnemonicCounts(w, td.Modified.TransitivelyInvalidated, td.Modified.TransitivelyInvalidatedUncached, "    ")
 			}
 			_, _ = fmt.Fprintln(w)
