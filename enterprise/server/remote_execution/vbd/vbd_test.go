@@ -3,10 +3,13 @@ package vbd_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
@@ -56,12 +59,19 @@ func TestVBD(t *testing.T) {
 		_, err = backing.WriteString(content)
 		require.NoError(t, err)
 		require.NoError(t, backing.Truncate(4096))
-		v.AddFile(ctx, "workspace", &FileBlockDevice{backing})
+		require.NoError(t, v.AddFile(ctx, "workspace", &FileBlockDevice{backing}))
+		require.Error(t, v.AddFile(ctx, "workspace", &FileBlockDevice{backing}))
+		f, err := os.Open(filepath.Join(dir, "workspace"))
+		require.NoError(t, err)
+		shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		require.Error(t, v.RemoveFile(shortCtx, "workspace"), "open file should not be removed")
+		cancel()
+		require.NoError(t, f.Close())
 		got, err := os.ReadFile(filepath.Join(dir, "workspace"))
 		require.NoError(t, err)
 		require.Len(t, got, 4096)
 		require.Equal(t, content, string(got[:len(content)]))
-		v.RemoveFile("workspace")
+		require.NoError(t, v.RemoveFile(ctx, "workspace"))
 		_, err = os.Stat(filepath.Join(dir, "workspace"))
 		require.True(t, os.IsNotExist(err))
 		require.NoError(t, backing.Close())
@@ -111,6 +121,74 @@ func TestVBD(t *testing.T) {
 		// least not fail)
 		err = f.Sync()
 		require.NoError(t, err)
+	}
+}
+
+// Compare workspace attach/detach with an already-mounted scratch device.
+// Use -test.cpu to vary the number of concurrent simulated VMs.
+func BenchmarkWorkspaceVBD(b *testing.B) {
+	for _, reuse := range []bool{false, true} {
+		name := "separate_mount"
+		if reuse {
+			name = "reuse_scratch_mount"
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := context.Background()
+			root := b.TempDir()
+			backing, err := os.Create(filepath.Join(root, "backing"))
+			require.NoError(b, err)
+			b.Cleanup(func() { require.NoError(b, backing.Close()) })
+			require.NoError(b, backing.Truncate(4096))
+			store := &FileBlockDevice{backing}
+			mounts := make(chan *vbd.FS, runtime.GOMAXPROCS(0))
+			for i := 0; i < cap(mounts); i++ {
+				scratch, err := vbd.New(store)
+				require.NoError(b, err)
+				require.NoError(b, scratch.Mount(ctx, filepath.Join(root, fmt.Sprint(i))))
+				b.Cleanup(func() { require.NoError(b, scratch.Unmount(ctx)) })
+				mounts <- scratch
+			}
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				scratch := <-mounts
+				path, _ := scratch.FilePath() // Mounted during setup.
+				mountPath := filepath.Dir(path) + "-workspace"
+				path = filepath.Join(filepath.Dir(path), "workspace")
+				for pb.Next() {
+					var workspace *vbd.FS
+					filePath := path
+					if reuse {
+						if err := scratch.AddFile(ctx, "workspace", store); err != nil {
+							b.Error(err)
+							return
+						}
+					} else {
+						var err error
+						workspace, err = vbd.New(store)
+						if err == nil {
+							err = workspace.Mount(ctx, mountPath)
+						}
+						if err != nil {
+							b.Error(err)
+							return
+						}
+						filePath = filepath.Join(mountPath, vbd.FileName)
+					}
+					// Exercise kernel lookup so both paths expose a usable device.
+					_, statErr := os.Stat(filePath)
+					var unmountErr error
+					if reuse {
+						unmountErr = scratch.RemoveFile(ctx, "workspace")
+					} else {
+						unmountErr = workspace.Unmount(ctx)
+					}
+					if statErr != nil || unmountErr != nil {
+						b.Errorf("lookup: %v; unmount: %v", statErr, unmountErr)
+						return
+					}
+				}
+			})
+		})
 	}
 }
 

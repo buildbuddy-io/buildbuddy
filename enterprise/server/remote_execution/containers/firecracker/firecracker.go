@@ -2049,7 +2049,10 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	}
 	d := c.scratchVBD
 	if d != nil {
-		d.AddFile(ctx, workspaceDriveID, store)
+		if err := d.AddFile(ctx, workspaceDriveID, store); err != nil {
+			store.Close()
+			return 0, status.WrapError(err, "add workspace to scratch VBD")
+		}
 	} else {
 		d, err = vbd.New(store)
 		if err != nil {
@@ -2068,7 +2071,7 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 }
 
 func (c *FirecrackerContainer) workspaceVBDPath() string {
-	if c.workspaceVBD == c.scratchVBD {
+	if c.workspaceVBD != nil && c.workspaceVBD == c.scratchVBD {
 		return filepath.Join(scratchDriveID+vbdMountDirSuffix, workspaceDriveID)
 	}
 	return filepath.Join(workspaceDriveID+vbdMountDirSuffix, vbd.FileName)
@@ -2097,8 +2100,9 @@ func (c *FirecrackerContainer) detachVEXT4Workspace(ctx context.Context) error {
 	return c.unmountWorkspaceVBD(ctx)
 }
 
-// unmountWorkspaceVBD unmounts the workspace VBD and closes the image store.
-// It's a no-op if the VBD isn't mounted.
+// unmountWorkspaceVBD removes the workspace file from the scratch VBD mount,
+// or unmounts its own VBD, then closes the image store. It's a no-op if there
+// is no workspace VBD.
 //
 // The VM must not have the VBD file open.
 func (c *FirecrackerContainer) unmountWorkspaceVBD(ctx context.Context) error {
@@ -2106,26 +2110,36 @@ func (c *FirecrackerContainer) unmountWorkspaceVBD(ctx context.Context) error {
 		return nil
 	}
 	// Unmounting can hang if another mount namespace has a copy of the mount,
-	// so don't wait longer than finalizationTimeout.
+	// and the workspace file may still be open, so don't wait longer than
+	// finalizationTimeout.
 	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 	defer cancel()
-	var err error
 	if c.workspaceVBD == c.scratchVBD {
-		c.workspaceVBD.RemoveFile(workspaceDriveID)
-	} else {
-		err = c.workspaceVBD.Unmount(ctx)
+		// Keep the store open while the file is in use; unmountAllVBDs closes
+		// it after unmounting scratch.
+		if err := c.workspaceVBD.RemoveFile(ctx, workspaceDriveID); err != nil {
+			return status.WrapError(err, "remove workspace from scratch VBD")
+		}
+		c.workspaceVBD = nil
+		c.closeWorkspaceStore(ctx)
+		return nil
 	}
+	err := c.workspaceVBD.Unmount(ctx)
 	// Clear the VBD even if unmounting failed, since it's not safe to call
 	// Unmount twice.
 	c.workspaceVBD = nil
-	if closeErr := c.workspaceStore.Close(); closeErr != nil {
-		log.CtxWarningf(ctx, "Failed to close VEXT4 workspace image: %s", closeErr)
-	}
-	c.workspaceStore = nil
+	c.closeWorkspaceStore(ctx)
 	if err != nil {
 		return status.WrapError(err, "unmount workspace VBD")
 	}
 	return nil
+}
+
+func (c *FirecrackerContainer) closeWorkspaceStore(ctx context.Context) {
+	if err := c.workspaceStore.Close(); err != nil {
+		log.CtxWarningf(ctx, "Failed to close VEXT4 workspace image: %s", err)
+	}
+	c.workspaceStore = nil
 }
 
 func (c *FirecrackerContainer) convertToCOW(ctx context.Context, filePath, chunkDir string, concurrency int) (*copy_on_write.COWStore, error) {
@@ -4366,9 +4380,18 @@ func (c *FirecrackerContainer) unmountAllVBDs(ctx context.Context, fromRemove bo
 		lastErr = err
 	}
 	if c.scratchVBD != nil {
-		if err := c.scratchVBD.Unmount(ctx); err != nil {
+		err := c.scratchVBD.Unmount(ctx)
+		if err != nil {
 			logErr("scratch", err)
 			lastErr = err
+		}
+		if c.workspaceVBD == c.scratchVBD {
+			// The workspace file was still open; the scratch mount is gone
+			// now, or can't be unmounted safely again.
+			c.workspaceVBD = nil
+			if err == nil {
+				c.closeWorkspaceStore(ctx)
+			}
 		}
 		c.scratchVBD = nil
 	}
