@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,10 @@ func TestParse_OS(t *testing.T) {
 		{"", "linux"},
 		{"linux", "linux"},
 		{"darwin", "darwin"},
+		{"Darwin", "darwin"},
+		{"macos", "darwin"},
+		{"macOS", "darwin"},
+		{"windows", "windows"},
 	} {
 		plat := &repb.Platform{Properties: []*repb.Platform_Property{
 			{Name: "OSFamily", Value: testCase.rawValue},
@@ -80,6 +85,185 @@ func TestParse_Arch(t *testing.T) {
 	platformProps, err := ParseProperties(&repb.ExecutionTask{Command: &repb.Command{Platform: plat}})
 	require.NoError(t, err)
 	assert.Equal(t, "amd64", platformProps.Arch)
+}
+
+func TestParse_ISA(t *testing.T) {
+	prop := func(name, value string) *repb.Platform_Property {
+		return &repb.Platform_Property{Name: name, Value: value}
+	}
+	for _, testCase := range []struct {
+		name         string
+		props        []*repb.Platform_Property
+		overrides    []*repb.Platform_Property
+		expectedArch string
+		expectedErr  bool
+	}{
+		{
+			name:         "x86-64",
+			props:        []*repb.Platform_Property{prop("ISA", "x86-64")},
+			expectedArch: "amd64",
+		},
+		{
+			name:         "arm-a64",
+			props:        []*repb.Platform_Property{prop("ISA", "arm-a64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:         "x86_64",
+			props:        []*repb.Platform_Property{prop("ISA", "x86_64")},
+			expectedArch: "amd64",
+		},
+		{
+			name:         "arm64",
+			props:        []*repb.Platform_Property{prop("ISA", "arm64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:         "aarch64",
+			props:        []*repb.Platform_Property{prop("ISA", "aarch64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:         "different spellings of the same architecture",
+			props:        []*repb.Platform_Property{prop("ISA", "arm-a64"), prop("ISA", "aarch64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:         "case insensitive",
+			props:        []*repb.Platform_Property{prop("isa", "ARM-A64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:        "extensions are not supported",
+			props:       []*repb.Platform_Property{prop("ISA", "arm-a64"), prop("ISA", "armv8")},
+			expectedErr: true,
+		},
+		{
+			name:        "other architectures are not supported",
+			props:       []*repb.Platform_Property{prop("ISA", "rv64g")},
+			expectedErr: true,
+		},
+		{
+			name:        "amd64 is not supported",
+			props:       []*repb.Platform_Property{prop("ISA", "amd64")},
+			expectedErr: true,
+		},
+		{
+			name:         "repeated architecture",
+			props:        []*repb.Platform_Property{prop("ISA", "arm-a64"), prop("ISA", "arm-a64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:        "conflicting architectures",
+			props:       []*repb.Platform_Property{prop("ISA", "x86-64"), prop("ISA", "arm-a64")},
+			expectedErr: true,
+		},
+		{
+			name:         "consistent with Arch",
+			props:        []*repb.Platform_Property{prop("Arch", "arm64"), prop("ISA", "arm-a64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:        "conflicting with Arch",
+			props:       []*repb.Platform_Property{prop("Arch", "amd64"), prop("ISA", "arm-a64")},
+			expectedErr: true,
+		},
+		{
+			name:         "ISA override takes precedence over Arch",
+			props:        []*repb.Platform_Property{prop("Arch", "amd64")},
+			overrides:    []*repb.Platform_Property{prop("ISA", "arm-a64")},
+			expectedArch: "arm64",
+		},
+		{
+			name:         "Arch override takes precedence over ISA",
+			props:        []*repb.Platform_Property{prop("ISA", "arm-a64")},
+			overrides:    []*repb.Platform_Property{prop("Arch", "amd64")},
+			expectedArch: "amd64",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			task := &repb.ExecutionTask{
+				Command:           &repb.Command{Platform: &repb.Platform{Properties: testCase.props}},
+				PlatformOverrides: &repb.Platform{Properties: testCase.overrides},
+			}
+			platformProps, err := ParseProperties(task)
+			if testCase.expectedErr {
+				require.Error(t, err)
+				assert.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %s", err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expectedArch, platformProps.Arch)
+		})
+	}
+}
+
+func TestAddCanonicalOverrides(t *testing.T) {
+	prop := func(name, value string) *repb.Platform_Property {
+		return &repb.Platform_Property{Name: name, Value: value}
+	}
+	for _, testCase := range []struct {
+		name              string
+		props             []*repb.Platform_Property
+		overrides         []*repb.Platform_Property
+		expectedOverrides []*repb.Platform_Property
+	}{
+		{
+			name:              "no properties",
+			expectedOverrides: nil,
+		},
+		{
+			name:              "canonical values",
+			props:             []*repb.Platform_Property{prop("OSFamily", "Darwin"), prop("Arch", "ARM64")},
+			expectedOverrides: nil,
+		},
+		{
+			name:              "ISA matching default",
+			props:             []*repb.Platform_Property{prop("ISA", "x86-64")},
+			expectedOverrides: nil,
+		},
+		{
+			name:              "aliases",
+			props:             []*repb.Platform_Property{prop("OSFamily", "macos"), prop("ISA", "arm-a64")},
+			expectedOverrides: []*repb.Platform_Property{prop("Arch", "arm64"), prop("OSFamily", "darwin")},
+		},
+		{
+			name:              "aliases in overrides",
+			props:             []*repb.Platform_Property{prop("OSFamily", "linux"), prop("Arch", "amd64")},
+			overrides:         []*repb.Platform_Property{prop("OSFamily", "macos"), prop("ISA", "aarch64")},
+			expectedOverrides: []*repb.Platform_Property{prop("Arch", "arm64"), prop("OSFamily", "darwin"), prop("ISA", "aarch64")},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			task := &repb.ExecutionTask{
+				Command: &repb.Command{Platform: &repb.Platform{Properties: testCase.props}},
+			}
+			if testCase.overrides != nil {
+				task.PlatformOverrides = &repb.Platform{Properties: testCase.overrides}
+			}
+			props, err := ParseProperties(task)
+			require.NoError(t, err)
+
+			AddCanonicalOverrides(task, props)
+
+			assert.Empty(t, cmp.Diff(testCase.expectedOverrides, task.GetPlatformOverrides().GetProperties(), protocmp.Transform()))
+			// Executors that don't support the aliases interpret the
+			// overridden properties the same way as executors that do.
+			legacyValue := func(name, defaultValue string) string {
+				if v := FindEffectiveValue(task, name); v != "" {
+					return strings.ToLower(v)
+				}
+				return defaultValue
+			}
+			assert.Equal(t, props.OS, legacyValue("OSFamily", "linux"))
+			assert.Equal(t, props.Arch, legacyValue("Arch", "amd64"))
+			// The overrides don't change how the task is parsed.
+			newProps, err := ParseProperties(task)
+			require.NoError(t, err)
+			assert.Equal(t, props.OS, newProps.OS)
+			assert.Equal(t, props.Arch, newProps.Arch)
+		})
+	}
 }
 
 func TestParse_VFSPrefetchMode(t *testing.T) {

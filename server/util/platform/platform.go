@@ -7,8 +7,10 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -155,12 +157,20 @@ const (
 	LinuxOperatingSystemName    = "linux"
 	defaultOperatingSystemName  = LinuxOperatingSystemName
 	DarwinOperatingSystemName   = "darwin"
-	WindowsOperatingSystemName  = "windows"
+	// macOSOperatingSystemName is the spelling of DarwinOperatingSystemName
+	// standardized by the REAPI platform lexicon.
+	macOSOperatingSystemName   = "macos"
+	WindowsOperatingSystemName = "windows"
 
 	CPUArchitecturePropertyName = "Arch"
 	AMD64ArchitectureName       = "amd64"
 	ARM64ArchitectureName       = "arm64"
 	defaultCPUArchitecture      = AMD64ArchitectureName
+
+	// InstructionSetArchitecturePropertyName is the property standardized by
+	// the REAPI platform lexicon to request a CPU architecture. It is an
+	// alternative to the Arch property.
+	InstructionSetArchitecturePropertyName = "ISA"
 
 	DockerInitPropertyName = "dockerInit"
 	DockerUserPropertyName = "dockerUser"
@@ -470,6 +480,18 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 		m[strings.ToLower(prop.GetName())] = strings.TrimSpace(prop.GetValue())
 	}
 
+	// The architecture may be requested via either Arch or ISA, so it can't be
+	// looked up in m. An architecture requested via overrides takes precedence
+	// regardless of the property used to request it.
+	actionArch, err := RequestedArch(GetProto(task.GetAction(), task.GetCommand()).GetProperties())
+	if err != nil {
+		return nil, err
+	}
+	overrideArch, err := RequestedArch(task.GetPlatformOverrides().GetProperties())
+	if err != nil {
+		return nil, err
+	}
+
 	pool := stringProp(m, poolPropertyName, "")
 	// Treat the explicit default pool value as empty string
 	if pool == DefaultPoolValue {
@@ -593,8 +615,8 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 
 	return &Properties{
 		UseGenericSnapshot:        boolProp(m, UseGenericSnapshotPropertyName, false),
-		OS:                        strings.ToLower(stringProp(m, OperatingSystemPropertyName, defaultOperatingSystemName)),
-		Arch:                      strings.ToLower(stringProp(m, CPUArchitecturePropertyName, defaultCPUArchitecture)),
+		OS:                        NormalizeOS(stringProp(m, OperatingSystemPropertyName, defaultOperatingSystemName)),
+		Arch:                      cmp.Or(overrideArch, actionArch, defaultCPUArchitecture),
 		Pool:                      strings.ToLower(pool),
 		PoolType:                  poolType,
 		OriginalPool:              stringProp(m, originalPoolPropertyName, ""),
@@ -706,6 +728,88 @@ func WithRemoteHeaderOverride(ctx context.Context, propertyName, propertyValue s
 	// TODO: set OverrideHeader instead, once every app that may receive the
 	// request supports it.
 	return metadata.AppendToOutgoingContext(ctx, DeprecatedOverrideHeaderPrefix+propertyName, propertyValue)
+}
+
+// NormalizeOS returns the name used by BuildBuddy for the given value of the
+// OSFamily platform property, which also accepts the spelling standardized by
+// the REAPI platform lexicon. An empty value is returned unchanged.
+func NormalizeOS(os string) string {
+	os = strings.ToLower(strings.TrimSpace(os))
+	if os == macOSOperatingSystemName {
+		return DarwinOperatingSystemName
+	}
+	return os
+}
+
+// isaArchitectures maps the supported values of the ISA platform property, as
+// standardized by the REAPI platform lexicon, to the equivalent values of the
+// Arch platform property. The alternative spellings are added to the lexicon
+// by https://github.com/bazelbuild/remote-apis/pull/408 since they are the ones
+// commonly supported by remote execution services.
+var isaArchitectures = map[string]string{
+	"x86-64":  AMD64ArchitectureName,
+	"x86_64":  AMD64ArchitectureName,
+	"arm-a64": ARM64ArchitectureName,
+	"arm64":   ARM64ArchitectureName,
+	"aarch64": ARM64ArchitectureName,
+}
+
+// RequestedArch returns the CPU architecture requested by the given platform
+// properties via either the Arch or the ISA platform property, or "" if no
+// architecture is requested. An error is returned if the ISA property has an
+// unsupported value or if the properties request conflicting architectures.
+func RequestedArch(props []*repb.Platform_Property) (string, error) {
+	arch := ""
+	isaArch, isaValue := "", ""
+	for _, prop := range props {
+		value := strings.ToLower(strings.TrimSpace(prop.GetValue()))
+		if strings.EqualFold(prop.GetName(), CPUArchitecturePropertyName) {
+			// Like for any other property, the last value wins.
+			arch = value
+			continue
+		}
+		if !strings.EqualFold(prop.GetName(), InstructionSetArchitecturePropertyName) || value == "" {
+			continue
+		}
+		a, ok := isaArchitectures[value]
+		if !ok {
+			return "", status.InvalidArgumentErrorf("unsupported value %q for platform property %q (supported values: %q)", prop.GetValue(), InstructionSetArchitecturePropertyName, slices.Sorted(maps.Keys(isaArchitectures)))
+		}
+		if isaArch != "" && isaArch != a {
+			return "", status.InvalidArgumentErrorf("platform property %q requests conflicting architectures %q and %q", InstructionSetArchitecturePropertyName, isaValue, value)
+		}
+		isaArch, isaValue = a, value
+	}
+	if isaArch == "" {
+		return arch, nil
+	}
+	if arch != "" && arch != isaArch {
+		return "", status.InvalidArgumentErrorf("platform properties %q and %q request conflicting architectures %q and %q", CPUArchitecturePropertyName, InstructionSetArchitecturePropertyName, arch, isaValue)
+	}
+	return isaArch, nil
+}
+
+// AddCanonicalOverrides adds platform overrides to the given task that request
+// the OS and CPU architecture of the given properties via the canonical values
+// of the OSFamily and Arch properties if the task requests them via aliases,
+// such as "macos" or the ISA property. This ensures that executors that don't
+// support these aliases yet handle the task in the same way.
+func AddCanonicalOverrides(task *repb.ExecutionTask, props *Properties) {
+	// This mirrors how OS and Arch were parsed before aliases were supported.
+	legacyOS := strings.ToLower(cmp.Or(strings.TrimSpace(FindEffectiveValue(task, OperatingSystemPropertyName)), defaultOperatingSystemName))
+	legacyArch := strings.ToLower(cmp.Or(strings.TrimSpace(FindEffectiveValue(task, CPUArchitecturePropertyName)), defaultCPUArchitecture))
+	if legacyOS == props.OS && legacyArch == props.Arch {
+		return
+	}
+	if task.PlatformOverrides == nil {
+		task.PlatformOverrides = &repb.Platform{}
+	}
+	if legacyOS != props.OS {
+		SetValue(task.PlatformOverrides, OperatingSystemPropertyName, props.OS)
+	}
+	if legacyArch != props.Arch {
+		SetValue(task.PlatformOverrides, CPUArchitecturePropertyName, props.Arch)
+	}
 }
 
 func stringProp(props map[string]string, name string, defaultValue string) string {

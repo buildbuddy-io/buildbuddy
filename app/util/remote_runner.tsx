@@ -27,6 +27,22 @@ const SETUP_AGENT_COMMANDS: Record<RemoteRunnerAgent, string> = {
   codex: SETUP_CODEX_COMMAND,
 };
 
+// Returns the value of the given platform property, matching the name
+// case-insensitively like the server does.
+function getPlatformProp(platformProps: Map<string, string>, name: string): string | undefined {
+  for (const [key, value] of platformProps) {
+    if (key.toLowerCase() === name.toLowerCase()) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function isDarwin(platformProps: Map<string, string>): boolean {
+  const os = getPlatformProp(platformProps, "OSFamily")?.trim().toLowerCase();
+  return os === "darwin" || os === "macos";
+}
+
 export async function supportsRemoteRun(repoUrl: string): Promise<boolean> {
   const rsp = await rpcService.service.getLinkedGitHubRepos(new github.GetLinkedReposRequest());
   return rsp.repos.some((repo) => repo.repoUrl === repoUrl);
@@ -48,7 +64,7 @@ export function triggerRemoteRun(
     platformProps = new Map<string, string>();
   }
 
-  if (!platformProps.has("container-image") && platformProps.get("OSFamily") !== "darwin") {
+  if (getPlatformProp(platformProps, "container-image") === undefined && !isDarwin(platformProps)) {
     platformProps.set("container-image", DEFAULT_CONTAINER_IMAGE);
   }
 
