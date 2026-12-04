@@ -1,3 +1,6 @@
+// Package transcoder converts blobs between the bytes that cache clients read
+// and write and the bytes held in storage, which may be compressed and
+// encrypted.
 package transcoder
 
 import (
@@ -21,13 +24,14 @@ import (
 )
 
 const (
-	// CompressorBufSizeBytes is the buffer size we use for each chunk when compressing data
-	// It should be relatively large to get a good compression ratio bc each chunk is compressed independently
+	// CompressorBufSizeBytes is the size of each chunk passed to the
+	// compressor. Chunks are compressed independently, so larger chunks
+	// compress better.
 	CompressorBufSizeBytes = 4e6 // 4 MB
 )
 
-// Transcoder applies the storage-independent layers of blob reads and writes:
-// compression, encryption, and the metadata that describes a stored blob.
+// Transcoder compresses and encrypts blobs as they are written to storage and
+// reverses that as they are read.
 type Transcoder struct {
 	env        environment.Env
 	clock      clockwork.Clock
@@ -35,7 +39,7 @@ type Transcoder struct {
 	bufferPool *bytebufferpool.VariableSizePool
 }
 
-// New returns a Transcoder. name labels compression metrics.
+// New returns a Transcoder that reports compression metrics under name.
 func New(env environment.Env, clock clockwork.Clock, name string) *Transcoder {
 	return &Transcoder{
 		env:        env,
@@ -45,10 +49,10 @@ func New(env environment.Env, clock clockwork.Clock, name string) *Transcoder {
 	}
 }
 
-// NewWriter wraps wcm in the storage-independent layers of the write path:
-// a commit hook that assembles the written blob's metadata and hands it to
-// commitFn, encryption (if enabled), and compression (if shouldCompress).
-// closeFn, if non-nil, is called when the returned writer is closed.
+// NewWriter returns a writer that compresses its input if shouldCompress is
+// set, encrypts it if encryptionMetadata is non-nil, and writes the result to
+// wcm. On commit, it passes metadata describing the stored blob to commitFn.
+// If closeFn is non-nil, it is called when the writer is closed.
 func (t *Transcoder) NewWriter(ctx context.Context, fileRecord *sgpb.FileRecord, wcm interfaces.MetadataWriteCloser, shouldCompress bool, encryptionMetadata *sgpb.EncryptionMetadata, closeFn func() error, commitFn func(md *sgpb.FileMetadata) error) (interfaces.CommittedWriteCloser, error) {
 	cwc := ioutil.NewCustomCommitWriteCloser(wcm)
 	if closeFn != nil {
@@ -94,11 +98,11 @@ func (t *Transcoder) NewWriter(ctx context.Context, fileRecord *sgpb.FileRecord,
 	return wc, nil
 }
 
-// NewReader returns a reader serving the blob described by md from store,
-// decrypted and transcoded as needed so the returned bytes use r's requested
-// compressor; uncompressedOffset/uncompressedLimit are interpreted in
-// uncompressed bytes. If md has encryption metadata, the caller must ensure
-// that the env has a crypter.
+// NewReader returns a reader for the blob described by fileMetadata, read
+// from store and converted to r's compressor. The offset and limit are in
+// uncompressed bytes, and are rejected if the blob is returned compressed as
+// stored. If the blob is encrypted, the caller must first check that env has
+// a crypter.
 func (t *Transcoder) NewReader(ctx context.Context, store filestore.Store, fileDir string, r *rspb.ResourceName, fileMetadata *sgpb.FileMetadata, uncompressedOffset, uncompressedLimit int64) (io.ReadCloser, error) {
 	requestedCompression := r.GetCompressor()
 	cachedCompression := fileMetadata.GetFileRecord().GetCompressor()
@@ -110,8 +114,8 @@ func (t *Transcoder) NewReader(ctx context.Context, store filestore.Store, fileD
 
 	shouldDecrypt := fileMetadata.GetEncryptionMetadata() != nil
 
-	// If the data is stored uncompressed/unencrypted, we can use the offset/limit directly
-	// otherwise we need to decompress/decrypt first.
+	// Storage can only apply the offset and limit to blobs stored as plain
+	// bytes. Otherwise they are applied after decrypting and decompressing.
 	offset := int64(0)
 	limit := int64(0)
 	rawStorage := cachedCompression == repb.Compressor_IDENTITY && !shouldDecrypt
