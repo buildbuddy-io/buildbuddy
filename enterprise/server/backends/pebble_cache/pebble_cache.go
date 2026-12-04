@@ -21,6 +21,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/filestore"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/keys"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/transcoder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/gcsutil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/proxy_util"
@@ -33,12 +34,9 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/approxlru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
-	"github.com/buildbuddy-io/buildbuddy/server/util/bytebufferpool"
-	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
-	"github.com/buildbuddy-io/buildbuddy/server/util/ioutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lockmap"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
@@ -156,10 +154,6 @@ const (
 	DefaultPartitionID           = "default"
 	partitionMetadataFlushPeriod = 5 * time.Second
 	metricsRefreshPeriod         = 30 * time.Second
-
-	// CompressorBufSizeBytes is the buffer size we use for each chunk when compressing data
-	// It should be relatively large to get a good compression ratio bc each chunk is compressed independently
-	CompressorBufSizeBytes = 4e6 // 4 MB
 
 	// Default values for Options
 	DefaultBlockCacheSizeBytes    = int64(1000 * megabyte)
@@ -303,7 +297,7 @@ type PebbleCache struct {
 	orphanedFilesDone chan struct{}
 
 	fileStorer filestore.Store
-	bufferPool *bytebufferpool.VariableSizePool
+	transcoder *transcoder.Transcoder
 
 	// Presence cache struct is always created, even if disabled so it can
 	// be adjusted via experiment. The cache methods are no-op when the cache
@@ -787,7 +781,7 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 		edits:                       make(chan *sizeUpdate, 1000),
 		accesses:                    make(chan *accessTimeUpdate, *opts.AtimeBufferSize),
 		evictors:                    make([]*partitionEvictor, len(opts.Partitions)),
-		bufferPool:                  bytebufferpool.VariableSize(CompressorBufSizeBytes),
+		transcoder:                  transcoder.New(env, clock, opts.Name),
 		minBytesAutoZstdCompression: *opts.MinBytesAutoZstdCompression,
 		metricsCollector:            mc,
 		blockCache:                  pebbleOptions.Cache,
@@ -1858,44 +1852,11 @@ func (p *PebbleCache) lookupPartitionID(remoteInstanceName, groupID string) stri
 // activeEncryption selects the key metadata for file records and encryptors so
 // that a write uses the same key for both. It returns nil if encryption is disabled.
 func (p *PebbleCache) activeEncryption(ctx context.Context) (*sgpb.EncryptionMetadata, error) {
-	if !authutil.EncryptionEnabled(ctx, p.env.GetAuthenticator()) {
-		return nil, nil
-	}
-	if p.env.GetCrypter() == nil {
-		return nil, status.FailedPreconditionError("encryption requested, but crypter not available")
-	}
-	ak, err := p.env.GetCrypter().ActiveKey(ctx)
-	if err != nil {
-		return nil, status.UnavailableErrorf("encryption key not available: %s", err)
-	}
-	return ak, nil
+	return p.transcoder.ActiveEncryption(ctx)
 }
 
 func (p *PebbleCache) makeFileRecord(groupID string, encryptionMetadata *sgpb.EncryptionMetadata, rn *rspb.ResourceName) (*sgpb.FileRecord, error) {
-	digestFunction := rn.GetDigestFunction()
-	if digestFunction == repb.DigestFunction_UNKNOWN {
-		digestFunction = repb.DigestFunction_SHA256
-	}
-	if err := digest.Validate(rn.GetDigest(), digestFunction); err != nil {
-		return nil, err
-	}
-
-	var encryption *sgpb.Encryption
-	if encryptionMetadata != nil {
-		encryption = &sgpb.Encryption{KeyId: encryptionMetadata.GetEncryptionKeyId()}
-	}
-	return &sgpb.FileRecord{
-		Isolation: &sgpb.Isolation{
-			CacheType:          rn.GetCacheType(),
-			RemoteInstanceName: rn.GetInstanceName(),
-			PartitionId:        p.lookupPartitionID(rn.GetInstanceName(), groupID),
-			GroupId:            groupID,
-		},
-		Digest:         rn.GetDigest(),
-		DigestFunction: digestFunction,
-		Compressor:     rn.GetCompressor(),
-		Encryption:     encryption,
-	}, nil
+	return transcoder.NewFileRecord(rn, p.lookupPartitionID(rn.GetInstanceName(), groupID), groupID, encryptionMetadata)
 }
 
 func (p *PebbleCache) lookupFileMetadataAndVersion(ctx context.Context, db pebble.IPebbleDB, key filestore.PebbleKey, fileMetadata *sgpb.FileMetadata) (filestore.PebbleKeyVersion, error) {
@@ -2408,7 +2369,7 @@ func (p *PebbleCache) CreateReference(ctx context.Context, r *rspb.ResourceName)
 	// Commit only captures the blob's metadata instead of registering it in
 	// this cache.
 	rw := &referenceWriter{referencer: p.newReference}
-	wc, err := p.wrapWriter(ctx, fileRecord, bw, shouldCompress, encryption, nil, func(md *sgpb.FileMetadata) error {
+	wc, err := p.transcoder.NewWriter(ctx, fileRecord, bw, shouldCompress, encryption, nil, func(md *sgpb.FileMetadata) error {
 		rw.md = md
 		return nil
 	})
@@ -2441,7 +2402,7 @@ func (p *PebbleCache) Dereference(ctx context.Context, ref *refpb.Reference, r *
 	if err := p.checkFileMetadata(md); err != nil {
 		return nil, err
 	}
-	rc, err := p.readerForMetadata(ctx, r, md, offset, limit)
+	rc, err := p.transcoder.NewReader(ctx, p.fileStorer, p.blobDirectory, r, md, offset, limit)
 	if err != nil && (status.IsNotFoundError(err) || os.IsNotExist(err)) {
 		// This is the metadata mismatch that reader() heals by deleting the
 		// metadata record, but the record backing this reference lives on the
@@ -2877,58 +2838,9 @@ func (p *PebbleCache) newWrappedWriter(ctx context.Context, fileRecord *sgpb.Fil
 	if err != nil {
 		return nil, err
 	}
-	return p.wrapWriter(ctx, fileRecord, wcm, shouldCompress, encryptionMetadata, db.Close, func(md *sgpb.FileMetadata) error {
+	return p.transcoder.NewWriter(ctx, fileRecord, wcm, shouldCompress, encryptionMetadata, db.Close, func(md *sgpb.FileMetadata) error {
 		return p.writeMetadata(ctx, db, key, md)
 	})
-}
-
-// wrapWriter wraps wcm in the storage-independent layers of the write path:
-// a commit hook that assembles the written blob's metadata and hands it to
-// commitFn, encryption (if enabled), and compression (if shouldCompress).
-// closeFn, if non-nil, is called when the returned writer is closed.
-func (p *PebbleCache) wrapWriter(ctx context.Context, fileRecord *sgpb.FileRecord, wcm interfaces.MetadataWriteCloser, shouldCompress bool, encryptionMetadata *sgpb.EncryptionMetadata, closeFn func() error, commitFn func(md *sgpb.FileMetadata) error) (interfaces.CommittedWriteCloser, error) {
-	cwc := ioutil.NewCustomCommitWriteCloser(wcm)
-	if closeFn != nil {
-		cwc.SetCloseFn(closeFn)
-	}
-	cwc.SetCommitFn(func(bytesWritten int64) error {
-		now := p.clock.Now().UnixMicro()
-		md := &sgpb.FileMetadata{
-			FileRecord:         fileRecord,
-			StorageMetadata:    wcm.Metadata(),
-			EncryptionMetadata: encryptionMetadata,
-			StoredSizeBytes:    bytesWritten,
-			LastAccessUsec:     now,
-			LastModifyUsec:     now,
-		}
-		if bytesWritten == 0 {
-			log.Infof("Rejecting zero-length write. md: %+v", md)
-			return status.UnavailableError("zero-length writes are not allowed")
-		}
-
-		return commitFn(md)
-	})
-
-	wc := interfaces.CommittedWriteCloser(cwc)
-	if encryptionMetadata != nil {
-		ewc, err := p.env.GetCrypter().NewEncryptor(ctx, fileRecord.GetDigest(), wc, encryptionMetadata)
-		if err != nil {
-			_ = wc.Close()
-			return nil, status.UnavailableErrorf("encryptor not available: %s", err)
-		}
-		encryptionMetadata = ewc.Metadata()
-		wc = ewc
-	}
-
-	if shouldCompress {
-		compressWC, err := compression.NewZstdCompressingWriteCommiter(wc, p.bufferPool, fileRecord.GetDigest().GetSizeBytes(), p.name)
-		if err != nil {
-			wc.Close()
-			return nil, err
-		}
-		return compressWC, nil
-	}
-	return wc, nil
 }
 
 func (p *PebbleCache) writeMetadata(ctx context.Context, db pebble.IPebbleDB, key filestore.PebbleKey, md *sgpb.FileMetadata) error {
@@ -3817,7 +3729,7 @@ func (p *PebbleCache) reader(ctx context.Context, db pebble.IPebbleDB, groupID s
 	if err := p.checkFileMetadata(fileMetadata); err != nil {
 		return nil, nil, err
 	}
-	reader, err := p.readerForMetadata(ctx, r, fileMetadata, uncompressedOffset, uncompressedLimit)
+	reader, err := p.transcoder.NewReader(ctx, p.fileStorer, p.blobDirectory, r, fileMetadata, uncompressedOffset, uncompressedLimit)
 	if err != nil {
 		if status.IsNotFoundError(err) || os.IsNotExist(err) {
 			unlockFn := p.locker.Lock(key.LockID())
@@ -3832,10 +3744,10 @@ func (p *PebbleCache) reader(ctx context.Context, db pebble.IPebbleDB, groupID s
 
 // checkFileMetadata returns a NotFound error if the blob described by md
 // cannot be served by this cache, without consulting storage. Callers must
-// call it before readerForMetadata: it guarantees the crypter exists for
-// encrypted metadata, and it keeps these misses out of readerForMetadata's
-// error space so a NotFound from that function means the storage object
-// itself is missing (which reader() relies on for metadata self-healing).
+// call it before transcoder.NewReader: it guarantees the crypter exists for
+// encrypted metadata, and it keeps these misses out of NewReader's error
+// space so a NotFound from that function means the storage object itself is
+// missing (which reader() relies on for metadata self-healing).
 func (p *PebbleCache) checkFileMetadata(md *sgpb.FileMetadata) error {
 	// If this object is somehow stored as a zero-length file, pretend it
 	// does not exist.
@@ -3855,80 +3767,6 @@ func (p *PebbleCache) checkFileMetadata(md *sgpb.FileMetadata) error {
 		return status.NotFoundError("decryption key not available")
 	}
 	return nil
-}
-
-// readerForMetadata returns a reader serving the blob described by md,
-// decrypted and transcoded as needed so the returned bytes use r's requested
-// compressor; uncompressedOffset/uncompressedLimit are interpreted in
-// uncompressed bytes.
-func (p *PebbleCache) readerForMetadata(ctx context.Context, r *rspb.ResourceName, fileMetadata *sgpb.FileMetadata, uncompressedOffset, uncompressedLimit int64) (io.ReadCloser, error) {
-	requestedCompression := r.GetCompressor()
-	cachedCompression := fileMetadata.GetFileRecord().GetCompressor()
-	if requestedCompression == cachedCompression &&
-		requestedCompression != repb.Compressor_IDENTITY &&
-		(uncompressedOffset != 0 || uncompressedLimit != 0) {
-		return nil, status.FailedPreconditionError("passthrough compression does not support offset/limit")
-	}
-
-	shouldDecrypt := fileMetadata.GetEncryptionMetadata() != nil
-
-	// If the data is stored uncompressed/unencrypted, we can use the offset/limit directly
-	// otherwise we need to decompress/decrypt first.
-	offset := int64(0)
-	limit := int64(0)
-	rawStorage := cachedCompression == repb.Compressor_IDENTITY && !shouldDecrypt
-	if rawStorage {
-		offset = uncompressedOffset
-		limit = uncompressedLimit
-	}
-
-	shouldDecompress := cachedCompression == repb.Compressor_ZSTD && requestedCompression == repb.Compressor_IDENTITY
-
-	reader, err := p.fileStorer.NewReader(ctx, p.blobDirectory, fileMetadata.GetStorageMetadata(), offset, limit)
-	if err != nil {
-		return nil, err
-	}
-
-	if !rawStorage {
-		if shouldDecrypt {
-			d, err := p.env.GetCrypter().NewDecryptor(ctx, fileMetadata.GetFileRecord().GetDigest(), reader, fileMetadata.GetEncryptionMetadata())
-			if err != nil {
-				_ = reader.Close()
-				return nil, status.UnavailableErrorf("decryptor not available: %s", err)
-			}
-			reader = d
-		}
-		if shouldDecompress {
-			dr, err := compression.NewZstdDecompressingReader(reader)
-			if err != nil {
-				_ = reader.Close()
-				return nil, err
-			}
-			reader = dr
-		}
-		if uncompressedOffset != 0 {
-			if _, err := io.CopyN(io.Discard, reader, uncompressedOffset); err != nil {
-				_ = reader.Close()
-				return nil, err
-			}
-		}
-		if uncompressedLimit != 0 {
-			reader = ioutil.LimitReadCloser(reader, uncompressedLimit)
-		}
-	}
-
-	if requestedCompression == repb.Compressor_ZSTD && cachedCompression == repb.Compressor_IDENTITY {
-		bufSize := digest.SafeBufferSize(r, CompressorBufSizeBytes)
-
-		zr, err := compression.NewZstdCompressingReader(reader, p.bufferPool, int64(bufSize))
-		if err != nil {
-			_ = reader.Close()
-			return nil, err
-		}
-		return zr, nil
-	}
-
-	return reader, nil
 }
 
 func (p *PebbleCache) Start() error {
