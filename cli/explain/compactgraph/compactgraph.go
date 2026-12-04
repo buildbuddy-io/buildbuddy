@@ -561,12 +561,7 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 	}
 	argsChanged := !slices.Equal(old.Args, new.Args)
 	if argsChanged {
-		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Args{
-			Args: &spawn_diff.ListDiff{
-				Old: old.Args,
-				New: new.Args,
-			},
-		}})
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Args{Args: diffLists(old.Args, new.Args)}})
 	}
 	paramFilePathsDiff, paramFileContentsDiff := diffInputSets(old.ParamFiles, new.ParamFiles, oldResolveSymlinks, newResolveSymlinks)
 	if paramFilePathsDiff != nil {
@@ -850,6 +845,24 @@ func diffContents(old, new Input, logicalPath string, oldResolveSymlinks, newRes
 		fileDiff.New = &spawn_diff.FileDiff_NewInvalidOutput{NewInvalidOutput: newProto}
 	}
 	return fileDiff
+}
+
+// diffLists returns the elements that differ between the old and new list, omitting their common prefix and suffix.
+func diffLists(old, new []string) *spawn_diff.ListDiff {
+	prefix := 0
+	for prefix < len(old) && prefix < len(new) && old[prefix] == new[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(old)-prefix && suffix < len(new)-prefix && old[len(old)-1-suffix] == new[len(new)-1-suffix] {
+		suffix++
+	}
+	return &spawn_diff.ListDiff{
+		Old:                 old[prefix : len(old)-suffix],
+		New:                 new[prefix : len(new)-suffix],
+		CommonPrefixOmitted: prefix > 0,
+		CommonSuffixOmitted: suffix > 0,
+	}
 }
 
 func diffDicts(old, new map[string]string) *spawn_diff.DictDiff {

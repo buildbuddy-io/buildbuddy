@@ -20,7 +20,6 @@ go_library(
         "//proto:spawn_go_proto",
         "//server/util/grpc_client",
         "//server/util/uuid",
-        "@com_github_google_go_cmp//cmp",
         "@org_golang_google_protobuf//encoding/protojson",
         "@org_golang_google_protobuf//proto",
         "@org_golang_x_sync//errgroup",

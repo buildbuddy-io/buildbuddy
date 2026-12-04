@@ -53,8 +53,13 @@ message Diff {
 }
 
 message ListDiff {
+  // The elements that differ between the old and new list, i.e. the lists
+  // without their common prefix and suffix.
   repeated string old = 1;
   repeated string new = 2;
+  // Whether a non-empty common prefix or suffix has been omitted.
+  bool common_prefix_omitted = 3;
+  bool common_suffix_omitted = 4;
 }
 
 message DictDiff {

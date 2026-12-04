@@ -8,10 +8,12 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"runtime"
 	"runtime/pprof"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
@@ -31,7 +33,6 @@ import (
 	bespb "github.com/buildbuddy-io/buildbuddy/proto/build_event_stream"
 	bbpb "github.com/buildbuddy-io/buildbuddy/proto/buildbuddy_service"
 	inpb "github.com/buildbuddy-io/buildbuddy/proto/invocation"
-	gocmp "github.com/google/go-cmp/cmp"
 )
 
 const (
@@ -497,14 +498,46 @@ func writeStringSetDiff(w io.Writer, d *spawn_diff.StringSetDiff) {
 	}
 }
 
+// writeListDiff writes the differing elements on a single line, with the
+// omitted common prefix and suffix shown as "...".
 func writeListDiff(w io.Writer, d *spawn_diff.ListDiff) {
-	lines := strings.Split(gocmp.Diff(d.Old, d.New), "\n")
-	for i, l := range lines {
-		_, _ = fmt.Fprintf(w, "    %s", l)
-		if i < len(lines)-1 {
-			_, _ = fmt.Fprintln(w)
-		}
+	_, _ = fmt.Fprintf(
+		w,
+		"    %s -> %s\n",
+		formatTrimmedList(d.Old, d.CommonPrefixOmitted, d.CommonSuffixOmitted),
+		formatTrimmedList(d.New, d.CommonPrefixOmitted, d.CommonSuffixOmitted),
+	)
+}
+
+func formatTrimmedList(middle []string, elidedPrefix, elidedSuffix bool) string {
+	var parts []string
+	if elidedPrefix {
+		parts = append(parts, "...")
 	}
+	for _, s := range middle {
+		parts = append(parts, quoteListElement(s))
+	}
+	// Collapse "... ..." into a single "...".
+	if elidedSuffix && (len(middle) > 0 || !elidedPrefix) {
+		parts = append(parts, "...")
+	}
+	if len(parts) == 0 {
+		return "(none)"
+	}
+	return strings.Join(parts, " ")
+}
+
+var plainListElement = regexp.MustCompile(`^[A-Za-z0-9_:\-,.%@/=+]+$`)
+
+// quoteListElement quotes the given element unless it consists only of
+// characters that can't be confused with the separators of a list diff. Quoted
+// elements are guaranteed to fit on a single line and not contain control
+// characters.
+func quoteListElement(s string) string {
+	if s != "..." && plainListElement.MatchString(s) {
+		return s
+	}
+	return strconv.Quote(s)
 }
 
 func writeDictDiff(w io.Writer, d *spawn_diff.DictDiff) {
