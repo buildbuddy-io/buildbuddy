@@ -49,6 +49,24 @@ func TestVBD(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(fSize), s.Size())
 
+	// Reusing a name must expose the new device, not a cached old inode.
+	for _, content := range []string{"first", "replacement"} {
+		backing, err := os.CreateTemp(root, "extra-*")
+		require.NoError(t, err)
+		_, err = backing.WriteString(content)
+		require.NoError(t, err)
+		require.NoError(t, backing.Truncate(4096))
+		v.AddFile(ctx, "workspace", &FileBlockDevice{backing})
+		got, err := os.ReadFile(filepath.Join(dir, "workspace"))
+		require.NoError(t, err)
+		require.Len(t, got, 4096)
+		require.Equal(t, content, string(got[:len(content)]))
+		v.RemoveFile("workspace")
+		_, err = os.Stat(filepath.Join(dir, "workspace"))
+		require.True(t, os.IsNotExist(err))
+		require.NoError(t, backing.Close())
+	}
+
 	// Try cleaning up VBD mounts while the VBD is mounted; this should succeed,
 	// and should not affect our currently mounted VBD.
 	err = vbd.CleanStaleMounts()

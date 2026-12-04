@@ -42,8 +42,7 @@ type BlockDevice interface {
 }
 
 // FS represents a handle on a VBD FS. Once mounted, the mounted directory
-// exposes a single file. The file name is the const FileName. IO operations on
-// the file are backed by the wrapped BlockDevice.
+// exposes FileName backed by the initial BlockDevice; AddFile adds more devices.
 type FS struct {
 	store     BlockDevice
 	root      *Node
@@ -125,6 +124,23 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 	f.root.AddChild(FileName, inode, false /*=overwrite*/)
 
 	return nil
+}
+
+// AddFile exposes another block device on this mount.
+func (f *FS) AddFile(ctx context.Context, name string, file BlockDevice) {
+	inode := f.root.NewPersistentInode(ctx, &Node{fs: f, file: file}, fusefs.StableAttr{Mode: fuse.S_IFREG})
+	f.root.AddChild(name, inode, true)
+	f.root.NotifyEntry(name)
+}
+
+// RemoveFile removes a device after its users have closed it.
+func (f *FS) RemoveFile(name string) {
+	inode := f.root.GetChild(name)
+	f.root.RmChild(name)
+	f.root.NotifyEntry(name)
+	if inode != nil {
+		inode.ForgetPersistent()
+	}
 }
 
 func (f *FS) Unmount(ctx context.Context) error {

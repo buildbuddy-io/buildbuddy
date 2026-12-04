@@ -2047,20 +2047,31 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	if err != nil {
 		return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
 	}
-	d, err := vbd.New(store)
-	if err != nil {
-		store.Close()
-		return 0, err
-	}
-	mountPath := filepath.Join(c.getChroot(), workspaceDriveID+vbdMountDirSuffix)
-	// Use vmCtx since the VBD stays mounted after Exec returns.
-	if err := d.Mount(c.vmCtx, mountPath); err != nil {
-		store.Close()
-		return 0, status.WrapError(err, "mount workspace VBD")
+	d := c.scratchVBD
+	if d != nil {
+		d.AddFile(ctx, workspaceDriveID, store)
+	} else {
+		d, err = vbd.New(store)
+		if err != nil {
+			store.Close()
+			return 0, err
+		}
+		mountPath := filepath.Join(c.getChroot(), workspaceDriveID+vbdMountDirSuffix)
+		if err := d.Mount(c.vmCtx, mountPath); err != nil {
+			store.Close()
+			return 0, status.WrapError(err, "mount workspace VBD")
+		}
 	}
 	c.workspaceStore = store
 	c.workspaceVBD = d
 	return store.SizeBytes()
+}
+
+func (c *FirecrackerContainer) workspaceVBDPath() string {
+	if c.workspaceVBD == c.scratchVBD {
+		return filepath.Join(scratchDriveID+vbdMountDirSuffix, workspaceDriveID)
+	}
+	return filepath.Join(workspaceDriveID+vbdMountDirSuffix, vbd.FileName)
 }
 
 // detachVEXT4Workspace points the workspace drive at an empty file, then
@@ -2098,7 +2109,12 @@ func (c *FirecrackerContainer) unmountWorkspaceVBD(ctx context.Context) error {
 	// so don't wait longer than finalizationTimeout.
 	ctx, cancel := context.WithTimeout(ctx, finalizationTimeout)
 	defer cancel()
-	err := c.workspaceVBD.Unmount(ctx)
+	var err error
+	if c.workspaceVBD == c.scratchVBD {
+		c.workspaceVBD.RemoveFile(workspaceDriveID)
+	} else {
+		err = c.workspaceVBD.Unmount(ctx)
+	}
 	// Clear the VBD even if unmounting failed, since it's not safe to call
 	// Unmount twice.
 	c.workspaceVBD = nil
@@ -2198,7 +2214,7 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 		imageSizeBytes = sizeBytes
 		// The VM has to read the image through VBD, since the image file
 		// doesn't contain any file data.
-		chrootRelativeImagePath = filepath.Join(workspaceDriveID+vbdMountDirSuffix, vbd.FileName)
+		chrootRelativeImagePath = c.workspaceVBDPath()
 	} else {
 		if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
 			return status.WrapError(err, "failed to create workspace image")
@@ -2515,11 +2531,7 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 	if c.workspaceVBD != nil {
 		// The workspace is VEXT4, so read the image through VBD. The image
 		// file is missing any file data that the guest didn't write.
-		vbdFilePath, err := c.workspaceVBD.FilePath()
-		if err != nil {
-			return err
-		}
-		workspaceExt4Path = vbdFilePath
+		workspaceExt4Path = filepath.Join(c.getChroot(), c.workspaceVBDPath())
 	}
 
 	start := time.Now()
@@ -4349,6 +4361,10 @@ func (c *FirecrackerContainer) unmountAllVBDs(ctx context.Context, fromRemove bo
 			log.CtxWarningf(ctx, format, name, err)
 		}
 	}
+	if err := c.unmountWorkspaceVBD(ctx); err != nil {
+		logErr("workspace", err)
+		lastErr = err
+	}
 	if c.scratchVBD != nil {
 		if err := c.scratchVBD.Unmount(ctx); err != nil {
 			logErr("scratch", err)
@@ -4369,10 +4385,6 @@ func (c *FirecrackerContainer) unmountAllVBDs(ctx context.Context, fromRemove bo
 			lastErr = err
 		}
 		c.memorySnapshotExportVBD = nil
-	}
-	if err := c.unmountWorkspaceVBD(ctx); err != nil {
-		logErr("workspace", err)
-		lastErr = err
 	}
 	return lastErr
 }
