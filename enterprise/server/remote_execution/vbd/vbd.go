@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -68,7 +69,7 @@ func (f *FS) File() BlockDevice {
 }
 
 // Mount mounts the FS to the given directory path.
-// It exposes a single file "store" which points to the backing store.
+// It exposes the initial BlockDevice as FileName.
 func (f *FS) Mount(ctx context.Context, path string) error {
 	if f.mountPath != "" {
 		return status.InternalErrorf("vbd is already mounted")
@@ -128,6 +129,9 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 
 // AddFile exposes another block device on this mount.
 func (f *FS) AddFile(ctx context.Context, name string, file BlockDevice) error {
+	if f.server == nil {
+		return status.FailedPreconditionError("vbd is not mounted")
+	}
 	if f.root.GetChild(name) != nil {
 		return status.AlreadyExistsErrorf("vbd file %q already exists", name)
 	}
@@ -139,12 +143,20 @@ func (f *FS) AddFile(ctx context.Context, name string, file BlockDevice) error {
 
 // RemoveFile removes a device after its users have closed it.
 func (f *FS) RemoveFile(name string) {
-	inode := f.root.GetChild(name)
-	f.root.RmChild(name)
-	f.root.NotifyEntry(name)
-	if inode != nil {
-		inode.ForgetPersistent()
+	if f.server == nil {
+		return
 	}
+	inode := f.root.GetChild(name)
+	if inode == nil {
+		return
+	}
+	// NotifyDelete unlinks the inode in the kernel so it's evicted, along with
+	// its page cache, once the last reference is dropped.
+	f.root.NotifyDelete(name, inode)
+	f.root.RmChild(name)
+	inode.ForgetPersistent()
+	// The kernel may still hold the inode, so drop the store reference now.
+	inode.Operations().(*Node).setFile(nil)
 }
 
 func (f *FS) Unmount(ctx context.Context) error {
@@ -207,8 +219,22 @@ func (f *FS) unmount(ctx context.Context) error {
 
 type Node struct {
 	fusefs.Inode
-	fs   *FS
+	fs *FS
+
+	mu   sync.Mutex
 	file BlockDevice
+}
+
+func (n *Node) getFile() BlockDevice {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.file
+}
+
+func (n *Node) setFile(file BlockDevice) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.file = file
 }
 
 var _ fusefs.NodeOpener = (*Node)(nil)
@@ -216,17 +242,21 @@ var _ fusefs.NodeGetattrer = (*Node)(nil)
 var _ fusefs.NodeSetattrer = (*Node)(nil)
 
 func (n *Node) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uint32, syscall.Errno) {
-	if n.file == nil {
+	file := n.getFile()
+	if file == nil {
+		if !n.IsRoot() {
+			return nil, 0, syscall.ENOENT
+		}
 		log.CtxErrorf(ctx, "open root dir: not supported")
 		return nil, 0, syscall.EOPNOTSUPP
 	}
 	// A vfork child closing an inherited FD must not wait on its FUSE-serving parent.
-	return &fileHandle{file: n.file}, fuse.FOPEN_NOFLUSH, 0
+	return &fileHandle{file: file}, fuse.FOPEN_NOFLUSH, 0
 }
 
 func (n *Node) Getattr(ctx context.Context, _ fusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	if n.file != nil {
-		size, err := n.file.SizeBytes()
+	if file := n.getFile(); file != nil {
+		size, err := file.SizeBytes()
 		if err != nil {
 			log.CtxErrorf(ctx, "VBD size failed: %s", err)
 			return syscall.EIO
@@ -237,12 +267,13 @@ func (n *Node) Getattr(ctx context.Context, _ fusefs.FileHandle, out *fuse.AttrO
 }
 
 func (n *Node) Setattr(ctx context.Context, fh fusefs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
-	if n.file == nil {
+	file := n.getFile()
+	if file == nil {
 		return syscall.ENODEV
 	}
 
 	if requestedSize, ok := in.GetSize(); ok {
-		currentSize, err := n.file.SizeBytes()
+		currentSize, err := file.SizeBytes()
 		if err != nil {
 			log.CtxErrorf(ctx, "VBD size failed: %s", err)
 			return syscall.EIO
