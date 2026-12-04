@@ -2448,14 +2448,10 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 		}
 	} else {
 		workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
-		if c.workspaceVBD != nil {
+		if c.workspaceStore != nil {
 			// The workspace is VEXT4, so read the image through VBD. The image
 			// file is missing any file data that the guest didn't write.
-			vbdFilePath, err := c.workspaceVBD.FilePath()
-			if err != nil {
-				return err
-			}
-			workspaceExt4Path = vbdFilePath
+			workspaceExt4Path = filepath.Join(c.getChroot(), workspaceVBDPath())
 		}
 		if exists, err := disk.FileExists(ctx, workspaceExt4Path); err != nil || !exists {
 			return status.FailedPreconditionErrorf("workspacefs path %q not found", workspaceExt4Path)
