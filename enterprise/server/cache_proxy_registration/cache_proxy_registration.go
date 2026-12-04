@@ -299,7 +299,8 @@ func streamHeartbeats(ctx context.Context, shutdownCh <-chan struct{}, client cp
 				return err
 			}
 		case <-ticker.C:
-			req := &cppb.RegisterCacheProxyRequest{Summary: summary, Statistics: collectStatistics()}
+			summary.Statistics = collectStatistics()
+			req := &cppb.RegisterCacheProxyRequest{Summary: summary, Statistics: summary.Statistics}
 			if err := send(req); err != nil {
 				return err
 			}
@@ -324,6 +325,7 @@ func detailsResponse(summary *cppb.CacheProxySummary, rsp *cppb.RegisterCachePro
 	// must always be set to avoid clobbering the stored stats.
 	// TODO(go/b/8433): remove once the server reads details.
 	stats := collectStatistics()
+	summary.Statistics = stats
 	if detailsReq.GetIncludeStatistics() {
 		details.Statistics = stats
 	}
@@ -431,7 +433,8 @@ func openStream(ctx context.Context, client cppb.CacheProxyRegistryClient, summa
 	if err != nil {
 		return nil, nil, fail(err)
 	}
-	if err := sendHeartbeat(stream, &cppb.RegisterCacheProxyRequest{Summary: summary, Statistics: collectStatistics()}); err != nil {
+	summary.Statistics = collectStatistics()
+	if err := sendHeartbeat(stream, &cppb.RegisterCacheProxyRequest{Summary: summary, Statistics: summary.Statistics}); err != nil {
 		// If the server has already terminated the stream, Recv surfaces
 		// the real status (PermissionDenied, etc.) instead of a bare EOF.
 		// The server may have sent messages before closing, so drain them
