@@ -502,6 +502,7 @@ func TestFirecrackerVMLogs(t *testing.T) {
 					})
 					require.NoError(t, err)
 					result := c.Run(ctx, &repb.Command{Arguments: tc.args}, workDir, oci.Credentials{})
+					require.NoError(t, c.Remove(context.Background()))
 					if tc.wantError {
 						require.Error(t, result.Error)
 					} else {
