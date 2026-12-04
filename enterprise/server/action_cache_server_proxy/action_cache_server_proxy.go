@@ -116,7 +116,7 @@ func (s *ActionCacheServerProxy) getActionResultFromLocalCAS(ctx context.Context
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := proto.Unmarshal(data, ptr); err != nil {
+		if err := proto.Unmarshal(data.Data, ptr); err != nil {
 			return nil, nil, nil, err
 		}
 		acMD = md
@@ -157,7 +157,7 @@ func (s *ActionCacheServerProxy) cacheActionResultToLocalCAS(ctx context.Context
 	if err != nil {
 		return err
 	}
-	return s.localCache.Set(ctx, acKey.ToProto(), buf)
+	return s.localCache.Set(ctx, acKey.ToProto(), interfaces.CacheValue{Data: buf})
 }
 
 func (s *ActionCacheServerProxy) actionCacheTTL(ctx context.Context) time.Duration {
@@ -353,7 +353,7 @@ func (s *ActionCacheServerProxy) GetActionResult(ctx context.Context, req *repb.
 					defer refreshCancel()
 					// Rewrite the AC pointer to refresh its mtime after the remote app
 					// confirmed the result is unchanged.
-					err := s.localCache.Set(refreshCtx, localKeyProto, casRNProto)
+					err := s.localCache.Set(refreshCtx, localKeyProto, interfaces.CacheValue{Data: casRNProto})
 					if err != nil {
 						log.CtxInfof(ctx, "Error setting AC entry during refresh: %s", err)
 					}

@@ -963,7 +963,7 @@ func readProtoFromCache(ctx context.Context, cache interfaces.Cache, r *rspb.Res
 	if err != nil {
 		return err
 	}
-	return proto.Unmarshal(data, out)
+	return proto.Unmarshal(data.Data, out)
 }
 
 func ReadProtoFromCAS(ctx context.Context, cache interfaces.Cache, r *digest.CASResourceName, out proto.Message) error {

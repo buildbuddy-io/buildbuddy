@@ -614,7 +614,7 @@ func (c *Cache) readBufSize(r *rspb.ResourceName, md *sgpb.FileMetadata, reader 
 	return bufSize
 }
 
-func (c *Cache) Get(ctx context.Context, r *rspb.ResourceName) (res []byte, resultErr error) {
+func (c *Cache) Get(ctx context.Context, r *rspb.ResourceName) (res interfaces.CacheValue, resultErr error) {
 	start := c.opts.Clock.Now()
 	defer c.recordMetrics("Get", resultErr, start)
 	ctx, spn := tracing.StartSpan(ctx)
@@ -623,36 +623,36 @@ func (c *Cache) Get(ctx context.Context, r *rspb.ResourceName) (res []byte, resu
 
 	encryption, err := c.activeEncryption(ctx)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	md, err := c.lookupMetadata(ctx, r, encryption)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	rc, err := c.reader(ctx, md, r, 0, 0, encryption)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	defer rc.Close()
 
 	buf := bytes.NewBuffer(make([]byte, 0, c.readBufSize(r, md, rc)))
 	_, err = io.Copy(buf, rc)
-	return buf.Bytes(), err
+	return interfaces.CacheValue{Data: buf.Bytes()}, err
 }
 
-func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := c.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := c.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m map[*repb.Digest][]byte, resultErr error) {
+func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m map[*repb.Digest]interfaces.CacheValue, resultErr error) {
 	ctx, spn := tracing.StartSpan(ctx)
 	defer spn.End()
 	setMultiResourceTraceAttributes(spn, resources)
@@ -661,7 +661,7 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 	defer c.recordMetrics("GetMulti", resultErr, start)
 
 	if len(resources) == 0 {
-		return map[*repb.Digest][]byte{}, nil
+		return map[*repb.Digest]interfaces.CacheValue{}, nil
 	}
 
 	encryption, err := c.activeEncryption(ctx)
@@ -712,7 +712,7 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 
 	var next atomic.Int64
 	var foundMu sync.Mutex
-	foundMap := make(map[*repb.Digest][]byte, len(hits))
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(hits))
 	handleBatch := func() error {
 		for {
 			i := int(next.Add(1)) - 1
@@ -743,7 +743,7 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 				continue
 			}
 			foundMu.Lock()
-			foundMap[r.GetDigest()] = buf.Bytes()
+			foundMap[r.GetDigest()] = interfaces.CacheValue{Data: buf.Bytes()}
 			foundMu.Unlock()
 		}
 	}
@@ -771,9 +771,10 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 	return foundMap, nil
 }
 
-func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) (resultErr error) {
+func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) (resultErr error) {
 	start := c.opts.Clock.Now()
 	defer c.recordMetrics("Set", resultErr, start)
+	data := val.Data
 
 	wc, err := c.writerWithImmediateCommit(ctx, r, int64(len(data)))
 	if err != nil {
@@ -786,7 +787,7 @@ func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) (res
 	return wc.Commit()
 }
 
-func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) (resultErr error) {
+func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) (resultErr error) {
 	start := c.opts.Clock.Now()
 	defer c.recordMetrics("SetMulti", resultErr, start)
 
@@ -803,7 +804,8 @@ func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte)
 		return nil
 	}
 
-	for r, data := range kvs {
+	for r, val := range kvs {
+		data := val.Data
 		eg.Go(func() error {
 			wc, err := c.writer(egctx, r, int64(len(data)), fn)
 			if err != nil {

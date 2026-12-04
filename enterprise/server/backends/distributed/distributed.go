@@ -841,7 +841,7 @@ func (c *Cache) remoteGetWithMetadata(ctx context.Context, peer string, r *rspb.
 		if err == nil {
 			recordRead(metricsLabel, "local", r.GetDigest())
 		}
-		return res, md, err
+		return res.Data, md, err
 	}
 	res, md, err := c.distributedProxy.RemoteGetWithMetadata(ctx, peer, r)
 	if err == nil {
@@ -871,7 +871,7 @@ func recordRead(op, source string, d *repb.Digest) {
 	metrics.DistributedCacheReadDigestSize.WithLabelValues(op, source).Add(float64(d.GetSizeBytes()))
 }
 
-func (c *Cache) remoteGetMulti(ctx context.Context, peer string, rns []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *Cache) remoteGetMulti(ctx context.Context, peer string, rns []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	if !c.opts.DisableLocalLookup && peer == c.opts.ListenAddr {
 		results, err := c.local.GetMulti(ctx, rns)
 		for d := range results {
@@ -886,14 +886,14 @@ func (c *Cache) remoteGetMulti(ctx context.Context, peer string, rns []*rspb.Res
 	}
 	peerZoneLabel := c.peerZoneLabel(peer)
 	for _, r := range rns {
-		buf, ok := results[r.GetDigest()]
-		if !ok || len(buf) == 0 {
+		val, ok := results[r.GetDigest()]
+		if !ok || len(val.Data) == 0 {
 			continue
 		}
 		recordRead("GetMulti", peerZoneLabel, r.GetDigest())
-		c.addLookasideEntry(ctx, r, buf)
+		c.addLookasideEntry(ctx, r, val.Data)
 		if c.localReadthroughEnabled() && isLocalReadthroughCacheableResource(r) {
-			if err := c.local.Set(ctx, r, buf); err != nil {
+			if err := c.local.Set(ctx, r, val); err != nil {
 				c.log.CtxDebugf(ctx, "Error writing to local read-through cache: %s", err)
 			}
 		}
@@ -1239,8 +1239,9 @@ func (c *Cache) Metadata(ctx context.Context, r *rspb.ResourceName) (*interfaces
 	return nil, status.NotFoundErrorf("Exhausted all peers attempting to query metadata %q.", d.GetHash())
 }
 
-func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
-	return c.getWithMetadata(ctx, r, "GetWithMetadata" /*=metricsLabel*/)
+func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
+	data, md, err := c.getWithMetadata(ctx, r, "GetWithMetadata" /*=metricsLabel*/)
+	return interfaces.CacheValue{Data: data}, md, err
 }
 
 func (c *Cache) getWithMetadata(ctx context.Context, r *rspb.ResourceName, metricsLabel string) ([]byte, *interfaces.CacheMetadata, error) {
@@ -1548,14 +1549,14 @@ func recordFindMissingStatus(ctx context.Context, present, absent int) {
 	}
 }
 
-func (c *Cache) Get(ctx context.Context, rn *rspb.ResourceName) ([]byte, error) {
+func (c *Cache) Get(ctx context.Context, rn *rspb.ResourceName) (interfaces.CacheValue, error) {
 	if data, found := c.getLookasideEntry(ctx, rn); found {
 		recordRead("Get", "lookaside", rn.GetDigest())
-		return data, nil
+		return interfaces.CacheValue{Data: data}, nil
 	}
 	readThroughCacheable := c.localReadthroughEnabled() && isLocalReadthroughCacheableResource(rn)
 	if readThroughCacheable {
-		data, err := c.local.Get(ctx, rn)
+		val, err := c.local.Get(ctx, rn)
 		if err == nil {
 			source := "read_through"
 			if !c.opts.DisableLocalLookup && c.readPeers(rn).GetNextPeer() == c.opts.ListenAddr {
@@ -1563,8 +1564,8 @@ func (c *Cache) Get(ctx context.Context, rn *rspb.ResourceName) ([]byte, error) 
 				source = "local"
 			}
 			recordRead("Get", source, rn.GetDigest())
-			c.addLookasideEntry(ctx, rn, data)
-			return data, nil
+			c.addLookasideEntry(ctx, rn, val.Data)
+			return val, nil
 		}
 	}
 
@@ -1572,15 +1573,15 @@ func (c *Cache) Get(ctx context.Context, rn *rspb.ResourceName) ([]byte, error) 
 	if err == nil {
 		c.addLookasideEntry(ctx, rn, data)
 		if readThroughCacheable {
-			if err := c.local.Set(ctx, rn, data); err != nil {
+			if err := c.local.Set(ctx, rn, interfaces.CacheValue{Data: data}); err != nil {
 				c.log.CtxDebugf(ctx, "Error writing to local read-through cache: %s", err)
 			}
 		}
 	}
-	return data, err
+	return interfaces.CacheValue{Data: data}, err
 }
 
-func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	if len(resources) == 0 {
 		return nil, nil
 	}
@@ -1619,7 +1620,8 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 	if len(readThroughCheck) > 0 {
 		if localResults, err := c.local.GetMulti(ctx, readThroughCheck); err == nil {
 			for _, r := range readThroughCheck {
-				buf, ok := localResults[r.GetDigest()]
+				val, ok := localResults[r.GetDigest()]
+				buf := val.Data
 				if !ok || len(buf) == 0 {
 					continue
 				}
@@ -1681,7 +1683,7 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 					return nil
 				}
 				for d, data := range peerRsp {
-					gotMap[d.GetHash()] = data
+					gotMap[d.GetHash()] = data.Data
 					hitMetric.Observe(float64(lookups))
 				}
 				return nil
@@ -1711,12 +1713,12 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 	}
 	c.backfillPeers(ctx, backfills)
 
-	rsp := make(map[*repb.Digest][]byte, len(resources))
+	rsp := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	misses := 0
 	for _, r := range resources {
 		d := r.GetDigest()
 		if buf, ok := gotMap[d.GetHash()]; ok {
-			rsp[d] = buf
+			rsp[d] = interfaces.CacheValue{Data: buf}
 		} else {
 			misses++
 		}
@@ -2031,23 +2033,23 @@ func (c *Cache) openMultiWriter(ctx context.Context, r *rspb.ResourceName, open 
 	return mwc, nil
 }
 
-func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
 	wc, err := c.multiWriter(ctx, r)
 	if err != nil {
 		return err
 	}
 	defer wc.Close()
-	if _, err := wc.Write(data); err != nil {
+	if _, err := wc.Write(val.Data); err != nil {
 		return err
 	}
 	return wc.Commit()
 }
 
-func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(100) // arbitrary large number that isn't infinity.
 	for r, data := range kvs {
-		setFn := func(r *rspb.ResourceName, data []byte) {
+		setFn := func(r *rspb.ResourceName, data interfaces.CacheValue) {
 			eg.Go(func() error {
 				return c.Set(ctx, r, data)
 			})

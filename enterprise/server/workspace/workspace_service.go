@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/util/git"
@@ -81,7 +82,7 @@ func (s *workspaceService) getWorkspace(ctx context.Context, groupID, name strin
 		if err != nil {
 			return nil, err
 		}
-		workspaceBytes = b
+		workspaceBytes = b.Data
 	}
 	var ws wspb.Workspace
 	err := proto.Unmarshal(workspaceBytes, &ws)
@@ -121,7 +122,7 @@ func (s *workspaceService) SaveWorkspace(ctx context.Context, req *wspb.SaveWork
 					return nil, err
 				}
 			} else {
-				if err := s.env.GetCache().Set(ctx, resourceNameForNode(req.GetWorkspace().GetName(), change), change.Content); err != nil {
+				if err := s.env.GetCache().Set(ctx, resourceNameForNode(req.GetWorkspace().GetName(), change), interfaces.CacheValue{Data: change.Content}); err != nil {
 					return nil, err
 				}
 			}
@@ -140,7 +141,7 @@ func (s *workspaceService) SaveWorkspace(ctx context.Context, req *wspb.SaveWork
 			return nil, err
 		}
 	} else {
-		if err := s.env.GetCache().Set(ctx, resourceNameForWorkspace(ws.GetName()), protoBytes); err != nil {
+		if err := s.env.GetCache().Set(ctx, resourceNameForWorkspace(ws.GetName()), interfaces.CacheValue{Data: protoBytes}); err != nil {
 			return nil, err
 		}
 	}
@@ -210,7 +211,7 @@ func (s *workspaceService) getFile(ctx context.Context, groupID string, workspac
 			File: file,
 		}, nil
 	}
-	file.Content = content
+	file.Content = content.Data
 	return &wspb.GetWorkspaceFileResponse{
 		File: file,
 	}, nil

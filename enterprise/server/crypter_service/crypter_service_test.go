@@ -754,7 +754,7 @@ func TestConfigAPI(t *testing.T) {
 	// Write unencrypted data, this should remain readable even after keys
 	// are deleted.
 	plaintextResource, plaintextBuf := testdigest.RandomCASResourceBuf(t, 10)
-	err = pc.Set(apiKeyCtx, plaintextResource, plaintextBuf)
+	err = pc.Set(apiKeyCtx, plaintextResource, interfaces.CacheValue{Data: plaintextBuf})
 	require.NoError(t, err)
 
 	// Enable encryption.
@@ -768,7 +768,7 @@ func TestConfigAPI(t *testing.T) {
 	// Write an encrypted resource. This resource should become unreadable
 	// after encryption keys become unavailable.
 	encryptedResource, encryptedBuf := testdigest.RandomACResourceBuf(t, 10)
-	err = pc.Set(apiKeyCtx, encryptedResource, encryptedBuf)
+	err = pc.Set(apiKeyCtx, encryptedResource, interfaces.CacheValue{Data: encryptedBuf})
 	require.NoError(t, err)
 
 	// Remove the key from the KMS and let the cached key expire. Previously

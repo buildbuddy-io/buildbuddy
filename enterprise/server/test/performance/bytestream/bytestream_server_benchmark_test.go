@@ -266,8 +266,9 @@ func benchmarkWrite(b *testing.B, ctx context.Context, parallel bool, objectSize
 	// Write once to verify correctness.
 	buf, compressedBuf, rn := createBlob(b, objectSize, compressor)
 	write(ctx, b, client, compressedBuf, chunkSize, rn.NewUploadString())
-	actual, err := cache.Get(ctx, rn.ToProto())
+	val, err := cache.Get(ctx, rn.ToProto())
 	require.NoError(b, err)
+	actual := val.Data
 	if compressor == repb.Compressor_ZSTD {
 		actual, err = compression.DecompressZstd(nil, actual)
 		require.NoError(b, err)

@@ -21,6 +21,7 @@ go_test(
     deps = [
         ":cache_server",
         "//proto:cache_go_proto",
+        "//server/interfaces",
         "//server/testutil/testdigest",
         "//server/testutil/testenv",
         "//server/util/prefix",

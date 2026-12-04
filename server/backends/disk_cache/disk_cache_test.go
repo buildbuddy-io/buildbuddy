@@ -74,7 +74,7 @@ func TestGetSet(t *testing.T) {
 	for _, testSize := range testSizes {
 		r, buf := testdigest.NewRandomResourceAndBuf(t, testSize, rspb.CacheType_CAS, instanceName)
 		// Set() the bytes in the cache.
-		err := dc.Set(ctx, r, buf)
+		err := dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		if err != nil {
 			t.Fatalf("Error setting %q in cache: %s", r.GetDigest().GetHash(), err.Error())
 		}
@@ -83,7 +83,7 @@ func TestGetSet(t *testing.T) {
 		require.NoError(t, err)
 
 		// Compute a digest for the bytes returned.
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		if r.GetDigest().GetHash() != d2.GetHash() {
 			t.Fatalf("Returned digest %q did not match set value: %q", d2.GetHash(), r.GetDigest().GetHash())
@@ -107,7 +107,7 @@ func TestMetadata(t *testing.T) {
 	for _, testSize := range testSizes {
 		r, buf := testdigest.RandomACResourceBuf(t, testSize)
 		// Set() the bytes in the cache.
-		err := dc.Set(ctx, r, buf)
+		err := dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 
 		// Metadata should return true size of the blob, regardless of queried size.
@@ -133,7 +133,7 @@ func TestMetadata(t *testing.T) {
 
 		// After updating data, last access and modify time should update
 		time.Sleep(1 * time.Second) // Sleep to guarantee timestamps change
-		err = dc.Set(ctx, rn, buf)
+		err = dc.Set(ctx, rn, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		md, err = dc.Metadata(ctx, rn)
 		require.NoError(t, err)
@@ -164,11 +164,11 @@ func TestMetadataFileDoesNotExist(t *testing.T) {
 	require.Nil(t, md)
 }
 
-func randomDigests(t *testing.T, sizes ...int64) map[*rspb.ResourceName][]byte {
-	m := make(map[*rspb.ResourceName][]byte)
+func randomDigests(t *testing.T, sizes ...int64) map[*rspb.ResourceName]interfaces.CacheValue {
+	m := make(map[*rspb.ResourceName]interfaces.CacheValue)
 	for _, size := range sizes {
 		rn, buf := testdigest.RandomCASResourceBuf(t, size)
-		m[rn] = buf
+		m[rn] = interfaces.CacheValue{Data: buf}
 	}
 	return m
 }
@@ -187,7 +187,7 @@ func TestFindMissing(t *testing.T) {
 	notSetR1, _ := testdigest.RandomACResourceBuf(t, 100)
 	notSetR2, _ := testdigest.RandomACResourceBuf(t, 100)
 
-	err = dc.Set(ctx, r, buf)
+	err = dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	rns := []*rspb.ResourceName{r, notSetR1, notSetR2}
@@ -228,7 +228,7 @@ func TestMultiGetSet(t *testing.T) {
 		if !ok {
 			t.Fatalf("Multi-get failed to return expected digest: %q", d.GetHash())
 		}
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -325,7 +325,7 @@ func TestReadOffsetLimit(t *testing.T) {
 	ctx := getAnonContext(t, te)
 	size := int64(10)
 	r, buf := testdigest.RandomCASResourceBuf(t, size)
-	err = dc.Set(ctx, r, buf)
+	err = dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	offset := int64(2)
@@ -376,7 +376,7 @@ func TestSizeLimit(t *testing.T) {
 			t.Fatalf("Error getting %q from cache: %s", d.GetHash(), err.Error())
 		}
 		// Compute a digest for the bytes returned.
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		if d.GetHash() != d2.GetHash() {
 			t.Fatalf("Returned digest %q did not match set value: %q", d2.GetHash(), d.GetHash())
@@ -414,7 +414,7 @@ func TestLRU(t *testing.T) {
 	// Now write one more digest, which should evict the oldest digest,
 	// (the second one we wrote).
 	r, buf := testdigest.RandomCASResourceBuf(t, 400)
-	if err := dc.Set(ctx, r, buf); err != nil {
+	if err := dc.Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 	digestKeys = append(digestKeys, r)
@@ -435,7 +435,7 @@ func TestLRU(t *testing.T) {
 			t.Fatalf("Error getting %q from cache: %s", r.GetDigest().GetHash(), err.Error())
 		}
 		// Compute a digest for the bytes returned.
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		if r.GetDigest().GetHash() != d2.GetHash() {
 			t.Fatalf("Returned digest %q did not match set value: %q", d2.GetHash(), r.GetDigest().GetHash())
@@ -460,7 +460,7 @@ func TestFileAtomicity(t *testing.T) {
 		eg.Go(func() error {
 			lock.Lock()
 			defer lock.Unlock()
-			if err := dc.Set(gctx, r, buf); err != nil {
+			if err := dc.Set(gctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 				return err
 			}
 			_, err = dc.Get(ctx, r)
@@ -516,7 +516,7 @@ func TestAsyncLoading(t *testing.T) {
 	// Write some more files, just to ensure the LRU is appended to.
 	for range 1000 {
 		r, buf := testdigest.RandomCASResourceBuf(t, 10000)
-		if err := dc.Set(ctx, r, buf); err != nil {
+		if err := dc.Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		resources = append(resources, r)
@@ -562,7 +562,7 @@ func testEviction(t *testing.T, rootDir string) {
 	resources := make([]*rspb.ResourceName, 0)
 	for range 999 {
 		r, buf := testdigest.RandomCASResourceBuf(t, 10000)
-		err := dc.Set(ctx, r, buf)
+		err := dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		resources = append(resources, r)
 	}
@@ -594,7 +594,7 @@ func testEviction(t *testing.T, rootDir string) {
 
 	for range 500 {
 		r, buf := testdigest.RandomCASResourceBuf(t, 10000)
-		err := dc.Set(ctx, r, buf)
+		err := dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 	}
 
@@ -647,7 +647,7 @@ func TestJanitorThread(t *testing.T) {
 	resources := make([]*rspb.ResourceName, 0)
 	for range 999 {
 		r, buf := testdigest.RandomCASResourceBuf(t, 10000)
-		err := dc.Set(ctx, r, buf)
+		err := dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -683,7 +683,7 @@ func TestDefaultToV2Layout(t *testing.T) {
 
 		c, ctx := newCacheAndContext(t, &disk_cache.Options{ForceV1Layout: true, RootDirectory: rootDir}, 10_000_000)
 		r, data := testdigest.RandomCASResourceBuf(t, 1000)
-		err := c.Set(ctx, r, data)
+		err := c.Set(ctx, r, interfaces.CacheValue{Data: data})
 		require.NoError(t, err)
 
 		c, _ = newCacheAndContext(t, &disk_cache.Options{RootDirectory: rootDir}, 10_000_000)
@@ -841,7 +841,7 @@ func TestNonDefaultPartition(t *testing.T) {
 		require.NoError(t, err)
 		r, buf := testdigest.RandomCASResourceBuf(t, 1000)
 
-		err = dc.Set(ctx, r, buf)
+		err = dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 
 		userRoot := filepath.Join(rootDir, interfaces.AuthAnonymousUser)
@@ -860,7 +860,7 @@ func TestNonDefaultPartition(t *testing.T) {
 		require.NoError(t, err)
 		r, buf := testdigest.RandomCASResourceBuf(t, 1000)
 
-		err = dc.Set(ctx, r, buf)
+		err = dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 
 		userRoot := filepath.Join(rootDir, testGroup1)
@@ -881,7 +881,7 @@ func TestNonDefaultPartition(t *testing.T) {
 		instanceName := "nonmatchingprefix"
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, instanceName)
 
-		err = dc.Set(ctx, r, buf)
+		err = dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 
 		userRoot := filepath.Join(rootDir, testGroup2)
@@ -903,7 +903,7 @@ func TestNonDefaultPartition(t *testing.T) {
 		instanceName := otherPartitionPrefix + "hello"
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, instanceName)
 
-		err = dc.Set(ctx, r, buf)
+		err = dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 
 		userRoot := filepath.Join(rootDir, disk_cache.PartitionDirectoryPrefix+otherPartitionID, testGroup2)
@@ -932,7 +932,7 @@ func TestV2Layout(t *testing.T) {
 	require.NoError(t, err)
 	r, buf := testdigest.RandomCASResourceBuf(t, 1000)
 
-	err = dc.Set(ctx, r, buf)
+	err = dc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	userRoot := filepath.Join(rootDir, disk_cache.V2Dir, disk_cache.PartitionDirectoryPrefix+disk_cache.DefaultPartitionID, interfaces.AuthAnonymousUser)
@@ -1033,7 +1033,7 @@ func TestV2LayoutMigration(t *testing.T) {
 			CacheType: rspb.CacheType_CAS,
 		})
 		require.NoError(t, err)
-		require.Equal(t, []byte("test1"), buf)
+		require.Equal(t, []byte("test1"), buf.Data)
 	}
 
 	{
@@ -1049,7 +1049,7 @@ func TestV2LayoutMigration(t *testing.T) {
 
 		buf, err := dc.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, []byte("test2"), buf)
+		require.Equal(t, []byte("test2"), buf.Data)
 	}
 
 	{
@@ -1068,7 +1068,7 @@ func TestV2LayoutMigration(t *testing.T) {
 
 		buf, err := dc.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, []byte("test3"), buf)
+		require.Equal(t, []byte("test3"), buf.Data)
 	}
 
 	{
@@ -1088,7 +1088,7 @@ func TestV2LayoutMigration(t *testing.T) {
 
 		buf, err := dc.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, []byte("test4"), buf)
+		require.Equal(t, []byte("test4"), buf.Data)
 	}
 
 	// Run the migration again, nothing should happen.

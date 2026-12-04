@@ -22,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vfs_server"
 	"github.com/buildbuddy-io/buildbuddy/server/cache/dirtools"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/byte_stream_server"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
@@ -1477,7 +1478,7 @@ func createInputTree(t *testing.T, ctx context.Context, env environment.Env, con
 				if err != nil {
 					return nil, err
 				}
-				err = env.GetCache().Set(ctx, rn.ToProto(), data)
+				err = env.GetCache().Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: data})
 				if err != nil {
 					return nil, err
 				}
@@ -1642,15 +1643,15 @@ func TestComputeStats(t *testing.T) {
 	require.NoError(t, err)
 
 	rn1, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = env.GetCache().Set(ctx, rn1, buf)
+	err = env.GetCache().Set(ctx, rn1, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	rn2, buf := testdigest.RandomCASResourceBuf(t, 200)
-	err = env.GetCache().Set(ctx, rn2, buf)
+	err = env.GetCache().Set(ctx, rn2, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	rn3, buf := testdigest.RandomCASResourceBuf(t, 350)
-	err = env.GetCache().Set(ctx, rn3, buf)
+	err = env.GetCache().Set(ctx, rn3, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	server, _, fsPath := setupVFSWithInputTree(t, env, &repb.Tree{Root: &repb.Directory{

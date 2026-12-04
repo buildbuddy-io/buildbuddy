@@ -333,7 +333,7 @@ func TestGetFileRange(t *testing.T) {
 	s := NewAPIServer(env)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 128)
-	require.NoError(t, env.GetCache().Set(prefixedCtx, r, buf))
+	require.NoError(t, env.GetCache().Set(prefixedCtx, r, interfaces.CacheValue{Data: buf}))
 	downloadString, err := digest.CASDownloadString(r)
 	require.NoError(t, err)
 
@@ -389,12 +389,12 @@ func TestDeleteFile_CAS(t *testing.T) {
 
 	// Save file
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	if err := s.env.GetCache().Set(ctx, r, buf); err != nil {
+	if err := s.env.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := s.env.GetCache().Get(ctx, r)
 	require.NoError(t, err)
-	require.NotNil(t, data)
+	require.NotNil(t, data.Data)
 
 	casURI := fmt.Sprintf("blobs/%s/%d", r.GetDigest().GetHash(), r.GetDigest().GetSizeBytes())
 	resp, err := s.DeleteFile(ctx, &apipb.DeleteFileRequest{Uri: casURI})
@@ -404,7 +404,7 @@ func TestDeleteFile_CAS(t *testing.T) {
 	// Verify file was deleted
 	data, err = s.env.GetCache().Get(ctx, r)
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, data)
+	require.Nil(t, data.Data)
 }
 
 func TestDeleteFile_AC(t *testing.T) {
@@ -419,12 +419,12 @@ func TestDeleteFile_AC(t *testing.T) {
 
 	// Save file
 	r, buf := testdigest.RandomACResourceBuf(t, 100)
-	if err = env.GetCache().Set(ctx, r, buf); err != nil {
+	if err = env.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := env.GetCache().Get(ctx, r)
 	require.NoError(t, err)
-	require.NotNil(t, data)
+	require.NotNil(t, data.Data)
 
 	acURI := fmt.Sprintf("blobs/ac/%s/%d", r.GetDigest().GetHash(), r.GetDigest().GetSizeBytes())
 	resp, err := s.DeleteFile(ctx, &apipb.DeleteFileRequest{Uri: acURI})
@@ -434,7 +434,7 @@ func TestDeleteFile_AC(t *testing.T) {
 	// Verify file was deleted
 	data, err = env.GetCache().Get(ctx, r)
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, data)
+	require.Nil(t, data.Data)
 }
 
 func TestDeleteFile_AC_RemoteInstanceName(t *testing.T) {
@@ -450,12 +450,12 @@ func TestDeleteFile_AC_RemoteInstanceName(t *testing.T) {
 	// Save file
 	remoteInstanceName := "remote/instance"
 	r, buf := testdigest.NewRandomResourceAndBuf(t, 100, rspb.CacheType_AC, remoteInstanceName)
-	if err = env.GetCache().Set(ctx, r, buf); err != nil {
+	if err = env.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := env.GetCache().Get(ctx, r)
 	require.NoError(t, err)
-	require.NotNil(t, data)
+	require.NotNil(t, data.Data)
 
 	acURI := fmt.Sprintf("%s/blobs/ac/%s/%d", remoteInstanceName, r.GetDigest().GetHash(), r.GetDigest().GetSizeBytes())
 	resp, err := s.DeleteFile(ctx, &apipb.DeleteFileRequest{Uri: acURI})
@@ -465,7 +465,7 @@ func TestDeleteFile_AC_RemoteInstanceName(t *testing.T) {
 	// Verify file was deleted
 	data, err = env.GetCache().Get(ctx, r)
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, data)
+	require.Nil(t, data.Data)
 }
 
 func TestDeleteFile_NonExistentFile(t *testing.T) {
@@ -487,7 +487,7 @@ func TestDeleteFile_NonExistentFile(t *testing.T) {
 	// Verify file still does not exist - no side effects
 	data, err := s.env.GetCache().Get(ctx, r)
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, data)
+	require.Nil(t, data.Data)
 }
 
 func TestDeleteFile_LeadingSlash(t *testing.T) {
@@ -502,12 +502,12 @@ func TestDeleteFile_LeadingSlash(t *testing.T) {
 
 	// Save file
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	if err = s.env.GetCache().Set(ctx, r, buf); err != nil {
+	if err = s.env.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := s.env.GetCache().Get(ctx, r)
 	require.NoError(t, err)
-	require.NotNil(t, data)
+	require.NotNil(t, data.Data)
 
 	acURI := fmt.Sprintf("/blobs/%s/%d", r.GetDigest().GetHash(), r.GetDigest().GetSizeBytes())
 	resp, err := s.DeleteFile(ctx, &apipb.DeleteFileRequest{Uri: acURI})
@@ -517,7 +517,7 @@ func TestDeleteFile_LeadingSlash(t *testing.T) {
 	// Verify file was deleted
 	data, err = s.env.GetCache().Get(ctx, r)
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, data)
+	require.Nil(t, data.Data)
 }
 
 func TestDeleteFile_InvalidAuth(t *testing.T) {

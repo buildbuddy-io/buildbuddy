@@ -84,10 +84,10 @@ type evilCache struct {
 	interfaces.Cache
 }
 
-func (e *evilCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (e *evilCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	rsp, err := e.Cache.GetMulti(ctx, resources)
 	for d := range rsp {
-		rsp[d] = []byte{}
+		rsp[d] = interfaces.CacheValue{Data: []byte{}}
 	}
 	return rsp, err
 }
@@ -96,15 +96,15 @@ type casCompressionCache struct {
 	interfaces.Cache
 }
 
-func (c *casCompressionCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *casCompressionCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	if r.GetCacheType() != rspb.CacheType_CAS {
 		return c.Cache.Get(ctx, r)
 	}
 	return (&testcompression.CompressionCache{Cache: c.Cache}).Get(ctx, r)
 }
 
-func (c *casCompressionCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+func (c *casCompressionCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	for _, r := range resources {
 		data, err := c.Get(ctx, r)
 		if status.IsNotFoundError(err) {
@@ -1249,7 +1249,7 @@ func TestSpliceBlobWithoutValidation(t *testing.T) {
 				blobSize += len(chunk)
 				if !tc.missingChunk {
 					rn := digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256)
-					require.NoError(t, env.GetCache().Set(ctx, rn.ToProto(), chunk))
+					require.NoError(t, env.GetCache().Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: chunk}))
 				}
 			}
 			if tc.wrongBlobSize {
@@ -1337,7 +1337,7 @@ func TestSplitBlobRejectsLayeredManifest(t *testing.T) {
 		{leaf2RN, leaf2},
 		{leaf3RN, leaf3},
 	} {
-		require.NoError(t, cache.Set(ctx, leaf.rn, leaf.data), "store leaf %d", i)
+		require.NoError(t, cache.Set(ctx, leaf.rn, interfaces.CacheValue{Data: leaf.data}), "store leaf %d", i)
 	}
 	require.NoError(t, (&chunking.Manifest{
 		BlobDigest:     nestedDigest,
@@ -1346,7 +1346,7 @@ func TestSplitBlobRejectsLayeredManifest(t *testing.T) {
 	}).Store(ctx, cache))
 
 	directRN, directData := testdigest.RandomCASResourceBuf(t, 2*1024*1024)
-	require.NoError(t, cache.Set(ctx, directRN, directData))
+	require.NoError(t, cache.Set(ctx, directRN, interfaces.CacheValue{Data: directData}))
 	parentData := bytes.Join([][]byte{nestedData, directData}, nil)
 	parentDigest, err := digest.Compute(bytes.NewReader(parentData), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
@@ -1426,11 +1426,11 @@ func TestFindMissingBlobsWithChunkedBlob(t *testing.T) {
 	blobDigest, err := digest.Compute(bytes.NewReader(fullBlob), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
 
-	require.NoError(t, cache.Set(ctx, chunk1RN, chunk1))
-	require.NoError(t, cache.Set(ctx, chunk2RN, chunk2))
-	require.NoError(t, cache.Set(ctx, chunk3RN, chunk3))
-	require.NoError(t, cache.Set(ctx, chunk4RN, chunk4))
-	require.NoError(t, cache.Set(ctx, chunk5RN, chunk5))
+	require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1}))
+	require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2}))
+	require.NoError(t, cache.Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3}))
+	require.NoError(t, cache.Set(ctx, chunk4RN, interfaces.CacheValue{Data: chunk4}))
+	require.NoError(t, cache.Set(ctx, chunk5RN, interfaces.CacheValue{Data: chunk5}))
 
 	manifest := &chunking.Manifest{
 		BlobDigest: blobDigest,
@@ -1485,10 +1485,10 @@ func TestChunkedBlobAtCurrentWriteThresholdIsMissingButReadable(t *testing.T) {
 	blobDigest, err := digest.Compute(bytes.NewReader(fullBlob), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
 
-	require.NoError(t, cache.Set(ctx, chunk1RN, chunk1))
-	require.NoError(t, cache.Set(ctx, chunk2RN, chunk2))
-	require.NoError(t, cache.Set(ctx, chunk3RN, chunk3))
-	require.NoError(t, cache.Set(ctx, chunk4RN, chunk4))
+	require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1}))
+	require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2}))
+	require.NoError(t, cache.Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3}))
+	require.NoError(t, cache.Set(ctx, chunk4RN, interfaces.CacheValue{Data: chunk4}))
 
 	manifest := &chunking.Manifest{
 		BlobDigest:     blobDigest,
@@ -1547,7 +1547,7 @@ func TestBatchReadBlobsWithChunkedBlob(t *testing.T) {
 			regularBlob := []byte("regular blob")
 			regularDigest, err := digest.Compute(bytes.NewReader(regularBlob), repb.DigestFunction_SHA256)
 			require.NoError(t, err)
-			require.NoError(t, cache.Set(ctx, digest.NewCASResourceName(regularDigest, "", repb.DigestFunction_SHA256).ToProto(), regularBlob))
+			require.NoError(t, cache.Set(ctx, digest.NewCASResourceName(regularDigest, "", repb.DigestFunction_SHA256).ToProto(), interfaces.CacheValue{Data: regularBlob}))
 
 			chunk1RN, chunk1 := testdigest.RandomCASResourceBuf(t, 1024*1024)
 			chunk2RN, chunk2 := testdigest.RandomCASResourceBuf(t, 1024*1024)
@@ -1557,9 +1557,9 @@ func TestBatchReadBlobsWithChunkedBlob(t *testing.T) {
 			chunkedBlobDigest, err := digest.Compute(bytes.NewReader(chunkedBlob), repb.DigestFunction_SHA256)
 			require.NoError(t, err)
 
-			require.NoError(t, cache.Set(ctx, chunk1RN, chunk1))
-			require.NoError(t, cache.Set(ctx, chunk2RN, chunk2))
-			require.NoError(t, cache.Set(ctx, chunk3RN, chunk3))
+			require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1}))
+			require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2}))
+			require.NoError(t, cache.Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3}))
 
 			manifest := &chunking.Manifest{
 				BlobDigest:     chunkedBlobDigest,
@@ -1608,7 +1608,7 @@ func TestBatchReadBlobsWithMismatchedChunkedManifest(t *testing.T) {
 	cache := te.GetCache()
 
 	chunkRN, chunk := testdigest.RandomCASResourceBuf(t, 1024)
-	require.NoError(t, cache.Set(ctx, chunkRN, chunk))
+	require.NoError(t, cache.Set(ctx, chunkRN, interfaces.CacheValue{Data: chunk}))
 
 	corruptDigest, _ := testdigest.NewReader(t, 3*1024*1024)
 	manifest := &chunking.Manifest{
@@ -1704,7 +1704,7 @@ func isTreeCacheRN(rn *rspb.ResourceName) bool {
 	return strings.HasPrefix(rn.GetInstanceName(), digest.TreeCacheRemoteInstanceName)
 }
 
-func (c *treeCacheSpy) Get(ctx context.Context, rn *rspb.ResourceName) ([]byte, error) {
+func (c *treeCacheSpy) Get(ctx context.Context, rn *rspb.ResourceName) (interfaces.CacheValue, error) {
 	if isTreeCacheRN(rn) && rn.GetCacheType() == rspb.CacheType_CAS {
 		c.mu.Lock()
 		c.blobGets++
@@ -1730,19 +1730,19 @@ func (c *treeCacheSpy) FindMissing(ctx context.Context, rns []*rspb.ResourceName
 	return c.Cache.FindMissing(ctx, rns)
 }
 
-func (c *treeCacheSpy) Set(ctx context.Context, rn *rspb.ResourceName, data []byte) error {
+func (c *treeCacheSpy) Set(ctx context.Context, rn *rspb.ResourceName, val interfaces.CacheValue) error {
 	if !isTreeCacheRN(rn) {
-		return c.Cache.Set(ctx, rn, data)
+		return c.Cache.Set(ctx, rn, val)
 	}
 	ptr := &capb.TreeCachePointer{}
 	tc := &capb.TreeCache{}
 	isPointer := rn.GetCacheType() == rspb.CacheType_AC
 	if isPointer {
-		_ = proto.Unmarshal(data, ptr)
+		_ = proto.Unmarshal(val.Data, ptr)
 	} else {
-		_ = proto.Unmarshal(data, tc)
+		_ = proto.Unmarshal(val.Data, tc)
 	}
-	if err := c.Cache.Set(ctx, rn, data); err != nil {
+	if err := c.Cache.Set(ctx, rn, val); err != nil {
 		return err
 	}
 	// Recorded only once readable so that waitForPointers is a reliable signal.
@@ -1953,7 +1953,7 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 			OutputFiles: []*repb.OutputFile{{Path: digest.TreeCacheRemoteInstanceName, Digest: f.spy.pointers[i].GetTreeCacheDigest()}},
 		})
 		require.NoError(t, err)
-		require.NoError(t, f.cache.Set(f.ctx, rn, buf))
+		require.NoError(t, f.cache.Set(f.ctx, rn, interfaces.CacheValue{Data: buf}))
 	}
 	f.spy.mu.Unlock()
 	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
@@ -1984,7 +1984,7 @@ func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
 		buf, err := f.cache.Get(f.ctx, rn)
 		require.NoError(t, err)
 		ar := &repb.ActionResult{}
-		if err := proto.Unmarshal(buf, ar); err != nil {
+		if err := proto.Unmarshal(buf.Data, ar); err != nil {
 			continue
 		}
 		hit := len(ar.OutputFiles) >= 1 && ar.OutputFiles[0].Path == digest.TreeCacheRemoteInstanceName
@@ -2302,7 +2302,7 @@ type dedupeSpy struct {
 	multiGets int
 }
 
-func (c *dedupeSpy) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *dedupeSpy) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	c.mu.Lock()
 	c.multiGets++
 	c.mu.Unlock()
@@ -2323,18 +2323,18 @@ func (c *dedupeSpy) treeCacheBlob(t *testing.T, hash string) *capb.TreeCache {
 	return tc
 }
 
-func (c *dedupeSpy) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *dedupeSpy) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
 	c.mu.Lock()
 	if r.GetCacheType() == rspb.CacheType_CAS {
-		c.blobs[r.GetDigest().GetHash()] = slices.Clone(data)
+		c.blobs[r.GetDigest().GetHash()] = slices.Clone(val.Data)
 	} else {
 		ptr := &capb.TreeCachePointer{}
-		if err := proto.Unmarshal(data, ptr); err == nil && ptr.GetTreeCacheDigest() != nil {
+		if err := proto.Unmarshal(val.Data, ptr); err == nil && ptr.GetTreeCacheDigest() != nil {
 			c.pointers = append(c.pointers, ptr.GetTreeCacheDigest().GetHash())
 		}
 	}
 	c.mu.Unlock()
-	return c.Cache.Set(ctx, r, data)
+	return c.Cache.Set(ctx, r, val)
 }
 
 // treeCaches waits for n tree cache pointers and returns the entries they refer to.

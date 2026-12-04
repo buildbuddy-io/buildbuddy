@@ -302,7 +302,7 @@ func TestIsolation(t *testing.T) {
 			t.Run(fmt.Sprintf("%s(%s)", test.desc, tp.desc), func(t *testing.T) {
 				r1, buf := testdigest.NewRandomResourceAndBuf(t, 100, test.cacheType1, test.instanceName1)
 				// Set() the bytes in cache1.
-				err = pc.Set(ctx, r1, buf)
+				err = pc.Set(ctx, r1, interfaces.CacheValue{Data: buf})
 				require.NoError(t, err)
 
 				r2 := r1.CloneVT()
@@ -321,7 +321,7 @@ func TestIsolation(t *testing.T) {
 					require.NoError(t, err, "Error getting %q from cache: %s", r2.GetDigest().GetHash(), err)
 
 					// Compute a digest for the bytes returned.
-					d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+					d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 					require.NoError(t, err, "Error computing digest: %s", err)
 
 					require.Equal(t, r1.GetDigest().GetHash(), d2.GetHash())
@@ -361,7 +361,7 @@ func TestGetSet(t *testing.T) {
 		t.Run(desc, func(t *testing.T) {
 			r, buf := testdigest.RandomCASResourceBuf(t, testSize)
 			// Set() the bytes in the cache.
-			err := pc.Set(ctx, r, buf)
+			err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err, "Error setting %q in cache: %s", r.GetDigest().GetHash(), err)
 
 			// Get() the bytes from the cache.
@@ -369,7 +369,7 @@ func TestGetSet(t *testing.T) {
 			require.NoError(t, err, "Error getting %q from cache: %s", r.GetDigest().GetHash(), err)
 
 			// Compute a digest for the bytes returned.
-			d2, err := digest.Compute(bytes.NewReader(rbuf), r.GetDigestFunction())
+			d2, err := digest.Compute(bytes.NewReader(rbuf.Data), r.GetDigestFunction())
 			require.NoError(t, err)
 			require.Equal(t, r.GetDigest().GetHash(), d2.GetHash())
 		})
@@ -393,10 +393,10 @@ func TestBlockCacheShards(t *testing.T) {
 	defer pc.Stop()
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 1000)
-	require.NoError(t, pc.Set(ctx, r, buf))
+	require.NoError(t, pc.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 	rbuf, err := pc.Get(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, buf, rbuf)
+	require.Equal(t, buf, rbuf.Data)
 }
 
 func TestPresenceCache(t *testing.T) {
@@ -421,7 +421,7 @@ func TestPresenceCache(t *testing.T) {
 
 	// Use an extern-sized blob so it has a real backing file + metadata.
 	r, buf := testdigest.RandomCASResourceBuf(t, 1000)
-	require.NoError(t, pc.Set(ctx, r, buf))
+	require.NoError(t, pc.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 
 	hitCtr := metrics.LRULookupCount.WithLabelValues("pebble_cache_"+cacheName+"_presence_cache", "contains", metrics.HitStatusLabel)
 
@@ -581,7 +581,7 @@ func TestPresenceCache_ExperimentConfig(t *testing.T) {
 	defer pc.Stop()
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 1000)
-	require.NoError(t, pc.Set(ctx, r, buf))
+	require.NoError(t, pc.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 
 	// Only FindMissing populates the presence cache: the first call populates,
 	// the second must be served from it -- proving the experiment enabled the
@@ -654,7 +654,7 @@ func TestDupeWrites(t *testing.T) {
 			require.NoError(t, err)
 
 			// Compute a digest for the bytes returned.
-			d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+			d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 			require.NoError(t, err)
 			require.Equal(t, r.GetDigest().GetHash(), d2.GetHash())
 		})
@@ -704,11 +704,11 @@ func TestIsolateByGroupIds(t *testing.T) {
 		ctx := te.GetAuthenticator().AuthContextFromAPIKey(context.Background(), testAPIKey)
 		// CAS records should not have group ID or remote instance name in their file path
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, instanceName)
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		rbuf, err := pc.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(buf, rbuf))
+		require.True(t, bytes.Equal(buf, rbuf.Data))
 		hash := r.GetDigest().GetHash()
 		expectedFilename := fmt.Sprintf("%s/blobs/PT%s/cas/%v/%v", rootDir, partitionID, hash[:4], hash)
 		_, err = os.Stat(expectedFilename)
@@ -716,11 +716,11 @@ func TestIsolateByGroupIds(t *testing.T) {
 
 		// AC records should have group ID and remote instance hash in their file path
 		r, buf = testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_AC, instanceName)
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		rbuf, err = pc.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(buf, rbuf))
+		require.True(t, bytes.Equal(buf, rbuf.Data))
 		instanceNameHash := strconv.Itoa(int(crc32.ChecksumIEEE([]byte(instanceName))))
 		hash = r.GetDigest().GetHash()
 		expectedFilename = fmt.Sprintf("%s/blobs/PT%s/%s/ac/%s/%v/%v", rootDir, partitionID, testGroup, instanceNameHash, hash[:4], hash)
@@ -732,11 +732,11 @@ func TestIsolateByGroupIds(t *testing.T) {
 	{
 		ctx := getAnonContext(t, te)
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, instanceName)
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		rbuf, err := pc.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(buf, rbuf))
+		require.True(t, bytes.Equal(buf, rbuf.Data))
 		hash := r.GetDigest().GetHash()
 		expectedFilename := fmt.Sprintf("%s/blobs/PT%s/cas/%v/%v", rootDir, pebble_cache.DefaultPartitionID, hash[:4], hash)
 		_, err = os.Stat(expectedFilename)
@@ -786,11 +786,11 @@ func TestIsolateAnonUsers(t *testing.T) {
 	{
 		ctx := getAnonContext(t, te)
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, instanceName)
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		rbuf, err := pc.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(buf, rbuf))
+		require.True(t, bytes.Equal(buf, rbuf.Data))
 		hash := r.GetDigest().GetHash()
 		expectedFilename := fmt.Sprintf("%s/blobs/PT%s/cas/%v/%v", rootDir, partitionID, hash[:4], hash)
 		_, err = os.Stat(expectedFilename)
@@ -802,11 +802,11 @@ func TestIsolateAnonUsers(t *testing.T) {
 		ctx := te.GetAuthenticator().AuthContextFromAPIKey(context.Background(), testAPIKey)
 		// CAS records should not have group ID or remote instance name in their file path
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, instanceName)
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		rbuf, err := pc.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(buf, rbuf))
+		require.True(t, bytes.Equal(buf, rbuf.Data))
 		hash := r.GetDigest().GetHash()
 		expectedFilename := fmt.Sprintf("%s/blobs/PT%s/cas/%v/%v", rootDir, pebble_cache.DefaultPartitionID, hash[:4], hash)
 		_, err = os.Stat(expectedFilename)
@@ -879,7 +879,7 @@ func TestMetadata(t *testing.T) {
 				}
 
 				// Set data in the cache.
-				err := pc.Set(ctx, r, dataToWrite)
+				err := pc.Set(ctx, r, interfaces.CacheValue{Data: dataToWrite})
 				require.NoError(t, err, tc.name)
 
 				// Metadata should return correct size, regardless of queried size.
@@ -907,7 +907,7 @@ func TestMetadata(t *testing.T) {
 				require.Equal(t, lastModifyTime1, lastModifyTime2)
 
 				// After updating data, last access and modify time should update
-				err = pc.Set(ctx, r, dataToWrite)
+				err = pc.Set(ctx, r, interfaces.CacheValue{Data: dataToWrite})
 				require.NoError(t, err)
 				md, err = pc.Metadata(ctx, rWrongSize)
 				require.NoError(t, err, tc.name)
@@ -923,11 +923,11 @@ func TestMetadata(t *testing.T) {
 	}
 }
 
-func randomDigests(t *testing.T, sizes ...int64) map[*rspb.ResourceName][]byte {
-	m := make(map[*rspb.ResourceName][]byte)
+func randomDigests(t *testing.T, sizes ...int64) map[*rspb.ResourceName]interfaces.CacheValue {
+	m := make(map[*rspb.ResourceName]interfaces.CacheValue)
 	for _, size := range sizes {
 		rn, buf := testdigest.RandomCASResourceBuf(t, size)
-		m[rn] = buf
+		m[rn] = interfaces.CacheValue{Data: buf}
 	}
 	return m
 }
@@ -969,7 +969,7 @@ func TestMultiGetSet(t *testing.T) {
 		d := rn.GetDigest()
 		rbuf, ok := m[d]
 		require.True(t, ok, "Multi-get failed to return expected digest: %q", d.GetHash())
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		require.Equal(t, d.GetHash(), d2.GetHash(), "d=%v; d2=%v", d, d2)
 	}
@@ -1071,7 +1071,7 @@ func TestSizeLimit(t *testing.T) {
 			for range 150 {
 				r, buf := testdigest.RandomCASResourceBuf(t, 1000)
 				resourceKeys = append(resourceKeys, r)
-				if err := pc.Set(ctx, r, buf); err != nil {
+				if err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 					t.Fatalf("Error setting %q in cache: %s", r.GetDigest().GetHash(), err.Error())
 				}
 			}
@@ -1373,7 +1373,7 @@ func TestCompression_NoEarlyEviction(t *testing.T) {
 	// Write decompressed bytes to the cache. Because blob compression is enabled, pebble should compress before writing
 	for d, blob := range digestBlobs {
 		rn := digest.NewResourceName(d, "", rspb.CacheType_CAS, repb.DigestFunction_SHA256).ToProto()
-		err = pc.Set(ctx, rn, blob)
+		err = pc.Set(ctx, rn, interfaces.CacheValue{Data: blob})
 		require.NoError(t, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1385,7 +1385,7 @@ func TestCompression_NoEarlyEviction(t *testing.T) {
 		rn := digest.NewResourceName(d, "", rspb.CacheType_CAS, repb.DigestFunction_SHA256).ToProto()
 		data, err := pc.Get(ctx, rn)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(blob, data))
+		require.True(t, bytes.Equal(blob, data.Data))
 	}
 }
 
@@ -1473,7 +1473,7 @@ func TestFindMissing(t *testing.T) {
 			notSetR1, _ := testdigest.RandomCASResourceBuf(t, testSize)
 			notSetR2, _ := testdigest.RandomCASResourceBuf(t, testSize)
 
-			err = pc.Set(ctx, r, buf)
+			err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 
 			rns := []*rspb.ResourceName{r, notSetR1, notSetR2}
@@ -1543,7 +1543,7 @@ func TestNoEarlyEviction(t *testing.T) {
 				r, buf := testdigest.RandomCASResourceBuf(t, tc.digestSize)
 				resourceKeys[i] = r
 
-				err := pc.Set(ctx, r, buf)
+				err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 				require.NoError(t, err)
 			}
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1594,7 +1594,7 @@ func TestPartitionMinEvictionAge(t *testing.T) {
 	var resourceKeys []*rspb.ResourceName
 	for i := 0; i < int(maxSizeBytes)/1000*3; i++ {
 		rn, buf := testdigest.RandomCASResourceBuf(t, 1000)
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		resourceKeys = append(resourceKeys, rn)
 	}
 
@@ -1669,7 +1669,7 @@ func TestPartitionJanitorCutoffThreshold(t *testing.T) {
 		resourceKeys := make([]*rspb.ResourceName, 0, n)
 		for range n {
 			rn, buf := testdigest.RandomCASResourceBuf(t, 1000)
-			require.NoError(t, pc.Set(ctx, rn, buf))
+			require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 			resourceKeys = append(resourceKeys, rn)
 		}
 		return resourceKeys
@@ -1775,7 +1775,7 @@ func TestLRU(t *testing.T) {
 					cacheType = rspb.CacheType_AC
 				}
 				r, buf := testdigest.NewRandomResourceAndBuf(t, tc.digestSize, cacheType, "")
-				err := pc.Set(ctx, r, buf)
+				err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 				require.NoError(t, err)
 				lastUsed[r] = clock.Now()
 				resourceKeys = append(resourceKeys, r)
@@ -1808,7 +1808,7 @@ func TestLRU(t *testing.T) {
 					cacheType = rspb.CacheType_AC
 				}
 				r, buf := testdigest.NewRandomResourceAndBuf(t, tc.digestSize, cacheType, "")
-				err := pc.Set(ctx, r, buf)
+				err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 				require.NoError(t, err)
 				lastUsed[r] = clock.Now()
 				resourceKeys = append(resourceKeys, r)
@@ -1923,7 +1923,7 @@ func TestStartupScan(t *testing.T) {
 			for i := range 1000 {
 				remoteInstanceName := fmt.Sprintf("remote-instance-%d", i)
 				r, buf := testdigest.NewRandomResourceAndBuf(t, tc.digestSize, rspb.CacheType_AC, remoteInstanceName)
-				err = pc.Set(ctx, r, buf)
+				err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 				require.NoError(t, err)
 				resources = append(resources, r)
 			}
@@ -1945,7 +1945,7 @@ func TestStartupScan(t *testing.T) {
 				require.NoError(t, err)
 
 				// Compute a digest for the bytes returned.
-				d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+				d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 				require.NoError(t, err)
 				require.Equal(t, r.GetDigest().GetHash(), d2.GetHash())
 			}
@@ -1979,13 +1979,13 @@ func TestDeleteOrphans(t *testing.T) {
 	digests := make(map[string]*digestAndType, 0)
 	for range 1000 {
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 10000, rspb.CacheType_CAS, "remoteInstanceName")
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		digests[r.GetDigest().GetHash()] = &digestAndType{rspb.CacheType_CAS, r.GetDigest()}
 	}
 	for range 1000 {
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 10000, rspb.CacheType_AC, "remoteInstanceName")
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		digests[r.GetDigest().GetHash()] = &digestAndType{rspb.CacheType_AC, r.GetDigest()}
 	}
@@ -2097,7 +2097,7 @@ func TestDeleteEmptyDirs(t *testing.T) {
 	resources := make([]*rspb.ResourceName, 0)
 	for range 1000 {
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 10000, rspb.CacheType_CAS, "remoteInstanceName")
-		err = pc.Set(ctx, r, buf)
+		err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		resources = append(resources, r)
 	}
@@ -2260,7 +2260,7 @@ func openPebbleCache(ctx context.Context, t *testing.T, te *testenv.TestEnv, opt
 	pc.Start()
 	for _, d := range data {
 		r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, d)
-		require.NoError(t, pc.Set(ctx, r, buf))
+		require.NoError(t, pc.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 	}
 	return pc
 }
@@ -2286,7 +2286,7 @@ func TestMigrateVersions(t *testing.T) {
 		for i := range 1000 {
 			remoteInstanceName := fmt.Sprintf("remote-instance-%d", i)
 			r, buf := testdigest.NewRandomResourceAndBuf(t, 1000, rspb.CacheType_CAS, remoteInstanceName)
-			err = pc.Set(ctx, r, buf)
+			err = pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 			digests = append(digests, r.GetDigest())
 		}
@@ -2332,7 +2332,7 @@ func TestMigrateVersions(t *testing.T) {
 				require.NoError(t, err)
 
 				// Compute a digest for the bytes returned.
-				d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+				d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 				require.NoError(t, err)
 				if d.GetHash() != d2.GetHash() {
 					require.Failf(t, "Returned digest %q did not match set value: %q", d2.GetHash(), d.GetHash())
@@ -2476,7 +2476,7 @@ func TestEncryptionUsesSameKeyForFileRecordAndEncryptor(t *testing.T) {
 	defer pc.Stop()
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, pc.Set(ctx, rn, buf))
+	require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	// Make sure the Set operation used only one encryption key.
 	require.Equal(t, int64(1), nKeysGenerated.Load())
@@ -2543,13 +2543,13 @@ func TestEncryption(t *testing.T) {
 				require.NoError(t, err)
 
 				rn, buf := testdigest.RandomCASResourceBuf(t, tc.digestSize)
-				err = pc.Set(ctx, rn, buf)
+				err = pc.Set(ctx, rn, interfaces.CacheValue{Data: buf})
 				if !isKeyAvailable {
 					require.ErrorContains(t, err, "no key available")
 				} else {
 					readBuf, err := pc.Get(ctx, rn)
 					require.NoError(t, err)
-					require.Equal(t, buf, readBuf)
+					require.Equal(t, buf, readBuf.Data)
 				}
 
 				err = pc.Stop()
@@ -2595,14 +2595,14 @@ func TestReadEncryptedWrongDigestSize(t *testing.T) {
 	require.NoError(t, err)
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = pc.Set(ctx, rn, buf)
+	err = pc.Set(ctx, rn, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Pass a different digest size to Get. It should not affect Get.
 	rn.Digest.SizeBytes = 1
 	readBuf, err := pc.Get(ctx, rn)
 	require.NoError(t, err)
-	require.Equal(t, buf, readBuf)
+	require.Equal(t, buf, readBuf.Data)
 
 	err = pc.Stop()
 	require.NoError(t, err)
@@ -2672,20 +2672,20 @@ func TestEncryptedUnencryptedSameDigest(t *testing.T) {
 			anonCtx := getAnonContext(t, te)
 
 			rn, buf := testdigest.RandomCASResourceBuf(t, tc.digestSize)
-			err = pc.Set(anonCtx, rn, buf)
+			err = pc.Set(anonCtx, rn, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
-			err = pc.Set(userCtx, rn, buf)
+			err = pc.Set(userCtx, rn, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 
 			readBuf, err := pc.Get(userCtx, rn)
 			require.NoError(t, err)
-			if !bytes.Equal(buf, readBuf) {
+			if !bytes.Equal(buf, readBuf.Data) {
 				require.FailNow(t, "original text and decrypted text didn't match")
 			}
 
 			readBuf, err = pc.Get(anonCtx, rn)
 			require.NoError(t, err)
-			if !bytes.Equal(buf, readBuf) {
+			if !bytes.Equal(buf, readBuf.Data) {
 				require.FailNow(t, "original text and read text didn't match")
 			}
 			err = pc.Stop()
@@ -2841,7 +2841,7 @@ func benchmarkGetMulti(b *testing.B, pc *pebble_cache.PebbleCache, ctx context.C
 	for range 100 {
 		r, buf := testdigest.NewRandomResourceAndBuf(b, digestSizeBytes, rspb.CacheType_CAS, "" /*instanceName*/)
 		digestKeys = append(digestKeys, r)
-		if err := pc.Set(ctx, r, buf); err != nil {
+		if err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 			b.Fatalf("Error setting %q in cache: %s", r.GetDigest().GetHash(), err.Error())
 		}
 	}
@@ -2906,7 +2906,7 @@ func benchmarkFindMissing(b *testing.B, pc *pebble_cache.PebbleCache, ctx contex
 		r, buf := testdigest.RandomCASResourceBuf(b, digestSizeBytes)
 		digestKeys = append(digestKeys, r)
 		if present {
-			if err := pc.Set(ctx, r, buf); err != nil {
+			if err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 				b.Fatalf("Error setting %q in cache: %s", r.GetDigest().GetHash(), err.Error())
 			}
 		}
@@ -2992,7 +2992,7 @@ func benchmarkContains1(b *testing.B, pc *pebble_cache.PebbleCache, ctx context.
 	for range 100 {
 		r, buf := testdigest.RandomCASResourceBuf(b, digestSizeBytes)
 		digestKeys = append(digestKeys, r)
-		if err := pc.Set(ctx, r, buf); err != nil {
+		if err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 			b.Fatalf("Error setting %q in cache: %s", r.GetDigest().GetHash(), err.Error())
 		}
 	}
@@ -3047,7 +3047,7 @@ func benchmarkSet(b *testing.B, pc *pebble_cache.PebbleCache, ctx context.Contex
 	for n := 0; n < b.N; n++ {
 		r, buf := testdigest.RandomCASResourceBuf(b, digestSizeBytes)
 		b.StartTimer()
-		err := pc.Set(ctx, r, buf)
+		err := pc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		b.StopTimer()
 		if err != nil {
 			b.Fatalf("Error setting %q in cache: %s", r.GetDigest().GetHash(), err.Error())
@@ -3139,7 +3139,7 @@ func TestSampling(t *testing.T) {
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 	anonCtx := getAnonContext(t, te)
-	err = pc.Set(anonCtx, rn, buf)
+	err = pc.Set(anonCtx, rn, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Advance time (to force newer atime) and write the same digest
@@ -3147,7 +3147,7 @@ func TestSampling(t *testing.T) {
 	// unencrypted key and come before the unencrypted key in lexicographical
 	// order.
 	clock.Advance(newerAtimeGap)
-	err = pc.Set(ctx, rn, buf)
+	err = pc.Set(ctx, rn, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Write some random digests as well.
@@ -3155,7 +3155,7 @@ func TestSampling(t *testing.T) {
 	for range 10 {
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		anonCtx := getAnonContext(t, te)
-		err = pc.Set(anonCtx, rn, buf)
+		err = pc.Set(anonCtx, rn, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		randomResources = append(randomResources, rn)
 	}
@@ -3271,7 +3271,7 @@ func TestGCSBlobStorage(t *testing.T) {
 	// Write some data.
 	var written []*rspb.ResourceName
 	for rn, buf := range sampleData {
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		written = append(written, rn)
 	}
 
@@ -3357,7 +3357,7 @@ func TestReadReference(t *testing.T) {
 
 	// Blobs at or above minGCSFileSize live in GCS and are referenceable.
 	gcsRN, gcsBuf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, pc.Set(ctx, gcsRN, gcsBuf))
+	require.NoError(t, pc.Set(ctx, gcsRN, interfaces.CacheValue{Data: gcsBuf}))
 
 	ref, err := pc.ReadReference(ctx, gcsRN)
 	require.NoError(t, err)
@@ -3382,12 +3382,12 @@ func TestReadReference(t *testing.T) {
 	// Inlined blobs and blobs on local disk are not in shared storage, so
 	// they have no reference.
 	inlineRN, inlineBuf := testdigest.RandomCASResourceBuf(t, 1)
-	require.NoError(t, pc.Set(ctx, inlineRN, inlineBuf))
+	require.NoError(t, pc.Set(ctx, inlineRN, interfaces.CacheValue{Data: inlineBuf}))
 	_, err = pc.ReadReference(ctx, inlineRN)
 	require.True(t, status.IsNotFoundError(err), "expected NotFound, got %v", err)
 
 	diskRN, diskBuf := testdigest.RandomCASResourceBuf(t, 50)
-	require.NoError(t, pc.Set(ctx, diskRN, diskBuf))
+	require.NoError(t, pc.Set(ctx, diskRN, interfaces.CacheValue{Data: diskBuf}))
 	_, err = pc.ReadReference(ctx, diskRN)
 	require.True(t, status.IsNotFoundError(err), "expected NotFound, got %v", err)
 
@@ -3462,9 +3462,9 @@ func TestCreateReference(t *testing.T) {
 	// A cache that stores the reference takes ownership of the staged blob,
 	// and the blob becomes readable from it.
 	require.NoError(t, pc.WriteReference(ctx, ref, gcsRN, false /*=mustClone*/))
-	got, err = pc.Get(ctx, gcsRN)
+	gotVal, err := pc.Get(ctx, gcsRN)
 	require.NoError(t, err)
-	require.Equal(t, gcsBuf, got)
+	require.Equal(t, gcsBuf, gotVal.Data)
 
 	// Blobs below minGCSFileSize cannot be referenced, and nothing is
 	// written anywhere for them.
@@ -3529,7 +3529,7 @@ func TestGCSBlobStorageOverwriteObjects(t *testing.T) {
 	// Write some sample data
 	var written []*rspb.ResourceName
 	for rn, buf := range sampleData {
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		written = append(written, rn)
 	}
 
@@ -3539,7 +3539,7 @@ func TestGCSBlobStorageOverwriteObjects(t *testing.T) {
 	// Rewrite all the objects, under the same name.
 	// This should have the effect of resetting the TTL.
 	for rn, buf := range sampleData {
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 	}
 
 	// Bump the clock past the initial TTL and ensure
@@ -3597,7 +3597,7 @@ func TestGCSAtimeUpdateThreshold(t *testing.T) {
 	writesBefore := pebbleGCSOps(t, "write")
 	atimeUpdatesBefore := pebbleGCSOps(t, "update_atime")
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, pc.Set(ctx, rn, buf))
+	require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 	require.Equal(t, writesBefore+1, pebbleGCSOps(t, "write"))
 
 	// Writing the object sets its custom time; it does not call UpdateCustomTime.
@@ -3745,7 +3745,7 @@ func TestCacheStaysBelowConfiguredSize(t *testing.T) {
 			// in 1000 byte blobs.
 			for i := 0; i < int(tc.opts.MaxSizeBytes)/1000*3; i++ {
 				rn, buf := testdigest.RandomCASResourceBuf(t, 1000)
-				require.NoError(t, pc.Set(ctx, rn, buf))
+				require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 			}
 
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -3821,7 +3821,7 @@ func TestGCSBlobStorageReadAfterTTL(t *testing.T) {
 	// Write some data.
 	var written []*rspb.ResourceName
 	for rn, buf := range sampleData {
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		written = append(written, rn)
 	}
 
@@ -3869,7 +3869,7 @@ func TestAtimeUpdater(t *testing.T) {
 
 	// Create the resource name that we'll update
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, pc.Set(ctx, r, buf))
+	require.NoError(t, pc.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 
 	// Register updater now to prevent calling when the file was created above
 	updater := fakeAtimeUpdater{calls: &atomic.Int32{}}
@@ -3905,7 +3905,7 @@ func TestAtimeUpdaterSkipRemote(t *testing.T) {
 	defer pc.Stop()
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, pc.Set(ctx, r, buf))
+	require.NoError(t, pc.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 
 	updater := fakeAtimeUpdater{calls: &atomic.Int32{}}
 	pc.RegisterAtimeUpdater(updater)
@@ -4023,22 +4023,22 @@ func expectContentPresent(t *testing.T, ctx context.Context, c interfaces.Cache,
 	t.Helper()
 	got, err := c.Get(ctx, rn)
 	require.NoError(t, err, "Get")
-	require.Equal(t, data, got, "Get")
+	require.Equal(t, data, got.Data, "Get")
 
 	got, _, err = c.GetWithMetadata(ctx, rn)
 	require.NoError(t, err, "GetWithMetadata")
-	require.Equal(t, data, got, "GetWithMetadata")
+	require.Equal(t, data, got.Data, "GetWithMetadata")
 
 	multi, err := c.GetMulti(ctx, []*rspb.ResourceName{rn})
 	require.NoError(t, err, "GetMulti")
-	require.Equal(t, data, multi[rn.GetDigest()], "GetMulti")
+	require.Equal(t, data, multi[rn.GetDigest()].Data, "GetMulti")
 
 	rc, err := c.Reader(ctx, rn, 0, 0)
 	require.NoError(t, err, "Reader")
-	got, err = io.ReadAll(rc)
+	readBuf, err := io.ReadAll(rc)
 	require.NoError(t, err, "Reader.ReadAll")
 	require.NoError(t, rc.Close(), "Reader.Close")
-	require.Equal(t, data, got, "Reader")
+	require.Equal(t, data, readBuf, "Reader")
 }
 
 // expectContentNotFound asserts that the content-returning read methods all
@@ -4053,7 +4053,7 @@ func expectContentNotFound(t *testing.T, ctx context.Context, c interfaces.Cache
 
 	multi, err := c.GetMulti(ctx, []*rspb.ResourceName{rn})
 	require.NoError(t, err, "GetMulti")
-	require.Nil(t, multi[rn.GetDigest()], "GetMulti")
+	require.NotContains(t, multi, rn.GetDigest(), "GetMulti")
 
 	rc, err := c.Reader(ctx, rn, 0, 0)
 	require.True(t, status.IsNotFoundError(err), "Reader: %v", err)
@@ -4091,13 +4091,13 @@ func TestPebbleGCSBlobPresent(t *testing.T) {
 		{
 			name: "set",
 			setup: func(t *testing.T, ctx context.Context, c interfaces.Cache, rn *rspb.ResourceName, data []byte) {
-				require.NoError(t, c.Set(ctx, rn, data))
+				require.NoError(t, c.Set(ctx, rn, interfaces.CacheValue{Data: data}))
 			},
 		},
 		{
 			name: "set_multi",
 			setup: func(t *testing.T, ctx context.Context, c interfaces.Cache, rn *rspb.ResourceName, data []byte) {
-				require.NoError(t, c.SetMulti(ctx, map[*rspb.ResourceName][]byte{rn: data}))
+				require.NoError(t, c.SetMulti(ctx, map[*rspb.ResourceName]interfaces.CacheValue{rn: {Data: data}}))
 			},
 		},
 		{
@@ -4132,7 +4132,7 @@ func TestPebbleGCSBlobMissingAfterDelete(t *testing.T) {
 	ctx := getAnonContext(t, te)
 	rn, data := testdigest.RandomCASResourceBuf(t, 100)
 
-	require.NoError(t, c.Set(ctx, rn, data))
+	require.NoError(t, c.Set(ctx, rn, interfaces.CacheValue{Data: data}))
 	require.NoError(t, c.Delete(ctx, rn))
 
 	expectMetadataMissing(t, ctx, c, rn)
@@ -4146,7 +4146,7 @@ func TestPebbleGCSBackingObjectDeleted(t *testing.T) {
 	ctx := getAnonContext(t, te)
 	rn, data := testdigest.RandomCASResourceBuf(t, 100)
 
-	require.NoError(t, c.Set(ctx, rn, data))
+	require.NoError(t, c.Set(ctx, rn, interfaces.CacheValue{Data: data}))
 	require.NoError(t, gcs.DeleteAllBlobs(ctx))
 
 	// Metadata reads are answered from the local index, which still has the
@@ -4164,7 +4164,7 @@ func TestPebbleGCSBackingReadUnavailable(t *testing.T) {
 	ctx := getAnonContext(t, te)
 	rn, data := testdigest.RandomCASResourceBuf(t, 100)
 
-	require.NoError(t, c.Set(ctx, rn, data))
+	require.NoError(t, c.Set(ctx, rn, interfaces.CacheValue{Data: data}))
 	gcs.SetReadError(status.UnavailableError("gcs read unavailable"))
 
 	expectMetadataPresent(t, ctx, c, rn)
@@ -4179,14 +4179,14 @@ func TestPebbleGCSWriteFaults(t *testing.T) {
 		{
 			name: "set",
 			setup: func(t *testing.T, ctx context.Context, c interfaces.Cache, rn *rspb.ResourceName, data []byte) {
-				err := c.Set(ctx, rn, data)
+				err := c.Set(ctx, rn, interfaces.CacheValue{Data: data})
 				require.Error(t, err)
 			},
 		},
 		{
 			name: "set_multi",
 			setup: func(t *testing.T, ctx context.Context, c interfaces.Cache, rn *rspb.ResourceName, data []byte) {
-				err := c.SetMulti(ctx, map[*rspb.ResourceName][]byte{rn: data})
+				err := c.SetMulti(ctx, map[*rspb.ResourceName]interfaces.CacheValue{rn: {Data: data}})
 				require.Error(t, err)
 			},
 		},
@@ -4271,7 +4271,7 @@ func TestDereference(t *testing.T) {
 		pc, _ := newGCSBackedCache(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := pc.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, repb.Compressor_IDENTITY, ref.GetMetadata().GetFileRecord().GetCompressor())
@@ -4299,7 +4299,7 @@ func TestDereference(t *testing.T) {
 		pc, _ := newGCSBackedCache(t, te, alwaysAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := pc.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, repb.Compressor_ZSTD, ref.GetMetadata().GetFileRecord().GetCompressor())
@@ -4327,7 +4327,7 @@ func TestDereference(t *testing.T) {
 		pc, _ := newGCSBackedCache(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := pc.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, repb.Compressor_IDENTITY, ref.GetMetadata().GetFileRecord().GetCompressor())
@@ -4351,7 +4351,7 @@ func TestDereference(t *testing.T) {
 		pc, _ := newGCSBackedCache(t, te, alwaysAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := pc.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
@@ -4381,7 +4381,7 @@ func TestDereference(t *testing.T) {
 		pc, mockGCS := newGCSBackedCache(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := pc.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
@@ -4415,7 +4415,7 @@ func TestDereference(t *testing.T) {
 		pc, _ := newGCSBackedCache(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, pc.Set(ctx, rn, buf))
+		require.NoError(t, pc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := pc.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		// The reference must carry the encryption metadata needed to
@@ -4487,7 +4487,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, _ := setup(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
@@ -4495,7 +4495,7 @@ func TestWriteReference(t *testing.T) {
 		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
 		got, err := dst.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, buf, got)
+		require.Equal(t, buf, got.Data)
 
 		// The accepting cache points directly at the referenced blob.
 		dstRef, err := dst.ReadReference(ctx, rn)
@@ -4511,7 +4511,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, clock := setup(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
@@ -4540,7 +4540,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, _ := setup(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
@@ -4552,7 +4552,7 @@ func TestWriteReference(t *testing.T) {
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 		got, err := src.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, buf, got)
+		require.Equal(t, buf, got.Data)
 	})
 
 	t.Run("shared blob survives delete", func(t *testing.T) {
@@ -4562,7 +4562,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, _ := setup(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().Shared = true
@@ -4580,7 +4580,7 @@ func TestWriteReference(t *testing.T) {
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 		got, err := src.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, buf, got)
+		require.Equal(t, buf, got.Data)
 	})
 
 	t.Run("clone", func(t *testing.T) {
@@ -4590,7 +4590,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, _ := setup(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
@@ -4599,7 +4599,7 @@ func TestWriteReference(t *testing.T) {
 		require.Equal(t, clonesBefore+1, pebbleGCSOps(t, "clone"))
 		got, err := dst.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, buf, got)
+		require.Equal(t, buf, got.Data)
 
 		// The accepting cache stored its own copy of the blob; the source
 		// cache's blob is untouched.
@@ -4609,7 +4609,7 @@ func TestWriteReference(t *testing.T) {
 		require.True(t, strings.HasPrefix(blobName(dstRef), "app-dst/"), "unexpected blob name %q", blobName(dstRef))
 		got, err = src.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, buf, got)
+		require.Equal(t, buf, got.Data)
 	})
 
 	t.Run("zstd stored blob", func(t *testing.T) {
@@ -4619,7 +4619,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, _ := setup(t, te, alwaysAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, repb.Compressor_ZSTD, ref.GetMetadata().GetFileRecord().GetCompressor())
@@ -4629,7 +4629,7 @@ func TestWriteReference(t *testing.T) {
 		require.NoError(t, dst.WriteReference(ctx, ref, rn, true /*=mustClone*/))
 		got, err := dst.Get(ctx, rn)
 		require.NoError(t, err)
-		require.Equal(t, buf, got)
+		require.Equal(t, buf, got.Data)
 	})
 
 	t.Run("digest mismatch", func(t *testing.T) {
@@ -4639,7 +4639,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, _ := setup(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
@@ -4668,7 +4668,7 @@ func TestWriteReference(t *testing.T) {
 		src, dst, clock := setup(t, te, minAutoZstd)
 
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
+		require.NoError(t, src.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
@@ -4702,7 +4702,7 @@ func TestWriteReference(t *testing.T) {
 		// Mint a reference from an unencrypted write.
 		anonCtx := getAnonContext(t, te)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(anonCtx, rn, buf))
+		require.NoError(t, src.Set(anonCtx, rn, interfaces.CacheValue{Data: buf}))
 		ref, err := src.ReadReference(anonCtx, rn)
 		require.NoError(t, err)
 		require.Nil(t, ref.GetMetadata().GetEncryptionMetadata())

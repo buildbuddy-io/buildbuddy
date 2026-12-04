@@ -38,7 +38,7 @@ func TestAvgChunkSizeDefault(t *testing.T) {
 	require.Equal(t, int64(4*1024*1024), chunking.MaxChunkSizeBytes())
 }
 
-func (c *getMultiBatchRecordingCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *getMultiBatchRecordingCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	c.batchSizes = append(c.batchSizes, len(resources))
 	c.batches = append(c.batches, resources)
 	return c.Cache.GetMulti(ctx, resources)
@@ -162,9 +162,9 @@ func TestGetBlobRejectsForgedManifestSizes(t *testing.T) {
 	cache := te.GetCache()
 
 	firstChunkRN, firstChunkData := testdigest.RandomCASResourceBuf(t, 128)
-	require.NoError(t, cache.Set(ctx, firstChunkRN, firstChunkData))
+	require.NoError(t, cache.Set(ctx, firstChunkRN, interfaces.CacheValue{Data: firstChunkData}))
 	lastChunkRN, lastChunkData := testdigest.RandomCASResourceBuf(t, 128)
-	require.NoError(t, cache.Set(ctx, lastChunkRN, lastChunkData))
+	require.NoError(t, cache.Set(ctx, lastChunkRN, interfaces.CacheValue{Data: lastChunkData}))
 	const chunkCount = 21
 	firstForgedChunkDigest := &repb.Digest{
 		Hash:      firstChunkRN.GetDigest().GetHash(),
@@ -286,7 +286,7 @@ func TestStoreAndLoad(t *testing.T) {
 				buf := make([]byte, len(data))
 				copy(buf, data)
 				rn := digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256)
-				if err := cache.Set(ctx, rn.ToProto(), buf); err != nil {
+				if err := cache.Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: buf}); err != nil {
 					return err
 				}
 				chunkDigests = append(chunkDigests, d)
@@ -349,7 +349,7 @@ func TestStore_MissingChunk(t *testing.T) {
 		buf := make([]byte, len(data))
 		copy(buf, data)
 		rn := digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256)
-		if err := cache.Set(ctx, rn.ToProto(), buf); err != nil {
+		if err := cache.Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: buf}); err != nil {
 			return err
 		}
 		chunkDigests = append(chunkDigests, d)
@@ -423,8 +423,8 @@ func TestStore_ErrGroupContextCancellation(t *testing.T) {
 	chunk1RN, chunk1Data := testdigest.RandomCASResourceBuf(t, 100)
 	chunk2RN, chunk2Data := testdigest.RandomCASResourceBuf(t, 150)
 
-	require.NoError(t, wrapper.Set(ctx, chunk1RN, chunk1Data))
-	require.NoError(t, wrapper.Set(ctx, chunk2RN, chunk2Data))
+	require.NoError(t, wrapper.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1Data}))
+	require.NoError(t, wrapper.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2Data}))
 
 	allData := append(chunk1Data, chunk2Data...)
 	blobDigest, err := digest.Compute(bytes.NewReader(allData), repb.DigestFunction_SHA256)
@@ -451,7 +451,7 @@ type contextCheckingCache struct {
 	setWasCalled      bool
 }
 
-func (c *contextCheckingCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *contextCheckingCache) Set(ctx context.Context, r *rspb.ResourceName, data interfaces.CacheValue) error {
 	if c.checkContextOnSet {
 		c.setWasCalled = true
 		require.NoError(c.t, ctx.Err())
@@ -469,9 +469,9 @@ func TestStore_SharedValidationMarkerIsManifestSpecific(t *testing.T) {
 	chunk1RN, chunk1Data := testdigest.RandomCASResourceBuf(t, 100)
 	chunk2RN, chunk2Data := testdigest.RandomCASResourceBuf(t, 150)
 	chunk3RN, chunk3Data := testdigest.RandomCASResourceBuf(t, 200)
-	require.NoError(t, cache.Set(ctx, chunk1RN, chunk1Data))
-	require.NoError(t, cache.Set(ctx, chunk2RN, chunk2Data))
-	require.NoError(t, cache.Set(ctx, chunk3RN, chunk3Data))
+	require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1Data}))
+	require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2Data}))
+	require.NoError(t, cache.Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3Data}))
 
 	validData := append(chunk1Data, chunk2Data...)
 	blobDigest, err := digest.Compute(bytes.NewReader(validData), repb.DigestFunction_SHA256)
@@ -538,8 +538,8 @@ func TestMissingChunkChecker(t *testing.T) {
 	chunk2RN, chunk2Data := testdigest.RandomCASResourceBuf(t, 150)
 	chunk3RN, chunk3Data := testdigest.RandomCASResourceBuf(t, 200)
 
-	require.NoError(t, trackingCache.Set(ctx, chunk1RN, chunk1Data))
-	require.NoError(t, trackingCache.Set(ctx, chunk2RN, chunk2Data))
+	require.NoError(t, trackingCache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1Data}))
+	require.NoError(t, trackingCache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2Data}))
 
 	allData := append(append(chunk1Data, chunk2Data...), chunk3Data...)
 	blobDigest, err := digest.Compute(bytes.NewReader(allData), repb.DigestFunction_SHA256)
@@ -596,8 +596,8 @@ func TestMissingChunkChecker_Concurrent(t *testing.T) {
 	chunk1RN, chunk1Data := testdigest.RandomCASResourceBuf(t, 100)
 	chunk2RN, chunk2Data := testdigest.RandomCASResourceBuf(t, 150)
 	chunk3RN, _ := testdigest.RandomCASResourceBuf(t, 200) // never stored, so missing
-	require.NoError(t, cache.Set(ctx, chunk1RN, chunk1Data))
-	require.NoError(t, cache.Set(ctx, chunk2RN, chunk2Data))
+	require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1Data}))
+	require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2Data}))
 
 	blobDigest, err := digest.Compute(bytes.NewReader([]byte("blob")), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
@@ -677,7 +677,7 @@ func BenchmarkStore(b *testing.B) {
 				require.NoError(b, err)
 				chunkDigests = append(chunkDigests, d)
 				rn := digest.NewCASResourceName(d, "bench", repb.DigestFunction_SHA256)
-				require.NoError(b, cache.Set(ctx, rn.ToProto(), chunk))
+				require.NoError(b, cache.Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: chunk}))
 			}
 
 			cm := &chunking.Manifest{
@@ -717,7 +717,7 @@ func (c *slowReaderOpenAndReadCache) Reader(ctx context.Context, r *rspb.Resourc
 	}, nil
 }
 
-func (c *slowReaderOpenAndReadCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *slowReaderOpenAndReadCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	if err := sleepWithContext(ctx, c.openDelay+c.readDelay); err != nil {
 		return nil, err
 	}

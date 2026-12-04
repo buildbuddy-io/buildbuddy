@@ -105,7 +105,7 @@ func TestIsolation(t *testing.T) {
 
 		// Set() the bytes in cache1.
 		d := r1.GetDigest()
-		err := mc.Set(ctx, r1, buf)
+		err := mc.Set(ctx, r1, interfaces.CacheValue{Data: buf})
 		if err != nil {
 			t.Fatalf("Error setting %q in cache: %s", d.GetHash(), err.Error())
 		}
@@ -119,7 +119,7 @@ func TestIsolation(t *testing.T) {
 			}
 
 			// Compute a digest for the bytes returned.
-			d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+			d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 			if err != nil {
 				t.Fatalf("Error computing digest: %s", err.Error())
 			}
@@ -151,7 +151,7 @@ func TestGetSet(t *testing.T) {
 		r, buf := testdigest.RandomCASResourceBuf(t, testSize)
 
 		// Set() the bytes in the cache.
-		err := mc.Set(ctx, r, buf)
+		err := mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		if err != nil {
 			t.Fatalf("Error setting %q in cache: %s", r.GetDigest().GetHash(), err.Error())
 		}
@@ -162,7 +162,7 @@ func TestGetSet(t *testing.T) {
 		}
 
 		// Compute a digest for the bytes returned.
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		if r.GetDigest().GetHash() != d2.GetHash() {
 			t.Fatalf("Returned digest %q did not match set value: %q", d2.GetHash(), r.GetDigest().GetHash())
@@ -170,11 +170,11 @@ func TestGetSet(t *testing.T) {
 	}
 }
 
-func randomResources(t *testing.T, sizes ...int64) map[*rspb.ResourceName][]byte {
-	m := make(map[*rspb.ResourceName][]byte)
+func randomResources(t *testing.T, sizes ...int64) map[*rspb.ResourceName]interfaces.CacheValue {
+	m := make(map[*rspb.ResourceName]interfaces.CacheValue)
 	for _, size := range sizes {
 		r, buf := testdigest.RandomCASResourceBuf(t, size)
-		m[r] = buf
+		m[r] = interfaces.CacheValue{Data: buf}
 	}
 	return m
 }
@@ -203,7 +203,7 @@ func TestMultiGetSet(t *testing.T) {
 		if !ok {
 			t.Fatalf("Multi-get failed to return expected digest: %q", rn.GetDigest().GetHash())
 		}
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -260,7 +260,7 @@ func TestReadOffsetLimit(t *testing.T) {
 	ctx := getAnonContext(t)
 	size := int64(10)
 	r, buf := testdigest.RandomCASResourceBuf(t, size)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	offset := int64(2)
@@ -304,7 +304,7 @@ func TestSizeLimit(t *testing.T) {
 			t.Fatalf("Error getting %q from cache: %s", r.GetDigest().GetHash(), err.Error())
 		}
 		// Compute a digest for the bytes returned.
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		if r.GetDigest().GetHash() != d2.GetHash() {
 			t.Fatalf("Returned digest %q did not match set value: %q", d2.GetHash(), r.GetDigest().GetHash())
@@ -338,7 +338,7 @@ func TestLRU(t *testing.T) {
 	// Now write one more digest, which should evict the oldest digest,
 	// (the second one we wrote).
 	r, buf := testdigest.RandomCASResourceBuf(t, 400)
-	if err := mc.Set(ctx, r, buf); err != nil {
+	if err := mc.Set(ctx, r, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 	digestKeys = append(digestKeys, r)
@@ -357,7 +357,7 @@ func TestLRU(t *testing.T) {
 			t.Fatalf("Error getting %q from cache: %s", r.GetDigest().GetHash(), err.Error())
 		}
 		// Compute a digest for the bytes returned.
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		if r.GetDigest().GetHash() != d2.GetHash() {
 			t.Fatalf("Returned digest %q did not match set value: %q", d2.GetHash(), r.GetDigest().GetHash())
@@ -389,7 +389,7 @@ func TestAtimeUpdater(t *testing.T) {
 	mc.RegisterAtimeUpdater(updater)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, mc.Set(ctx, r, buf))
+	require.NoError(t, mc.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 
 	// Make sure .Contains() triggers an atime update
 	ok, err := mc.Contains(ctx, r)

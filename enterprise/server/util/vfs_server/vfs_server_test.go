@@ -80,7 +80,7 @@ func setFile(t *testing.T, env *testenv.TestEnv, ctx context.Context, instanceNa
 		CacheType:    rspb.CacheType_CAS,
 		InstanceName: instanceName,
 	}
-	env.GetCache().Set(ctx, r, dataBytes)
+	env.GetCache().Set(ctx, r, interfaces.CacheValue{Data: dataBytes})
 	t.Logf("Added digest %s/%d to cache (content: %q)", d.GetHash(), d.GetSizeBytes(), data)
 	return d
 }

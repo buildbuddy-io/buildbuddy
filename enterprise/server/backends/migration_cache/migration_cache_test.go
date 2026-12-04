@@ -141,7 +141,7 @@ func waitForValue(ctx context.Context, destCache interfaces.Cache, r *rspb.Resou
 			return err
 		}
 
-		if bytes.Equal(actual, expected) {
+		if bytes.Equal(actual.Data, expected) {
 			return nil
 		}
 
@@ -157,22 +157,22 @@ type errorCache struct {
 	calls atomic.Int64
 }
 
-func (c *errorCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *errorCache) Set(ctx context.Context, r *rspb.ResourceName, data interfaces.CacheValue) error {
 	c.calls.Add(1)
 	return errors.New("error cache set err")
 }
 
-func (c *errorCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (c *errorCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	c.calls.Add(1)
 	return errors.New("error cache set multi err")
 }
 
-func (c *errorCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *errorCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	c.calls.Add(1)
-	return nil, errors.New("error cache get err")
+	return interfaces.CacheValue{}, errors.New("error cache get err")
 }
 
-func (c *errorCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *errorCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	c.calls.Add(1)
 	return nil, errors.New("error cache get multi err")
 }
@@ -223,11 +223,11 @@ func TestACIsolation(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r1, buf1 := testdigest.RandomACResourceBuf(t, 10)
-	require.NoError(t, mc.Set(ctx, r1, buf1))
+	require.NoError(t, mc.Set(ctx, r1, interfaces.CacheValue{Data: buf1}))
 
 	got1, err := mc.Get(ctx, r1)
 	require.NoError(t, err)
-	require.Equal(t, buf1, got1)
+	require.Equal(t, buf1, got1.Data)
 
 	// Data should not be in CAS cache
 	gotCAS, err := mc.Get(ctx, &rspb.ResourceName{
@@ -235,7 +235,7 @@ func TestACIsolation(t *testing.T) {
 		CacheType: rspb.CacheType_CAS,
 	})
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, gotCAS)
+	require.Nil(t, gotCAS.Data)
 }
 
 func TestACIsolation_RemoteInstanceName(t *testing.T) {
@@ -252,16 +252,16 @@ func TestACIsolation_RemoteInstanceName(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf1 := testdigest.NewRandomResourceAndBuf(t, 100, rspb.CacheType_AC, "remote")
-	require.NoError(t, mc.Set(ctx, r, buf1))
+	require.NoError(t, mc.Set(ctx, r, interfaces.CacheValue{Data: buf1}))
 
 	got1, err := mc.Get(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, buf1, got1)
+	require.Equal(t, buf1, got1.Data)
 
 	// Data should not be in CAS cache
 	gotCAS, err := mc.Get(ctx, digest.NewResourceName(r.GetDigest(), "remote", rspb.CacheType_CAS, r.GetDigestFunction()).ToProto())
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, gotCAS)
+	require.Nil(t, gotCAS.Data)
 }
 
 func TestSet_DoubleWrite(t *testing.T) {
@@ -278,19 +278,19 @@ func TestSet_DoubleWrite(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Verify data was written to both caches
 	srcData, err := srcCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.NotNil(t, srcData)
+	require.NotNil(t, srcData.Data)
 
 	destData, err := destCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.NotNil(t, destData)
+	require.NotNil(t, destData.Data)
 
-	require.True(t, bytes.Equal(srcData, destData))
+	require.True(t, bytes.Equal(srcData.Data, destData.Data))
 }
 
 func TestSet_DestWriteErr(t *testing.T) {
@@ -304,13 +304,13 @@ func TestSet_DestWriteErr(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Verify data was successfully written to src cache
 	srcData, err := srcCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, buf, srcData)
+	require.Equal(t, buf, srcData.Data)
 }
 
 func TestSet_SrcWriteErr(t *testing.T) {
@@ -324,14 +324,14 @@ func TestSet_SrcWriteErr(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.Error(t, err)
 
 	// Verify data wasn't committed to the dest cache.
 	destData, err := destCache.Get(ctx, r)
 	require.Error(t, err)
 	require.True(t, status.IsNotFoundError(err))
-	require.Nil(t, destData)
+	require.Nil(t, destData.Data)
 }
 
 func TestSet_SrcAndDestWriteErr(t *testing.T) {
@@ -343,7 +343,7 @@ func TestSet_SrcAndDestWriteErr(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err := mc.Set(ctx, r, buf)
+	err := mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.Error(t, err)
 }
 
@@ -366,23 +366,23 @@ func TestAsyncWrite_ACValueChanged(t *testing.T) {
 	defer mc.Stop()
 
 	r, buf := testdigest.RandomACResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	srcData, err := srcCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, buf, srcData)
+	require.Equal(t, buf, srcData.Data)
 
 	require.NoError(t, waitForValue(ctx, destCache, r, buf))
 
 	// Write a new value and make sure it gets copied too.
 	_, buf = testdigest.RandomACResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	srcData, err = srcCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, buf, srcData)
+	require.Equal(t, buf, srcData.Data)
 
 	require.NoError(t, waitForValue(ctx, destCache, r, buf))
 }
@@ -431,12 +431,12 @@ func TestAsyncWrite_SrcIsSlow(t *testing.T) {
 	defer mc.Stop()
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	srcData, err := srcCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.Equal(t, buf, srcData)
+	require.Equal(t, buf, srcData.Data)
 
 	require.NoError(t, waitForValue(ctx, destCache, r, buf))
 }
@@ -469,11 +469,11 @@ func TestAsyncWrite_SrcFails(t *testing.T) {
 
 	r, buf := testdigest.RandomACResourceBuf(t, 100)
 	// Write to the src cache directly to avoid the simulated write failure.
-	err = srcCache.Set(ctx, r, buf)
+	err = srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// This will fail to write to src cache, and so shouldn't copy to dest cache.
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.Error(t, err)
 
 	require.Error(t, waitForValue(ctx, destCache, r, buf))
@@ -497,13 +497,13 @@ func TestGetSet(t *testing.T) {
 	}
 	for _, testSize := range testSizes {
 		r, buf := testdigest.RandomCASResourceBuf(t, testSize)
-		err = mc.Set(ctx, r, buf)
+		err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err, "error setting digest in cache")
 
 		// Get() the bytes from the cache.
 		rbuf, err := mc.Get(ctx, r)
 		require.NoError(t, err)
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		require.True(t, r.GetDigest().GetHash() == d2.GetHash())
 	}
@@ -524,12 +524,12 @@ func TestGet_DoubleRead(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	data, err := mc.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 }
 
 func TestGet_DestReadErr(t *testing.T) {
@@ -545,13 +545,13 @@ func TestGet_DestReadErr(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Should return data from src cache without error
 	data, err := mc.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 }
 
 func TestGet_SrcReadErr(t *testing.T) {
@@ -568,13 +568,13 @@ func TestGet_SrcReadErr(t *testing.T) {
 
 	// Write data to dest cache only
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = destCache.Set(ctx, r, buf)
+	err = destCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Should return error
 	data, err := mc.Get(ctx, r)
 	require.Error(t, err)
-	require.Nil(t, data)
+	require.Nil(t, data.Data)
 }
 
 func TestGetSet_EmptyData(t *testing.T) {
@@ -592,12 +592,12 @@ func TestGetSet_EmptyData(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, _ := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, []byte{})
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: []byte{}})
 	require.NoError(t, err)
 
 	data, err := mc.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal([]byte{}, data))
+	require.True(t, bytes.Equal([]byte{}, data.Data))
 }
 
 // TestCopyDataInBackground ensures that the copy queue works even when there
@@ -640,13 +640,13 @@ func TestCopyDataInBackground(t *testing.T) {
 			for range numTests {
 				eg.Go(func() error {
 					r, buf := testdigest.RandomCASResourceBuf(t, 100)
-					err := srcCache.Set(ctx, r, buf)
+					err := srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 					require.NoError(t, err)
 
 					// Get should queue copy in background
 					data, err := mc.Get(ctx, r)
 					require.NoError(t, err)
-					require.True(t, bytes.Equal(buf, data))
+					require.True(t, bytes.Equal(buf, data.Data))
 
 					// Expect copy
 					waitForCopy(t, ctx, destCache, r)
@@ -687,14 +687,14 @@ func TestCopyDataInBackground_ExceedsCopyChannelSize(t *testing.T) {
 			lock.Lock()
 			defer lock.Unlock()
 
-			err = srcCache.Set(ctx, r, buf)
+			err = srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 
 			// We should exceed the copy channel size, but should not prevent us from continuing
 			// to read from the cache
 			data, err := mc.Get(ctx, r)
 			require.NoError(t, err)
-			require.True(t, bytes.Equal(buf, data))
+			require.True(t, bytes.Equal(buf, data.Data))
 			return nil
 		})
 	}
@@ -733,13 +733,13 @@ func TestCopyDataInBackground_RateLimitMax(t *testing.T) {
 			lock.Lock()
 			defer lock.Unlock()
 
-			err = srcCache.Set(ctx, r, buf)
+			err = srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 
 			// Get should queue copy in background
 			data, err := mc.Get(ctx, r)
 			require.NoError(t, err)
-			require.True(t, bytes.Equal(buf, data))
+			require.True(t, bytes.Equal(buf, data.Data))
 
 			// Expect copy
 			waitForCopy(t, ctx, destCache, r)
@@ -775,7 +775,7 @@ func TestCopyDataInBackground_RateLimitMin(t *testing.T) {
 	resources := make(map[*rspb.ResourceName][]byte, writeCount)
 	for range writeCount {
 		r, buf := testdigest.RandomCASResourceBuf(t, 100)
-		err := srcCache.Set(ctx, r, buf)
+		err := srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 		resources[r] = buf
 	}
@@ -784,7 +784,7 @@ func TestCopyDataInBackground_RateLimitMin(t *testing.T) {
 		// Get should queue copy in background
 		data, err := mc.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(buf, data))
+		require.True(t, bytes.Equal(buf, data.Data))
 
 		// Expect copy
 		waitForCopy(t, ctx, destCache, r)
@@ -829,21 +829,21 @@ func TestCopyDataInBackground_AuthenticatedUser(t *testing.T) {
 
 	// Save data to different isolations in src cache
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = srcCache.Set(authenticatedCtx, r, buf)
+	err = srcCache.Set(authenticatedCtx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	r2, buf2 := testdigest.NewRandomResourceAndBuf(t, 100, rspb.CacheType_AC, "dog")
-	err = srcCache.Set(authenticatedCtx, r2, buf2)
+	err = srcCache.Set(authenticatedCtx, r2, interfaces.CacheValue{Data: buf2})
 	require.NoError(t, err)
 
 	//Call get so the digests are copied to the destination cache
 	data, err := mc.Get(authenticatedCtx, r2)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf2, data))
+	require.True(t, bytes.Equal(buf2, data.Data))
 
 	data, err = mc.Get(authenticatedCtx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 
 	// Verify data was copied to correct isolation in destination cache
 	eg := errgroup.Group{}
@@ -885,21 +885,21 @@ func TestCopyDataInBackground_MultipleIsolations(t *testing.T) {
 
 	// Save data to different isolations in src cache
 	r, buf := testdigest.NewRandomResourceAndBuf(t, 100, rspb.CacheType_AC, "cat")
-	err = srcCache.Set(ctx, r, buf)
+	err = srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	r2, buf2 := testdigest.NewRandomResourceAndBuf(t, 100, rspb.CacheType_CAS, "cow")
-	err = srcCache.Set(ctx, r2, buf2)
+	err = srcCache.Set(ctx, r2, interfaces.CacheValue{Data: buf2})
 	require.NoError(t, err)
 
 	// Call get so the digests are copied to the destination cache
 	data, err := mc.Get(ctx, r2)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf2, data))
+	require.True(t, bytes.Equal(buf2, data.Data))
 
 	data, err = mc.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 
 	// Verify data was copied to correct isolation in destination cache
 	eg := errgroup.Group{}
@@ -949,17 +949,17 @@ func TestCopyDataInBackground_FindMissing(t *testing.T) {
 
 			// Save digest to both caches - does not need to be copied to dest, but should be there
 			r1, buf := testdigest.RandomCASResourceBuf(t, 100)
-			err = mc.Set(ctx, r1, buf)
+			err = mc.Set(ctx, r1, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 
 			// Save digest to only src cache - should be copied to dest cache
 			r2, buf2 := testdigest.RandomCASResourceBuf(t, 100)
-			err = srcCache.Set(ctx, r2, buf2)
+			err = srcCache.Set(ctx, r2, interfaces.CacheValue{Data: buf2})
 			require.NoError(t, err)
 
 			// Save digest to only dest cache - should not be copied to src cache
 			r3, buf3 := testdigest.RandomCASResourceBuf(t, 100)
-			err = destCache.Set(ctx, r3, buf3)
+			err = destCache.Set(ctx, r3, interfaces.CacheValue{Data: buf3})
 			require.NoError(t, err)
 
 			// FindMissing should queue copies in background
@@ -993,7 +993,7 @@ func TestContains(t *testing.T) {
 	defer mc.Stop()
 
 	r, buf := testdigest.NewRandomResourceAndBuf(t, 100, rspb.CacheType_AC, remoteInstanceName)
-	err = srcCache.Set(ctx, r, buf)
+	err = srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	contains, err := mc.Contains(ctx, r)
@@ -1020,7 +1020,7 @@ func TestContains_DestErr(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Should return data from src cache without error
@@ -1047,7 +1047,7 @@ func TestMetadata(t *testing.T) {
 	defer mc.Stop()
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = srcCache.Set(ctx, r, buf)
+	err = srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	md, err := mc.Metadata(ctx, r)
@@ -1072,7 +1072,7 @@ func TestMetadata_DestErr(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Should return data from src cache without error
@@ -1099,7 +1099,7 @@ func TestFindMissing(t *testing.T) {
 	notSetR1, _ := testdigest.RandomCASResourceBuf(t, 100)
 	notSetR2, _ := testdigest.RandomCASResourceBuf(t, 100)
 
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	rns := []*rspb.ResourceName{r, notSetR1, notSetR2}
@@ -1131,11 +1131,11 @@ func TestFindMissing_DestSrcMismatch(t *testing.T) {
 	r3, buf3 := testdigest.RandomCASResourceBuf(t, 100)
 
 	// Set d in both caches, but set d2 and d3 in only one of the caches
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
-	err = srcCache.Set(ctx, r2, buf2)
+	err = srcCache.Set(ctx, r2, interfaces.CacheValue{Data: buf2})
 	require.NoError(t, err)
-	err = destCache.Set(ctx, r3, buf3)
+	err = destCache.Set(ctx, r3, interfaces.CacheValue{Data: buf3})
 	require.NoError(t, err)
 
 	rns := []*rspb.ResourceName{r, r2, r3}
@@ -1160,7 +1160,7 @@ func TestFindMissing_DestErr(t *testing.T) {
 	notSetR1, _ := testdigest.RandomCASResourceBuf(t, 100)
 	notSetR2, _ := testdigest.RandomCASResourceBuf(t, 100)
 
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Hack to fix a data race below. When the destination cache fails,
@@ -1224,18 +1224,18 @@ func TestGetMultiWithCopying(t *testing.T) {
 			eg := &errgroup.Group{}
 			lock := sync.RWMutex{}
 			resourceNames := make([]*rspb.ResourceName, 50)
-			expected := make(map[*repb.Digest][]byte, 50)
+			expected := make(map[*repb.Digest]interfaces.CacheValue, 50)
 			for i := range 50 {
 				idx := i
 				eg.Go(func() error {
 					r, buf := testdigest.RandomCASResourceBuf(t, 100)
 					lock.Lock()
 					defer lock.Unlock()
-					err = srcCache.Set(ctx, r, buf)
+					err = srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf})
 					require.NoError(t, err)
 
 					resourceNames[idx] = r
-					expected[r.GetDigest()] = buf
+					expected[r.GetDigest()] = interfaces.CacheValue{Data: buf}
 					return nil
 				})
 			}
@@ -1269,13 +1269,13 @@ func TestSetMulti(t *testing.T) {
 
 	eg := &errgroup.Group{}
 	lock := sync.RWMutex{}
-	dataToSet := make(map[*rspb.ResourceName][]byte, 50)
+	dataToSet := make(map[*rspb.ResourceName]interfaces.CacheValue, 50)
 	for range 50 {
 		eg.Go(func() error {
 			rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 			lock.Lock()
 			defer lock.Unlock()
-			dataToSet[rn] = buf
+			dataToSet[rn] = interfaces.CacheValue{Data: buf}
 			return nil
 		})
 	}
@@ -1287,15 +1287,15 @@ func TestSetMulti(t *testing.T) {
 	for r, expected := range dataToSet {
 		data, err := mc.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(expected, data))
+		require.True(t, bytes.Equal(expected.Data, data.Data))
 
 		data, err = srcCache.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(expected, data))
+		require.True(t, bytes.Equal(expected.Data, data.Data))
 
 		data, err = destCache.Get(ctx, r)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(expected, data))
+		require.True(t, bytes.Equal(expected.Data, data.Data))
 	}
 }
 
@@ -1313,21 +1313,21 @@ func TestDelete(t *testing.T) {
 	mc := migration_cache.NewMigrationCache(te, &cache_config.MigrationConfig{}, srcCache, destCache)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	// Check data exists before delete
 	data, err := mc.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 
 	data, err = srcCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 
 	data, err = destCache.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 
 	// After delete, data should no longer exist
 	err = mc.Delete(ctx, r)
@@ -1366,7 +1366,7 @@ func TestReadsCopyData(t *testing.T) {
 
 	t.Run("Reader", func(t *testing.T) {
 		r, buf := testdigest.RandomCASResourceBuf(t, 10)
-		require.NoError(t, srcCache.Set(ctx, r, buf))
+		require.NoError(t, srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 		reader, err := mc.Reader(ctx, r, 0, 0)
 		require.NoError(t, err)
 		reader.Close()
@@ -1374,14 +1374,14 @@ func TestReadsCopyData(t *testing.T) {
 	})
 	t.Run("Get", func(t *testing.T) {
 		r, buf := testdigest.RandomCASResourceBuf(t, 10)
-		require.NoError(t, srcCache.Set(ctx, r, buf))
+		require.NoError(t, srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 		_, err = mc.Get(ctx, r)
 		require.NoError(t, err)
 		waitForCopy(t, ctx, destCache, r)
 	})
 	t.Run("GetMulti", func(t *testing.T) {
 		r, buf := testdigest.RandomCASResourceBuf(t, 10)
-		require.NoError(t, srcCache.Set(ctx, r, buf))
+		require.NoError(t, srcCache.Set(ctx, r, interfaces.CacheValue{Data: buf}))
 		_, err = mc.GetMulti(ctx, []*rspb.ResourceName{r})
 		require.NoError(t, err)
 		waitForCopy(t, ctx, destCache, r)
@@ -1525,10 +1525,10 @@ func testOnlyOneCache(t *testing.T, reverse bool) {
 	// Write using all the write methods
 	// set
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = mc.Set(ctx, r, buf)
+	err = mc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 	// setmulti
-	err = mc.SetMulti(ctx, map[*rspb.ResourceName][]byte{r: buf})
+	err = mc.SetMulti(ctx, map[*rspb.ResourceName]interfaces.CacheValue{r: {Data: buf}})
 	require.NoError(t, err)
 	// writer
 	w, err := mc.Writer(ctx, r)
@@ -1554,11 +1554,11 @@ func testOnlyOneCache(t *testing.T, reverse bool) {
 	// get
 	data, err := mc.Get(ctx, r)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(buf, data))
+	require.True(t, bytes.Equal(buf, data.Data))
 	// getmulti
 	dataMulti, err := mc.GetMulti(ctx, []*rspb.ResourceName{r})
 	require.NoError(t, err)
-	require.Equal(t, map[*repb.Digest][]byte{r.GetDigest(): buf}, dataMulti)
+	require.Equal(t, map[*repb.Digest]interfaces.CacheValue{r.GetDigest(): {Data: buf}}, dataMulti)
 	// reader
 	reader, err := mc.Reader(ctx, r, 0, 0)
 	require.NoError(t, err)

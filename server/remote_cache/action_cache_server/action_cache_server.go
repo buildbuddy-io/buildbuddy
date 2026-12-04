@@ -119,7 +119,8 @@ func checkFilesExist(ctx context.Context, cache interfaces.Cache, instanceName s
 
 func readOutputTree(ctx context.Context, cache interfaces.Cache, instanceName string, digestFunction repb.DigestFunction_Value, maxChunkSizeBytes int64, chunkedReadLimiter *semaphore.Weighted, treeDigest *repb.Digest) (*repb.Tree, error) {
 	rn := digest.NewResourceName(treeDigest, instanceName, rspb.CacheType_CAS, digestFunction).ToProto()
-	blob, err := cache.Get(ctx, rn)
+	val, err := cache.Get(ctx, rn)
+	blob := val.Data
 	if err != nil {
 		isNotFound := status.IsNotFoundError(err) || os.IsNotExist(err)
 		treeSizeBytes := treeDigest.GetSizeBytes()
@@ -250,7 +251,7 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 	}
 
 	rsp := &repb.ActionResult{}
-	if err := proto.Unmarshal(blob, rsp); err != nil {
+	if err := proto.Unmarshal(blob.Data, rsp); err != nil {
 		return nil, nil, 0, err
 	}
 
@@ -416,7 +417,7 @@ func (s *ActionCacheServer) UpdateActionResult(ctx context.Context, req *repb.Up
 		return nil, err
 	}
 
-	if err := s.cache.Set(ctx, acResource.ToProto(), blob); err != nil {
+	if err := s.cache.Set(ctx, acResource.ToProto(), interfaces.CacheValue{Data: blob}); err != nil {
 		return nil, err
 	}
 	if err := uploadTracker.CloseWithBytesTransferred(int64(len(blob)), int64(len(blob)), repb.Compressor_IDENTITY, "ac_server"); err != nil {
@@ -486,7 +487,7 @@ func (s *ActionCacheServer) maybeInlineOutputFiles(ctx context.Context, req *rep
 		return status.NotFoundErrorf("Not all requested CAS entries (%s) were found: %s", strings.Join(resourcesStr, ", "), err)
 	}
 	for i, f := range filesToInline {
-		blob := blobs[resourcesToInline[i].Digest]
+		blob := blobs[resourcesToInline[i].Digest].Data
 		f.Contents = blob
 		if err := downloadTrackers[i].CloseWithBytesTransferred(int64(len(blob)), int64(len(blob)), repb.Compressor_IDENTITY, "ac_server"); err != nil {
 			log.Debugf("GetActionResult: download tracker error: %s", err)

@@ -149,35 +149,35 @@ func (m *MemoryCache) FindMissing(ctx context.Context, resources []*rspb.Resourc
 	return missing, nil
 }
 
-func (m *MemoryCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (m *MemoryCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	k, err := m.key(ctx, r)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	m.lock.Lock()
 	v, ok := m.l.Get(k)
 	m.lock.Unlock()
 	if !ok {
-		return nil, status.NotFoundErrorf("Key %s not found", r.GetDigest())
+		return interfaces.CacheValue{}, status.NotFoundErrorf("Key %s not found", r.GetDigest())
 	}
 	m.updateAtime(ctx, r)
-	return v, nil
+	return interfaces.CacheValue{Data: v}, nil
 }
 
-func (m *MemoryCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (m *MemoryCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := m.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := m.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (m *MemoryCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+func (m *MemoryCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	// No parallelism here either. Not necessary for an in-memory cache.
 	for _, r := range resources {
 		data, err := m.Get(ctx, r)
@@ -192,18 +192,18 @@ func (m *MemoryCache) GetMulti(ctx context.Context, resources []*rspb.ResourceNa
 	return foundMap, nil
 }
 
-func (m *MemoryCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (m *MemoryCache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
 	k, err := m.key(ctx, r)
 	if err != nil {
 		return err
 	}
 	m.lock.Lock()
-	m.l.Add(k, data)
+	m.l.Add(k, val.Data)
 	m.lock.Unlock()
 	return nil
 }
 
-func (m *MemoryCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (m *MemoryCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	for r, data := range kvs {
 		if err := m.Set(ctx, r, data); err != nil {
 			return err
@@ -230,10 +230,11 @@ func (m *MemoryCache) Delete(ctx context.Context, r *rspb.ResourceName) error {
 // Low level interface used for seeking and stream-writing.
 func (m *MemoryCache) Reader(ctx context.Context, rn *rspb.ResourceName, uncompressedOffset, limit int64) (io.ReadCloser, error) {
 	// Locking and key prefixing are handled in Get.
-	buf, err := m.Get(ctx, rn)
+	val, err := m.Get(ctx, rn)
 	if err != nil {
 		return nil, err
 	}
+	buf := val.Data
 	r := bytes.NewReader(buf)
 	r.Seek(uncompressedOffset, 0)
 	length := int64(len(buf))
@@ -251,7 +252,7 @@ func (m *MemoryCache) Writer(ctx context.Context, r *rspb.ResourceName) (interfa
 	wc := ioutil.NewCustomCommitWriteCloser(&buffer)
 	wc.SetCommitFn(func(int64) error {
 		// Locking and key prefixing are handled in SetDeprecated.
-		return m.Set(ctx, r, buffer.Bytes())
+		return m.Set(ctx, r, interfaces.CacheValue{Data: buffer.Bytes()})
 	})
 	return wc, nil
 }

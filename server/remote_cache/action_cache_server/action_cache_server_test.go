@@ -54,9 +54,9 @@ type getErrorCache struct {
 	err   error
 }
 
-func (c *getErrorCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *getErrorCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	if c.match(r) {
-		return nil, c.err
+		return interfaces.CacheValue{}, c.err
 	}
 	return c.Cache.Get(ctx, r)
 }
@@ -73,7 +73,7 @@ func storeChunkedBlob(t testing.TB, ctx context.Context, cache interfaces.Cache,
 		d, err := digest.Compute(bytes.NewReader(data), digestFunction)
 		require.NoError(t, err)
 		rn := digest.NewCASResourceName(d, "", digestFunction).ToProto()
-		require.NoError(t, cache.Set(ctx, rn, data))
+		require.NoError(t, cache.Set(ctx, rn, interfaces.CacheValue{Data: data}))
 		chunkRNs = append(chunkRNs, rn)
 	}
 	require.NoError(t, (&chunking.Manifest{
@@ -856,8 +856,8 @@ func TestValidateActionResult_ChunkedOutputFile(t *testing.T) {
 
 	chunk1RN, chunk1Data := testdigest.RandomCASResourceBuf(t, 3*1024*1024)
 	chunk2RN, chunk2Data := testdigest.RandomCASResourceBuf(t, 2*1024*1024)
-	require.NoError(t, cache.Set(ctx, chunk1RN, chunk1Data))
-	require.NoError(t, cache.Set(ctx, chunk2RN, chunk2Data))
+	require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1Data}))
+	require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2Data}))
 
 	allData := append(chunk1Data, chunk2Data...)
 	blobDigest, err := digest.Compute(bytes.NewReader(allData), repb.DigestFunction_SHA256)
@@ -890,7 +890,7 @@ func TestValidateActionResult_ChunkedOutputDirectoryTree(t *testing.T) {
 	cache := te.GetCache()
 
 	outputRN, outputData := testdigest.RandomCASResourceBuf(t, 128)
-	require.NoError(t, cache.Set(ctx, outputRN, outputData))
+	require.NoError(t, cache.Set(ctx, outputRN, interfaces.CacheValue{Data: outputData}))
 	tree := &repb.Tree{
 		Root: &repb.Directory{
 			Files: []*repb.FileNode{
@@ -924,14 +924,14 @@ func TestValidateActionResult_ChunkedOutputDirectoryTree(t *testing.T) {
 	require.Len(t, corruptTreeData, len(treeData))
 	corruptChunkData := [][]byte{corruptTreeData[:split], corruptTreeData[split:]}
 	for i, data := range corruptChunkData {
-		require.NoError(t, cache.Set(ctx, chunkRNs[i], data))
+		require.NoError(t, cache.Set(ctx, chunkRNs[i], interfaces.CacheValue{Data: data}))
 	}
 	err = action_cache_server.ValidateActionResult(ctx, cache, "", repb.DigestFunction_SHA256, ar)
 	require.Error(t, err)
 	require.True(t, status.IsDataLossError(err), "expected DataLoss, got %s", err)
 
 	for i, data := range chunkData {
-		require.NoError(t, cache.Set(ctx, chunkRNs[i], data))
+		require.NoError(t, cache.Set(ctx, chunkRNs[i], interfaces.CacheValue{Data: data}))
 	}
 	require.NoError(t, cache.Delete(ctx, chunkRNs[1]))
 	err = action_cache_server.ValidateActionResult(ctx, cache, "", repb.DigestFunction_SHA256, ar)
@@ -1017,8 +1017,8 @@ func TestValidateActionResult_ManyChunkedOutputFiles(t *testing.T) {
 	for i := range 20 {
 		chunk1RN, chunk1Data := testdigest.RandomCASResourceBuf(t, 4*1024)
 		chunk2RN, chunk2Data := testdigest.RandomCASResourceBuf(t, 4*1024)
-		require.NoError(t, cache.Set(ctx, chunk1RN, chunk1Data))
-		require.NoError(t, cache.Set(ctx, chunk2RN, chunk2Data))
+		require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1Data}))
+		require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2Data}))
 
 		blobDigest, err := digest.Compute(bytes.NewReader(append(chunk1Data, chunk2Data...)), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
@@ -1059,9 +1059,9 @@ func TestValidateActionResult_DiscardsChunkedOutputFileBelowCurrentWriteThreshol
 	chunk1RN, chunk1Data := testdigest.RandomCASResourceBuf(t, 1024*1024)
 	chunk2RN, chunk2Data := testdigest.RandomCASResourceBuf(t, 1024*1024)
 	chunk3RN, chunk3Data := testdigest.RandomCASResourceBuf(t, 1024*1024)
-	require.NoError(t, cache.Set(ctx, chunk1RN, chunk1Data))
-	require.NoError(t, cache.Set(ctx, chunk2RN, chunk2Data))
-	require.NoError(t, cache.Set(ctx, chunk3RN, chunk3Data))
+	require.NoError(t, cache.Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1Data}))
+	require.NoError(t, cache.Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2Data}))
+	require.NoError(t, cache.Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3Data}))
 
 	allData := append(append(chunk1Data, chunk2Data...), chunk3Data...)
 	blobDigest, err := digest.Compute(bytes.NewReader(allData), repb.DigestFunction_SHA256)

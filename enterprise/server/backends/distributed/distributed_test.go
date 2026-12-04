@@ -188,7 +188,7 @@ func TestBasicReadWrite(t *testing.T) {
 		// Do a write, and ensure we can read it back from each node,
 		// both via the base cache and distributed cache for each node.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		for _, baseCache := range baseCaches {
@@ -258,15 +258,15 @@ func TestGetPeerLookupMetrics(t *testing.T) {
 	for i := range 10 {
 		// Do a write, then Get and GetWithMetadata it back through each node.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, distributedCaches[i%3].Set(ctx, rn, buf))
+		require.NoError(t, distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		for _, distributedCache := range distributedCaches {
 			data, err := distributedCache.Get(ctx, rn)
 			require.NoError(t, err)
-			require.Equal(t, buf, data)
+			require.Equal(t, buf, data.Data)
 
 			data, md, err := distributedCache.GetWithMetadata(ctx, rn)
 			require.NoError(t, err)
-			require.Equal(t, buf, data)
+			require.Equal(t, buf, data.Data)
 			require.NotNil(t, md)
 		}
 
@@ -418,7 +418,7 @@ func TestReadWrite_Compression(t *testing.T) {
 				if tc.writeCompression == repb.Compressor_ZSTD {
 					bufToWrite = compressedBuf
 				}
-				err := distributedCaches[i%3].Set(ctx, writeRN, bufToWrite)
+				err := distributedCaches[i%3].Set(ctx, writeRN, interfaces.CacheValue{Data: bufToWrite})
 				require.NoError(t, err)
 
 				readRN := rn.CloneVT()
@@ -430,7 +430,7 @@ func TestReadWrite_Compression(t *testing.T) {
 				for _, baseCache := range baseCaches {
 					actual, err := baseCache.Get(ctx, readRN)
 					assert.NoError(t, err)
-					require.True(t, bytes.Equal(bufToRead, actual))
+					require.True(t, bytes.Equal(bufToRead, actual.Data))
 				}
 			}
 		}
@@ -445,7 +445,7 @@ type compressorRecordingCache struct {
 	compressors []repb.Compressor_Value
 }
 
-func (c *compressorRecordingCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *compressorRecordingCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	c.mu.Lock()
 	c.compressors = append(c.compressors, r.GetCompressor())
 	c.mu.Unlock()
@@ -471,13 +471,13 @@ func TestGetWithMetadata_Compression(t *testing.T) {
 	// Write an entry bigger than 100 bytes (the peer-to-peer compression
 	// threshold).
 	rn, buf := testdigest.RandomCASResourceBuf(t, 1000)
-	require.NoError(t, dc.Set(ctx, rn, buf))
+	require.NoError(t, dc.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	// An IDENTITY read above the threshold should be fetched from the peer as
 	// ZSTD and decompressed locally, without mutating the caller's resource.
 	data, md, err := dc.GetWithMetadata(ctx, rn)
 	require.NoError(t, err)
-	require.Equal(t, buf, data)
+	require.Equal(t, buf, data.Data)
 	require.NotNil(t, md)
 	require.Equal(t, repb.Compressor_IDENTITY, rn.GetCompressor())
 	require.Equal(t, []repb.Compressor_Value{repb.Compressor_ZSTD}, base.compressors)
@@ -488,17 +488,17 @@ func TestGetWithMetadata_Compression(t *testing.T) {
 	zstdRN.Compressor = repb.Compressor_ZSTD
 	data, _, err = dc.GetWithMetadata(ctx, zstdRN)
 	require.NoError(t, err)
-	decompressed, err := compression.DecompressZstd(nil, data)
+	decompressed, err := compression.DecompressZstd(nil, data.Data)
 	require.NoError(t, err)
 	require.Equal(t, buf, decompressed)
 	require.Equal(t, []repb.Compressor_Value{repb.Compressor_ZSTD, repb.Compressor_ZSTD}, base.compressors)
 
 	// An IDENTITY read at or below the threshold is fetched uncompressed.
 	smallRN, smallBuf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, dc.Set(ctx, smallRN, smallBuf))
+	require.NoError(t, dc.Set(ctx, smallRN, interfaces.CacheValue{Data: smallBuf}))
 	data, _, err = dc.GetWithMetadata(ctx, smallRN)
 	require.NoError(t, err)
-	require.Equal(t, smallBuf, data)
+	require.Equal(t, smallBuf, data.Data)
 	require.Equal(t, []repb.Compressor_Value{repb.Compressor_ZSTD, repb.Compressor_ZSTD, repb.Compressor_IDENTITY}, base.compressors)
 }
 
@@ -536,7 +536,7 @@ func TestContains(t *testing.T) {
 
 	// Do a write - should be written to all nodes
 	rn1, buf := testdigest.RandomACResourceBuf(t, 100)
-	if err := dc1.Set(ctx, rn1, buf); err != nil {
+	if err := dc1.Set(ctx, rn1, interfaces.CacheValue{Data: buf}); err != nil {
 		require.NoError(t, err)
 	}
 
@@ -638,7 +638,7 @@ func TestReadMaxOffset(t *testing.T) {
 	// Do a write, and ensure it was written to all nodes.
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 
-	if err := distributedCaches[0].Set(ctx, rn, buf); err != nil {
+	if err := distributedCaches[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -686,7 +686,7 @@ func TestReadOffsetLimit(t *testing.T) {
 
 	// Do a write, and ensure it was written to all nodes.
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	if err := distributedCaches[0].Set(ctx, rn, buf); err != nil {
+	if err := distributedCaches[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -756,7 +756,7 @@ func TestReadWriteWithFailedNode(t *testing.T) {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		j := i % len(distributedCaches)
-		if err := distributedCaches[j].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[j].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		for _, baseCache := range baseCaches {
@@ -826,7 +826,7 @@ func TestReadWriteWithFailedAndRestoredNode(t *testing.T) {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		j := i % len(distributedCaches)
-		err := distributedCaches[j].Set(ctx, rn, buf)
+		err := distributedCaches[j].Set(ctx, rn, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err, "Set failed for %v on distributedCache %d", rn, j)
 		resourcesWritten = append(resourcesWritten, rn)
 		for i, baseCache := range baseCaches {
@@ -890,7 +890,7 @@ func TestBackfill(t *testing.T) {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		j := i % len(distributedCaches)
-		if err := distributedCaches[j].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[j].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		resourcesWritten = append(resourcesWritten, rn)
@@ -974,7 +974,7 @@ func TestBackfillCopiesToAllMissingPeers(t *testing.T) {
 	waitForReady(t, peer3)
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, memoryCache1.Set(ctx, rn, buf))
+	require.NoError(t, memoryCache1.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	// Build a peer set whose last-used peer is peer1 (the source), leaving
 	// peer2 and peer3 as backfill targets.
@@ -1027,7 +1027,7 @@ func TestBackfillContinuesWhenOnePeerFails(t *testing.T) {
 	waitForReady(t, peer3)
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, memoryCache1.Set(ctx, rn, buf))
+	require.NoError(t, memoryCache1.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	ps := peerset.New([]string{peer2, peer3, peer1}, nil)
 	for p := ps.GetNextPeer(); p != ""; p = ps.GetNextPeer() {
@@ -1090,7 +1090,7 @@ func TestBackfillViaGet(t *testing.T) {
 	}
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, dc1.Set(ctx, rn, buf))
+	require.NoError(t, dc1.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	// Delete the digest from the most-preferred peer so the read hits a
 	// less-preferred replica, making the most-preferred peer a backfill
@@ -1102,7 +1102,7 @@ func TestBackfillViaGet(t *testing.T) {
 	// deterministic.
 	data, err := dc1.Get(ctx, rn)
 	require.NoError(t, err)
-	require.Equal(t, buf, data)
+	require.Equal(t, buf, data.Data)
 
 	exists, err := baseCaches[preferredPeer].Contains(ctx, rn)
 	require.NoError(t, err)
@@ -1113,7 +1113,7 @@ func TestBackfillViaGet(t *testing.T) {
 
 	data, _, err = dc1.GetWithMetadata(ctx, rn)
 	require.NoError(t, err)
-	require.Equal(t, buf, data)
+	require.Equal(t, buf, data.Data)
 
 	exists, err = baseCaches[preferredPeer].Contains(ctx, rn)
 	require.NoError(t, err)
@@ -1149,14 +1149,14 @@ func TestCopyFileDoesNotMutateResourceNameCompressor(t *testing.T) {
 	// cache.pebble.min_bytes_auto_zstd_compression
 	rn, buf := testdigest.RandomCASResourceBuf(t, 200)
 	require.Equal(t, repb.Compressor_IDENTITY, rn.GetCompressor())
-	require.NoError(t, sourceCache.Set(ctx, rn, buf))
+	require.NoError(t, sourceCache.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	require.NoError(t, dc1.copyFile(ctx, rn, peer1, peer2))
 	require.Equal(t, repb.Compressor_IDENTITY, rn.GetCompressor(), "copyFile should not mutate the caller's resource name")
 
 	got, err := destCache.Get(ctx, rn)
 	require.NoError(t, err)
-	require.Equal(t, buf, got)
+	require.Equal(t, buf, got.Data)
 }
 
 func TestContainsMulti(t *testing.T) {
@@ -1202,7 +1202,7 @@ func TestContainsMulti(t *testing.T) {
 	for i := range 100 {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		resourcesWritten = append(resourcesWritten, rn)
@@ -1260,7 +1260,7 @@ func TestMetadata(t *testing.T) {
 	}
 	for i, testSize := range testSizes {
 		rn, buf := testdigest.NewRandomResourceAndBuf(t, testSize, rspb.CacheType_CAS, "blah")
-		err := distributedCaches[i%3].Set(ctx, rn, buf)
+		err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 
 		for _, dc := range distributedCaches {
@@ -1318,7 +1318,7 @@ func TestFindMissing(t *testing.T) {
 	for i := range 100 {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		resourcesWritten = append(resourcesWritten, rn)
@@ -1415,7 +1415,7 @@ func TestGetMulti(t *testing.T) {
 	for i := range 100 {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		resourcesWritten = append(resourcesWritten, rn)
@@ -1428,7 +1428,7 @@ func TestGetMulti(t *testing.T) {
 			d := r.GetDigest()
 			buf, ok := gotMap[d]
 			assert.True(t, ok)
-			assert.Equal(t, d.GetSizeBytes(), int64(len(buf)))
+			assert.Equal(t, d.GetSizeBytes(), int64(len(buf.Data)))
 		}
 	}
 
@@ -1447,7 +1447,7 @@ func TestGetMulti(t *testing.T) {
 			d := r.GetDigest()
 			buf, ok := gotMap[d]
 			assert.True(t, ok)
-			assert.Equal(t, d.GetSizeBytes(), int64(len(buf)))
+			assert.Equal(t, d.GetSizeBytes(), int64(len(buf.Data)))
 		}
 		for _, r := range resourcesNotWritten {
 			_, ok := gotMap[r.GetDigest()]
@@ -1552,7 +1552,7 @@ func TestHintedHandoff(t *testing.T) {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		j := i % len(distributedCaches)
-		err := distributedCaches[j].Set(ctx, rn, buf)
+		err := distributedCaches[j].Set(ctx, rn, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err, "Set failed for %v on distributedCache %d", rn, j)
 		digestsWritten = append(digestsWritten, rn)
 		for i, baseCache := range baseCaches {
@@ -1641,7 +1641,7 @@ func TestDelete(t *testing.T) {
 	for i := range 100 {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		for _, baseCache := range baseCaches {
@@ -1822,7 +1822,7 @@ func TestExtraNodes(t *testing.T) {
 	for range numDigestsToWrite {
 		// Do a write - should be visible from all nodes
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := dc1.Set(ctx, rn, buf); err != nil {
+		if err := dc1.Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			require.NoError(t, err)
 		}
 		written = append(written, rn)
@@ -1944,7 +1944,7 @@ func TestExtraNodes(t *testing.T) {
 	for range numDigestsToWrite {
 		// Do a write - should be written to new nodes
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := dc6.Set(ctx, rn, buf); err != nil {
+		if err := dc6.Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			require.NoError(t, err)
 		}
 		written = append(written, rn)
@@ -2022,7 +2022,7 @@ func TestExtraNodesReadOnly(t *testing.T) {
 	written := make([]*rspb.ResourceName, 0)
 	for range numDigestsToWrite {
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := dc1.Set(ctx, rn, buf); err != nil {
+		if err := dc1.Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			require.NoError(t, err)
 		}
 		written = append(written, rn)
@@ -2131,7 +2131,7 @@ func TestExtraNodesReadOnly(t *testing.T) {
 	// because the newly added nodes are read-only.
 	for i := range numDigestsToWrite {
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := caches[i%len(caches)].Set(ctx, rn, buf); err != nil {
+		if err := caches[i%len(caches)].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			require.NoError(t, err)
 		}
 		written = append(written, rn)
@@ -2201,7 +2201,7 @@ func TestExtraNodesReadWrite(t *testing.T) {
 	written := make([]*rspb.ResourceName, 0)
 	for range numDigestsToWrite {
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := dc1.Set(ctx, rn, buf); err != nil {
+		if err := dc1.Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			require.NoError(t, err)
 		}
 		written = append(written, rn)
@@ -2308,7 +2308,7 @@ func TestExtraNodesReadWrite(t *testing.T) {
 
 	for i := range numDigestsToWrite {
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := caches[i%len(caches)].Set(ctx, rn, buf); err != nil {
+		if err := caches[i%len(caches)].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			require.NoError(t, err)
 		}
 		written = append(written, rn)
@@ -2369,7 +2369,7 @@ func TestReadThroughLookaside(t *testing.T) {
 		// Do a write, and ensure we can read it back from each node,
 		// both via the base cache and distributed cache for each node.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -2449,7 +2449,7 @@ func TestAbandonedReadDoesntWriteToLookaside(t *testing.T) {
 
 	// Write an entry with 100 bytes
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	if err := dc.Set(ctx, rn, buf); err != nil {
+	if err := dc.Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2467,8 +2467,8 @@ func TestAbandonedReadDoesntWriteToLookaside(t *testing.T) {
 	// Read the whole thing and make sure we get the whole 100 bytes.
 	data, err := dc.Get(ctx, rn)
 	require.NoError(t, err)
-	assert.Len(t, data, 100)
-	assert.Equal(t, buf, data)
+	assert.Len(t, data.Data, 100)
+	assert.Equal(t, buf, data.Data)
 
 	assert.Equal(t, 4, len(memoryCache.ops), "Ops were %v", memoryCache.ops)
 }
@@ -2512,7 +2512,7 @@ func TestGetMultiLookaside(t *testing.T) {
 	for i := range 100 {
 		// Do a write, and ensure it was written to all nodes.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		resourcesWritten = append(resourcesWritten, rn)
@@ -2525,7 +2525,7 @@ func TestGetMultiLookaside(t *testing.T) {
 			d := r.GetDigest()
 			buf, ok := gotMap[d]
 			assert.True(t, ok)
-			assert.Equal(t, d.GetSizeBytes(), int64(len(buf)))
+			assert.Equal(t, d.GetSizeBytes(), int64(len(buf.Data)))
 		}
 	}
 
@@ -2544,7 +2544,7 @@ func TestGetMultiLookaside(t *testing.T) {
 			d := r.GetDigest()
 			buf, ok := gotMap[d]
 			assert.True(t, ok)
-			assert.Equal(t, d.GetSizeBytes(), int64(len(buf)))
+			assert.Equal(t, d.GetSizeBytes(), int64(len(buf.Data)))
 		}
 	}
 
@@ -2563,7 +2563,7 @@ func TestGetMultiLookaside(t *testing.T) {
 			d := r.GetDigest()
 			buf, ok := gotMap[d]
 			assert.True(t, ok)
-			assert.Equal(t, d.GetSizeBytes(), int64(len(buf)))
+			assert.Equal(t, d.GetSizeBytes(), int64(len(buf.Data)))
 		}
 		assert.NotContains(t, gotMap, missingRN.GetDigest())
 	}
@@ -2612,7 +2612,7 @@ func TestLookasideLimits(t *testing.T) {
 		// Do a write, and ensure we can read it back from each node,
 		// both via the base cache and distributed cache for each node.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 1_000_000)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -2682,7 +2682,7 @@ func TestTreeCacheLookaside(t *testing.T) {
 	for i := range 100 {
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
 		rn.InstanceName = digest.TreeCacheRemoteInstanceName
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -2718,7 +2718,7 @@ func TestTreeCacheLookaside(t *testing.T) {
 	// cache.
 	for i := range 100 {
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -2794,7 +2794,7 @@ func TestReadThroughLocalCache(t *testing.T) {
 		// Do a write, and ensure we can read it back from each node,
 		// both via the base cache and distributed cache for each node.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -2875,7 +2875,7 @@ func TestGetMultiReadThroughLocalCache(t *testing.T) {
 	allResources := make([]*rspb.ResourceName, 0)
 	for i := range 100 {
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -2890,7 +2890,7 @@ func TestGetMultiReadThroughLocalCache(t *testing.T) {
 		for _, r := range allResources {
 			buf, ok := gotMap[r.GetDigest()]
 			assert.True(t, ok)
-			assert.Equal(t, r.GetDigest().GetSizeBytes(), int64(len(buf)))
+			assert.Equal(t, r.GetDigest().GetSizeBytes(), int64(len(buf.Data)))
 		}
 	}
 
@@ -2912,7 +2912,7 @@ func TestGetMultiReadThroughLocalCache(t *testing.T) {
 		for _, r := range allResources {
 			buf, ok := gotMap[r.GetDigest()]
 			assert.True(t, ok)
-			assert.Equal(t, r.GetDigest().GetSizeBytes(), int64(len(buf)))
+			assert.Equal(t, r.GetDigest().GetSizeBytes(), int64(len(buf.Data)))
 		}
 	}
 	assert.Equal(t, opCountBefore[peer1]+len(allResources), len(memoryCache1.ops))
@@ -2964,7 +2964,7 @@ func TestGetMultiReadThroughLocalCacheSkipsMutableAC(t *testing.T) {
 		// Plain AC entries (not tree-cache) are mutable and must not be
 		// served from a read-through local cache.
 		rn, buf := testdigest.RandomACResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -3033,7 +3033,7 @@ func TestGetMultiReadThroughLocalCacheWithLookaside(t *testing.T) {
 	allResources := make([]*rspb.ResourceName, 0)
 	for i := range 100 {
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -3093,8 +3093,8 @@ func TestRemoteReaderSkipsLocalReadthroughForMutableAC(t *testing.T) {
 	rn, _ := testdigest.RandomACResourceBuf(t, 100)
 	stale := []byte("stale action result")
 	fresh := []byte("fresh action result")
-	require.NoError(t, memoryCache1.Set(ctx, rn, stale))
-	require.NoError(t, memoryCache2.Set(ctx, rn, fresh))
+	require.NoError(t, memoryCache1.Set(ctx, rn, interfaces.CacheValue{Data: stale}))
+	require.NoError(t, memoryCache2.Set(ctx, rn, interfaces.CacheValue{Data: fresh}))
 
 	reader, err := dc1.remoteReader(ctx, peer2, rn, 0, 0)
 	require.NoError(t, err)
@@ -3155,7 +3155,7 @@ func TestNoEncryptedContentsInLookaside(t *testing.T) {
 		// Do a write, and ensure we can read it back from each node via the
 		// distributed cache.
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		if err := distributedCaches[i%3].Set(ctx, rn, buf); err != nil {
+		if err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf}); err != nil {
 			t.Fatal(err)
 		}
 		allResources = append(allResources, rn)
@@ -3241,7 +3241,7 @@ func TestLookasidePartitionIsolation(t *testing.T) {
 	digestA, err := digest.Compute(bytes.NewReader(dataA), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
 	rnA := digest.NewResourceName(digestA, "", rspb.CacheType_CAS, repb.DigestFunction_SHA256).ToProto()
-	err = dc.Set(ctx1, rnA, dataA)
+	err = dc.Set(ctx1, rnA, interfaces.CacheValue{Data: dataA})
 	require.NoError(t, err)
 
 	// Read from partition A multiple times to populate the lookaside cache.
@@ -3352,23 +3352,23 @@ func (t *tracedCache) FindMissing(ctx context.Context, resources []*rspb.Resourc
 	t.addOps(FindMissing, resources...)
 	return t.Cache.FindMissing(ctx, resources)
 }
-func (t *tracedCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (t *tracedCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	t.addOps(Get, r)
 	return t.Cache.Get(ctx, r)
 }
-func (t *tracedCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (t *tracedCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	t.addOps(GetWithMetadata, r)
 	return t.Cache.GetWithMetadata(ctx, r)
 }
-func (t *tracedCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (t *tracedCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	t.addOps(GetMulti, resources...)
 	return t.Cache.GetMulti(ctx, resources)
 }
-func (t *tracedCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (t *tracedCache) Set(ctx context.Context, r *rspb.ResourceName, data interfaces.CacheValue) error {
 	t.addOps(Set, r)
 	return t.Cache.Set(ctx, r, data)
 }
-func (t *tracedCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (t *tracedCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	resources := make([]*rspb.ResourceName, 0, len(kvs))
 	for rn := range kvs {
 		resources = append(resources, rn)
@@ -3410,19 +3410,19 @@ func (pc *partitionedCache) Metadata(ctx context.Context, r *rspb.ResourceName) 
 func (pc *partitionedCache) FindMissing(ctx context.Context, resources []*rspb.ResourceName) ([]*repb.Digest, error) {
 	return pc.partition(ctx).FindMissing(ctx, resources)
 }
-func (pc *partitionedCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (pc *partitionedCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	return pc.partition(ctx).Get(ctx, r)
 }
-func (pc *partitionedCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (pc *partitionedCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	return pc.partition(ctx).GetWithMetadata(ctx, r)
 }
-func (pc *partitionedCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (pc *partitionedCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	return pc.partition(ctx).GetMulti(ctx, resources)
 }
-func (pc *partitionedCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (pc *partitionedCache) Set(ctx context.Context, r *rspb.ResourceName, data interfaces.CacheValue) error {
 	return pc.partition(ctx).Set(ctx, r, data)
 }
-func (pc *partitionedCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (pc *partitionedCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	return pc.partition(ctx).SetMulti(ctx, kvs)
 }
 func (pc *partitionedCache) Delete(ctx context.Context, r *rspb.ResourceName) error {
@@ -3573,7 +3573,7 @@ func TestKubeDiscoveryReadWrite(t *testing.T) {
 
 	for i := range 100 {
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		err := distributedCaches[i%3].Set(ctx, rn, buf)
+		err := distributedCaches[i%3].Set(ctx, rn, interfaces.CacheValue{Data: buf})
 		require.NoError(t, err)
 
 		for _, baseCache := range baseCaches {
@@ -3626,7 +3626,7 @@ func TestKubeDiscoveryPodJoins(t *testing.T) {
 
 	// Write some data via dc1.
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, dc1.Set(ctx, rn, buf))
+	require.NoError(t, dc1.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	// Add a second pod to the fake K8s cluster and start a second cache.
 	_, err := fakeClient.CoreV1().Pods(ns).Create(
@@ -3860,7 +3860,7 @@ func (c *referenceMemoryCache) WriteReference(ctx context.Context, ref *refpb.Re
 	}
 	// Stand in for cloning the shared-storage object: install the blob in
 	// the wrapped cache so this node can serve it.
-	if err := c.Cache.Set(ctx, r.CloneVT(), data); err != nil {
+	if err := c.Cache.Set(ctx, r.CloneVT(), interfaces.CacheValue{Data: data}); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -4026,7 +4026,7 @@ func TestWriteByReference(t *testing.T) {
 		})
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 		// The blob was staged in shared storage once, and every node
 		// received a reference instead of bytes.
@@ -4045,7 +4045,7 @@ func TestWriteByReference(t *testing.T) {
 		})
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 		// The blob was staged once and every node refers to it as shared,
 		// so none of them cloned it.
@@ -4070,7 +4070,7 @@ func TestWriteByReference(t *testing.T) {
 		// path instead of the peer protocol.
 		_, dcs, locals, store := newCluster(t, 3, func(o *Options) { o.EnableLocalWrites = true })
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 		require.Equal(t, 1, store.uploadCount())
 		byteCommits, refWrites, refWritesCloned := totals(locals)
@@ -4090,7 +4090,7 @@ func TestWriteByReference(t *testing.T) {
 		})
 		_, dcs, locals, _ := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		byteCommits, refWrites, _ := totals(locals)
 		require.Equal(t, 3, byteCommits)
 		require.Equal(t, 0, refWrites)
@@ -4101,7 +4101,7 @@ func TestWriteByReference(t *testing.T) {
 		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		require.Equal(t, 1, store.uploadCount())
 		createRefs, dedupeProbes := stagingTotals(locals)
 		require.Equal(t, 1, createRefs)
@@ -4109,7 +4109,7 @@ func TestWriteByReference(t *testing.T) {
 		// Every write peer already has the blob, so a repeated write probes
 		// all of them, skips staging, and the peers dedupe the byte-path
 		// fallback.
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		require.Equal(t, 1, store.uploadCount())
 		byteCommits, refWrites, _ := totals(locals)
 		require.Equal(t, 0, byteCommits)
@@ -4124,14 +4124,14 @@ func TestWriteByReference(t *testing.T) {
 		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3, func(o *Options) { o.LookasideCacheSizeBytes = 1_000_000 })
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		require.Equal(t, 1, store.uploadCount())
 		createRefs, dedupeProbes := stagingTotals(locals)
 
 		// A lookaside hit on the coordinator says nothing about the write
 		// peers, so a repeated write still probes all of them.
 		dcs[0].addLookasideEntry(ctx, rn, buf)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		require.Equal(t, 1, store.uploadCount())
 		createRefsAfter, dedupeProbesAfter := stagingTotals(locals)
 		require.Equal(t, createRefs, createRefsAfter)
@@ -4155,7 +4155,7 @@ func TestWriteByReference(t *testing.T) {
 				rn, buf = candidateRN, candidateBuf
 			}
 		}
-		require.NoError(t, coordinator.Set(ctx, rn, buf))
+		require.NoError(t, coordinator.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 		// The blob was staged once and only referenced from the three write
 		// peers; the coordinator keeps no local copy.
@@ -4178,7 +4178,7 @@ func TestWriteByReference(t *testing.T) {
 		store.disabled = true
 		store.mu.Unlock()
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 		// No reference could be created, so the peers got the bytes.
 		byteCommits, refWrites, _ := totals(locals)
@@ -4197,7 +4197,7 @@ func TestWriteByReference(t *testing.T) {
 		// A blob below the threshold is written by bytes without asking the
 		// peers whether they already have it.
 		smallRN, smallBuf := testdigest.RandomCASResourceBuf(t, 50)
-		require.NoError(t, dcs[0].Set(ctx, smallRN, smallBuf))
+		require.NoError(t, dcs[0].Set(ctx, smallRN, interfaces.CacheValue{Data: smallBuf}))
 		byteCommits, refWrites, _ := totals(locals)
 		require.Equal(t, 3, byteCommits)
 		require.Equal(t, 0, refWrites)
@@ -4208,7 +4208,7 @@ func TestWriteByReference(t *testing.T) {
 
 		// A blob at the threshold is probed and staged as usual.
 		largeRN, largeBuf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, largeRN, largeBuf))
+		require.NoError(t, dcs[0].Set(ctx, largeRN, interfaces.CacheValue{Data: largeBuf}))
 		byteCommits, refWrites, _ = totals(locals)
 		require.Equal(t, 3, byteCommits)
 		require.Equal(t, 3, refWrites)
@@ -4224,7 +4224,7 @@ func TestWriteByReference(t *testing.T) {
 		setWriteReferenceExperiments(t, false)
 		_, dcs, locals, _ := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		byteCommits, refWrites, _ := totals(locals)
 		require.Equal(t, 3, byteCommits)
 		require.Equal(t, 0, refWrites)
@@ -4255,7 +4255,7 @@ func TestWriteByReference(t *testing.T) {
 			waitForReady(t, peer)
 		}
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		for _, base := range bases {
 			exists, err := base.Contains(ctx, rn)
 			require.NoError(t, err)
@@ -4304,7 +4304,7 @@ func TestBackfillByReference(t *testing.T) {
 			waitForReady(t, peer)
 		}
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
+		require.NoError(t, dcs[0].Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		for _, local := range locals {
 			byteCommits, refWrites, _ := local.counts()
 			require.Equal(t, 1, byteCommits)
@@ -4551,7 +4551,7 @@ func TestFindMissing_Quorum(t *testing.T) {
 			// regardless of whether the first digest is present.
 			absent, _ := testdigest.RandomCASResourceBuf(t, 100)
 			for i := 0; i < tc.present; i++ {
-				require.NoError(t, caches[i].Cache.Set(ctx, rn, buf))
+				require.NoError(t, caches[i].Cache.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 			}
 
 			if tc.failedPeer {
@@ -4596,7 +4596,7 @@ func TestFindMissing_Quorum(t *testing.T) {
 					// Repair works even for a missing peer after the first successful one.
 					data, err := c.Cache.Get(ctx, rn)
 					require.NoError(t, err)
-					require.Equal(t, buf, data)
+					require.Equal(t, buf, data.Data)
 				} else {
 					_, err := c.Cache.Get(ctx, rn)
 					require.True(t, status.IsNotFoundError(err))
@@ -4632,7 +4632,7 @@ func TestFindMissing_WithoutQuorum_StopsAfterFirstHit(t *testing.T) {
 
 	// Save the data on the primary peer.
 	primaryPeer := dc.readPeers(rn).PreferredPeers[0]
-	require.NoError(t, caches[primaryPeer].Cache.Set(ctx, rn, buf))
+	require.NoError(t, caches[primaryPeer].Cache.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	// FindMissing should short circuit after the first hit on the primary peer.
 	missing, err := dc.FindMissing(ctx, []*rspb.ResourceName{rn})
@@ -4672,7 +4672,7 @@ func TestFindMissing_Quorum_DisabledDuringNewNodesMigration(t *testing.T) {
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 	// Only an old node has this digest; the new write replicas are empty.
-	require.NoError(t, caches[peers[0]].Cache.Set(ctx, rn, buf))
+	require.NoError(t, caches[peers[0]].Cache.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 	// A lookaside hit must not short-circuit a quorum request, even though the
 	// migration disables the quorum check.
 	dc.addLookasideEntry(ctx, rn, buf)
@@ -4712,7 +4712,7 @@ func TestFindMissing_Quorum_IgnoresNonReplicaCopies(t *testing.T) {
 
 	// Write the digest to a non-replica peer.
 	nonReplica := writePeers.FallbackPeers[0]
-	require.NoError(t, caches[nonReplica].Cache.Set(ctx, rn, buf))
+	require.NoError(t, caches[nonReplica].Cache.Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 	// Read-through copies outside the intended write replicas don't count.
 	// The digest should still be reported as missing.

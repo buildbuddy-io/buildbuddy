@@ -26,7 +26,7 @@ type getMultiCountingCache struct {
 	getMultiCalls int
 }
 
-func (c *getMultiCountingCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *getMultiCountingCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	c.getMultiCalls += len(resources)
 	return c.Cache.GetMulti(ctx, resources)
 }
@@ -66,7 +66,7 @@ func TestStore_SharedValidationMarkerSkipsRehashForIdenticalManifest(t *testing.
 		buf := make([]byte, len(data))
 		copy(buf, data)
 		rn := digest.NewCASResourceName(d, "instance-a", repb.DigestFunction_BLAKE3)
-		if err := baseCache.Set(ctx, rn.ToProto(), buf); err != nil {
+		if err := baseCache.Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: buf}); err != nil {
 			return err
 		}
 		chunkDigests = append(chunkDigests, d)

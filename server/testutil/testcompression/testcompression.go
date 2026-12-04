@@ -18,39 +18,40 @@ type CompressionCache struct {
 	interfaces.Cache
 }
 
-func (c *CompressionCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *CompressionCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	data, err := c.Cache.Get(ctx, r)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 
-	cachedDataWithCompression, err := dataWithCompression(r, data)
+	cachedDataWithCompression, err := dataWithCompression(r, data.Data)
 	if err != nil {
-		return nil, status.InternalErrorf("Could not get data for compression %v for %s: %s", r.GetCompressor(), r.GetDigest(), err)
+		return interfaces.CacheValue{}, status.InternalErrorf("Could not get data for compression %v for %s: %s", r.GetCompressor(), r.GetDigest(), err)
 	}
 
-	return cachedDataWithCompression, nil
+	return interfaces.CacheValue{Data: cachedDataWithCompression}, nil
 }
 
-func (c *CompressionCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *CompressionCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, md, err := c.Cache.GetWithMetadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 
-	cachedDataWithCompression, err := dataWithCompression(r, data)
+	cachedDataWithCompression, err := dataWithCompression(r, data.Data)
 	if err != nil {
-		return nil, nil, status.InternalErrorf("Could not get data for compression %v for %s: %s", r.GetCompressor(), r.GetDigest(), err)
+		return interfaces.CacheValue{}, nil, status.InternalErrorf("Could not get data for compression %v for %s: %s", r.GetCompressor(), r.GetDigest(), err)
 	}
 
-	return cachedDataWithCompression, md, nil
+	return interfaces.CacheValue{Data: cachedDataWithCompression}, md, nil
 }
 
 func (c *CompressionCache) Reader(ctx context.Context, rn *rspb.ResourceName, offset, limit int64) (io.ReadCloser, error) {
-	buf, err := c.Get(ctx, rn)
+	val, err := c.Get(ctx, rn)
 	if err != nil {
 		return nil, err
 	}
+	buf := val.Data
 	r := bytes.NewReader(buf)
 	r.Seek(offset, 0)
 	length := int64(len(buf))
@@ -63,8 +64,8 @@ func (c *CompressionCache) Reader(ctx context.Context, rn *rspb.ResourceName, of
 	return io.NopCloser(r), nil
 }
 
-func (c *CompressionCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+func (c *CompressionCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	for _, r := range resources {
 		data, err := c.Get(ctx, r)
 		if status.IsNotFoundError(err) {

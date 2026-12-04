@@ -24,6 +24,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/proto/resource"
 	"github.com/buildbuddy-io/buildbuddy/server/buildbuddy_server"
 	"github.com/buildbuddy-io/buildbuddy/server/cache_server"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_asset/fetch_server"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/byte_stream_server"
@@ -732,7 +733,7 @@ func TestFetchBlobWithCache(t *testing.T) {
 
 			checksumDigest, err := digest.Compute(bytes.NewReader([]byte(content)), tc.checksumFunc)
 			require.NoError(t, err)
-			err = te.GetCache().Set(ctx, digest.NewResourceName(checksumDigest, "", resource.CacheType_CAS, tc.checksumFunc).ToProto(), []byte(content))
+			err = te.GetCache().Set(ctx, digest.NewResourceName(checksumDigest, "", resource.CacheType_CAS, tc.checksumFunc).ToProto(), interfaces.CacheValue{Data: []byte(content)})
 			require.NoError(t, err)
 
 			var requests atomic.Int64
@@ -828,7 +829,7 @@ func TestFetchBlob_ReadOnly(t *testing.T) {
 			checksumDigest, err := digest.Compute(strings.NewReader(content), repb.DigestFunction_SHA256)
 			require.NoError(t, err)
 			if tc.seedCache {
-				require.NoError(t, te.GetCache().Set(cacheCtx, digest.NewCASResourceName(checksumDigest, "", repb.DigestFunction_SHA256).ToProto(), []byte(content)))
+				require.NoError(t, te.GetCache().Set(cacheCtx, digest.NewCASResourceName(checksumDigest, "", repb.DigestFunction_SHA256).ToProto(), interfaces.CacheValue{Data: []byte(content)}))
 			}
 			storageDigest, err := digest.Compute(strings.NewReader(content), tc.storageFunc)
 			require.NoError(t, err)
@@ -1272,8 +1273,8 @@ func TestFetchBlob_CacheConversionFailureFallsThroughToLaterChecksum(t *testing.
 	require.NoError(t, err)
 	blake3Digest, err := digest.Compute(strings.NewReader(content), repb.DigestFunction_BLAKE3)
 	require.NoError(t, err)
-	require.NoError(t, te.GetCache().Set(ctx, digest.NewCASResourceName(sha256Digest, "", repb.DigestFunction_SHA256).ToProto(), []byte(content)))
-	require.NoError(t, te.GetCache().Set(ctx, digest.NewCASResourceName(blake3Digest, "", repb.DigestFunction_BLAKE3).ToProto(), []byte(content)))
+	require.NoError(t, te.GetCache().Set(ctx, digest.NewCASResourceName(sha256Digest, "", repb.DigestFunction_SHA256).ToProto(), interfaces.CacheValue{Data: []byte(content)}))
+	require.NoError(t, te.GetCache().Set(ctx, digest.NewCASResourceName(blake3Digest, "", repb.DigestFunction_BLAKE3).ToProto(), interfaces.CacheValue{Data: []byte(content)}))
 	// Make the SHA-256 to BLAKE3 conversion fail. The next matching BLAKE3
 	// checksum should still satisfy the request without contacting the origin.
 	require.NoError(t, os.RemoveAll(filepath.Join(scratchRoot, "buildbuddy-scratch")))
@@ -1648,7 +1649,7 @@ func TestFetchBlob_ChecksumSRIListCacheHitAndConversion(t *testing.T) {
 	require.NoError(t, err)
 	checksumDigest, err := digest.Compute(strings.NewReader(content), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
-	require.NoError(t, te.GetCache().Set(ctx, digest.NewCASResourceName(checksumDigest, "", repb.DigestFunction_SHA256).ToProto(), []byte(content)))
+	require.NoError(t, te.GetCache().Set(ctx, digest.NewCASResourceName(checksumDigest, "", repb.DigestFunction_SHA256).ToProto(), interfaces.CacheValue{Data: []byte(content)}))
 
 	wrongSHA256, err := digest.Compute(strings.NewReader("wrong"), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
@@ -1842,7 +1843,7 @@ func TestFetchBlob_DigestConversionClosesScratchFile(t *testing.T) {
 	require.NoError(t, err)
 	checksumDigest, err := digest.Compute(strings.NewReader(content), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
-	require.NoError(t, te.GetCache().Set(ctx, digest.NewResourceName(checksumDigest, "", resource.CacheType_CAS, repb.DigestFunction_SHA256).ToProto(), []byte(content)))
+	require.NoError(t, te.GetCache().Set(ctx, digest.NewResourceName(checksumDigest, "", resource.CacheType_CAS, repb.DigestFunction_SHA256).ToProto(), interfaces.CacheValue{Data: []byte(content)}))
 	// The origin cannot be fetched, so success requires converting the cached blob.
 	resp, err := client.FetchBlob(ctx, &rapb.FetchBlobRequest{
 		Uris:           []string{"urn:cached-asset"},

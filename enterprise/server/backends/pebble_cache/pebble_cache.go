@@ -2141,12 +2141,12 @@ func (p *PebbleCache) readBufSize(r *rspb.ResourceName, md *sgpb.FileMetadata, r
 	return bufSize
 }
 
-func (p *PebbleCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (p *PebbleCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	b, _, err := p.GetWithMetadata(ctx, r)
 	return b, err
 }
 
-func (p *PebbleCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (p *PebbleCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	ctx, spn := tracing.StartSpan(ctx)
 	defer spn.End()
 	if spn.IsRecording() {
@@ -2156,25 +2156,25 @@ func (p *PebbleCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName)
 	}
 	db, err := p.leaser.DB()
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	defer db.Close()
 
 	encryption, err := p.activeEncryption(ctx)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	rc, md, err := p.reader(ctx, db, p.userGroupID(ctx), encryption, r, 0, 0)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	defer rc.Close()
 	buf := bytes.NewBuffer(make([]byte, 0, p.readBufSize(r, md, rc)))
 	_, err = io.Copy(buf, rc)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
-	return buf.Bytes(), &interfaces.CacheMetadata{
+	return interfaces.CacheValue{Data: buf.Bytes()}, &interfaces.CacheMetadata{
 		StoredSizeBytes:    md.GetStoredSizeBytes(),
 		DigestSizeBytes:    md.GetFileRecord().GetDigest().GetSizeBytes(),
 		LastModifyTimeUsec: md.GetLastModifyUsec(),
@@ -2182,7 +2182,7 @@ func (p *PebbleCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName)
 	}, err
 }
 
-func (p *PebbleCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (p *PebbleCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	ctx, spn := tracing.StartSpan(ctx)
 	defer spn.End()
 	if spn.IsRecording() {
@@ -2202,7 +2202,7 @@ func (p *PebbleCache) GetMulti(ctx context.Context, resources []*rspb.ResourceNa
 
 	var next atomic.Int64
 	var mu sync.Mutex
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	handleBatch := func() error {
 		for {
 			i := int(next.Add(1)) - 1
@@ -2232,7 +2232,7 @@ func (p *PebbleCache) GetMulti(ctx context.Context, resources []*rspb.ResourceNa
 				continue
 			}
 			mu.Lock()
-			foundMap[r.GetDigest()] = buf.Bytes()
+			foundMap[r.GetDigest()] = interfaces.CacheValue{Data: buf.Bytes()}
 			mu.Unlock()
 		}
 	}
@@ -2522,19 +2522,19 @@ func (p *PebbleCache) WriteReference(ctx context.Context, ref *refpb.Reference, 
 	return p.writeMetadata(ctx, db, key, md)
 }
 
-func (p *PebbleCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (p *PebbleCache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
 	wc, err := p.Writer(ctx, r)
 	if err != nil {
 		return err
 	}
 	defer wc.Close()
-	if _, err := wc.Write(data); err != nil {
+	if _, err := wc.Write(val.Data); err != nil {
 		return err
 	}
 	return wc.Commit()
 }
 
-func (p *PebbleCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (p *PebbleCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	for r, data := range kvs {
 		if err := p.Set(ctx, r, data); err != nil {
 			return err

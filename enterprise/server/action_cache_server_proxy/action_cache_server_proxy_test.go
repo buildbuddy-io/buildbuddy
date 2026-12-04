@@ -87,14 +87,14 @@ func newLocalOnlyCache() *localOnlyCache {
 	}
 }
 
-func (c *localOnlyCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *localOnlyCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, ok := c.values[cacheKey(r)]
 	if !ok {
-		return nil, status.NotFoundError("not found")
+		return interfaces.CacheValue{}, status.NotFoundError("not found")
 	}
-	return append([]byte(nil), v...), nil
+	return interfaces.CacheValue{Data: append([]byte(nil), v...)}, nil
 }
 
 func (c *localOnlyCache) Metadata(ctx context.Context, r *rspb.ResourceName) (*interfaces.CacheMetadata, error) {
@@ -107,27 +107,27 @@ func (c *localOnlyCache) Metadata(ctx context.Context, r *rspb.ResourceName) (*i
 	return &interfaces.CacheMetadata{LastModifyTimeUsec: c.mtimes[key]}, nil
 }
 
-func (c *localOnlyCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *localOnlyCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := c.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := c.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (c *localOnlyCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
-	c.put(r, data, time.Now().UnixMicro())
+func (c *localOnlyCache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
+	c.put(r, val.Data, time.Now().UnixMicro())
 	return nil
 }
 
 func (c *localOnlyCache) Writer(ctx context.Context, r *rspb.ResourceName) (interfaces.CommittedWriteCloser, error) {
 	w := &localWriteCloser{}
 	w.commit = func() error {
-		return c.Set(ctx, r, w.Bytes())
+		return c.Set(ctx, r, interfaces.CacheValue{Data: w.Bytes()})
 	}
 	return w, nil
 }

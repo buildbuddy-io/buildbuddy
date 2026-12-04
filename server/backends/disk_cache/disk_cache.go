@@ -453,27 +453,31 @@ func (c *DiskCache) FindMissing(ctx context.Context, resources []*rspb.ResourceN
 	return p.findMissing(ctx, resources)
 }
 
-func (c *DiskCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *DiskCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	p, err := c.getPartition(ctx, r.GetInstanceName())
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
-	return p.get(ctx, r)
+	data, err := p.get(ctx, r)
+	if err != nil {
+		return interfaces.CacheValue{}, err
+	}
+	return interfaces.CacheValue{Data: data}, nil
 }
 
-func (c *DiskCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *DiskCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := c.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := c.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (c *DiskCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *DiskCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	if len(resources) == 0 {
 		return nil, nil
 	}
@@ -485,15 +489,15 @@ func (c *DiskCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName
 	return p.getMulti(ctx, resources)
 }
 
-func (c *DiskCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *DiskCache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
 	p, err := c.getPartition(ctx, r.GetInstanceName())
 	if err != nil {
 		return err
 	}
-	return p.set(ctx, r, data)
+	return p.set(ctx, r, val.Data)
 }
 
-func (c *DiskCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (c *DiskCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	if len(kvs) == 0 {
 		return nil
 	}
@@ -1128,9 +1132,9 @@ func (p *partition) get(ctx context.Context, r *rspb.ResourceName) ([]byte, erro
 	return buf, nil
 }
 
-func (p *partition) getMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (p *partition) getMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	lock := sync.RWMutex{} // protects(foundMap)
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	eg, ctx := errgroup.WithContext(ctx)
 
 	for _, r := range resources {
@@ -1145,7 +1149,7 @@ func (p *partition) getMulti(ctx context.Context, resources []*rspb.ResourceName
 					return err
 				}
 				lock.Lock()
-				foundMap[d] = data
+				foundMap[d] = interfaces.CacheValue{Data: data}
 				lock.Unlock()
 				return nil
 			})
@@ -1182,9 +1186,9 @@ func (p *partition) set(ctx context.Context, r *rspb.ResourceName, data []byte) 
 	return err
 }
 
-func (p *partition) setMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
-	for rn, data := range kvs {
-		if err := p.set(ctx, rn, data); err != nil {
+func (p *partition) setMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
+	for rn, val := range kvs {
+		if err := p.set(ctx, rn, val.Data); err != nil {
 			return err
 		}
 	}

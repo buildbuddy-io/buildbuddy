@@ -289,6 +289,11 @@ type CacheMetadata struct {
 	LastModifyTimeUsec int64
 }
 
+type CacheValue struct {
+	Data []byte
+	// TODO(go/b/8256): support references here.
+}
+
 // Similar to a blobstore, a cache allows for reading and writing data, but
 // additionally it is responsible for deleting data that is past TTL to keep to
 // a manageable size.
@@ -299,11 +304,11 @@ type Cache interface {
 	Contains(ctx context.Context, r *rspb.ResourceName) (bool, error)
 	Metadata(ctx context.Context, r *rspb.ResourceName) (*CacheMetadata, error)
 	FindMissing(ctx context.Context, resources []*rspb.ResourceName) ([]*repb.Digest, error)
-	Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error)
-	GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *CacheMetadata, error)
-	GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error)
-	Set(ctx context.Context, r *rspb.ResourceName, data []byte) error
-	SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error
+	Get(ctx context.Context, r *rspb.ResourceName) (CacheValue, error)
+	GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (CacheValue, *CacheMetadata, error)
+	GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]CacheValue, error)
+	Set(ctx context.Context, r *rspb.ResourceName, val CacheValue) error
+	SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]CacheValue) error
 	Delete(ctx context.Context, r *rspb.ResourceName) error
 
 	// Low level interface used for seeking and stream-writing.
