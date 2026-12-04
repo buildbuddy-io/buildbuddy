@@ -3803,7 +3803,7 @@ func (s *Store) updateMetaRangeDescriptor(ctx context.Context, old, new *rfpb.Ra
 	}
 	rsp, err := s.sender.SyncPropose(ctx, constants.MetaRangePrefix, batchProto)
 	if err != nil {
-		return nil
+		return err
 	}
 
 	return rbuilder.NewBatchResponseFromProto(rsp).AnyError()
