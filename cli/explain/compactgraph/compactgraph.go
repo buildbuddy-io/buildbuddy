@@ -316,23 +316,21 @@ func Diff(old, new *CompactGraph) (*spawn_diff.DiffResult, error) {
 			}
 		}
 		if result.localChange || !foundTransitiveCause {
-			m := result.spawnDiff.GetModified()
-			if !spawn.CacheHit && spawn.ExecutionTime > 0 {
-				m.UncachedExecutionTime = durationpb.New(spawn.ExecutionTime)
-			}
-			if len(result.invalidates) > 0 {
-				// result.invalidates isn't modified after this point as the spawns are visited in topological order.
-				diffWG.Go(func() {
-					impact := computeTransitiveImpact(result.invalidates, isExecOutputPath(output))
+			// result.invalidates isn't modified after this point as the spawns are visited in topological order.
+			diffWG.Go(func() {
+				m := result.spawnDiff.GetModified()
+				impact := computeTransitiveImpact(result.invalidates, isExecOutputPath(output))
+				if len(impact.invalidates) > 0 {
 					m.TransitivelyInvalidated = impact.invalidates
-					if len(impact.invalidatesUncached) > 0 {
-						m.TransitivelyInvalidatedUncached = impact.invalidatesUncached
-					}
-					if impact.uncachedExecutionTime > 0 {
-						m.TransitivelyInvalidatedUncachedExecutionTime = durationpb.New(impact.uncachedExecutionTime)
-					}
-				})
-			}
+				}
+				uncachedExecutionTime := impact.uncachedExecutionTime
+				if !spawn.CacheHit {
+					uncachedExecutionTime += spawn.ExecutionTime
+				}
+				if uncachedExecutionTime > 0 {
+					m.UncachedExecutionTime = durationpb.New(uncachedExecutionTime)
+				}
+			})
 			spawnDiffs = append(spawnDiffs, result.spawnDiff)
 		}
 	}
@@ -351,8 +349,6 @@ type transitiveImpact struct {
 	// not, that is, if the dependency path crosses an edge with an "exec" transition (ignoring "exec" transitions on
 	// targets that are already in the "exec" configuration).
 	invalidates map[string]uint32
-	// invalidatesUncached only counts those spawns that weren't disk or remote cache hits.
-	invalidatesUncached map[string]uint32
 	// uncachedExecutionTime is the total wall time spent executing the transitively invalidated spawns that weren't
 	// cache hits.
 	uncachedExecutionTime time.Duration
@@ -375,16 +371,10 @@ func SortByImpact(spawnDiffs []*spawn_diff.SpawnDiff) {
 			return 0
 		}
 		return cmp.Or(
-			cmp.Compare(totalUncachedExecutionTime(b.GetModified()), totalUncachedExecutionTime(a.GetModified())),
+			cmp.Compare(b.GetModified().GetUncachedExecutionTime().AsDuration(), a.GetModified().GetUncachedExecutionTime().AsDuration()),
 			cmp.Compare(countInvalidated(b.GetModified()), countInvalidated(a.GetModified())),
 		)
 	})
-}
-
-// totalUncachedExecutionTime returns the execution time of the given modified spawn and the spawns it transitively
-// invalidated, excluding cache hits.
-func totalUncachedExecutionTime(m *spawn_diff.Modified) time.Duration {
-	return m.GetUncachedExecutionTime().AsDuration() + m.GetTransitivelyInvalidatedUncachedExecutionTime().AsDuration()
 }
 
 // countInvalidated returns the total number of spawns transitively invalidated by the given modified spawn.
@@ -400,7 +390,6 @@ func countInvalidated(m *spawn_diff.Modified) uint32 {
 func computeTransitiveImpact(invalidates []any, isTool bool) transitiveImpact {
 	var impact transitiveImpact
 	impact.invalidates = make(map[string]uint32)
-	impact.invalidatesUncached = make(map[string]uint32)
 	spawnsSeen := make(map[*Spawn]struct{})
 	slicesSeen := make(map[*any]struct{})
 	toVisit := invalidates
@@ -416,9 +405,7 @@ func computeTransitiveImpact(invalidates []any, isTool bool) transitiveImpact {
 					suffix = " (as tool)"
 				}
 				impact.invalidates[n.Mnemonic+suffix]++
-				// Runfiles directories are synthetic spawns that never execute.
-				if !n.CacheHit && n.Mnemonic != runfilesTreeSpawnMnemonic {
-					impact.invalidatesUncached[n.Mnemonic+suffix]++
+				if !n.CacheHit {
 					impact.uncachedExecutionTime += n.ExecutionTime
 				}
 			}

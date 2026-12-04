@@ -354,25 +354,21 @@ func TestExecPropertiesChange(t *testing.T) {
 }
 
 func TestSortByImpact(t *testing.T) {
-	modified := func(label string, ownTime, transitiveTime time.Duration, transitivelyInvalidated map[string]uint32) *spawn_diff.SpawnDiff {
+	modified := func(label string, uncachedExecutionTime time.Duration, transitivelyInvalidated map[string]uint32) *spawn_diff.SpawnDiff {
 		m := &spawn_diff.Modified{TransitivelyInvalidated: transitivelyInvalidated}
-		if ownTime > 0 {
-			m.UncachedExecutionTime = durationpb.New(ownTime)
-		}
-		if transitiveTime > 0 {
-			m.TransitivelyInvalidatedUncachedExecutionTime = durationpb.New(transitiveTime)
+		if uncachedExecutionTime > 0 {
+			m.UncachedExecutionTime = durationpb.New(uncachedExecutionTime)
 		}
 		return &spawn_diff.SpawnDiff{TargetLabel: label, Diff: &spawn_diff.SpawnDiff_Modified{Modified: m}}
 	}
 	spawnDiffs := []*spawn_diff.SpawnDiff{
-		modified("//:fast", 0, time.Second, map[string]uint32{"Genrule": 10}),
+		modified("//:fast", time.Second, map[string]uint32{"Genrule": 10}),
 		{TargetLabel: "//:old_only", Diff: &spawn_diff.SpawnDiff_OldOnly{OldOnly: &spawn_diff.OldOnly{}}},
-		modified("//:no_time_few", 0, 0, map[string]uint32{"Genrule": 4}),
+		modified("//:no_time_few", 0, map[string]uint32{"Genrule": 4}),
 		{TargetLabel: "//:new_only", Diff: &spawn_diff.SpawnDiff_NewOnly{NewOnly: &spawn_diff.NewOnly{}}},
-		modified("//:slow", time.Minute, 0, nil),
-		modified("//:no_time_many", 0, 0, map[string]uint32{"Genrule": 2, "CppCompile": 3}),
-		// The own and transitive times are added up.
-		modified("//:fast_same", 500*time.Millisecond, 500*time.Millisecond, map[string]uint32{"Genrule": 10}),
+		modified("//:slow", time.Minute, nil),
+		modified("//:no_time_many", 0, map[string]uint32{"Genrule": 2, "CppCompile": 3}),
+		modified("//:fast_same", time.Second, map[string]uint32{"Genrule": 10}),
 	}
 
 	compactgraph.SortByImpact(spawnDiffs)
@@ -402,10 +398,7 @@ func TestTransitiveInvalidation(t *testing.T) {
 		assert.Equal(t, "//pkg:direct1", sd.TargetLabel)
 		assert.Equal(t, "Genrule", sd.Mnemonic)
 		assert.Equal(t, map[string]uint32{"Genrule": 3}, sd.GetModified().GetTransitivelyInvalidated())
-		// The logs were generated without a cache.
-		assert.Equal(t, map[string]uint32{"Genrule": 3}, sd.GetModified().GetTransitivelyInvalidatedUncached())
 		assert.Positive(t, sd.GetModified().GetUncachedExecutionTime().AsDuration())
-		assert.Positive(t, sd.GetModified().GetTransitivelyInvalidatedUncachedExecutionTime().AsDuration())
 		require.Len(t, sd.GetModified().GetDiffs(), 1)
 		assert.Len(t, sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs(), 1)
 	}
@@ -415,10 +408,7 @@ func TestTransitiveInvalidation(t *testing.T) {
 		assert.Equal(t, "//pkg:direct2", sd.TargetLabel)
 		assert.Equal(t, "Genrule", sd.Mnemonic)
 		assert.Equal(t, map[string]uint32{"Genrule": 3}, sd.GetModified().GetTransitivelyInvalidated())
-		// The logs were generated without a cache.
-		assert.Equal(t, map[string]uint32{"Genrule": 3}, sd.GetModified().GetTransitivelyInvalidatedUncached())
 		assert.Positive(t, sd.GetModified().GetUncachedExecutionTime().AsDuration())
-		assert.Positive(t, sd.GetModified().GetTransitivelyInvalidatedUncachedExecutionTime().AsDuration())
 		require.Len(t, sd.GetModified().GetDiffs(), 1)
 		assert.Len(t, sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs(), 1)
 	}

@@ -336,6 +336,7 @@ func WriteText(w io.Writer, diffResult *spawn_diff.DiffResult, verbose bool) {
 func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 	// Diffs come in the order "old only", "new only", then "modified".
 	var oldOnly, newOnly map[string]uint32
+	var withExecutionTime []*spawn_diff.SpawnDiff
 	previousState := initialState
 	// Append a nil diff as a sentinel to ensure the final state is processed.
 	for _, d := range append(diffs, nil) {
@@ -359,7 +360,7 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 					} else {
 						_, _ = fmt.Fprintln(w, "old only (pass --verbose to see details):")
 					}
-					writeMnemonicCounts(w, oldOnly, nil, "  ")
+					writeMnemonicCounts(w, oldOnly, "  ")
 					_, _ = fmt.Fprintln(w)
 				}
 			case newOnlyState:
@@ -369,7 +370,7 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 					} else {
 						_, _ = fmt.Fprintln(w, "new only (pass --verbose to see details):")
 					}
-					writeMnemonicCounts(w, newOnly, nil, "  ")
+					writeMnemonicCounts(w, newOnly, "  ")
 					_, _ = fmt.Fprintln(w)
 				}
 			default:
@@ -413,15 +414,38 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 				writeSingleDiff(w, sd)
 			}
 			if len(td.Modified.TransitivelyInvalidated) > 0 {
-				if t := td.Modified.GetTransitivelyInvalidatedUncachedExecutionTime().AsDuration(); t > 0 {
-					_, _ = fmt.Fprintf(w, "  transitively invalidated (%s):\n", formatDuration(t))
-				} else {
-					_, _ = fmt.Fprintf(w, "  transitively invalidated:\n")
-				}
-				writeMnemonicCounts(w, td.Modified.TransitivelyInvalidated, td.Modified.TransitivelyInvalidatedUncached, "    ")
+				_, _ = fmt.Fprintf(w, "  transitively invalidated:\n")
+				writeMnemonicCounts(w, td.Modified.TransitivelyInvalidated, "    ")
 			}
 			_, _ = fmt.Fprintln(w)
+			if td.Modified.GetUncachedExecutionTime().AsDuration() > 0 {
+				withExecutionTime = append(withExecutionTime, d)
+			}
 		}
+	}
+	writeExecutionTimeByCause(w, withExecutionTime, verbose)
+}
+
+// maxCausesByExecutionTime is the number of causes listed by execution time unless --verbose is passed.
+const maxCausesByExecutionTime = 10
+
+// writeExecutionTimeByCause summarizes the execution time attributed to each of the given modified spawns, which
+// includes the spawns they transitively invalidated. The diffs are expected to be sorted by decreasing impact.
+func writeExecutionTimeByCause(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
+	if len(diffs) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(w, "execution time by cause:")
+	for i, d := range diffs {
+		if !verbose && i == maxCausesByExecutionTime {
+			_, _ = fmt.Fprintf(w, "  ... and %d more (pass --verbose to see all)\n", len(diffs)-i)
+			break
+		}
+		label := d.TargetLabel
+		if label == "" {
+			label = "<unknown target>"
+		}
+		_, _ = fmt.Fprintf(w, "  %8s %s %s\n", formatDuration(d.GetModified().GetUncachedExecutionTime().AsDuration()), d.Mnemonic, label)
 	}
 }
 
@@ -432,7 +456,7 @@ func formatDuration(d time.Duration) string {
 	return d.Round(time.Millisecond).String()
 }
 
-func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, mnemonicsAndUncachedCounts map[string]uint32, indent string) {
+func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, indent string) {
 	type kv struct {
 		Mnemonic string
 		Count    uint32
@@ -450,12 +474,7 @@ func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, mnem
 	})
 
 	for _, mc := range sorted {
-		uncachedCount := mnemonicsAndUncachedCounts[mc.Mnemonic]
-		if uncachedCount > 0 {
-			_, _ = fmt.Fprintf(w, "%s%6d %s (%d not cached)\n", indent, mc.Count, mc.Mnemonic, uncachedCount)
-		} else {
-			_, _ = fmt.Fprintf(w, "%s%6d %s\n", indent, mc.Count, mc.Mnemonic)
-		}
+		_, _ = fmt.Fprintf(w, "%s%6d %s\n", indent, mc.Count, mc.Mnemonic)
 	}
 }
 

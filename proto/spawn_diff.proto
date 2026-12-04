@@ -35,14 +35,10 @@ message Modified {
   repeated Diff diffs = 1;
   // The number of spawns transitively invalidated by this spawn, by mnemonic.
   map<string, uint32> transitively_invalidated = 2;
-  // The subset of transitively_invalidated that wasn't a cache hit.
-  map<string, uint32> transitively_invalidated_uncached = 4;
   bool expected = 3;
-  // The execution wall time of this spawn, unless it was a cache hit.
-  google.protobuf.Duration uncached_execution_time = 5;
-  // The total execution wall time of the transitively invalidated spawns that
-  // weren't cache hits.
-  google.protobuf.Duration transitively_invalidated_uncached_execution_time = 6;
+  // The total execution wall time of this spawn and the spawns it
+  // transitively invalidated, excluding cache hits.
+  google.protobuf.Duration uncached_execution_time = 4;
 }
 
 message Diff {
