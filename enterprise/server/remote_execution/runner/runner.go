@@ -1387,17 +1387,17 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 		return nil, err
 	}
 	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
-	var vfsPrefetchMode workspace.VFSPrefetchMode
+	var inputPrefetchMode workspace.InputPrefetchMode
 	if props.EnableVFS {
-		vfsPrefetchMode = workspace.VFSPrefetchMode(props.VFSPrefetchMode)
+		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
 	}
 	wsOpts := &workspace.Opts{
-		Preserve:        props.PreserveWorkspace,
-		CleanInputs:     props.CleanWorkspaceInputs,
-		CaseInsensitive: p.caseInsensitiveFS,
-		UseOverlayfs:    useOverlayfs,
-		UseVFS:          useHostVFS,
-		VFSPrefetchMode: vfsPrefetchMode,
+		Preserve:          props.PreserveWorkspace,
+		CleanInputs:       props.CleanWorkspaceInputs,
+		CaseInsensitive:   p.caseInsensitiveFS,
+		UseOverlayfs:      useOverlayfs,
+		UseVFS:            useHostVFS,
+		InputPrefetchMode: inputPrefetchMode,
 	}
 	// We only pool workspaces if all of these are true:
 	//  - The executor.workspace_pool.enabled experiment is on for the task.

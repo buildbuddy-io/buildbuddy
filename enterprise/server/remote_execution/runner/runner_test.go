@@ -737,7 +737,7 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 	}
 	props := &platform.Properties{
 		EnableVFS:             true,
-		VFSPrefetchMode:       platform.VFSPrefetchModeAll,
+		InputPrefetchMode:     platform.InputPrefetchModeAll,
 		WorkloadIsolationType: string(platform.FirecrackerContainerType),
 	}
 	r, err := p.newRunner(t.Context(), &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, newTask())
@@ -747,7 +747,7 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 	})
 
 	require.False(t, r.Workspace.Opts.UseVFS)
-	require.Equal(t, workspace.VFSPrefetchModeAll, r.Workspace.Opts.VFSPrefetchMode)
+	require.Equal(t, workspace.InputPrefetchModeAll, r.Workspace.Opts.InputPrefetchMode)
 }
 
 // Returns containers that only consume disk resources when paused (like firecracker).
