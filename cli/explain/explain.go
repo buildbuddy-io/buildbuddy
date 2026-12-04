@@ -497,23 +497,14 @@ func writeStringSetDiff(w io.Writer, d *spawn_diff.StringSetDiff) {
 	}
 }
 
-// writeListDiff writes the old and new elements on a single line, eliding the
-// common prefix and suffix of the lists as "...".
+// writeListDiff writes the differing elements on a single line, with the
+// omitted common prefix and suffix shown as "...".
 func writeListDiff(w io.Writer, d *spawn_diff.ListDiff) {
-	oldList, newList := d.Old, d.New
-	prefix := 0
-	for prefix < len(oldList) && prefix < len(newList) && oldList[prefix] == newList[prefix] {
-		prefix++
-	}
-	suffix := 0
-	for suffix < len(oldList)-prefix && suffix < len(newList)-prefix && oldList[len(oldList)-1-suffix] == newList[len(newList)-1-suffix] {
-		suffix++
-	}
 	_, _ = fmt.Fprintf(
 		w,
 		"    %s -> %s\n",
-		formatTrimmedList(oldList[prefix:len(oldList)-suffix], prefix > 0, suffix > 0),
-		formatTrimmedList(newList[prefix:len(newList)-suffix], prefix > 0, suffix > 0),
+		formatTrimmedList(d.Old, d.CommonPrefixOmitted, d.CommonSuffixOmitted),
+		formatTrimmedList(d.New, d.CommonPrefixOmitted, d.CommonSuffixOmitted),
 	)
 }
 
