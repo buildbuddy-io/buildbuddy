@@ -12,12 +12,15 @@ import (
 	"sync/atomic"
 )
 
-// Store serves reads and writes for an image created by DirectoryToImage. It
-// implements vbd.BlockDevice, so that VBD can expose the image as a file.
+// Store serves reads and writes for an image created by DirectoryToImage or
+// InputTreeToImage. It implements vbd.BlockDevice, so that VBD can expose the
+// image as a file.
 //
 // The image file contains only metadata, not the contents of the files. File
-// data blocks are virtual, which means that Store reads them from the files in
-// the directory tree (the host files) instead of from the image file.
+// data blocks are virtual, which means that Store reads them from host files
+// instead of from the image file. The host files are the files in the
+// directory tree, or the files that OpenInputFileFunc returns for an input
+// tree.
 //
 // Writes never change the host files. Store writes to the image file instead,
 // and reads the written blocks from the image file from then on.
@@ -58,7 +61,8 @@ func newStore(image *os.File, l *blockLayout, inodes inodeList) *Store {
 			s.virtualBlockRanges = append(s.virtualBlockRanges, virtualBlockRange{
 				imageBlock: e.physical,
 				length:     e.length,
-				hostPath:   in.hostPath,
+				path:       in.path,
+				open:       in.open,
 				fileOffset: int64(e.logical) * blockSize,
 				fileSize:   in.size,
 			})
@@ -117,8 +121,6 @@ func (s *Store) WriteAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	end := off + int64(len(p))
 	first := uint64(off / blockSize)
 	last := uint64((end - 1) / blockSize)
@@ -126,13 +128,41 @@ func (s *Store) WriteAt(p []byte, off int64) (int, error) {
 	// first or the last block, and that block is still virtual, copy the whole
 	// block from the host file to the image file first. Otherwise, the rest of
 	// the block would read as zeros from then on.
-	for _, block := range []uint64{first, last} {
+	//
+	// Read those blocks from the host files before taking writeMu. For an
+	// input tree, opening a host file can mean fetching it first, and no other
+	// write could proceed if this write held writeMu during the fetch.
+	type hostBlock struct {
+		block uint64
+		data  []byte
+	}
+	var hostBlocks []hostBlock
+	for _, block := range slices.Compact([]uint64{first, last}) {
 		blockStart := int64(block) * blockSize
 		if off <= blockStart && blockStart+blockSize <= end {
 			continue
 		}
-		if err := s.materializeBlock(block); err != nil {
+		blockRange := s.virtualBlockRangeAt(block)
+		if blockRange == nil {
+			continue
+		}
+		data := make([]byte, blockSize)
+		if err := blockRange.readAt(data, blockStart); err != nil {
 			return 0, err
+		}
+		hostBlocks = append(hostBlocks, hostBlock{block: block, data: data})
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	for _, b := range hostBlocks {
+		// Another write may have written to the block since the read above.
+		// The image file then has the whole block already, and copying the
+		// block from the host file would overwrite that write.
+		if s.writtenBlocks.contains(b.block) {
+			continue
+		}
+		if _, err := s.image.WriteAt(b.data, int64(b.block)*blockSize); err != nil {
+			return 0, fmt.Errorf("copy block to image: %w", err)
 		}
 	}
 	if _, err := s.image.WriteAt(p, off); err != nil {
@@ -180,25 +210,6 @@ func (s *Store) virtualBlockRangeAt(block uint64) *virtualBlockRange {
 	return &s.virtualBlockRanges[i]
 }
 
-// materializeBlock copies the block from the host file to the image file, if
-// the block is read from a host file. From then on, the block is read from the
-// image file. The caller must hold writeMu.
-func (s *Store) materializeBlock(block uint64) error {
-	blockRange := s.virtualBlockRangeAt(block)
-	if blockRange == nil {
-		return nil
-	}
-	buf := make([]byte, blockSize)
-	if err := blockRange.readAt(buf, int64(block)*blockSize); err != nil {
-		return err
-	}
-	if _, err := s.image.WriteAt(buf, int64(block)*blockSize); err != nil {
-		return fmt.Errorf("copy block to image: %w", err)
-	}
-	s.writtenBlocks.setRange(block, 1)
-	return nil
-}
-
 // virtualBlockRange is a range of image blocks whose contents come from a
 // range in a host file. Each extent in a regular file is a virtual block
 // range.
@@ -206,12 +217,15 @@ type virtualBlockRange struct {
 	// imageBlock is the first image block in the range.
 	imageBlock uint64
 	// length is the number of blocks in the range.
-	length   uint64
-	hostPath string
+	length uint64
+	// path is the path to the file, for error messages. See inode.path.
+	path string
+	// open opens the host file.
+	open func() (*os.File, error)
 	// fileOffset is the offset in the host file where the range starts.
 	fileOffset int64
 	// fileSize is the size that the host file had when DirectoryToImage read
-	// the directory tree.
+	// the directory tree, or the size in the digest of an input tree file.
 	fileSize int64
 }
 
@@ -226,15 +240,13 @@ func (r *virtualBlockRange) readAt(p []byte, imageOffset int64) error {
 	if n == 0 {
 		return nil
 	}
-	// TODO: fetch the file from the CAS when it is first read, instead of
-	// requiring the whole directory tree on disk.
-	f, err := os.Open(r.hostPath)
+	f, err := r.open()
 	if err != nil {
-		return fmt.Errorf("open file: %w", err)
+		return fmt.Errorf("open %s: %w", r.path, err)
 	}
 	defer f.Close()
 	if _, err := f.ReadAt(p[:n], fileOffset); err != nil {
-		return fmt.Errorf("read %s at offset %d: %w", r.hostPath, fileOffset, err)
+		return fmt.Errorf("read %s at offset %d: %w", r.path, fileOffset, err)
 	}
 	return nil
 }

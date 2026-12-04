@@ -4,6 +4,7 @@ package vext4_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,9 +27,12 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vext4"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 )
 
 const (
@@ -367,6 +371,307 @@ func TestDirectoryToImage_TreeWithFileData_ImageFileHasOnlyMetadata(t *testing.T
 	require.True(t, string(content) == gotContent, "content of /file differs")
 }
 
+func TestInputTreeToImage_RandomTree_MountedImageMatchesTree(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seed uint64
+	}{
+		{name: "Seed1", seed: 1},
+		{name: "Seed2", seed: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tmpfsTempDir(t)
+			fileCache := &fakeFileCache{t: t, dir: testfs.MakeDirAll(t, root, "filecache")}
+			tree, want := randomInputTree(t, rand.New(rand.NewPCG(tc.seed, 0)), fileCache)
+			imagePath := filepath.Join(root, "image.ext4")
+
+			store, err := vext4.InputTreeToImage(t.Context(), tree, repb.DigestFunction_SHA256, nil /*=extraDirs*/, fileCache.open, imagePath, 1<<20)
+			require.NoError(t, err)
+			devicePath := mountVBD(t, store)
+			fsck(t, devicePath)
+			mountPoint, _ := mountExt4(t, devicePath)
+			got := readTree(t, mountPoint)
+			// InputTreeToImage adds lost+found.
+			delete(got, "lost+found")
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestInputTreeToImage_EdgeCases(t *testing.T) {
+	emptyDigest := &repb.Digest{Hash: digest.EmptySha256}
+	dir := treeEntry{mode: syscall.S_IFDIR | 0777}
+	for _, tc := range []struct {
+		name           string
+		root           *repb.Directory
+		digestFunction repb.DigestFunction_Value
+		extraDirs      []string
+		freeBytes      int64
+		// want is what the mounted image should have at each path.
+		want    map[string]treeEntry
+		wantErr string
+	}{
+		{
+			name:           "EmptyTree",
+			root:           &repb.Directory{},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           map[string]treeEntry{},
+			wantErr:        "",
+		},
+		{
+			name: "EmptyDirectoryNotInTree",
+			// The tree has no Directory message for this digest.
+			root:           &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "empty", Digest: emptyDigest}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           map[string]treeEntry{"empty": dir},
+			wantErr:        "",
+		},
+		{
+			name:           "EmptySymlinkTarget",
+			root:           &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "link", Target: ""}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           map[string]treeEntry{"link": {mode: syscall.S_IFLNK | 0777, target: "."}},
+			wantErr:        "",
+		},
+		{
+			name:           "ExtraDirsNotInTree",
+			root:           &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "in", Digest: emptyDigest}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      []string{"in", "in/out", "out/nested", "."},
+			freeBytes:      0,
+			want:           map[string]treeEntry{"in": dir, "in/out": dir, "out": dir, "out/nested": dir},
+			wantErr:        "",
+		},
+		{
+			name: "DigestFunctionNotSet",
+			// The digests are SHA-256 digests.
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "file", Digest: emptyDigest}}, Directories: []*repb.DirectoryNode{{Name: "empty", Digest: emptyDigest}}},
+			digestFunction: repb.DigestFunction_UNKNOWN,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           map[string]treeEntry{"file": {mode: syscall.S_IFREG | 0644, links: 1, size: 0, sha256: digest.EmptySha256}, "empty": dir},
+			wantErr:        "",
+		},
+		{
+			name:           "ExtraDirOutsideTree",
+			root:           &repb.Directory{},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      []string{"../out"},
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "is outside the tree",
+		},
+		{
+			name:           "ExtraDirPathHasFile",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "file", Digest: emptyDigest}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      []string{"file/out"},
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "file is not a directory",
+		},
+		{
+			name:           "NameExceedsLimit",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: strings.Repeat("n", 256), Digest: emptyDigest}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "name is longer than 255 bytes",
+		},
+		{
+			name:           "NameContainsNUL",
+			root:           &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "a\x00b", Digest: emptyDigest}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "name contains a NUL byte",
+		},
+		{
+			name:           "NegativeFileSize",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "file", Digest: &repb.Digest{Hash: digest.EmptySha256, SizeBytes: -1}}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "Invalid (negative) digest size",
+		},
+		{
+			name:           "FileDigestMissing",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "file", Digest: nil}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "Invalid (nil) Digest",
+		},
+		{
+			name:           "FileHashHasWrongLength",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "file", Digest: &repb.Digest{Hash: "abc123", SizeBytes: 1}}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "Invalid length hash",
+		},
+		{
+			name:           "FileHashIsNotHex",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "file", Digest: &repb.Digest{Hash: "../" + strings.Repeat("a", 61), SizeBytes: 1}}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "Hash isn't all lower case hex characters",
+		},
+		{
+			name:           "SymlinkTargetExceedsLimit",
+			root:           &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "link", Target: strings.Repeat("t", 4096)}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "symlink target is longer than 4095 bytes",
+		},
+		{
+			name:           "SymlinkTargetContainsNUL",
+			root:           &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "link", Target: "a\x00b"}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "symlink target contains a NUL byte",
+		},
+		{
+			name:           "DuplicateName",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "a", Digest: emptyDigest}}, Symlinks: []*repb.SymlinkNode{{Name: "a", Target: "target"}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "more than one entry at path",
+		},
+		{
+			name:           "DirectoryNotInTree",
+			root:           &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "dir", Digest: &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 10}}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "not found",
+		},
+		{
+			name:           "LostAndFoundIsFile",
+			root:           &repb.Directory{Files: []*repb.FileNode{{Name: "lost+found", Digest: emptyDigest}}},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      0,
+			want:           nil,
+			wantErr:        "lost+found is not a directory",
+		},
+		{
+			name:           "NegativeFreeBytes",
+			root:           &repb.Directory{},
+			digestFunction: repb.DigestFunction_SHA256,
+			extraDirs:      nil,
+			freeBytes:      -1,
+			want:           nil,
+			wantErr:        "negative freeBytes",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tmpfsTempDir(t)
+			tree := &repb.Tree{Root: tc.root}
+			// None of the trees have file contents to read.
+			openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+				return nil, fmt.Errorf("unexpected open of %s", path)
+			}
+			imagePath := filepath.Join(root, "image.ext4")
+
+			store, err := vext4.InputTreeToImage(t.Context(), tree, tc.digestFunction, tc.extraDirs, openFile, imagePath, tc.freeBytes)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.NoFileExists(t, imagePath)
+				return
+			}
+			require.NoError(t, err)
+			devicePath := mountVBD(t, store)
+			fsck(t, devicePath)
+			mountPoint, _ := mountExt4(t, devicePath)
+			got := readTree(t, mountPoint)
+			// InputTreeToImage adds lost+found.
+			delete(got, "lost+found")
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestInputTreeToImage_FilesHaveSameDigest_ShareInode(t *testing.T) {
+	root := tmpfsTempDir(t)
+	fileCache := &fakeFileCache{t: t, dir: testfs.MakeDirAll(t, root, "filecache")}
+	data := []byte("data")
+	a := fileCache.add("a", data, false)
+	tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+		a,
+		fileCache.add("b", data, false),
+		fileCache.add("executable", data, true),
+		fileCache.add("empty-a", nil, false),
+		fileCache.add("empty-b", nil, false),
+	}}}
+	// a and b share an inode. The executable bit is part of the inode, so
+	// executable gets a separate one. Empty files never share an inode.
+	dataHash := a.GetDigest().GetHash()
+	want := map[string]treeEntry{
+		"a":          {mode: syscall.S_IFREG | 0644, links: 2, size: 4, sha256: dataHash},
+		"b":          {mode: syscall.S_IFREG | 0644, links: 2, size: 4, sha256: dataHash},
+		"executable": {mode: syscall.S_IFREG | 0755, links: 1, size: 4, sha256: dataHash},
+		"empty-a":    {mode: syscall.S_IFREG | 0644, links: 1, size: 0, sha256: digest.EmptySha256},
+		"empty-b":    {mode: syscall.S_IFREG | 0644, links: 1, size: 0, sha256: digest.EmptySha256},
+	}
+	imagePath := filepath.Join(root, "image.ext4")
+
+	store, err := vext4.InputTreeToImage(t.Context(), tree, repb.DigestFunction_SHA256, nil /*=extraDirs*/, fileCache.open, imagePath, 0)
+	require.NoError(t, err)
+	devicePath := mountVBD(t, store)
+	fsck(t, devicePath)
+	mountPoint, _ := mountExt4(t, devicePath)
+	got := readTree(t, mountPoint)
+	// InputTreeToImage adds lost+found.
+	delete(got, "lost+found")
+	require.Equal(t, want, got)
+}
+
+func TestInputTreeToImage_SameDigestFilesExceedLinkLimit_AddsInode(t *testing.T) {
+	root := tmpfsTempDir(t)
+	fileCache := &fakeFileCache{t: t, dir: testfs.MakeDirAll(t, root, "filecache")}
+	first := fileCache.add("file-00000", []byte("data"), false)
+	dir := &repb.Directory{Files: []*repb.FileNode{first}}
+	// ext4 allows at most 65000 hard links per inode.
+	const files = 65_001
+	for i := 1; i < files; i++ {
+		dir.Files = append(dir.Files, &repb.FileNode{Name: fmt.Sprintf("file-%05d", i), Digest: first.GetDigest()})
+	}
+	tree := &repb.Tree{Root: dir}
+	imagePath := filepath.Join(root, "image.ext4")
+
+	store, err := vext4.InputTreeToImage(t.Context(), tree, repb.DigestFunction_SHA256, nil /*=extraDirs*/, fileCache.open, imagePath, 0)
+	require.NoError(t, err)
+	devicePath := mountVBD(t, store)
+	fsck(t, devicePath)
+	firstStat := debugfs(t, devicePath, "-R", "stat /file-00000")
+	require.Contains(t, firstStat, "Links: 65000 ")
+	lastStat := debugfs(t, devicePath, "-R", "stat /file-65000")
+	require.Contains(t, lastStat, "Links: 1 ")
+	lastContent := debugfs(t, devicePath, "-R", "cat /file-65000")
+	require.Equal(t, "data", lastContent)
+}
+
 func TestStore_RandomWrites_ReadsReturnExpectedContents(t *testing.T) {
 	root := tmpfsTempDir(t)
 	src := testfs.MakeDirAll(t, root, "src")
@@ -530,6 +835,129 @@ func TestStore_ModifyMountedImage_ImageMatchesModifiedTree(t *testing.T) {
 	require.Equal(t, wantSrc, gotSrc)
 }
 
+func TestStore_ReadBlockInInputFile_OpensOnlyThatFile(t *testing.T) {
+	root := tmpfsTempDir(t)
+	fileCache := &fakeFileCache{t: t, dir: testfs.MakeDirAll(t, root, "filecache")}
+	rng := rand.New(rand.NewPCG(10, 0))
+	contentA := randomBytes(rng, 3*blockSize)
+	contentB := randomBytes(rng, 3*blockSize)
+	tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+		fileCache.add("a", contentA, false),
+		fileCache.add("b", contentB, false),
+	}}}
+	var openedPaths []string
+	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+		openedPaths = append(openedPaths, path)
+		return fileCache.open(path, node)
+	}
+	imagePath := filepath.Join(root, "image.ext4")
+	store, err := vext4.InputTreeToImage(t.Context(), tree, repb.DigestFunction_SHA256, nil /*=extraDirs*/, openFile, imagePath, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := store.Close()
+		require.NoError(t, err)
+	})
+	require.Empty(t, openedPaths)
+	// Find where the image has the contents of b by reading the whole image,
+	// which opens both files.
+	size, err := store.SizeBytes()
+	require.NoError(t, err)
+	image := make([]byte, size)
+	_, err = store.ReadAt(image, 0)
+	require.NoError(t, err)
+	offsetB := bytes.Index(image, contentB)
+	require.Positive(t, offsetB)
+	openedPaths = nil
+
+	got := make([]byte, blockSize)
+	_, err = store.ReadAt(got, int64(offsetB)+blockSize)
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"b"}, openedPaths)
+	require.True(t, bytes.Equal(contentB[blockSize:2*blockSize], got), "second block of b differs")
+}
+
+func TestStore_OpenInputFileFails_ReadFails(t *testing.T) {
+	root := tmpfsTempDir(t)
+	tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+		{Name: "file", Digest: &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 3 * blockSize}},
+	}}}
+	openErr := errors.New("fetch failed")
+	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+		return nil, openErr
+	}
+	imagePath := filepath.Join(root, "image.ext4")
+	store, err := vext4.InputTreeToImage(t.Context(), tree, repb.DigestFunction_SHA256, nil /*=extraDirs*/, openFile, imagePath, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := store.Close()
+		require.NoError(t, err)
+	})
+	size, err := store.SizeBytes()
+	require.NoError(t, err)
+	image := make([]byte, size)
+
+	_, err = store.ReadAt(image, 0)
+
+	require.ErrorIs(t, err, openErr)
+}
+
+func TestStore_WriteWaitsForOpenInputFile_OtherWritesProceed(t *testing.T) {
+	root := tmpfsTempDir(t)
+	fileCache := &fakeFileCache{t: t, dir: testfs.MakeDirAll(t, root, "filecache")}
+	rng := rand.New(rand.NewPCG(11, 0))
+	content := randomBytes(rng, 2*blockSize)
+	tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+		fileCache.add("file", content, false),
+	}}}
+	// openFile reports each call on opening and then waits for release, like
+	// an open that has to fetch the file first.
+	opening := make(chan struct{})
+	release := make(chan struct{})
+	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+		opening <- struct{}{}
+		<-release
+		return fileCache.open(path, node)
+	}
+	imagePath := filepath.Join(root, "image.ext4")
+	store, err := vext4.InputTreeToImage(t.Context(), tree, repb.DigestFunction_SHA256, nil /*=extraDirs*/, openFile, imagePath, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := store.Close()
+		require.NoError(t, err)
+	})
+	// Find the image block that has the first block of the file. debugfs reads
+	// only the image file, so this doesn't call openFile.
+	bmap := debugfs(t, imagePath, "-R", "bmap /file 0")
+	firstBlock, err := strconv.ParseInt(strings.TrimSpace(bmap), 10, 64)
+	require.NoError(t, err)
+	offset := firstBlock * blockSize
+
+	// Write to part of the first block of the file. The Store has to copy the
+	// rest of that block from the host file, so the write waits in openFile.
+	partialWrite := []byte("partial write")
+	partialWriteDone := make(chan error, 1)
+	go func() {
+		_, err := store.WriteAt(partialWrite, offset)
+		partialWriteDone <- err
+	}()
+	<-opening
+	// Write the second block of the file while the first write waits. This
+	// write never returns if the first write holds a lock while it waits.
+	otherWrite := randomBytes(rng, blockSize)
+	_, err = store.WriteAt(otherWrite, offset+blockSize)
+	require.NoError(t, err)
+	close(release)
+	err = <-partialWriteDone
+	require.NoError(t, err)
+
+	want := slices.Concat(partialWrite, content[len(partialWrite):blockSize], otherWrite)
+	got := make([]byte, 2*blockSize)
+	_, err = store.ReadAt(got, offset)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(want, got), "blocks of the file differ after the writes")
+}
+
 // randomTreeWriter writes a random directory tree. The entries cover the
 // types, names, sizes, owners, permissions and times that DirectoryToImage
 // supports, with the values at the limits of the image format among them.
@@ -555,7 +983,7 @@ func writeRandomTree(t *testing.T, rng *rand.Rand, src string) []string {
 	err := os.Mkdir(wide, 0755)
 	require.NoError(t, err)
 	for i := range 300 {
-		path := filepath.Join(wide, w.name(i))
+		path := filepath.Join(wide, randomName(w.rng, i))
 		w.paths = append(w.paths, path)
 		w.writeFile(path)
 	}
@@ -571,7 +999,7 @@ func writeRandomTree(t *testing.T, rng *rand.Rand, src string) []string {
 // levels below the top of the tree.
 func (w *randomTreeWriter) fillDir(dir string, depth int) {
 	for i := range 4 + w.rng.IntN(10) {
-		path := filepath.Join(dir, w.name(i))
+		path := filepath.Join(dir, randomName(w.rng, i))
 		w.paths = append(w.paths, path)
 		switch kind := w.rng.IntN(20); {
 		case kind < 5 && depth < 3:
@@ -594,34 +1022,6 @@ func (w *randomTreeWriter) fillDir(dir string, depth int) {
 			w.writeFile(path)
 		}
 	}
-}
-
-// name returns a random name for entry i of a directory. A name can hold any
-// byte except a slash and a NUL. Newlines are left out as well, because the
-// debugfs scripts that readImage writes hold a path per line.
-func (w *randomTreeWriter) name(i int) string {
-	styles := []string{
-		"plain",
-		"with space",
-		" surrounded by spaces ",
-		`quote"d`,
-		"'apostrophe'",
-		"n-ünïcödé-名前",
-		"b-not-utf8-\xff\xfe",
-		"-dash",
-		".hidden",
-		`back\slash`,
-		"tab\tbed",
-		"<angle>",
-		"#hash",
-		strings.Repeat("n", 255),
-	}
-	// Put the index after the first byte, so that the name is unique in the
-	// directory and still starts and ends as the style does. A name is at
-	// most 255 bytes.
-	style := styles[w.rng.IntN(len(styles))]
-	name := style[:1] + strconv.Itoa(i) + style[1:]
-	return name[:min(len(name), 255)]
 }
 
 func (w *randomTreeWriter) writeFile(path string) {
@@ -696,6 +1096,34 @@ func (w *randomTreeWriter) setAttributes(path string) {
 	}
 	err = unix.UtimesNanoAt(unix.AT_FDCWD, path, times, unix.AT_SYMLINK_NOFOLLOW)
 	require.NoError(w.t, err)
+}
+
+// randomName returns a random name for entry i of a directory. A name can hold
+// any byte except a slash and a NUL. Newlines are left out as well, because the
+// debugfs scripts that readImage writes hold a path per line.
+func randomName(rng *rand.Rand, i int) string {
+	styles := []string{
+		"plain",
+		"with space",
+		" surrounded by spaces ",
+		`quote"d`,
+		"'apostrophe'",
+		"n-ünïcödé-名前",
+		"b-not-utf8-\xff\xfe",
+		"-dash",
+		".hidden",
+		`back\slash`,
+		"tab\tbed",
+		"<angle>",
+		"#hash",
+		strings.Repeat("n", 255),
+	}
+	// Put the index after the first byte, so that the name is unique in the
+	// directory and still starts and ends as the style does. A name is at
+	// most 255 bytes.
+	style := styles[rng.IntN(len(styles))]
+	name := style[:1] + strconv.Itoa(i) + style[1:]
+	return name[:min(len(name), 255)]
 }
 
 func randomBytes(rng *rand.Rand, n int) []byte {
@@ -775,6 +1203,125 @@ func writeFileAt(t *testing.T, path string, data []byte, offset int64) {
 	defer file.Close()
 	_, err = file.WriteAt(data, offset)
 	require.NoError(t, err)
+}
+
+// fakeFileCache has the contents of input files, each in a file in dir that is
+// named after the hash of the contents.
+type fakeFileCache struct {
+	t   *testing.T
+	dir string
+}
+
+// add writes content to the cache and returns a file node that refers to it.
+func (c *fakeFileCache) add(name string, content []byte, executable bool) *repb.FileNode {
+	d, err := digest.Compute(bytes.NewReader(content), repb.DigestFunction_SHA256)
+	require.NoError(c.t, err)
+	err = os.WriteFile(filepath.Join(c.dir, d.GetHash()), content, 0644)
+	require.NoError(c.t, err)
+	return &repb.FileNode{Name: name, Digest: d, IsExecutable: executable}
+}
+
+// open is a vext4.OpenInputFileFunc that opens the file in the cache.
+func (c *fakeFileCache) open(path string, node *repb.FileNode) (*os.File, error) {
+	return os.Open(filepath.Join(c.dir, node.GetDigest().GetHash()))
+}
+
+// randomInputTree returns a random input tree, and what an image of that tree
+// should have at each path, in the form that readTree returns. It adds the
+// contents of the files to fileCache.
+func randomInputTree(t *testing.T, rng *rand.Rand, fileCache *fakeFileCache) (*repb.Tree, map[string]treeEntry) {
+	tree := &repb.Tree{}
+	want := map[string]treeEntry{}
+	var contents [][]byte
+	// hardLinks has the paths of the files that share an inode, which are the
+	// files with the same contents and the same executable bit. Empty files
+	// don't share an inode.
+	type fileKey struct {
+		hash       string
+		executable bool
+	}
+	hardLinks := map[fileKey][]string{}
+	var fillDir func(dirPath string, depth int) *repb.Directory
+	fillDir = func(dirPath string, depth int) *repb.Directory {
+		dir := &repb.Directory{}
+		for i := range 4 + rng.IntN(10) {
+			// Names in an input tree are proto strings, which have to be valid
+			// UTF-8.
+			name := strings.ToValidUTF8(randomName(rng, i), "?")
+			path := filepath.Join(dirPath, name)
+			switch kind := rng.IntN(20); {
+			case kind < 4 && depth < 3:
+				child := fillDir(path, depth+1)
+				tree.Children = append(tree.Children, child)
+				dir.Directories = append(dir.Directories, dirNode(t, name, child))
+				want[path] = treeEntry{mode: syscall.S_IFDIR | 0777}
+			case kind < 6:
+				// Trees can leave out empty directories, so only add some of
+				// them to the tree.
+				empty := &repb.Directory{}
+				if rng.IntN(2) == 0 {
+					tree.Children = append(tree.Children, empty)
+				}
+				dir.Directories = append(dir.Directories, dirNode(t, name, empty))
+				want[path] = treeEntry{mode: syscall.S_IFDIR | 0777}
+			case kind < 10:
+				// A target of fewer than 60 bytes is stored in the inode, and a
+				// longer one in a block. Linux allows targets of up to 4095
+				// bytes. InputTreeToImage writes an empty target as ".".
+				targets := []string{
+					"",
+					"target",
+					"../relative/target",
+					"/does/not/exist",
+					strings.Repeat("x", 59),
+					strings.Repeat("y", 60),
+					strings.Repeat("z", 4095),
+				}
+				target := targets[rng.IntN(len(targets))]
+				dir.Symlinks = append(dir.Symlinks, &repb.SymlinkNode{Name: name, Target: target})
+				want[path] = treeEntry{mode: syscall.S_IFLNK | 0777, target: cmp.Or(target, ".")}
+			default:
+				sizes := []int{0, 1, blockSize - 1, blockSize, blockSize + 1, 3 * blockSize, 100_000}
+				content := randomBytes(rng, sizes[rng.IntN(len(sizes))])
+				// Some files have the same contents as an earlier file, so
+				// that the tree has several files with the same digest, which
+				// share an inode if they also have the same executable bit.
+				if len(contents) > 0 && rng.IntN(5) == 0 {
+					content = contents[rng.IntN(len(contents))]
+				}
+				contents = append(contents, content)
+				executable := rng.IntN(2) == 0
+				node := fileCache.add(name, content, executable)
+				dir.Files = append(dir.Files, node)
+				mode := uint32(syscall.S_IFREG | 0644)
+				if executable {
+					mode = syscall.S_IFREG | 0755
+				}
+				want[path] = treeEntry{mode: mode, links: 1, size: int64(len(content)), sha256: node.GetDigest().GetHash()}
+				if len(content) > 0 {
+					key := fileKey{hash: node.GetDigest().GetHash(), executable: executable}
+					hardLinks[key] = append(hardLinks[key], path)
+				}
+			}
+		}
+		return dir
+	}
+	tree.Root = fillDir("", 0)
+	for _, paths := range hardLinks {
+		for _, path := range paths {
+			entry := want[path]
+			entry.links = uint64(len(paths))
+			want[path] = entry
+		}
+	}
+	return tree, want
+}
+
+// dirNode returns a directory node that refers to dir by digest.
+func dirNode(t *testing.T, name string, dir *repb.Directory) *repb.DirectoryNode {
+	d, err := digest.ComputeForMessage(dir, repb.DigestFunction_SHA256)
+	require.NoError(t, err)
+	return &repb.DirectoryNode{Name: name, Digest: d}
 }
 
 // treeEntry is what a directory tree has at a path.
