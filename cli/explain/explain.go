@@ -8,10 +8,12 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"runtime"
 	"runtime/pprof"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
@@ -23,7 +25,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/proto/spawn"
 	"github.com/buildbuddy-io/buildbuddy/proto/spawn_diff"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
-	"github.com/buildbuddy-io/buildbuddy/server/util/shlex"
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -513,8 +514,8 @@ func formatTrimmedList(middle []string, elidedPrefix, elidedSuffix bool) string 
 	if elidedPrefix {
 		parts = append(parts, "...")
 	}
-	if len(middle) > 0 {
-		parts = append(parts, shlex.Quote(middle...))
+	for _, s := range middle {
+		parts = append(parts, quoteListElement(s))
 	}
 	// Collapse "... ..." into a single "...".
 	if elidedSuffix && (len(middle) > 0 || !elidedPrefix) {
@@ -524,6 +525,19 @@ func formatTrimmedList(middle []string, elidedPrefix, elidedSuffix bool) string 
 		return "(none)"
 	}
 	return strings.Join(parts, " ")
+}
+
+var plainListElement = regexp.MustCompile(`^[A-Za-z0-9_:\-,.%@/=+]+$`)
+
+// quoteListElement quotes the given element unless it consists only of
+// characters that can't be confused with the separators of a list diff. Quoted
+// elements are guaranteed to fit on a single line and not contain control
+// characters.
+func quoteListElement(s string) string {
+	if s != "..." && plainListElement.MatchString(s) {
+		return s
+	}
+	return strconv.Quote(s)
 }
 
 func writeDictDiff(w io.Writer, d *spawn_diff.DictDiff) {

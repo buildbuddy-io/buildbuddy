@@ -19,7 +19,6 @@ go_library(
         "//proto:spawn_diff_go_proto",
         "//proto:spawn_go_proto",
         "//server/util/grpc_client",
-        "//server/util/shlex",
         "//server/util/uuid",
         "@org_golang_google_protobuf//encoding/protojson",
         "@org_golang_google_protobuf//proto",
