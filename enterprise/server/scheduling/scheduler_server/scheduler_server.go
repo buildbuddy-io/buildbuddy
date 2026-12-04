@@ -3724,6 +3724,11 @@ func (s *SchedulerServer) upgradePrompt(executors []*scpb.Executor) *uppb.Prompt
 	return s.detector.Detect(versions, upgradePromptMessage)
 }
 
+// TODO(go/b/8434): implement.
+func (s *SchedulerServer) GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error) {
+	return nil, status.UnimplementedError("Not implemented")
+}
+
 func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetExecutionNodesRequest) (*scpb.GetExecutionNodesResponse, error) {
 	groupID := req.GetRequestContext().GetGroupId()
 	if groupID == "" {
