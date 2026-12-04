@@ -46,6 +46,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/jonboulle/clockwork"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -58,12 +59,12 @@ import (
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 )
 
-func enableIPRules(t *testing.T, client bbspb.BuildBuddyServiceClient, ctx context.Context, groupID, clientIP string) {
+func enableIPRules(t *testing.T, client bbspb.BuildBuddyServiceClient, ctx context.Context, groupID, clientIP string) string {
 	t.Helper()
 
 	ctx = metadata.AppendToOutgoingContext(ctx, "X-Forwarded-For", clientIP)
 
-	_, err := client.AddIPRule(ctx, &iprpb.AddRuleRequest{
+	rsp, err := client.AddIPRule(ctx, &iprpb.AddRuleRequest{
 		RequestContext: &ctxpb.RequestContext{GroupId: groupID},
 		Rule: &iprpb.IPRule{
 			Cidr:        clientIP + "/32",
@@ -76,6 +77,7 @@ func enableIPRules(t *testing.T, client bbspb.BuildBuddyServiceClient, ctx conte
 		EnforceIpRules: true,
 	})
 	require.NoError(t, err)
+	return rsp.GetRule().GetIpRuleId()
 }
 
 func enableEncryption(t *testing.T, rbe *rbetest.Env, userID string) {
@@ -731,14 +733,14 @@ func TestIPRulesRefresh(t *testing.T) {
 	bbs := bbspb.NewBuildBuddyServiceClient(backendConn)
 	adminCtx := rbe.WithUserID(t.Context(), rbe.UserID1)
 
-	enableIPRules(t, bbs, adminCtx, rbe.GroupID1, ipA)
+	ruleID := enableIPRules(t, bbs, adminCtx, rbe.GroupID1, ipA)
 	fakeClock := clockwork.NewFakeClock()
 	cas := rbe.AddCacheProxyWithOptions(&rbetest.CacheProxyOptions{
 		IPRulesEnforcerClock: fakeClock,
 	}).GetContentAddressableStorageClient()
 
 	findMissingFrom := func(ip string) error {
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		ctx = metadata.AppendToOutgoingContext(ctx,
 			authutil.APIKeyHeader, rbe.APIKey1,
@@ -753,15 +755,10 @@ func TestIPRulesRefresh(t *testing.T) {
 	require.True(t, status.IsPermissionDeniedError(findMissingFrom(ipB)))
 
 	adminCtx = metadata.AppendToOutgoingContext(adminCtx, "X-Forwarded-For", ipA)
-	rsp, err := bbs.GetIPRules(adminCtx, &iprpb.GetRulesRequest{
-		RequestContext: &ctxpb.RequestContext{GroupId: rbe.GroupID1},
-	})
-	require.NoError(t, err)
-	require.Len(t, rsp.GetIpRules(), 1)
 	_, err = bbs.UpdateIPRule(adminCtx, &iprpb.UpdateRuleRequest{
 		RequestContext: &ctxpb.RequestContext{GroupId: rbe.GroupID1},
 		Rule: &iprpb.IPRule{
-			IpRuleId: rsp.GetIpRules()[0].GetIpRuleId(),
+			IpRuleId: ruleID,
 			Cidr:     ipB + "/32",
 		},
 	})
@@ -773,9 +770,11 @@ func TestIPRulesRefresh(t *testing.T) {
 	defer cancel()
 	require.NoError(t, fakeClock.BlockUntilContext(blockCtx, 1))
 	fakeClock.Advance(6 * time.Minute)
-	require.Eventually(t, func() bool {
-		return findMissingFrom(ipB) == nil && status.IsPermissionDeniedError(findMissingFrom(ipA))
-	}, 10*time.Second, 100*time.Millisecond)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, findMissingFrom(ipB))
+		errA := findMissingFrom(ipA)
+		assert.True(c, status.IsPermissionDeniedError(errA), "ipA: %v", errA)
+	}, 15*time.Second, 100*time.Millisecond)
 }
 
 func TestIPRulesRBE(t *testing.T) {
