@@ -267,10 +267,10 @@ func GetEventLogChunk(ctx context.Context, env environment.Env, req *elpb.GetEve
 		}
 		scanner := bufio.NewScanner(bytes.NewReader(buffer))
 		for scanner.Scan() {
-			if scanner.Err() != nil {
-				return nil, err
-			}
 			lineCount++
+		}
+		if err := scanner.Err(); err != nil {
+			return nil, err
 		}
 		if step == 1 {
 			// Reading forwards, append the new lines

@@ -3659,15 +3659,6 @@ var (
 		RaftTxnRecordProcessStatus,
 	})
 
-	RaftEvictionSamplesChanSize = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: bbNamespace,
-		Subsystem: "raft",
-		Name:      "eviction_samples_chan_size",
-		Help:      "Num of items in eviction samples chan",
-	}, []string{
-		PartitionID,
-	})
-
 	RaftEvictionGCSChanSize = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: bbNamespace,
 		Subsystem: "raft",
@@ -3709,6 +3700,34 @@ var (
 		Subsystem: "raft",
 		Name:      "atime_index_size_bytes",
 		Help:      "Estimated disk usage of the partition's atime index on this node.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexSeekDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_seek_duration_usec",
+		Buckets:   durationUsecBuckets(10*time.Microsecond, 10*time.Second, 2),
+		Help:      "How long eviction takes to seek to the first entry of the partition's atime index, in **microseconds**. It grows when deleted entries are not compacted away fast enough.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexOrphansDeleted = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_orphans_deleted",
+		Help:      "Atime-index entries that eviction deleted because they had no record.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexEntriesWithoutRange = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_entries_without_range",
+		Help:      "Atime-index entries that eviction skipped because this node has no replica of the record's range. An entry is counted each time eviction sees it. Should stay at zero.",
 	}, []string{
 		PartitionID,
 	})
