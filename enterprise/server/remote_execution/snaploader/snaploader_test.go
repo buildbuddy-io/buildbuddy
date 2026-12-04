@@ -97,7 +97,6 @@ func setupPebbleEnv(t *testing.T) *testenv.TestEnv {
 }
 
 func setupBaseEnv(t *testing.T) *testenv.TestEnv {
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	env := testenv.GetTestEnv(t)
 	filecacheDir := testfs.MakeTempDir(t)
 	fc, err := filecache.NewFileCache(filecacheDir, maxFilecacheSizeBytes, false)
@@ -873,9 +872,8 @@ func TestGetSnapshot_MixOfLocalAndRemoteChunks(t *testing.T) {
 		}, "")
 		keyset := keysWithInstanceName(t, ctx, loader, instanceName)
 		// Write the snapshot remotely only.
-		flags.Set(t, "executor.enable_local_snapshot_sharing", false)
+		optsA.CacheSnapshotLocally = false
 		err = loader.CacheSnapshot(ctx, keyset.GetBranchKey(), optsA)
-		flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 		require.NoError(t, err)
 
 		// Read chunks 1-3 from the remote snapshot. Modify one chunk and save the

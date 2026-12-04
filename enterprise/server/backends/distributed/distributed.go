@@ -759,38 +759,7 @@ func (c *Cache) writePeers(r *rspb.ResourceName) (*peerset.PeerSet, error) {
 	if len(allPeers) < c.opts.ReplicationFactor {
 		return nil, status.UnavailableErrorf("Not enough peers (%d) available to satisfy replication factor (%d).", len(allPeers), c.opts.ReplicationFactor)
 	}
-	if c.localReadthroughEnabled() && isLocalReadthroughCacheableResource(r) {
-		return ensureSameZonePrimary(allPeers, c.opts.ReplicationFactor, c.opts.ListenAddr, c.zone, c.peerZone), nil
-	}
 	return peerset.New(allPeers[:c.opts.ReplicationFactor], allPeers[c.opts.ReplicationFactor:]), nil
-}
-
-// ensureSameZonePrimary promotes self into the primary peer set if none of the
-// existing primaries are in self's zone (and self isn't already a primary).
-// This is used under read-through caching so that every write places at least
-// one copy in the local zone. The relative order of every other peer is
-// preserved. Callers must not reuse the input slice after this call.
-func ensureSameZonePrimary(
-	peers []string, primaryCount int,
-	self string, myZone string,
-	zoneOf func(string) string,
-) *peerset.PeerSet {
-	if myZone == "" || slices.ContainsFunc(peers[:primaryCount], func(peer string) bool {
-		return peer == self || myZone == zoneOf(peer)
-	}) {
-		return peerset.New(peers[:primaryCount], peers[primaryCount:])
-	}
-	selfIdx := slices.Index(peers[primaryCount:], self)
-	if selfIdx == -1 {
-		peers = append(peers, self)
-		selfIdx = len(peers) - 1
-	} else {
-		selfIdx += primaryCount
-	}
-	// Move self into the primary section, shifting others to the right.
-	copy(peers[primaryCount+1:selfIdx+1], peers[primaryCount:selfIdx])
-	peers[primaryCount] = self
-	return peerset.New(peers[:primaryCount+1], peers[primaryCount+1:])
 }
 
 func dedupe(in []string) []string {
@@ -807,8 +776,7 @@ func dedupe(in []string) []string {
 }
 
 // readPeers returns a PeerSet for reading, where the order is self, same zone
-// peers, other peers. For read-through-cacheable resources, if local read-through
-// is enabled, it ensures that at least one primary peer is in the local zone.
+// peers, other peers.
 func (c *Cache) readPeers(r *rspb.ResourceName) *peerset.PeerSet {
 	d := r.GetDigest()
 	peers := c.consistentHash.GetAllReplicas(d.GetHash())
@@ -838,11 +806,6 @@ func (c *Cache) readPeers(r *rspb.ResourceName) *peerset.PeerSet {
 		}
 	}
 
-	var blockBackfills []string
-	if c.localReadthroughEnabled() && isLocalReadthroughCacheableResource(r) {
-		primaryPeers, secondaryPeers, blockBackfills = readThroughPeers(primaryPeers, secondaryPeers, c.opts.ListenAddr, c.zone, c.peerZone)
-	}
-
 	sortVal := func(peer string) int {
 		if peer == c.opts.ListenAddr {
 			return 0
@@ -855,42 +818,7 @@ func (c *Cache) readPeers(r *rspb.ResourceName) *peerset.PeerSet {
 	slices.SortFunc(primaryPeers, func(a, b string) int {
 		return cmp.Compare(sortVal(a), sortVal(b))
 	})
-	ps := peerset.New(primaryPeers, secondaryPeers)
-	ps.BlockBackfills = blockBackfills
-	return ps
-}
-
-// readThroughPeers reshapes the (primary, secondary) split for reads
-// under read-through caching. When neither self nor any same-zone peer appears
-// in primary, it appends same-zone secondaries onto primary so the read can
-// find an in-zone peer (which may hold a read-through cached copy) before any
-// cross-zone peer. The caller is expected to apply the locality sort to the
-// returned primary.
-//
-// The returned blockBackfills list names the promoted peers. They're not
-// canonical replicas for the key, so a successful read further down the
-// preferred list must not trigger an unwanted cross-zone write to each one.
-func readThroughPeers(
-	primaryPeers, secondaryPeers []string,
-	self string, myZone string,
-	zoneOf func(string) string,
-) (primary, secondary, blockBackfills []string) {
-	if myZone == "" || slices.ContainsFunc(primaryPeers, func(peer string) bool {
-		return peer == self || myZone == zoneOf(peer)
-	}) {
-		return primaryPeers, secondaryPeers, nil
-	}
-	var promoted []string
-	newSecondary := make([]string, 0, len(secondaryPeers))
-	for _, p := range secondaryPeers {
-		if myZone == zoneOf(p) {
-			primaryPeers = append(primaryPeers, p)
-			promoted = append(promoted, p)
-		} else {
-			newSecondary = append(newSecondary, p)
-		}
-	}
-	return primaryPeers, newSecondary, promoted
+	return peerset.New(primaryPeers, secondaryPeers)
 }
 
 func (c *Cache) remoteContains(ctx context.Context, peer string, r *rspb.ResourceName) (bool, error) {

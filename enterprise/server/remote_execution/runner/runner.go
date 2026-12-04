@@ -29,7 +29,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/persistentworker"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_util"
@@ -1333,7 +1332,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 		key.OciSeccompDisableNewUserns = execution_experiments.SeccompDisableNewUserNS.Get(ctx)
 	}
 
-	// If snapshot sharing is enabled, a firecracker VM can be cloned from the
+	// A firecracker VM can be cloned from a snapshot in the
 	// cache and does not rely on previous state set on the runner, so we can
 	// circumvent the runner pool. In fact we *should* circumvent the runner pool
 	// and create a new runner with data from the incoming task, which can be used
@@ -1341,8 +1340,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 	// (Ex. If runner A was created for branch `feature_one` and an incoming
 	// workload is for branch `feature_two`, we should create a new runner intended
 	// for `feature_two`, rather than reuse the runner for branch `feature_one`, which would be more stale
-	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType &&
-		snaputil.IsChunkedSnapshotSharingEnabled()
+	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType
 	if props.RecycleRunner && !snapshotEnabledRunner {
 		r := p.take(ctx, key)
 		if r != nil {
@@ -1749,8 +1747,7 @@ func (p *pool) TryRecycle(ctx context.Context, r interfaces.Runner, finishedClea
 	// Don't add snapshot enabled runners back to the pool because we don't need
 	// the pool logic for them. Just save the snapshot with `Container.Pause`,
 	// which also removes the container.
-	snapshotEnabledRunner := platform.ContainerType(cr.PlatformProperties.WorkloadIsolationType) == platform.FirecrackerContainerType &&
-		snaputil.IsChunkedSnapshotSharingEnabled()
+	snapshotEnabledRunner := platform.ContainerType(cr.PlatformProperties.WorkloadIsolationType) == platform.FirecrackerContainerType
 	if snapshotEnabledRunner {
 		if err := cr.Container.Pause(ctx); err != nil {
 			// TODO(vanja) maybe recycled should be set to true here?

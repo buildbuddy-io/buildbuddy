@@ -148,7 +148,6 @@ func main() {
 	}
 	flagutil.SetValueForFlagName("debug_enable_anonymous_runner_recycling", true, nil, false)
 	flagutil.SetValueForFlagName("debug_disable_cgroup", true, nil, false)
-	flagutil.SetValueForFlagName("executor.enable_local_snapshot_sharing", true, nil, false)
 	flagutil.SetValueForFlagName("executor.enable_remote_snapshot_sharing", true, nil, false)
 	flagutil.SetValueForFlagName("executor.remote_snapshot_readonly", true, nil, false)
 	if *remoteSnapshotKeyJSON != "" {
