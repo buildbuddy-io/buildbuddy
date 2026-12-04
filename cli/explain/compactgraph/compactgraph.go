@@ -549,8 +549,18 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 	}
 
 	envDiff := diffDicts(old.Env, new.Env)
+	if old.Timeout != new.Timeout {
+		// TEST_TIMEOUT is set to the timeout of a test spawn, which is reported separately below.
+		envDiff = withoutKey(envDiff, testTimeoutEnv)
+	}
 	if envDiff != nil {
-		localChange = true
+		if new.Mnemonic == testRunnerXmlGeneration && withoutKey(envDiff, testTimeoutEnv) == nil {
+			// The XML generation spawn has no timeout itself, but inherits TEST_TIMEOUT from the test spawn, which is
+			// where the change is reported.
+			invalidatedBy = append(invalidatedBy, path.Dir(new.PrimaryOutputPath())+"/test.log")
+		} else {
+			localChange = true
+		}
 		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Env{Env: envDiff}})
 	}
 	execPropertiesDiff := diffDicts(old.ExecProperties, new.ExecProperties)
@@ -944,6 +954,23 @@ func diffDicts(old, new map[string]string) *spawn_diff.DictDiff {
 		}
 	}
 	return diff
+}
+
+// withoutKey returns a copy of the given diff without changes to the given key, or nil if there are no other changes.
+func withoutKey(diff *spawn_diff.DictDiff, key string) *spawn_diff.DictDiff {
+	if diff == nil {
+		return nil
+	}
+	result := &spawn_diff.DictDiff{
+		OldChanged: maps.Clone(diff.OldChanged),
+		NewChanged: maps.Clone(diff.NewChanged),
+	}
+	delete(result.OldChanged, key)
+	delete(result.NewChanged, key)
+	if len(result.OldChanged) == 0 && len(result.NewChanged) == 0 {
+		return nil
+	}
+	return result
 }
 
 func newDiff(s *Spawn) *spawn_diff.SpawnDiff {
