@@ -1811,20 +1811,18 @@ func TestFirecrackerDeferredCleanup(t *testing.T) {
 
 func TestRunnerCleanupLifecycle(t *testing.T) {
 	for _, tc := range []struct {
-		name, isolation              string
-		recycle, snapshots, workflow bool
+		name, isolation   string
+		recycle, workflow bool
 	}{
 		{name: "bare one-shot", isolation: "none"},
 		{name: "firecracker one-shot", isolation: "firecracker"},
 		{name: "firecracker workflow one-shot", isolation: "firecracker", workflow: true},
 		{name: "bare recycled", isolation: "none", recycle: true},
 		{name: "firecracker recycled", isolation: "firecracker", recycle: true},
-		{name: "firecracker snapshot", isolation: "firecracker", recycle: true, snapshots: true},
-		{name: "workflow snapshot", isolation: "firecracker", recycle: true, snapshots: true, workflow: true},
+		{name: "workflow recycled", isolation: "firecracker", recycle: true, workflow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			flags.Set(t, "executor.enable_firecracker", tc.isolation == "firecracker")
-			flags.Set(t, "executor.enable_local_snapshot_sharing", tc.snapshots)
 			flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
 			env := newTestEnv(t)
 			cfg := noLimitsCfg()
@@ -1862,7 +1860,10 @@ func TestRunnerCleanupLifecycle(t *testing.T) {
 			}
 			pool.TryRecycle(ctx, r, true)
 			require.Equal(t, tc.recycle, ctr.Paused)
-			if tc.recycle && !tc.snapshots {
+			// Recycled firecracker runners are snapshotted and removed, but
+			// recycled bare runners stay paused in the pool, so pool.Wait()
+			// would block on them.
+			if tc.recycle && tc.isolation != "firecracker" {
 				require.Equal(t, 1, pool.PausedRunnerCount())
 				reused, err := pool.Get(ctx, task)
 				require.NoError(t, err)
