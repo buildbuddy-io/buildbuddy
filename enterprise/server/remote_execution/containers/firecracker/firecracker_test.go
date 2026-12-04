@@ -1558,7 +1558,6 @@ func TestFirecracker_LocalSnapshotSharing_DontResave_RemoteChunkFallback(t *test
 }
 
 func TestFirecracker_SnapshotSave_ACWriteCapability(t *testing.T) {
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
 	for _, tc := range []struct {
 		name                   string
@@ -2160,11 +2159,6 @@ func TestFirecracker_SnapshotSharing_UniversalFallback(t *testing.T) {
 }
 
 func TestFirecracker_SnapshotSharing_UniversalFallback_SavePolicy(t *testing.T) {
-	// Disable local snapshot sharing with filecache to simplify the setup.
-	// We're testing remote cache behavior, so there's no need to also write snapshots to the local filecache,
-	// especially because we'd need to clear it to guarantee we're hitting the remote cache.
-	flags.Set(t, "executor.enable_local_snapshot_sharing", false)
-
 	for _, tc := range []struct {
 		name                    string
 		expireUniversalSnapshot bool
@@ -2221,6 +2215,11 @@ func TestFirecracker_SnapshotSharing_UniversalFallback_SavePolicy(t *testing.T) 
 
 			rootDir := testfs.MakeTempDir(t)
 			run := func(name, branch, expectedLogs string) {
+				// We're testing remote cache behavior, so start each run with an
+				// empty filecache. Otherwise the run could resume from a snapshot
+				// that an earlier run saved locally.
+				env.SetFileCache(newTestFileCache(ctx, t, testfs.MakeTempDir(t), fileCacheSize))
+
 				workDir := testfs.MakeDirAll(t, rootDir, name)
 				opts := firecracker.ContainerOpts{
 					ContainerImage:         busyboxImage,
@@ -2883,9 +2882,6 @@ func TestFirecrackerSnapshotVersioning(t *testing.T) {
 }
 
 func TestFirecracker_RemoteSnapshotSharing_CacheProxy(t *testing.T) {
-	// Disable local snapshot sharing with filecache to simplify the setup.
-	flags.Set(t, "executor.enable_local_snapshot_sharing", false)
-
 	// Enable cache proxy cluster-local snapshot storage
 	flags.Set(t, "executor.store_snapshots_in_local_cluster_only", true)
 
@@ -2952,6 +2948,12 @@ func TestFirecracker_RemoteSnapshotSharing_CacheProxy(t *testing.T) {
 	// other shapsnot artifacts should only be cached in the proxy.
 	remoteCacheStats := env.GetCache().(*disk_cache.DiskCache).Statusz(ctx)
 	require.Contains(t, remoteCacheStats, "Items: 1")
+
+	// Clear the local filecache to force the snapshot to be fetched from the
+	// proxy.
+	filecacheRoot2 := testfs.MakeDirAll(t, cfg.JailerRoot, "filecache2")
+	fc2 := newTestFileCache(ctx, t, filecacheRoot2, fileCacheSize)
+	env.SetFileCache(fc2)
 
 	// Make sure we can start from a snapshot fetched from the proxy
 	err = vm.Unpause(ctx)
@@ -3213,15 +3215,8 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 	if workspaceFSU == nil {
 		assert.Fail(t, "/workspace disk usage was not reported")
 	} else {
-		expectedWorkspaceDev := "/dev/vdc"
-		if snaputil.IsChunkedSnapshotSharingEnabled() {
-			expectedWorkspaceDev = "/dev/vdb"
-		}
-
 		assert.Equal(t, "ext4", workspaceFSU.GetFstype())
-		assert.True(t, workspaceFSU.GetSource() == expectedWorkspaceDev,
-			"unexpected workspace mount source %s", workspaceFSU.GetSource(),
-		)
+		assert.Equal(t, "/dev/vdb", workspaceFSU.GetSource(), "workspace mount source")
 		assert.InDelta(
 			t, workspaceFSU.GetUsedBytes(),
 			// Expected size is twice the input size, since we duplicate the inputs.
@@ -3237,23 +3232,9 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 	}
 	if rootFSU == nil {
 		assert.Fail(t, "root (/) disk usage was not reported")
-	} else if snaputil.IsChunkedSnapshotSharingEnabled() {
+	} else {
 		assert.Equal(t, "ext4", rootFSU.GetFstype())
 		assert.Equal(t, "/dev/vda", rootFSU.GetSource())
-	} else {
-		assert.Equal(t, "overlay", rootFSU.GetFstype())
-		assert.Equal(t, "overlayfs:/scratch/bbvmroot", rootFSU.GetSource())
-		const approxInitialScratchDiskSizeBytes = 38e6
-		assert.InDelta(
-			t, approxInitialScratchDiskSizeBytes+scratchTestFileSizeBytes,
-			rootFSU.GetUsedBytes(),
-			20_000_000,
-			"used scratch disk size")
-		assert.InDelta(
-			t, 1_000_000*opts.VMConfiguration.ScratchDiskSizeMb+ext4.MinDiskImageSizeBytes+approxInitialScratchDiskSizeBytes,
-			rootFSU.GetTotalBytes(),
-			20_000_000,
-			"total scratch disk size")
 	}
 
 	assertCommandResult(t, expectedResult, res)
@@ -4045,14 +4026,10 @@ func testFirecrackerRunWithDockerOverUDS(t *testing.T, opts firecracker.Containe
 
 	assert.Equal(t, 0, res.ExitCode)
 	stdout := string(res.Stdout)
-	if snaputil.IsChunkedSnapshotSharingEnabled() {
-		// Docker may report the native overlay-backed fast path as either the
-		// legacy graphdriver name ("overlay2") or the newer containerd
-		// snapshotter name ("overlayfs"), depending on daemon configuration.
-		assert.Regexp(t, `^Hello\nworld\n Storage Driver: (overlay2|overlayfs)\n$`, stdout, "stdout should contain docker output with a native overlay storage driver")
-	} else {
-		assert.Equal(t, "Hello\nworld\n Storage Driver: vfs\n", stdout, "stdout should contain docker output")
-	}
+	// Docker may report the native overlay-backed fast path as either the
+	// legacy graphdriver name ("overlay2") or the newer containerd
+	// snapshotter name ("overlayfs"), depending on daemon configuration.
+	assert.Regexp(t, `^Hello\nworld\n Storage Driver: (overlay2|overlayfs)\n$`, stdout, "stdout should contain docker output with a native overlay storage driver")
 	assert.Equal(t, "", string(res.Stderr), "stderr should be empty")
 }
 
@@ -5456,7 +5433,6 @@ func TestFirecrackerGenericSnapshot(t *testing.T) {
 
 func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoot bool) {
 	ctx := context.Background()
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.firecracker_generic_erofs_root", erofsRoot)
 	format := diskimage.Ext4
 	if erofsRoot {
@@ -5736,7 +5712,6 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 
 func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 	ctx := context.Background()
-	flags.Set(b, "executor.enable_local_snapshot_sharing", true)
 	env := getTestEnv(ctx, b, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(b, testauth.TestUsers("US1", "GR1")))
 	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
@@ -5804,7 +5779,6 @@ func BenchmarkFirecrackerGenericSnapshotPool(b *testing.B) {
 	require.NoError(b, log.Configure())
 	require.Positive(b, *genericPoolBenchmarkConcurrency)
 	require.Positive(b, *genericPoolBenchmarkSize)
-	flags.Set(b, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(b, "executor.firecracker_generic_vm_pool_max_size", *genericPoolBenchmarkSize)
 	ctx := context.Background()
 	env := getTestEnv(ctx, b, envOpts{})
@@ -5979,7 +5953,6 @@ func TestGenericSnapshotShape(t *testing.T) {
 
 func TestFirecrackerGenericSnapshotRebuild(t *testing.T) {
 	ctx := context.Background()
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
 	// Only build the 1 CPU shape.
 	setExecutorSize(t, 1000, 64e9)

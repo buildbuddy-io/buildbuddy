@@ -218,9 +218,8 @@ const (
 	// Chunk size to use when creating COW images from files.
 	cowChunkSizeInPages = 1000
 
-	// The containerfs drive ID.
-	containerFSName  = "containerfs.ext4"
-	containerDriveID = "containerfs"
+	// The containerfs image name.
+	containerFSName = "containerfs.ext4"
 
 	// The networking deets for host and vm interfaces.
 	// All VMs are configured with the same IP and tap device via boot args,
@@ -737,9 +736,6 @@ func (p *Provider) buildGenericSnapshots(ctx context.Context, cgroupParent strin
 	if !*enableGenericSnapshots {
 		return nil
 	}
-	if !*snaputil.EnableLocalSnapshotSharing {
-		return status.FailedPreconditionError("generic snapshots require local snapshot sharing")
-	}
 	var eg errgroup.Group
 	eg.SetLimit(4)
 	for _, cpus := range genericSnapshotCPUs {
@@ -1074,9 +1070,6 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 	if opts.VMConfiguration.InitDockerd && !networkingEnabled(opts.VMConfiguration.NetworkMode) {
 		return nil, status.FailedPreconditionError("InitDockerd set to true but NetworkMode set to OFF. Networking must be enabled to pass dockerd configuration over MMDS.")
 	}
-	if opts.GenericSnapshot && !*snaputil.EnableLocalSnapshotSharing {
-		return nil, status.FailedPreconditionError("generic snapshots require local snapshot sharing")
-	}
 
 	vmLog, err := NewVMLog(vmLogTailBufSize)
 	if err != nil {
@@ -1171,12 +1164,8 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 			return nil, err
 		}
 
-		runnerID := c.id
-		if snaputil.IsChunkedSnapshotSharingEnabled() {
-			runnerID = ""
-		}
 		vmConfigHash := vmConfigurationHash(c.vmConfig)
-		c.snapshotKeySet, err = loader.SnapshotKeySet(ctx, task, vmConfigHash, runnerID)
+		c.snapshotKeySet, err = loader.SnapshotKeySet(ctx, task, vmConfigHash, "" /*=runnerID*/)
 		if err != nil {
 			return nil, err
 		}
@@ -1185,7 +1174,7 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 
 		recyclingEnabled := platform.IsRecyclingEnabled(task)
 		c.recyclingEnabled = recyclingEnabled
-		if recyclingEnabled && snaputil.IsChunkedSnapshotSharingEnabled() {
+		if recyclingEnabled {
 			readPolicy, err := snapshotReadPolicy(task)
 			if err != nil {
 				return nil, err
@@ -1209,9 +1198,6 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 			}).Inc()
 		}
 	} else {
-		if !snaputil.IsChunkedSnapshotSharingEnabled() {
-			return nil, status.InvalidArgumentError("chunked snapshot sharing must be enabled to provide an override snapshot key")
-		}
 		writeSnapshotID := uuid.New()
 		writeKey := opts.OverrideSnapshotKey.CloneVT()
 		writeKey.SnapshotId = writeSnapshotID
@@ -1432,9 +1418,6 @@ func (c *FirecrackerContainer) saveSnapshot(ctx context.Context, snapshotDetails
 		return status.InvalidArgumentErrorf("write key required to save snapshot")
 	}
 
-	snapshotSharingEnabled := snaputil.IsChunkedSnapshotSharingEnabled()
-	memSnapshotPath := filepath.Join(c.getChroot(), snapshotDetails.memSnapshotName)
-
 	vmd := c.getVMMetadata().CloneVT()
 	vmd.SavedSnapshotVersionNumber++
 	vmd.LastExecutedTask = c.getVMTask()
@@ -1480,21 +1463,15 @@ func (c *FirecrackerContainer) saveSnapshot(ctx context.Context, snapshotDetails
 		EligibleToWriteUniversalManifest: writeUniversalManifest,
 		GroupID:                          c.groupID,
 	}
-	if snapshotSharingEnabled {
-		if c.rootStore != nil {
-			opts.ChunkedFiles[rootDriveID] = c.rootStore
-		} else if !c.genericSnapshot {
-			opts.ContainerFSPath = filepath.Join(c.getChroot(), containerFSName)
-			opts.ChunkedFiles[scratchDriveID] = c.scratchStore
-		} else if c.scratchStore != nil {
-			opts.ChunkedFiles[scratchDriveID] = c.scratchStore
-		}
-		opts.ChunkedFiles[memoryChunkDirName] = c.memoryStore
-	} else {
+	if c.rootStore != nil {
+		opts.ChunkedFiles[rootDriveID] = c.rootStore
+	} else if !c.genericSnapshot {
 		opts.ContainerFSPath = filepath.Join(c.getChroot(), containerFSName)
-		opts.ScratchFSPath = filepath.Join(c.getChroot(), scratchFSName)
-		opts.MemSnapshotPath = memSnapshotPath
+		opts.ChunkedFiles[scratchDriveID] = c.scratchStore
+	} else if c.scratchStore != nil {
+		opts.ChunkedFiles[scratchDriveID] = c.scratchStore
 	}
+	opts.ChunkedFiles[memoryChunkDirName] = c.memoryStore
 
 	snaploaderStart := time.Now()
 	if err := c.loader.CacheSnapshot(c.genericSnapshotCtx(ctx), c.snapshotKeySet.GetWriteKey(), opts); err != nil {
@@ -1599,7 +1576,7 @@ func (c *FirecrackerContainer) shouldSaveRemoteSnapshot(ctx context.Context) boo
 }
 
 func (c *FirecrackerContainer) shouldSaveLocalSnapshot(ctx context.Context) bool {
-	if !*snaputil.EnableLocalSnapshotSharing || !c.recyclingEnabled {
+	if !c.recyclingEnabled {
 		return false
 	}
 	if platform.FindEffectiveValue(c.task, platform.SkipLocalSnapshotSavePropertyName) == "true" {
@@ -1754,20 +1731,11 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 		return err
 	}
 
-	snapshotSharingEnabled := snaputil.IsChunkedSnapshotSharingEnabled()
-	var snapOpt fcclient.Opt
-	if snapshotSharingEnabled {
-		uffdType := fcclient.WithMemoryBackend(fcmodels.MemoryBackendBackendTypeUffd, uffdSockName)
-		snapOpt = fcclient.WithSnapshot("" /*=memFilePath*/, vmStateSnapshotName, uffdType)
-	} else {
-		snapOpt = fcclient.WithSnapshot(fullMemSnapshotName, vmStateSnapshotName)
-	}
+	uffdType := fcclient.WithMemoryBackend(fcmodels.MemoryBackendBackendTypeUffd, uffdSockName)
 	machineOpts := []fcclient.Opt{
 		fcclient.WithLogger(getLogrusLogger()),
-		snapOpt,
+		fcclient.WithSnapshot("" /*=memFilePath*/, vmStateSnapshotName, uffdType),
 	}
-
-	log.CtxDebugf(ctx, "fullMemSnapshotName: %s, vmStateSnapshotName %s", fullMemSnapshotName, vmStateSnapshotName)
 
 	machine, err := newMachine(vmCtx, cfg, machineOpts...)
 	if err != nil {
@@ -1809,9 +1777,6 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 	unpacked, err := c.loader.UnpackSnapshot(c.genericSnapshotCtx(vmCtx), snap, c.getChroot())
 	if err != nil {
 		return status.WrapError(err, "failed to unpack snapshot")
-	}
-	if len(unpacked.ChunkedFiles) > 0 && !snapshotSharingEnabled {
-		return status.InternalError("copy_on_write support is disabled but snapshot contains chunked files")
 	}
 	for name, cow := range unpacked.ChunkedFiles {
 		switch name {
@@ -1864,25 +1829,6 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 	return nil
 }
 
-// initScratchImage creates the empty scratch ext4 disk for the VM.
-func (c *FirecrackerContainer) initScratchImage(ctx context.Context, path string) error {
-	scratchDiskSizeBytes := ext4.MinDiskImageSizeBytes + minScratchDiskSizeBytes + c.vmConfig.ScratchDiskSizeMb*1e6
-	scratchDiskSizeBytes = alignToMultiple(scratchDiskSizeBytes, int64(os.Getpagesize()))
-	if err := ext4.MakeEmptyImage(ctx, path, scratchDiskSizeBytes); err != nil {
-		return err
-	}
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
-	chunkDir := filepath.Join(filepath.Dir(path), scratchDriveID)
-	cow, err := c.convertToCOW(ctx, path, chunkDir, snaputil.ConvertToCOWConcurrency)
-	if err != nil {
-		return err
-	}
-	c.scratchStore = cow
-	return nil
-}
-
 // erofsRoot reports whether the VM's container root is a read-only EROFS image
 // with writes going to the scratch disk.
 func (c *FirecrackerContainer) erofsRoot() bool {
@@ -1929,9 +1875,6 @@ func (c *FirecrackerContainer) imageInstanceName() string {
 
 // cachedContainerfs returns the snapshot for the container image.
 func (c *FirecrackerContainer) cachedContainerfs(ctx context.Context) *snaploader.Snapshot {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
 	c.containerfsSnapshotOnce.Do(func() {
 		snap, err := snaploader.GetCachedContainerImage(ctx, c.loader, c.imageInstanceName(), c.containerImage, c.imageFormat(), c.remoteContainerImageAccess.RemoteReadsEnabled)
 		if err != nil {
@@ -2335,9 +2278,7 @@ func getBootArgs(vmConfig *fcpb.VMConfiguration, genericSnapshot bool) string {
 			initArgs = append(initArgs, "-enable_dockerd_tcp")
 		}
 	}
-	if snaputil.IsChunkedSnapshotSharingEnabled() {
-		initArgs = append(initArgs, "-enable_rootfs")
-	}
+	initArgs = append(initArgs, "-enable_rootfs")
 	if genericSnapshot {
 		initArgs = append(initArgs, "-defer_rootfs_mount")
 	}
@@ -2354,7 +2295,7 @@ func getBootArgs(vmConfig *fcpb.VMConfiguration, genericSnapshot bool) string {
 // filesystem image paths. The image paths are not expected to be in the chroot;
 // they will be hardlinked to the chroot when starting the machine (see
 // NaiveChrootStrategy).
-func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, containerFS, scratchFS, workspaceFS string) (*fcclient.Config, error) {
+func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, scratchFS, workspaceFS string) (*fcclient.Config, error) {
 	var netnsPath string
 	if c.network != nil {
 		netnsPath = c.network.NamespacePath()
@@ -2379,7 +2320,20 @@ func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, containerF
 		Seccomp:         fcclient.SeccompConfig{Enabled: true},
 		// Note: ordering in this list determines the device lettering
 		// (/dev/vda, /dev/vdb, /dev/vdc, ...)
-		Drives: []fcmodels.Drive{},
+		Drives: []fcmodels.Drive{
+			{
+				DriveID:      new(rootDriveID),
+				PathOnHost:   &rootFS,
+				IsRootDevice: new(false),
+				IsReadOnly:   new(false),
+			},
+			{
+				DriveID:      new(workspaceDriveID),
+				PathOnHost:   &workspaceFS,
+				IsRootDevice: new(false),
+				IsReadOnly:   new(false),
+			},
+		},
 		VsockDevices: []fcclient.VsockDevice{
 			{Path: firecrackerVSockPath},
 		},
@@ -2391,41 +2345,8 @@ func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, containerF
 			TrackDirtyPages: new(true),
 		},
 	}
-	if snaputil.IsChunkedSnapshotSharingEnabled() {
-		cfg.Drives = append(cfg.Drives, fcmodels.Drive{
-			DriveID:      new(rootDriveID),
-			PathOnHost:   &rootFS,
-			IsRootDevice: new(false),
-			IsReadOnly:   new(false),
-		})
-	} else {
-		cfg.Drives = append(cfg.Drives, fcmodels.Drive{
-			DriveID:      new(containerDriveID),
-			PathOnHost:   &containerFS,
-			IsRootDevice: new(false),
-			IsReadOnly:   new(true),
-		}, fcmodels.Drive{
-			DriveID:      new(scratchDriveID),
-			PathOnHost:   &scratchFS,
-			IsRootDevice: new(false),
-			IsReadOnly:   new(false),
-		})
-	}
-	// Workspace drive will be /dev/vdb if merged rootfs is enabled, /dev/vdc
-	// otherwise.
-	cfg.Drives = append(cfg.Drives, []fcmodels.Drive{
-		{
-			DriveID:      new(workspaceDriveID),
-			PathOnHost:   &workspaceFS,
-			IsRootDevice: new(false),
-			IsReadOnly:   new(false),
-		},
-	}...)
 	// The EROFS root's scratch disk is /dev/vdc.
 	if c.erofsRoot() {
-		if !snaputil.IsChunkedSnapshotSharingEnabled() {
-			return nil, status.FailedPreconditionError("EROFS roots require chunked snapshot sharing")
-		}
 		cfg.Drives = append(cfg.Drives, fcmodels.Drive{
 			DriveID:      new(scratchDriveID),
 			PathOnHost:   &scratchFS,
@@ -2657,10 +2578,6 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 }
 
 func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
-
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 	start := time.Now()
@@ -3497,7 +3414,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 	log.CtxInfof(ctx, "Created chroot dir %q", c.getChroot())
 
 	containerFSPath := filepath.Join(c.getChroot(), containerFSName)
-	rootFSPath := filepath.Join(c.getChroot(), rootFSName)
+	var rootFSPath string
 	scratchFSPath := filepath.Join(c.getChroot(), scratchFSName)
 	workspacePlaceholderPath := filepath.Join(c.getChroot(), emptyFileName)
 
@@ -3527,15 +3444,11 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 			}
 			scratchFSPath = filepath.Join(c.getChroot(), scratchDriveID+vbdMountDirSuffix, vbd.FileName)
 		}
-	} else if snaputil.IsChunkedSnapshotSharingEnabled() {
+	} else {
 		rootFSPath = filepath.Join(c.getChroot(), rootDriveID+vbdMountDirSuffix, vbd.FileName)
 		scratchFSPath = filepath.Join(c.getChroot(), scratchDriveID+vbdMountDirSuffix, vbd.FileName)
 		if err := c.initRootfsStore(ctx); err != nil {
 			return status.WrapError(err, "create root image")
-		}
-	} else {
-		if err := c.initScratchImage(ctx, scratchFSPath); err != nil {
-			return status.WrapError(err, "create initial scratch image")
 		}
 	}
 
@@ -3552,7 +3465,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 		return err
 	}
 
-	fcCfg, err := c.getConfig(ctx, rootFSPath, containerFSPath, scratchFSPath, workspacePlaceholderPath)
+	fcCfg, err := c.getConfig(ctx, rootFSPath, scratchFSPath, workspacePlaceholderPath)
 	if err != nil {
 		return err
 	}
@@ -4544,10 +4457,6 @@ func (c *FirecrackerContainer) pauseWithSnapshotDetails(ctx context.Context, sna
 }
 
 func (c *FirecrackerContainer) emitChunkedSnapshotMetrics(ctx context.Context, isDiff bool) error {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
-
 	chunkedStores := make(map[string]*copy_on_write.COWStore, 0)
 	if c.rootStore != nil {
 		chunkedStores[rootDriveID] = c.rootStore

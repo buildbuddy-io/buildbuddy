@@ -24,7 +24,6 @@ go_library(
         "//enterprise/server/remote_execution/filecache",
         "//enterprise/server/remote_execution/oom",
         "//enterprise/server/remote_execution/persistentworker",
-        "//enterprise/server/remote_execution/snaputil",
         "//enterprise/server/remote_execution/workspace",
         "//enterprise/server/tasksize",
         "//enterprise/server/util/ci_runner_util",

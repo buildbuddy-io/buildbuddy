@@ -175,7 +175,6 @@ func TestCOW_OnWriteHook(t *testing.T) {
 }
 
 func TestCOW_EagerFetchChunksOption(t *testing.T) {
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
 
 	ctx := t.Context()
@@ -1106,7 +1105,6 @@ func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
 		t.Skipf("reading /proc/self/mem is not supported on %q", runtime.GOOS)
 	}
 	const chunkSize = 4096
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
 	flags.Set(t, "executor.mmap_memory_bytes", 64*1024*1024)
 	flags.Set(t, "executor.uffd_mmap_lru_bytes", int64(2*chunkSize))
@@ -1202,7 +1200,6 @@ func TestAcquireUFFDChunk_KeepsChunksInLRU(t *testing.T) {
 func BenchmarkAcquireUFFDChunk(b *testing.B) {
 	flags.Set(b, "app.log_level", "error")
 	log.Configure()
-	flags.Set(b, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(b, "executor.enable_remote_snapshot_sharing", false)
 
 	const (
