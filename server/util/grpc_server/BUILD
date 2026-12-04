@@ -39,6 +39,7 @@ go_test(
         "//proto:ping_service_go_proto",
         "//server/testutil/testenv",
         "//server/util/testing/flags",
+        "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",

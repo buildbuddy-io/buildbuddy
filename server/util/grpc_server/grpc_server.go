@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"runtime/pprof"
 	"runtime/trace"
 	"strings"
 	"sync"
@@ -58,7 +59,8 @@ var (
 
 	serverWorkerMultiplier = flag.Int("grpc_server_worker_multiplier", 2, "Multiplier applied to GOMAXPROCS to determine the number of gRPC server workers. 0 disables workers")
 
-	enableTraceTasks = expflag.Bool("monitoring.enable_trace_tasks", false, "If true, wrap each gRPC request in a runtime/trace task and region, so execution traces can be broken down per request. Evaluated before authentication, so group targeting doesn't apply.")
+	pprofRequestLabels = flag.Bool("monitoring.pprof_request_labels", false, "If true, label the goroutines of each gRPC request, and any they start, with the request's method, so CPU profiles can be broken down by method.")
+	enableTraceTasks   = expflag.Bool("monitoring.enable_trace_tasks", false, "If true, wrap each gRPC request in a runtime/trace task and region, so execution traces can be broken down per request. Evaluated before authentication, so group targeting doesn't apply.")
 )
 
 func GRPCPort() int {
@@ -263,6 +265,14 @@ func CommonGRPCServerOptionsWithConfig(env environment.Env, config GRPCServerCon
 		grpc.NumStreamWorkers(uint32(runtime.GOMAXPROCS(0)) * workerMultiplier),
 		KeepaliveEnforcementPolicy(),
 	}
+	if *pprofRequestLabels {
+		// Chained interceptors run in order, so prepending makes these the
+		// outermost ones after the metrics interceptor.
+		opts = append([]grpc.ServerOption{
+			grpc.ChainUnaryInterceptor(pprofLabelsUnaryInterceptor),
+			grpc.ChainStreamInterceptor(pprofLabelsStreamInterceptor),
+		}, opts...)
+	}
 	for _, h := range config.ExtraStatsHandlers {
 		opts = append(opts, grpc.StatsHandler(h))
 	}
@@ -300,6 +310,20 @@ func connectionAgeOption() (grpc.ServerOption, error) {
 		MaxConnectionAge:      *maxConnectionAge,
 		MaxConnectionAgeGrace: *maxConnectionAgeGrace,
 	}), nil
+}
+
+func pprofLabelsUnaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	pprof.Do(ctx, pprof.Labels("grpc_method", info.FullMethod), func(ctx context.Context) {
+		resp, err = handler(ctx, req)
+	})
+	return resp, err
+}
+
+func pprofLabelsStreamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	pprof.Do(ss.Context(), pprof.Labels("grpc_method", info.FullMethod), func(context.Context) {
+		err = handler(srv, ss)
+	})
+	return err
 }
 
 type requestTraceKey struct{}

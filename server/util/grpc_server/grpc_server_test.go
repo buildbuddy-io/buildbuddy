@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/pprof"
 	"runtime/trace"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -149,6 +152,63 @@ func TestTraceTasks(t *testing.T) {
 				}
 			}
 			require.Equal(t, want, got)
+		})
+	}
+}
+
+type labelingPingServer struct {
+	pspb.UnimplementedApiServer
+	handled func(ctx context.Context)
+}
+
+func (s labelingPingServer) Ping(ctx context.Context, req *pspb.PingRequest) (*pspb.PingResponse, error) {
+	s.handled(ctx)
+	return &pspb.PingResponse{}, nil
+}
+
+func TestPprofRequestLabels(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			flags.Set(t, "monitoring.pprof_request_labels", enabled)
+			env := testenv.GetTestEnv(t)
+			var handlerLabel string
+			var childProfile string
+			srv := labelingPingServer{handled: func(ctx context.Context) {
+				handlerLabel, _ = pprof.Label(ctx, "grpc_method")
+				// Goroutines inherit the labels of the one that starts them.
+				started, release := make(chan struct{}), make(chan struct{})
+				go func() {
+					close(started)
+					<-release
+				}()
+				<-started
+				var b strings.Builder
+				require.NoError(t, pprof.Lookup("goroutine").WriteTo(&b, 1))
+				close(release)
+				childProfile = b.String()
+			}}
+			s := grpc.NewServer(grpc_server.CommonGRPCServerOptions(env)...)
+			pspb.RegisterApiServer(s, srv)
+			lis, err := net.Listen("tcp", "localhost:0")
+			require.NoError(t, err)
+			go s.Serve(lis)
+			t.Cleanup(s.Stop)
+			conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			t.Cleanup(func() { conn.Close() })
+
+			_, err = pspb.NewApiClient(conn).Ping(context.Background(), &pspb.PingRequest{})
+			require.NoError(t, err)
+
+			label := `"grpc_method":"` + pingMethod + `"`
+			if enabled {
+				assert.Equal(t, pingMethod, handlerLabel)
+				// The handler and the goroutine it started.
+				assert.GreaterOrEqual(t, strings.Count(childProfile, label), 2, childProfile)
+			} else {
+				assert.Empty(t, handlerLabel)
+				assert.NotContains(t, childProfile, label)
+			}
 		})
 	}
 }
