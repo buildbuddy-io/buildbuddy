@@ -862,7 +862,6 @@ func TestGetTreeCachingWithSplitting(t *testing.T) {
 
 func TestGetTreeWithSubtrees(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
-	flags.Set(t, "cache.get_tree_subtree_support", true)
 
 	instanceName := ""
 	ctx := context.Background()
@@ -1866,7 +1865,6 @@ func setupSkipFetch(t *testing.T) *skipFetchFixture {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	// Only the roots of the depth-10 trees are large enough to be cached.
 	flags.Set(t, "cache.tree_cache_min_descendents", 2000)
-	flags.Set(t, "cache.get_tree_subtree_support", true)
 
 	te := testenv.GetTestEnv(t)
 	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
@@ -2135,7 +2133,6 @@ func TestGetTreeSkipCachedSubtreeFetch_WriteAboveCachedSubtreeIncludesContents(t
 func setupSplitSkipFetch(t *testing.T) *skipFetchFixture {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	flags.Set(t, "cache.tree_cache_min_descendents", 2000)
-	flags.Set(t, "cache.get_tree_subtree_support", true)
 	const seed = "split-skip-fetch-test"
 	flags.Set(t, "cache.tree_cache_seed", seed)
 
@@ -2246,7 +2243,6 @@ func setupSharedSplitTree(t *testing.T) (ctx context.Context, spy *treeCacheSpy,
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	flags.Set(t, "cache.tree_cache_min_descendents", 3000)
 	flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
-	flags.Set(t, "cache.get_tree_subtree_support", true)
 	seed = "shared-split-test"
 	flags.Set(t, "cache.tree_cache_seed", seed)
 
