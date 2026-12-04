@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
@@ -114,6 +115,45 @@ func TestVBD(t *testing.T) {
 		// least not fail)
 		err = f.Sync()
 		require.NoError(t, err)
+	}
+}
+
+// Removed files must be forgotten by the kernel once they're closed, so a
+// long-lived mount doesn't accumulate inodes and page cache.
+func TestRemoveFileReleasesInode(t *testing.T) {
+	ctx := context.Background()
+	root := testfs.MakeTempDir(t)
+	backing, err := os.Create(filepath.Join(root, "backing"))
+	require.NoError(t, err)
+	t.Cleanup(func() { backing.Close() })
+	require.NoError(t, backing.Truncate(1024*1024))
+	store := &FileBlockDevice{backing}
+
+	v, err := vbd.New(store)
+	require.NoError(t, err)
+	dir := filepath.Join(root, "mount")
+	require.NoError(t, v.Mount(ctx, dir))
+	t.Cleanup(func() { require.NoError(t, v.Unmount(ctx)) })
+	baseline := v.LiveFiles()
+
+	const n = 20
+	for i := range n {
+		require.NoError(t, v.AddFile(ctx, "workspace", store))
+		// Read through the page cache, like copying outputs from the image.
+		_, err := os.ReadFile(filepath.Join(dir, "workspace"))
+		require.NoError(t, err)
+
+		// Hold the file open across removal, like Firecracker does until the
+		// drive is swapped.
+		f, err := os.Open(filepath.Join(dir, "workspace"))
+		require.NoError(t, err)
+		v.RemoveFile("workspace")
+		require.Equal(t, baseline+1, v.LiveFiles(), "inode forgotten while still open")
+		require.NoError(t, f.Close())
+
+		require.Eventually(t, func() bool {
+			return v.LiveFiles() == baseline
+		}, 5*time.Second, 10*time.Millisecond, "removed inode %d was not forgotten", i)
 	}
 }
 

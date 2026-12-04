@@ -8,7 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -50,6 +50,9 @@ type FS struct {
 	server    *fuse.Server
 	lockFile  *os.File
 	mountPath string
+
+	// liveFiles counts file inodes that go-fuse hasn't forgotten yet.
+	liveFiles atomic.Int64
 }
 
 // New returns a new FS serving the given file.
@@ -121,6 +124,7 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 
 	attr := fusefs.StableAttr{Mode: fuse.S_IFREG}
 	child := &Node{fs: f, file: f.store}
+	f.liveFiles.Add(1)
 	inode := f.root.NewPersistentInode(ctx, child, attr)
 	f.root.AddChild(FileName, inode, false /*=overwrite*/)
 
@@ -135,6 +139,7 @@ func (f *FS) AddFile(ctx context.Context, name string, file BlockDevice) error {
 	if f.root.GetChild(name) != nil {
 		return status.AlreadyExistsErrorf("vbd file %q already exists", name)
 	}
+	f.liveFiles.Add(1)
 	inode := f.root.NewPersistentInode(ctx, &Node{fs: f, file: file}, fusefs.StableAttr{Mode: fuse.S_IFREG})
 	f.root.AddChild(name, inode, false /*=overwrite*/)
 	f.root.NotifyEntry(name)
@@ -155,8 +160,12 @@ func (f *FS) RemoveFile(name string) {
 	f.root.NotifyDelete(name, inode)
 	f.root.RmChild(name)
 	inode.ForgetPersistent()
-	// The kernel may still hold the inode, so drop the store reference now.
-	inode.Operations().(*Node).setFile(nil)
+}
+
+// LiveFiles returns the number of files, including removed ones, that the
+// kernel hasn't forgotten yet.
+func (f *FS) LiveFiles() int64 {
+	return f.liveFiles.Load()
 }
 
 func (f *FS) Unmount(ctx context.Context) error {
@@ -219,44 +228,33 @@ func (f *FS) unmount(ctx context.Context) error {
 
 type Node struct {
 	fusefs.Inode
-	fs *FS
-
-	mu   sync.Mutex
+	fs   *FS
 	file BlockDevice
-}
-
-func (n *Node) getFile() BlockDevice {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.file
-}
-
-func (n *Node) setFile(file BlockDevice) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.file = file
 }
 
 var _ fusefs.NodeOpener = (*Node)(nil)
 var _ fusefs.NodeGetattrer = (*Node)(nil)
 var _ fusefs.NodeSetattrer = (*Node)(nil)
+var _ fusefs.NodeOnForgetter = (*Node)(nil)
+
+func (n *Node) OnForget() {
+	if n != n.fs.root {
+		n.fs.liveFiles.Add(-1)
+	}
+}
 
 func (n *Node) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uint32, syscall.Errno) {
-	file := n.getFile()
-	if file == nil {
-		if !n.IsRoot() {
-			return nil, 0, syscall.ENOENT
-		}
+	if n.file == nil {
 		log.CtxErrorf(ctx, "open root dir: not supported")
 		return nil, 0, syscall.EOPNOTSUPP
 	}
 	// A vfork child closing an inherited FD must not wait on its FUSE-serving parent.
-	return &fileHandle{file: file}, fuse.FOPEN_NOFLUSH, 0
+	return &fileHandle{file: n.file}, fuse.FOPEN_NOFLUSH, 0
 }
 
 func (n *Node) Getattr(ctx context.Context, _ fusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	if file := n.getFile(); file != nil {
-		size, err := file.SizeBytes()
+	if n.file != nil {
+		size, err := n.file.SizeBytes()
 		if err != nil {
 			log.CtxErrorf(ctx, "VBD size failed: %s", err)
 			return syscall.EIO
@@ -267,13 +265,12 @@ func (n *Node) Getattr(ctx context.Context, _ fusefs.FileHandle, out *fuse.AttrO
 }
 
 func (n *Node) Setattr(ctx context.Context, fh fusefs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
-	file := n.getFile()
-	if file == nil {
+	if n.file == nil {
 		return syscall.ENODEV
 	}
 
 	if requestedSize, ok := in.GetSize(); ok {
-		currentSize, err := file.SizeBytes()
+		currentSize, err := n.file.SizeBytes()
 		if err != nil {
 			log.CtxErrorf(ctx, "VBD size failed: %s", err)
 			return syscall.EIO
