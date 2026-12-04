@@ -180,6 +180,31 @@ func TestRun_WithoutRepoURL(t *testing.T) {
 	require.Equal(t, 1, len(execClient.executeRequests))
 }
 
+func TestRun_MacOSUsesBareExecution(t *testing.T) {
+	for _, os := range []string{"macos", "darwin"} {
+		t.Run(os, func(t *testing.T) {
+			te, ctx := getEnv(t)
+			r, err := New(te)
+			require.NoError(t, err)
+
+			_, err = r.Run(ctx, &rnpb.RunRequest{
+				Steps: []*rnpb.Step{{Run: "echo hello"}},
+				ExecProperties: []*repb.Platform_Property{
+					{Name: "osfamily", Value: os},
+				},
+			})
+			require.NoError(t, err)
+
+			execClient := te.GetRemoteExecutionClient().(*fakeExecutionClient)
+			require.Len(t, execClient.executeRequests, 1)
+			exec := getExecution(t, ctx, te, execClient.executeRequests[0].Payload)
+			plat := exec.Command.GetPlatform()
+			require.Equal(t, string(platform.BareContainerType), platform.FindValue(plat, platform.WorkloadIsolationPropertyName))
+			require.Empty(t, platform.FindValue(plat, platform.ContainerImagePropertyName))
+		})
+	}
+}
+
 func TestTimeout(t *testing.T) {
 	tests := []struct {
 		name                  string

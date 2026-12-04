@@ -139,7 +139,7 @@ func GetOSLabel(os string) LabelValue {
 		return OSLinux
 	case "linux":
 		return OSLinux
-	case "darwin", "mac":
+	case "darwin", "macos", "mac":
 		return OSMac
 	case "windows":
 		return OSWindows

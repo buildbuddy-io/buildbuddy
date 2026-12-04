@@ -404,7 +404,7 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 	if err := registerSecretEnvVarNames(command, platformProps.SecretEnvOverrides); err != nil {
 		return err
 	}
-	if strings.EqualFold(platformProps.OS, platform.DarwinOperatingSystemName) {
+	if platform.NormalizeOS(platformProps.OS) == platform.MacOSOperatingSystemName {
 		if err := resolveXcode(command, env.GetXcodeLocator(), overrideStart); err != nil {
 			return err
 		}

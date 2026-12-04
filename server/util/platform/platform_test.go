@@ -41,7 +41,9 @@ func TestParse_OS(t *testing.T) {
 	}{
 		{"", "linux"},
 		{"linux", "linux"},
-		{"darwin", "darwin"},
+		{"darwin", "macos"},
+		{"macos", "macos"},
+		{" MaCOS ", "macos"},
 	} {
 		plat := &repb.Platform{Properties: []*repb.Platform_Property{
 			{Name: "OSFamily", Value: testCase.rawValue},
@@ -56,6 +58,21 @@ func TestParse_OS(t *testing.T) {
 	platformProps, err := ParseProperties(&repb.ExecutionTask{Command: &repb.Command{Platform: plat}})
 	require.NoError(t, err)
 	assert.Equal(t, "linux", platformProps.OS)
+}
+
+func TestSchedulingOS(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"", ""},
+		{"Linux", "linux"},
+		{"Windows", "windows"},
+		{" MaCOS ", "darwin"},
+		{"Darwin", "darwin"},
+	} {
+		assert.Equal(t, tc.want, SchedulingOS(tc.input), "input %q", tc.input)
+	}
 }
 
 func TestParse_Arch(t *testing.T) {

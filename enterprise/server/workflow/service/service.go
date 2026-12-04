@@ -1129,7 +1129,7 @@ func (ws *workflowService) createActionForWorkflow(ctx context.Context, wf *tabl
 
 	containerImage := ""
 	isolationType := ""
-	os := strings.ToLower(workflowAction.OS)
+	os := platform.NormalizeOS(workflowAction.OS)
 	computeUnits := *workflowsMacComputeUnits
 	// Use the CI runner image if the OS supports containerized actions.
 	isSharedFirecrackerWorkflow := *enableFirecracker && !workflowAction.SelfHosted
@@ -1145,7 +1145,7 @@ func (ws *workflowService) createActionForWorkflow(ctx context.Context, wf *tabl
 			envVars = append(envVars, &repb.Command_EnvironmentVariable{Name: "WORKDIR_OVERRIDE", Value: wd})
 		}
 	}
-	if os == platform.DarwinOperatingSystemName && !isTrusted {
+	if os == platform.MacOSOperatingSystemName && !isTrusted {
 		return nil, ApprovalRequired
 	}
 	// Make the "outer" workflow invocation public if the target repo is public,
@@ -1714,7 +1714,7 @@ func (ws *workflowService) cancelInProgressWorkflowsOnSameBranch(ctx context.Con
 }
 
 func emitCancellationMetric(groupID string, action *config.Action, stage string) {
-	os := strings.ToLower(action.OS)
+	os := platform.SchedulingOS(action.OS)
 	switch os {
 	case "":
 		os = platform.LinuxOperatingSystemName

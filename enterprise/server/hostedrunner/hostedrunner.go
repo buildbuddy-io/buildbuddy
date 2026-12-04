@@ -129,7 +129,8 @@ func (r *runnerService) createAction(ctx context.Context, req *rnpb.RunRequest, 
 	// The top level OS and arch fields are deprecated, so prefer the platform property values.
 	os := req.GetOs()
 	arch := req.GetArch()
-	if osProp := getExecProperty(req.GetExecProperties(), platform.OperatingSystemPropertyName); osProp != "" {
+	requestPlatform := &repb.Platform{Properties: req.GetExecProperties()}
+	if osProp := platform.FindValue(requestPlatform, platform.OperatingSystemPropertyName); osProp != "" {
 		os = osProp
 	} else if os != "" {
 		req.ExecProperties = append(req.GetExecProperties(), &repb.Platform_Property{
@@ -146,6 +147,7 @@ func (r *runnerService) createAction(ctx context.Context, req *rnpb.RunRequest, 
 		})
 	}
 
+	os = platform.NormalizeOS(os)
 	in := instanceName(req)
 	inputRootDigest, err := ci_runner_util.UploadInputRoot(ctx, r.env.GetByteStreamClient(), r.env.GetCache(), in, os, arch)
 	if err != nil {
@@ -268,9 +270,9 @@ func (r *runnerService) createAction(ctx context.Context, req *rnpb.RunRequest, 
 		isolationType = "firecracker"
 	}
 
-	// Containers/VMs aren't supported on darwin - default to bare execution
+	// Containers/VMs aren't supported on macOS - default to bare execution
 	// and use the action workspace as the working directory.
-	if os == "darwin" || isolationType == "none" {
+	if os == platform.MacOSOperatingSystemName || isolationType == "none" {
 		wd = ""
 		image = ""
 		isolationType = "none"

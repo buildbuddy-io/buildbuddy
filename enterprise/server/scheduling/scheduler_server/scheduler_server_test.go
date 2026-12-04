@@ -304,8 +304,10 @@ func TestSchedulerServerGetPoolInfoDarwin(t *testing.T) {
 func TestSchedulerServerGetPoolInfoDarwinNoAuth(t *testing.T) {
 	s, ctx := getScheduleServer(t, true, false, "")
 	s.forceUserOwnedDarwinExecutors = true
-	_, err := s.GetPoolInfo(ctx, "darwin", "arm64", "" /*=pool*/, "" /*=originalPool*/, "" /*=workflowID*/, platform.PoolTypeDefault)
-	require.Error(t, err)
+	for _, os := range []string{"macos", "darwin"} {
+		_, err := s.GetPoolInfo(ctx, os, "arm64", "" /*=pool*/, "" /*=originalPool*/, "" /*=workflowID*/, platform.PoolTypeDefault)
+		require.Error(t, err)
+	}
 }
 
 func TestSchedulerServerGetPoolInfoSelfHostedNoAuth(t *testing.T) {
@@ -3148,6 +3150,25 @@ func registerIsolationTypeExecutorPair(ctx context.Context, t *testing.T, env en
 	return ociExecutor, firecrackerExecutor
 }
 
+func TestScheduleTask_MacOSAliasesMatch(t *testing.T) {
+	for _, os := range []string{"macos", "darwin"} {
+		t.Run(os, func(t *testing.T) {
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			executor := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+			executor.node.OsFamily = os
+			executor.Register()
+
+			for _, requestedOS := range []string{"macos", "darwin"} {
+				req := newScheduleRequest(ctx, t, env, scheduleOpts{})
+				req.Metadata.Os = requestedOS
+				_, err := env.GetSchedulerService().ScheduleTask(ctx, req)
+				require.NoError(t, err)
+				nextReservation(t, executor, req.GetTaskId())
+			}
+		})
+	}
+}
+
 func TestScheduleTask_RespectsRequestedIsolationType(t *testing.T) {
 	// Disable the unclaimed tasks cache so that the scheduled task is
 	// immediately visible to AskForMoreWork and to executors joining the pool.
@@ -3251,9 +3272,12 @@ func TestGetExecutionNodes(t *testing.T) {
 	env, ctx := getEnv(t, &schedulerOpts{options: Options{Clock: clock}}, "user1")
 	enterprise_testauth.Configure(t, env)
 
-	// Register several nodes with different IDs
-	for _, hostID := range []string{"z", "m", "a"} {
-		executor := newFakeExecutorWithId(ctx, t, hostID, env.GetSchedulerClient())
+	for _, executorOS := range []struct {
+		id string
+		os string
+	}{{"z", "darwin"}, {"m", "macos"}, {"a", "linux"}} {
+		executor := newFakeExecutorWithId(ctx, t, executorOS.id, env.GetSchedulerClient())
+		executor.node.OsFamily = executorOS.os
 		executor.Register()
 	}
 
@@ -3271,6 +3295,12 @@ func TestGetExecutionNodes(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
+
+	gotOS := make(map[string]string)
+	for _, executor := range rsp.GetExecutor() {
+		gotOS[executor.GetNode().GetExecutorId()] = executor.GetNode().GetOsFamily()
+	}
+	require.Equal(t, map[string]string{"z": "macos", "m": "macos", "a": "linux"}, gotOS)
 
 	// Ensure that executors are sorted by host id.
 	for i, executor := range rsp.GetExecutor() {
