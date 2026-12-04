@@ -23,6 +23,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/proto/spawn"
 	"github.com/buildbuddy-io/buildbuddy/proto/spawn_diff"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
+	"github.com/buildbuddy-io/buildbuddy/server/util/shlex"
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -31,7 +32,6 @@ import (
 	bespb "github.com/buildbuddy-io/buildbuddy/proto/build_event_stream"
 	bbpb "github.com/buildbuddy-io/buildbuddy/proto/buildbuddy_service"
 	inpb "github.com/buildbuddy-io/buildbuddy/proto/invocation"
-	gocmp "github.com/google/go-cmp/cmp"
 )
 
 const (
@@ -497,14 +497,42 @@ func writeStringSetDiff(w io.Writer, d *spawn_diff.StringSetDiff) {
 	}
 }
 
+// writeListDiff writes the old and new elements on a single line, eliding the
+// common prefix and suffix of the lists as "...".
 func writeListDiff(w io.Writer, d *spawn_diff.ListDiff) {
-	lines := strings.Split(gocmp.Diff(d.Old, d.New), "\n")
-	for i, l := range lines {
-		_, _ = fmt.Fprintf(w, "    %s", l)
-		if i < len(lines)-1 {
-			_, _ = fmt.Fprintln(w)
-		}
+	oldList, newList := d.Old, d.New
+	prefix := 0
+	for prefix < len(oldList) && prefix < len(newList) && oldList[prefix] == newList[prefix] {
+		prefix++
 	}
+	suffix := 0
+	for suffix < len(oldList)-prefix && suffix < len(newList)-prefix && oldList[len(oldList)-1-suffix] == newList[len(newList)-1-suffix] {
+		suffix++
+	}
+	_, _ = fmt.Fprintf(
+		w,
+		"    %s -> %s\n",
+		formatTrimmedList(oldList[prefix:len(oldList)-suffix], prefix > 0, suffix > 0),
+		formatTrimmedList(newList[prefix:len(newList)-suffix], prefix > 0, suffix > 0),
+	)
+}
+
+func formatTrimmedList(middle []string, elidedPrefix, elidedSuffix bool) string {
+	var parts []string
+	if elidedPrefix {
+		parts = append(parts, "...")
+	}
+	if len(middle) > 0 {
+		parts = append(parts, shlex.Quote(middle...))
+	}
+	// Collapse "... ..." into a single "...".
+	if elidedSuffix && (len(middle) > 0 || !elidedPrefix) {
+		parts = append(parts, "...")
+	}
+	if len(parts) == 0 {
+		return "(none)"
+	}
+	return strings.Join(parts, " ")
 }
 
 func writeDictDiff(w io.Writer, d *spawn_diff.DictDiff) {
