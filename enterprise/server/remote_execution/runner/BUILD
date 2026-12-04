@@ -96,7 +96,6 @@ go_test(
         "//enterprise/server/util/oci",
         "//proto:experiments_go_proto",
         "//proto:remote_execution_go_proto",
-        "//proto:runner_go_proto",
         "//proto:scheduler_go_proto",
         "//proto:worker_go_proto",
         "//server/interfaces",

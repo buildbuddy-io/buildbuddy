@@ -20,8 +20,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/nullauth"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
-	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
-	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flagutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
@@ -33,12 +31,10 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/tracing"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/encoding/prototext"
 
 	bspb "github.com/buildbuddy-io/buildbuddy/proto/bytestream"
 	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
-	vmfspb "github.com/buildbuddy-io/buildbuddy/proto/vmvfs"
 )
 
 var (
@@ -48,10 +44,8 @@ var (
 	cacheTarget         = flag.String("cache_target", "grpcs://remote.buildbuddy.dev", "The remote cache target")
 	snapshotDir         = flag.String("snapshot_dir", "/tmp/filecache", "The directory to store snapshots in")
 	snapshotDirMaxBytes = flag.Int64("snapshot_dir_max_bytes", 20_000_000_000, "The max number of bytes the snapshot_dir can be")
-	remoteInstanceName  = flag.String("remote_instance_name", "", "The remote_instance_name for caching snapshots and interacting with the CAS if an action digest is specified")
 	forceVMIdx          = flag.Int("force_vm_idx", -1, "VM index to force to avoid network conflicts -- random by default")
 	apiKey              = flag.String("api_key", "", "The API key to use to interact with the remote cache.")
-	actionDigest        = flag.String("action_digest", "", "The optional digest of the action you want to mount.")
 
 	// Note: this key can be copied and pasted from the Executions tab from a
 	// remote run invocation. It's in the snowman menu next to `Saved to snapshot ID`.
@@ -111,18 +105,6 @@ func parseSnapshotKeyJSON(in string) (*fcpb.SnapshotKey, error) {
 		return nil, status.WrapError(err, "unmarshal SnapshotKey")
 	}
 	return k, nil
-}
-
-func getActionAndCommand(ctx context.Context, bsClient bspb.ByteStreamClient, actionDigest *digest.CASResourceName) (*repb.Action, *repb.Command, error) {
-	action := &repb.Action{}
-	if err := cachetools.GetBlobAsProto(ctx, bsClient, actionDigest, action); err != nil {
-		return nil, nil, status.WrapErrorf(err, "could not fetch action")
-	}
-	cmd := &repb.Command{}
-	if err := cachetools.GetBlobAsProto(ctx, bsClient, digest.NewCASResourceName(action.GetCommandDigest(), actionDigest.GetInstanceName(), repb.DigestFunction_SHA256), cmd); err != nil {
-		return nil, nil, status.WrapErrorf(err, "could not fetch command")
-	}
-	return action, cmd, nil
 }
 
 func main() {
@@ -286,44 +268,6 @@ func run(ctx context.Context, env environment.Env) error {
 		}
 		os.Exit(2)
 	}()
-
-	if *actionDigest != "" {
-		actionInstanceDigest, err := digest.ParseDownloadResourceName(*actionDigest)
-		if err != nil {
-			return status.WrapErrorf(err, "parse digest %q", *actionDigest)
-		}
-
-		// For backwards compatibility with the existing behavior of this code:
-		// If the parsed remote_instance_name is empty, and the flag instance
-		// name is set; override the instance name of `rn`.
-		if actionInstanceDigest.GetInstanceName() == "" && *remoteInstanceName != "" {
-			actionInstanceDigest = digest.NewCASResourceName(actionInstanceDigest.GetDigest(), *remoteInstanceName, actionInstanceDigest.GetDigestFunction())
-		}
-
-		action, cmd, err := getActionAndCommand(ctx, env.GetByteStreamClient(), actionInstanceDigest)
-		if err != nil {
-			return status.WrapError(err, "get action and command")
-		}
-		out, _ := prototext.Marshal(action)
-		log.Infof("Action:\n%s", string(out))
-		out, _ = prototext.Marshal(cmd)
-		log.Infof("Command:\n%s", string(out))
-
-		tree, err := cachetools.GetTreeFromRootDirectoryDigest(ctx, env.GetContentAddressableStorageClient(), digest.NewCASResourceName(action.GetInputRootDigest(), *remoteInstanceName, actionInstanceDigest.GetDigestFunction()))
-		if err != nil {
-			return status.WrapError(err, "get tree")
-		}
-
-		c.SetTaskFileSystemLayout(&container.FileSystemLayout{
-			RemoteInstanceName: *remoteInstanceName,
-			Inputs:             tree,
-		})
-
-		_, err = c.SendPrepareFileSystemRequestToGuest(ctx, &vmfspb.PrepareRequest{})
-		if err != nil {
-			return status.WrapError(err, "prepare VFS")
-		}
-	}
 
 	log.Printf("Started firecracker container!")
 	log.Printf("To capture a snapshot at any time, send SIGTERM (killall vmstart)")

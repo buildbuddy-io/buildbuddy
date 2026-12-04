@@ -613,9 +613,6 @@ type StatsRecorder interface {
 // Firecracker). This just exists to avoid depending on the Firecracker package
 // on non-linux/amd64 platforms.
 type VM interface {
-	// SetTaskFileSystemLayout sets the VFS layout for use inside the guest.
-	SetTaskFileSystemLayout(layout *FileSystemLayout)
-
 	// SnapshotDebugString returns a string representing the cache key used for
 	// VM snapshots, if applicable.
 	SnapshotDebugString(ctx context.Context) string

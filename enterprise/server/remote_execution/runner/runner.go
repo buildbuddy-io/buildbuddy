@@ -338,9 +338,6 @@ func (r *taskRunner) DownloadInputs(ctx context.Context) error {
 		OutputPaths:        r.task.GetCommand().GetOutputPaths(),
 	}
 
-	if err := r.prepareVFS(ctx, layout); err != nil {
-		return err
-	}
 	err = r.Workspace.DownloadInputs(ctx, layout)
 	if err != nil {
 		return err
@@ -1386,7 +1383,6 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	if err != nil {
 		return nil, err
 	}
-	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
 	var inputPrefetchMode workspace.InputPrefetchMode
 	if props.EnableVFS {
 		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
@@ -1396,7 +1392,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 		CleanInputs:       props.CleanWorkspaceInputs,
 		CaseInsensitive:   p.caseInsensitiveFS,
 		UseOverlayfs:      useOverlayfs,
-		UseVFS:            useHostVFS,
+		UseVFS:            props.EnableVFS,
 		InputPrefetchMode: inputPrefetchMode,
 	}
 	// We only pool workspaces if all of these are true:

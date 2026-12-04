@@ -469,6 +469,40 @@ func TestApplyOverrides_PersistentVolumesExperiment(t *testing.T) {
 	require.Equal(t, want, platformProps.PersistentVolumes)
 }
 
+func TestApplyOverrides_TaskSetsEnableVFS(t *testing.T) {
+	flags.Set(t, "executor.enable_vfs", true)
+	for _, tc := range []struct {
+		name          string
+		isolationType platform.ContainerType
+		wantEnableVFS bool
+	}{
+		{
+			name:          "Podman_KeepsVFS",
+			isolationType: platform.PodmanContainerType,
+			wantEnableVFS: true,
+		},
+		{
+			name:          "Firecracker_IgnoresVFS",
+			isolationType: platform.FirecrackerContainerType,
+			wantEnableVFS: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plat := &repb.Platform{Properties: []*repb.Platform_Property{
+				{Name: "enable-vfs", Value: "true"},
+				{Name: "workload-isolation-type", Value: string(tc.isolationType)},
+			}}
+			platformProps, err := platform.ParseProperties(&repb.ExecutionTask{Command: &repb.Command{Platform: plat}})
+			require.NoError(t, err)
+
+			err = ApplyOverrides(t.Context(), testenv.GetTestEnv(t), podmanAndFirecracker, platformProps, &repb.ExecutionTask{Command: &repb.Command{}})
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEnableVFS, platformProps.EnableVFS)
+		})
+	}
+}
+
 func TestEnvAndArgOverrides(t *testing.T) {
 	plat := &repb.Platform{Properties: []*repb.Platform_Property{
 		{Name: "env-overrides", Value: "A=1,B=2,A=3"},

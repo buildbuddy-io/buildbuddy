@@ -50,7 +50,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/usernet"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vext4"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vfs_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vsock"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -86,7 +85,6 @@ import (
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
 	vmxpb "github.com/buildbuddy-io/buildbuddy/proto/vmexec"
-	vmfspb "github.com/buildbuddy-io/buildbuddy/proto/vmvfs"
 	fcclient "github.com/firecracker-microvm/firecracker-go-sdk"
 	fcmodels "github.com/firecracker-microvm/firecracker-go-sdk/client/models"
 	hlpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -245,9 +243,6 @@ const (
 	// any issue. If more than this many VMs were active on a single host at
 	// once -- it would cause an error.
 	maxVMSPerHost = 1000
-
-	// The path in the guest where VFS is mounted.
-	guestVFSMountDir = "/vfs"
 
 	// Timeout when mounting/unmounting the workspace within the guest.
 	mountTimeout = 1 * time.Minute
@@ -812,7 +807,6 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		InitDockerd:       args.Props.InitDockerd,
 		EnableDockerdTcp:  args.Props.EnableDockerdTCP,
 		HostCpuid:         getCPUID(),
-		EnableVfs:         args.Props.EnableVFS,
 		Ipv6Enabled:       args.Props.NetworkEnableIPv6,
 		EnablePci:         *enablePCI,
 		EnableKvmClock:    execution_experiments.FirecrackerGuestKvmClock.Get(ctx),
@@ -849,7 +843,7 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	enableLogging := platform.IsTrue(platform.FindEffectiveValue(args.Task.GetExecutionTask(), "debug-enable-vm-logs"))
 	// Generic VMs use userspace networking, which doesn't support IPv6.
 	// Snapshots are built without logging, so VMs with logging never match one.
-	if !props.UseGenericSnapshot || props.RecycleRunner || props.EnableVFS ||
+	if !props.UseGenericSnapshot || props.RecycleRunner ||
 		props.NetworkEnableIPv6 || props.OverrideSnapshotKey != nil || enableLogging || *debugTerminal {
 		return nil, status.FailedPreconditionError("task can't use a generic snapshot")
 	}
@@ -986,10 +980,6 @@ type FirecrackerContainer struct {
 	executorConfig         *ExecutorConfig
 	marshalledDNSOverrides string
 	hostResolvConf         string
-
-	// when VFS is enabled, this contains the layout for the next execution
-	fsLayout  *container.FileSystemLayout
-	vfsServer *vfs_server.Server
 
 	scratchStore            *copy_on_write.COWStore
 	scratchVBD              *vbd.FS
@@ -1727,10 +1717,6 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 		cfg.FirecrackerArgs = []string{"--enable-pci"}
 	}
 
-	if err := c.setupVFSServer(ctx); err != nil {
-		return err
-	}
-
 	uffdType := fcclient.WithMemoryBackend(fcmodels.MemoryBackendBackendTypeUffd, uffdSockName)
 	machineOpts := []fcclient.Opt{
 		fcclient.WithLogger(getLogrusLogger()),
@@ -2285,9 +2271,6 @@ func getBootArgs(vmConfig *fcpb.VMConfiguration, genericSnapshot bool) string {
 	if erofsRoot(genericSnapshot) {
 		initArgs = append(initArgs, "-scratch_ext4")
 	}
-	if vmConfig.EnableVfs {
-		initArgs = append(initArgs, "-enable_vfs")
-	}
 	return strings.Join(append(initArgs, kernelArgs...), " ")
 }
 
@@ -2631,39 +2614,6 @@ func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
 	return nil
 }
 
-func (c *FirecrackerContainer) setupVFSServer(ctx context.Context) error {
-	if c.fsLayout == nil {
-		return nil
-	}
-	if c.vfsServer != nil {
-		return nil
-	}
-	ctx, span := tracing.StartSpan(ctx) // nolint:SA4006
-	defer span.End()
-
-	vsockServerPath := vsock.HostListenSocketPath(filepath.Join(c.getChroot(), firecrackerVSockPath), vsock.HostVFSServerPort)
-	if err := os.MkdirAll(filepath.Dir(vsockServerPath), 0755); err != nil {
-		return err
-	}
-	vfsScratchDir := c.actionWorkingDir + ".vfs-scratch"
-	if err := os.MkdirAll(vfsScratchDir, 0755); err != nil {
-		return status.WrapError(err, "create VFS scratch directory")
-	}
-	vfsSrv, err := vfs_server.New(c.env, vfsScratchDir)
-	if err != nil {
-		return err
-	}
-	c.vfsServer = vfsSrv
-	lis, err := net.Listen("unix", vsockServerPath)
-	if err != nil {
-		return err
-	}
-	if err := c.vfsServer.Start(lis); err != nil {
-		return status.InternalErrorf("Could not start VFS server: %s", err)
-	}
-	return nil
-}
-
 func (c *FirecrackerContainer) setupVMExecReadySignal(ctx context.Context) error {
 	_, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -2753,10 +2703,6 @@ func (c *FirecrackerContainer) cleanupNetworking(ctx context.Context) error {
 	}
 
 	return network.Cleanup(ctx)
-}
-
-func (c *FirecrackerContainer) SetTaskFileSystemLayout(fsLayout *container.FileSystemLayout) {
-	c.fsLayout = fsLayout
 }
 
 func (c *FirecrackerContainer) IsolationType() string {
@@ -3462,9 +3408,6 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 		return err
 	}
 
-	if err := c.setupVFSServer(ctx); err != nil {
-		return err
-	}
 	if err := c.setupVMExecReadySignal(ctx); err != nil {
 		return err
 	}
@@ -3741,37 +3684,6 @@ func (c *FirecrackerContainer) dialVMExecServer(ctx context.Context) (*grpc.Clie
 	return conn, nil
 }
 
-func (c *FirecrackerContainer) SendPrepareFileSystemRequestToGuest(ctx context.Context, req *vmfspb.PrepareRequest) (*vmfspb.PrepareResponse, error) {
-	ctx, span := tracing.StartSpan(ctx)
-	defer span.End()
-
-	if c.vfsServer == nil || c.fsLayout == nil {
-		return nil, status.FailedPreconditionError("Firecracker VFS server is not configured")
-	}
-	if _, err := c.vfsServer.Prepare(ctx, c.fsLayout, c.fsLayout.InputFetcher); err != nil {
-		return nil, status.WrapError(err, "prepare host VFS server")
-	}
-
-	dialCtx, cancel := context.WithTimeout(ctx, vSocketDialTimeout)
-	defer cancel()
-	vsockPath := filepath.Join(c.getChroot(), firecrackerVSockPath)
-	conn, err := vsock.SimpleGRPCDial(dialCtx, vsockPath, vsock.VMVFSPort)
-	if err != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			return nil, cause
-		}
-		return nil, status.WrapError(err, "dial guest VFS server")
-	}
-	defer conn.Close()
-
-	client := vmfspb.NewFileSystemClient(conn)
-	rsp, err := client.Prepare(ctx, req)
-	if err != nil {
-		return nil, status.WrapError(err, "prepare guest VFS")
-	}
-	return rsp, nil
-}
-
 // monitorVMContext returns a context that is cancelled if the VM exits. The
 // returned cancel func should be called after any VM requests are completed, to
 // clean up the goroutine that monitors the VM context. Otherwise, the goroutine
@@ -3810,10 +3722,6 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 
 	stage := "init"
 	result := &interfaces.CommandResult{ExitCode: commandutil.NoExitCode, DoNotRecycle: c.genericSnapshot}
-	if c.fsLayout != nil {
-		// Recycling is not supported for firecracker + fuse yet.
-		result.DoNotRecycle = true
-	}
 	defer func() {
 		ctx, cancel = background.ExtendContextForFinalization(ctx, finalizationTimeout)
 		defer cancel()
@@ -3825,16 +3733,6 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetrics.VmExecDialAttempts = c.vmExec.dialAttempts
 		result.VMMetrics.VmExecReadySignalReceived = c.vmExec.readySignalReceived
 		result.VMMetrics.GuestKernelImageHash = c.vmConfig.GetGuestKernelVersion()
-
-		// If a VFS (FUSE) download failed, always return that as the command
-		// error so that the task can be retried (even if the task ignored the
-		// FS error and succeeded, it may have produced an incorrect result).
-		if c.fsLayout != nil && c.vfsServer != nil {
-			if err := c.vfsServer.TaskError(); err != nil {
-				result.Error = err
-				result.ExitCode = commandutil.NoExitCode
-			}
-		}
 
 		// Attach VM metadata to the result
 		result.VMMetadata = c.getVMMetadata()
@@ -3860,18 +3758,9 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		c.emitFirecrackerErrorMetric(result, string(logTail))
 	}()
 
-	if c.fsLayout == nil {
-		if err := c.createAndAttachWorkspace(ctx); err != nil {
-			result.Error = status.WrapError(err, "failed to sync workspace")
-			return result
-		}
-	} else {
-		req := &vmfspb.PrepareRequest{}
-		_, err := c.SendPrepareFileSystemRequestToGuest(ctx, req)
-		if err != nil {
-			result.Error = err
-			return result
-		}
+	if err := c.createAndAttachWorkspace(ctx); err != nil {
+		result.Error = status.WrapError(err, "failed to sync workspace")
+		return result
 	}
 	// For generic snapshots, attachContainerRoot already reset guest state.
 	if c.createFromSnapshot && !c.genericSnapshot {
@@ -3883,9 +3772,6 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 	}
 
 	guestWorkspaceMountDir := "/workspace/"
-	if c.fsLayout != nil {
-		guestWorkspaceMountDir = guestVFSMountDir
-	}
 
 	defer func() {
 		// Once the execution is complete, look for certain interesting errors
@@ -3938,22 +3824,15 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 
 	stage = "exec"
 	result, vmHealthy := c.sendExecRequestToGuest(ctx, conn, cmd, filepath.Join(guestWorkspaceMountDir, cmd.GetWorkingDirectory()), stdio)
-	// Recycling is not supported for firecracker + fuse or generic snapshots yet.
-	if c.fsLayout != nil || c.genericSnapshot {
+	// Recycling is not supported for generic snapshots yet.
+	if c.genericSnapshot {
 		result.DoNotRecycle = true
 	}
 
 	ctx, cancel = background.ExtendContextForFinalization(ctx, finalizationTimeout)
 	defer cancel()
 
-	if c.fsLayout != nil {
-		stage = "materialize_vfs_outputs"
-		if err := c.vfsServer.MaterializeOutputs(ctx, c.fsLayout, c.actionWorkingDir); err != nil {
-			result.Error = status.WrapError(err, "materialize VFS outputs")
-			return result
-		}
-		result.VfsStats = c.vfsServer.ComputeStats()
-	} else if !*disableWorkspaceSync {
+	if !*disableWorkspaceSync {
 		c.emitCOWAndUFFDMetrics(stage)
 		stage = "copy_workspace_outputs"
 		// Unmount the workspace and pause the VM before syncing to ensure that
@@ -4155,15 +4034,6 @@ func (c *FirecrackerContainer) remove(ctx context.Context) error {
 	if err := c.cleanupNetworking(ctx); err != nil {
 		log.CtxErrorf(ctx, "Error cleaning up networking: %s\n%s", err, string(c.vmLog.Tail()))
 		lastErr = err
-	}
-
-	if c.vfsServer != nil {
-		vfsScratchDir := c.vfsServer.Path()
-		c.vfsServer.Stop()
-		c.vfsServer = nil
-		if err := os.RemoveAll(vfsScratchDir); err != nil {
-			log.CtxWarningf(ctx, "Failed to remove VFS scratch directory %q: %s", vfsScratchDir, err)
-		}
 	}
 
 	if err := c.unmountAllVBDs(ctx, true /*fromRemove*/); err != nil {
