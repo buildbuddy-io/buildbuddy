@@ -468,8 +468,8 @@ func TestFirecrackerRunSimple(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -502,6 +502,7 @@ func TestFirecrackerVMLogs(t *testing.T) {
 					})
 					require.NoError(t, err)
 					result := c.Run(ctx, &repb.Command{Arguments: tc.args}, workDir, oci.Credentials{})
+					require.NoError(t, c.Remove(context.Background()))
 					if tc.wantError {
 						require.Error(t, result.Error)
 					} else {
@@ -563,6 +564,7 @@ func TestFirecrackerRunVFS(t *testing.T) {
 	})
 
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	require.Equal(t, 0, res.ExitCode)
 	require.Equal(t, inputContents, res.Stdout)
@@ -609,6 +611,7 @@ func TestFirecrackerRunVFSDownloadError(t *testing.T) {
 	})
 
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.True(t, status.IsFailedPreconditionError(res.Error), "%v", res.Error)
 	require.Equal(t, commandutil.NoExitCode, res.ExitCode)
 	require.Contains(t, string(res.Stderr), "Input/output error")
@@ -735,6 +738,7 @@ func TestFirecrackerRunWithColdImageCache(t *testing.T) {
 	// Run the full lifecycle, which must pull and convert the image before the VM
 	// can start.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	assertCommandResult(t, expectedResult, res)
 
@@ -3194,8 +3198,8 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatalf("error: %s", res.Error)
 	}
@@ -3367,8 +3371,8 @@ func TestFirecrackerRunWithNetwork(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Run will handle the full lifecycle: no need to call Remove() here.
 			res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			if res.Error != nil {
 				t.Fatal(res.Error)
 			}
@@ -3418,8 +3422,8 @@ func TestFirecrackerRunWithoutNetwork(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Run will handle the full lifecycle: no need to call Remove() here.
 			res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			if res.Error != nil {
 				t.Fatal(res.Error)
 			}
@@ -3475,6 +3479,7 @@ func TestFirecrackerLoopback(t *testing.T) {
 			require.NoError(t, err)
 
 			res := c.Run(ctx, &repb.Command{Arguments: []string{"sh", "-c", script}}, workDir, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			require.NoError(t, res.Error)
 			assert.Equal(t, 0, res.ExitCode, "stdout: %s\nstderr: %s", res.Stdout, res.Stderr)
 		})
@@ -3508,6 +3513,7 @@ func TestFirecrackerResolvConf(t *testing.T) {
 	require.NoError(t, err)
 
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 
 	assert.Equal(t, 0, res.ExitCode)
@@ -3618,6 +3624,7 @@ func TestFirecrackerRunWithNetworkPooling(t *testing.T) {
 		c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 		require.NoError(t, err)
 		res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+		require.NoError(t, c.Remove(context.Background()))
 		require.NoError(t, err)
 		assert.Equal(t, 0, res.ExitCode)
 		assert.Contains(t, string(res.Stdout), "64 bytes from "+googleDNS)
@@ -3663,6 +3670,7 @@ func TestFirecrackerRunWithNetworkPooling_MixedNetworkModes(t *testing.T) {
 		cmd := &repb.Command{Arguments: []string{"sh", "-c", "true"}}
 		c := newContainer(fcpb.NetworkMode_NETWORK_MODE_LOCAL)
 		res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+		require.NoError(t, c.Remove(context.Background()))
 		require.NoError(t, res.Error)
 		require.Equal(t, 0, res.ExitCode)
 	}
@@ -3675,6 +3683,7 @@ func TestFirecrackerRunWithNetworkPooling_MixedNetworkModes(t *testing.T) {
 		cmd := &repb.Command{Arguments: []string{"ping", "-c1", "-W2", googleDNS}}
 		c := newContainer(fcpb.NetworkMode_NETWORK_MODE_EXTERNAL)
 		res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+		require.NoError(t, c.Remove(context.Background()))
 		require.NoError(t, res.Error)
 		assert.Equal(t, 0, res.ExitCode)
 		assert.Contains(t, string(res.Stdout), "64 bytes from "+googleDNS)
@@ -3748,8 +3757,8 @@ func TestFirecrackerRun_ReapOrphanedZombieProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -3819,6 +3828,7 @@ func TestFirecrackerNonRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -3866,6 +3876,7 @@ func TestFirecrackerRunAsNonExistentUser(t *testing.T) {
 	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 	require.NoError(t, err)
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	require.Empty(t, string(res.Stderr))
 	require.Equal(t, 0, res.ExitCode)
@@ -3895,8 +3906,8 @@ func TestFirecrackerRunNOPWithZeroDisk(t *testing.T) {
 	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 	require.NoError(t, err)
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	assert.Equal(t, 0, res.ExitCode)
 	assert.Equal(t, "", string(res.Stderr))
@@ -3971,6 +3982,7 @@ func TestFirecrackerRunWithIPv6Enabled(t *testing.T) {
 	require.NoError(t, err)
 
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	assert.Equal(t, 0, res.ExitCode)
 	assert.Equal(t, "", string(res.Stderr))
@@ -4018,8 +4030,8 @@ func testFirecrackerRunWithDockerOverUDS(t *testing.T, opts firecracker.Containe
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -4108,8 +4120,8 @@ func TestFirecrackerRunWithDockerOverTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -4153,8 +4165,8 @@ func TestFirecrackerRunWithDockerOverTCPDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	assert.NotEqual(t, 0, res.ExitCode)
 }
 
@@ -4262,6 +4274,7 @@ func TestFirecrackerRunWithDockerMirror(t *testing.T) {
 			}
 
 			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			require.NoError(t, res.Error)
 
 			assert.Equal(t, 0, res.ExitCode)
@@ -4302,6 +4315,7 @@ func TestFirecrackerRun_InputSymlinkOutOfWorkspace(t *testing.T) {
 	cmd := &repb.Command{Arguments: []string{"sh", "-c", "rm link && mkdir link && echo output > link/output.txt"}}
 
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 
 	assert.Error(t, res.Error)
 	outsideEntries, err := os.ReadDir(outsideDir)
@@ -4680,6 +4694,7 @@ func TestFirecrackerRun_Timeout_DebugOutputIsAvailable(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 
 	require.True(
 		t, status.IsDeadlineExceededError(res.Error),
@@ -4790,6 +4805,7 @@ func TestFirecrackerLargeResult(t *testing.T) {
 	const stdoutSize = 10_000_000
 	cmd := &repb.Command{Arguments: []string{"sh", "-c", fmt.Sprintf(`yes | head -c %d`, stdoutSize)}}
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 
 	require.NoError(t, res.Error)
 	assert.Equal(t, string(res.Stderr), "")
@@ -4934,6 +4950,7 @@ func TestFirecrackerExecScriptLoadedFromDisk(t *testing.T) {
 	require.NoError(t, err)
 
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 }
 
@@ -5369,8 +5386,8 @@ func TestBazelBuild(t *testing.T) {
 	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 	require.NoError(t, err)
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 }
 

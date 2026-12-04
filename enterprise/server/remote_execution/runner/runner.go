@@ -1691,9 +1691,11 @@ func (p *pool) remove(r *taskRunner) {
 
 func (p *pool) finalize(ctx context.Context, r *taskRunner) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.remove(r)
-	r.RemoveInBackground(ctx)
+	p.mu.Unlock()
+	if err := r.RemoveWithTimeout(ctx); err != nil {
+		log.CtxErrorf(ctx, "Failed to remove runner %s: %s", r, err)
+	}
 }
 
 // TryRecycle either adds r back to the pool if appropriate, or removes it,
