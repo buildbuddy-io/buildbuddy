@@ -25,7 +25,6 @@ import (
 )
 
 var (
-	EnableLocalSnapshotSharing       = flag.Bool("executor.enable_local_snapshot_sharing", true, "Enables local snapshot sharing for firecracker VMs.")
 	EnableRemoteSnapshotSharing      = flag.Bool("executor.enable_remote_snapshot_sharing", false, "Enables remote snapshot sharing for firecracker VMs.")
 	RemoteSnapshotReadonly           = flag.Bool("executor.remote_snapshot_readonly", false, "Disables remote snapshot writes.")
 	EnableBalloon                    = flag.Bool("executor.firecracker_enable_balloon", true, "Enable memory balloon support when snapshotting firecracker VMs.")
@@ -109,23 +108,18 @@ func (s ChunkSource) String() string {
 }
 
 func GetArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient bspb.ByteStreamClient, remoteEnabled bool, d *repb.Digest, instanceName string, outputPath string) (ChunkSource, error) {
-	if !*EnableLocalSnapshotSharing && !*EnableRemoteSnapshotSharing {
-		return 0, status.UnimplementedError("Snapshot sharing not enabled")
-	}
 	if err := digest.Validate(d, repb.DigestFunction_BLAKE3); err != nil {
 		return 0, err
 	}
 
-	if *EnableLocalSnapshotSharing {
-		node := &repb.FileNode{Digest: d}
-		fetchedLocally := localCache.FastLinkFile(ctx, node, outputPath)
-		if fetchedLocally {
-			return ChunkSourceLocalFilecache, nil
-		}
+	node := &repb.FileNode{Digest: d}
+	fetchedLocally := localCache.FastLinkFile(ctx, node, outputPath)
+	if fetchedLocally {
+		return ChunkSourceLocalFilecache, nil
+	}
 
-		if !*EnableRemoteSnapshotSharing || !remoteEnabled {
-			return 0, status.UnavailableErrorf("snapshot artifact with digest %v not found in local cache", d)
-		}
+	if !*EnableRemoteSnapshotSharing || !remoteEnabled {
+		return 0, status.UnavailableErrorf("snapshot artifact with digest %v not found in local cache", d)
 	}
 
 	if *VerboseLogging {
@@ -153,11 +147,9 @@ func GetArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient 
 		return 0, status.WrapError(err, "remote fetch snapshot artifact")
 	}
 
-	if *EnableLocalSnapshotSharing {
-		// Save to local cache so next time fetching won't require a remote get
-		if _, err := cacheLocally(ctx, localCache, d, outputPath); err != nil {
-			log.Warningf("saving %s to local filecache failed: %s", outputPath, err)
-		}
+	// Save to local cache so next time fetching won't require a remote get
+	if _, err := cacheLocally(ctx, localCache, d, outputPath); err != nil {
+		log.Warningf("saving %s to local filecache failed: %s", outputPath, err)
 	}
 
 	return ChunkSourceRemoteCache, nil
@@ -191,11 +183,7 @@ func GetBytes(ctx context.Context, localCache interfaces.FileCache, bsClient bsp
 // Returns the number of bytes written to the remote cache (including short-circuited or failed uploads).
 // groupID is the group that owns the snapshot and is only used for metrics.
 func Cache(ctx context.Context, localCache interfaces.FileCache, bsClient bspb.ByteStreamClient, shouldCacheRemotely bool, shouldCacheLocally bool, d *repb.Digest, remoteInstanceName string, path string, fileTypeLabel string, groupID string) (int64, error) {
-	if !*EnableLocalSnapshotSharing && !*EnableRemoteSnapshotSharing {
-		return 0, status.UnimplementedError("Snapshot sharing not enabled")
-	}
-
-	if *EnableLocalSnapshotSharing && shouldCacheLocally {
+	if shouldCacheLocally {
 		addedLocally, localCacheErr := cacheLocally(ctx, localCache, d, path)
 		if localCacheErr == nil && addedLocally {
 			metrics.SnapshotCacheBytesWritten.With(prometheus.Labels{
@@ -286,9 +274,9 @@ func StripChroot(path string) string {
 // file was added (false if it was already cached).
 func cacheLocally(ctx context.Context, localCache interfaces.FileCache, d *repb.Digest, path string) (bool, error) {
 	fileNode := &repb.FileNode{Digest: d}
-	// If EnableLocalSnapshotSharing=true and we're computing real unloadedChunks,
-	// the files will be immutable. We won't need to re-save them to file cache
-	if !*EnableLocalSnapshotSharing || !localCache.ContainsFile(ctx, fileNode) {
+	// Snapshot files are keyed by content digest, so a file that is already
+	// in the file cache doesn't need to be saved again.
+	if !localCache.ContainsFile(ctx, fileNode) {
 		if err := localCache.AddFile(ctx, fileNode, path); err != nil {
 			return false, err
 		}
@@ -312,22 +300,6 @@ func ChunkSourceLabel(c ChunkSource) string {
 	default:
 		return "invalid_chunk_source"
 	}
-}
-
-// Chunked snapshot sharing allows snapshot files to be split into smaller chunks,
-// which can be cached locally or remotely. These chunks are then provided to
-// the guest using userfaultfd for memory and VBD for disk.
-//
-// When enabled, we can use VBD to support a single rootfs. This removes the need
-// to use overlayfs with the read-only container image (containerfs) and the
-// writeable scratch disk image (scratchfs).
-//
-// If disabled, Firecracker can still resume from full snapshot files stored on disk.
-// However, these files are too large to transfer between machines and will be lost
-// if the executor shuts down. Instead of a single root filesystem,
-// there will be separate containerfs and scratchfs.
-func IsChunkedSnapshotSharingEnabled() bool {
-	return *EnableRemoteSnapshotSharing || *EnableLocalSnapshotSharing
 }
 
 // If possible, avoid writing snapshots to the remote cache to minimize high
