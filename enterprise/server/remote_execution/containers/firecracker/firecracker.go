@@ -2770,11 +2770,8 @@ func (c *FirecrackerContainer) ExecutionWritesHostWorkspace() bool {
 	return false
 }
 
-// Run the given command within the container and remove the container after
-// it is done executing.
-//
-// It is approximately the same as calling PullImageIfNecessary, Create,
-// Exec, then Remove.
+// Run creates the VM if needed and runs the command in it. The caller must call
+// Remove afterwards.
 func (c *FirecrackerContainer) Run(ctx context.Context, command *repb.Command, actionWorkingDir string, creds oci.Credentials) *interfaces.CommandResult {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -2798,21 +2795,7 @@ func (c *FirecrackerContainer) Run(ctx context.Context, command *repb.Command, a
 		}
 	}
 
-	// TODO(bduffany): Remove in the background so that we don't unnecessarily
-	// block the client on container removal. Need a way to explicitly wait for
-	// the removal result so that we can ensure the removal is complete during
-	// executor shutdown and test cleanup.
-	defer func() {
-		log.CtxInfof(ctx, "Removing VM.")
-		ctx, cancel := background.ExtendContextForFinalization(ctx, finalizationTimeout)
-		defer cancel()
-		if err := c.Remove(ctx); err != nil {
-			log.CtxErrorf(ctx, "Failed to remove firecracker VM: %s", err)
-		}
-	}()
-
-	cmdResult := c.Exec(ctx, command, &interfaces.Stdio{})
-	return cmdResult
+	return c.Exec(ctx, command, &interfaces.Stdio{})
 }
 
 // Create creates a new VM and starts a top-level process inside it listening

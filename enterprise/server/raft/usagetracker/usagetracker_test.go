@@ -163,6 +163,10 @@ func testMetricSet() metricSet {
 		atimeIndexBuilt:          prometheus.NewGauge(prometheus.GaugeOpts{Name: "built"}),
 		atimeIndexRepairs:        prometheus.NewCounter(prometheus.CounterOpts{Name: "repairs"}),
 		atimeIndexSizeBytes:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "index_size"}),
+		atimeIndexSeekUsec:       prometheus.NewHistogram(prometheus.HistogramOpts{Name: "seek"}),
+		atimeIndexOrphansDeleted: prometheus.NewCounter(prometheus.CounterOpts{Name: "orphans"}),
+
+		atimeIndexEntriesWithoutRange: prometheus.NewCounter(prometheus.CounterOpts{Name: "without_range"}),
 	}
 }
 
@@ -206,6 +210,7 @@ func newAtimeIndexTestPU(t *testing.T) (*partitionUsage, pebble.IPebbleDB) {
 		part:                      disk.Partition{ID: testPartition},
 		dbGetter:                  leaser,
 		clock:                     clockwork.NewRealClock(),
+		hasLocalRange:             func([]byte) bool { return true },
 		atimeIndexBuildRateLimit:  1_000_000,
 		atimeIndexVerifyRateLimit: 1_000_000,
 		metrics:                   testMetricSet(),
@@ -362,4 +367,55 @@ func TestDeleteStaleAtimeIndexes(t *testing.T) {
 	for _, key := range deleted {
 		require.False(t, has(key), "%q was kept", key)
 	}
+}
+
+// A scan offers the records that are old enough, coldest first, and deletes
+// only the entries that have no record.
+func TestScanAtimeIndex(t *testing.T) {
+	pu, db := newAtimeIndexTestPU(t)
+	pu.minEvictionAge = time.Hour
+	old := time.Now().Add(-2 * time.Hour).UnixMicro()
+	fileKey := func(entryKey []byte) []byte {
+		_, _, key, err := keys.ParseAtimeIndexKey(entryKey)
+		require.NoError(t, err)
+		return key
+	}
+
+	negativeAtime := writeRecord(t, db, -1, true /*=withEntry*/)
+	noRecord := keys.AtimeIndexKey(testPartition, old+1, []byte("gone"))
+	require.NoError(t, db.Set(noRecord, nil, pebble.NoSync))
+	first := writeRecord(t, db, old+3, true /*=withEntry*/)
+	evictedDuringScan := writeRecord(t, db, old+4, true /*=withEntry*/)
+	second := writeRecord(t, db, old+5, true /*=withEntry*/)
+	oldAtime := keys.AtimeIndexKey(testPartition, old+2, fileKey(second))
+	require.NoError(t, db.Set(oldAtime, nil, pebble.NoSync))
+	noRange := writeRecord(t, db, old+6, true /*=withEntry*/)
+	third := writeRecord(t, db, old+7, true /*=withEntry*/)
+	tooNew := writeRecord(t, db, time.Now().UnixMicro(), true /*=withEntry*/)
+	pu.hasLocalRange = func(key []byte) bool { return !bytes.Equal(key, fileKey(noRange)) }
+
+	var got [][]byte
+	require.NoError(t, pu.scanAtimeIndex(context.Background(), db, func(c *evictionCandidate) bool {
+		entryKey := keys.AtimeIndexKey(testPartition, c.atime.UnixMicro(), c.keyBytes)
+		got = append(got, entryKey)
+		if bytes.Equal(entryKey, first) {
+			// Another node evicts a record that the scan has yet to reach.
+			require.NoError(t, db.Delete(fileKey(evictedDuringScan), pebble.NoSync))
+			require.NoError(t, db.Delete(evictedDuringScan, pebble.NoSync))
+		}
+		return true
+	}))
+	require.Equal(t, [][]byte{negativeAtime, first, second, third}, got)
+	require.ElementsMatch(t, [][]byte{negativeAtime, first, second, noRange, third, tooNew}, atimeIndexEntries(t, db))
+	// noRecord and oldAtime, but not evictedDuringScan.
+	require.Equal(t, 2.0, testutil.ToFloat64(pu.metrics.atimeIndexOrphansDeleted))
+	require.Equal(t, 1.0, testutil.ToFloat64(pu.metrics.atimeIndexEntriesWithoutRange))
+
+	// The scan stops when fn returns false.
+	calls := 0
+	require.NoError(t, pu.scanAtimeIndex(context.Background(), db, func(*evictionCandidate) bool {
+		calls++
+		return false
+	}))
+	require.Equal(t, 1, calls)
 }
