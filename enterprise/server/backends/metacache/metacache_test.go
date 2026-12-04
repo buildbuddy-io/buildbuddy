@@ -146,12 +146,12 @@ func TestGetSet(t *testing.T) {
 		desc := fmt.Sprintf("size_%d", testSize)
 		t.Run(desc, func(t *testing.T) {
 			rn, buf := testdigest.RandomCASResourceBuf(t, testSize)
-			err := bc.Set(ctx, rn, buf)
+			err := bc.Set(ctx, rn, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 
 			gotBuf, err := bc.Get(ctx, rn)
 			require.NoError(t, err)
-			require.Equal(t, buf, gotBuf)
+			require.Equal(t, buf, gotBuf.Data)
 		})
 	}
 
@@ -181,7 +181,7 @@ func TestFindMissing(t *testing.T) {
 			notSetR1, _ := testdigest.RandomCASResourceBuf(t, testSize)
 			notSetR2, _ := testdigest.RandomCASResourceBuf(t, testSize)
 
-			err := bc.Set(ctx, r, buf)
+			err := bc.Set(ctx, r, interfaces.CacheValue{Data: buf})
 			require.NoError(t, err)
 
 			rns := []*rspb.ResourceName{r, notSetR1, notSetR2}
@@ -216,7 +216,7 @@ func TestFindMissingWithInvalidDigests(t *testing.T) {
 	bc := runMetacache(t, te, clock, options)
 
 	present, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, bc.Set(ctx, present, buf))
+	require.NoError(t, bc.Set(ctx, present, interfaces.CacheValue{Data: buf}))
 	absent, _ := testdigest.RandomCASResourceBuf(t, 100)
 
 	badHashLength := &rspb.ResourceName{
@@ -378,24 +378,24 @@ func TestEncryption(t *testing.T) {
 				bc := runMetacache(t, te, clock, options)
 
 				rn, buf := testdigest.RandomCASResourceBuf(t, tc.digestSize)
-				err = bc.Set(ctx, rn, buf)
+				err = bc.Set(ctx, rn, interfaces.CacheValue{Data: buf})
 				if !isKeyAvailable {
 					require.ErrorContains(t, err, "no key available")
 				} else {
 					readBuf, err := bc.Get(ctx, rn)
 					require.NoError(t, err)
-					require.Equal(t, buf, readBuf)
+					require.Equal(t, buf, readBuf.Data)
 				}
 			})
 		}
 	}
 }
 
-func randomDigests(t *testing.T, sizes ...int64) map[*rspb.ResourceName][]byte {
-	m := make(map[*rspb.ResourceName][]byte)
+func randomDigests(t *testing.T, sizes ...int64) map[*rspb.ResourceName]interfaces.CacheValue {
+	m := make(map[*rspb.ResourceName]interfaces.CacheValue)
 	for _, size := range sizes {
 		rn, buf := testdigest.RandomCASResourceBuf(t, size)
-		m[rn] = buf
+		m[rn] = interfaces.CacheValue{Data: buf}
 	}
 	return m
 }
@@ -431,7 +431,7 @@ func TestMultiGetSet(t *testing.T) {
 		d := rn.GetDigest()
 		rbuf, ok := m[d]
 		require.True(t, ok, "Multi-get failed to return expected digest: %q", d.GetHash())
-		d2, err := digest.Compute(bytes.NewReader(rbuf), repb.DigestFunction_SHA256)
+		d2, err := digest.Compute(bytes.NewReader(rbuf.Data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		require.Equal(t, d.GetHash(), d2.GetHash(), "d=%v; d2=%v", d, d2)
 	}
@@ -456,7 +456,7 @@ func TestGetMultiCrossInstance(t *testing.T) {
 
 	// Write a CAS blob under one remote instance name.
 	writeRN, buf := testdigest.NewRandomResourceAndBuf(t, 256, rspb.CacheType_CAS, "instance-a")
-	require.NoError(t, bc.Set(ctx, writeRN, buf))
+	require.NoError(t, bc.Set(ctx, writeRN, interfaces.CacheValue{Data: buf}))
 
 	// Read the same content back under a different remote instance name.
 	readRN := digest.NewResourceName(writeRN.GetDigest(), "instance-b", rspb.CacheType_CAS, repb.DigestFunction_SHA256).ToProto()
@@ -464,7 +464,7 @@ func TestGetMultiCrossInstance(t *testing.T) {
 	require.NoError(t, err)
 	got, ok := m[readRN.GetDigest()]
 	require.True(t, ok, "GetMulti should find a CAS blob written under a different instance name")
-	require.Equal(t, buf, got)
+	require.Equal(t, buf, got.Data)
 }
 
 // AC entries stay instance-isolated: GetMulti must not leak one across
@@ -485,7 +485,7 @@ func TestGetMultiACInstanceIsolation(t *testing.T) {
 
 	// Write an AC entry under one remote instance name.
 	writeRN, buf := testdigest.NewRandomResourceAndBuf(t, 256, rspb.CacheType_AC, "instance-a")
-	require.NoError(t, bc.Set(ctx, writeRN, buf))
+	require.NoError(t, bc.Set(ctx, writeRN, interfaces.CacheValue{Data: buf}))
 
 	// The same AC digest under a different instance name must be a miss.
 	readRN := digest.NewResourceName(writeRN.GetDigest(), "instance-b", rspb.CacheType_AC, repb.DigestFunction_SHA256).ToProto()
@@ -537,8 +537,8 @@ func TestGetMultiAlignmentWithMisses(t *testing.T) {
 
 	present1, buf1 := testdigest.NewRandomResourceAndBuf(t, 100, rspb.CacheType_CAS, "")
 	present2, buf2 := testdigest.NewRandomResourceAndBuf(t, 200, rspb.CacheType_CAS, "")
-	require.NoError(t, bc.Set(ctx, present1, buf1))
-	require.NoError(t, bc.Set(ctx, present2, buf2))
+	require.NoError(t, bc.Set(ctx, present1, interfaces.CacheValue{Data: buf1}))
+	require.NoError(t, bc.Set(ctx, present2, interfaces.CacheValue{Data: buf2}))
 	// Never written, so it is a miss.
 	absent, _ := testdigest.NewRandomResourceAndBuf(t, 150, rspb.CacheType_CAS, "")
 
@@ -546,8 +546,8 @@ func TestGetMultiAlignmentWithMisses(t *testing.T) {
 	m, err := bc.GetMulti(ctx, []*rspb.ResourceName{present1, absent, present2})
 	require.NoError(t, err)
 	require.Len(t, m, 2)
-	require.Equal(t, buf1, m[present1.GetDigest()])
-	require.Equal(t, buf2, m[present2.GetDigest()])
+	require.Equal(t, buf1, m[present1.GetDigest()].Data)
+	require.Equal(t, buf2, m[present2.GetDigest()].Data)
 	_, ok := m[absent.GetDigest()]
 	require.False(t, ok, "absent resource should not be returned")
 }

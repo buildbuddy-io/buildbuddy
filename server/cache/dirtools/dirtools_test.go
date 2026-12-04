@@ -1249,7 +1249,7 @@ func TestDownloadTreeDedupeInflight(t *testing.T) {
 	env, ctx := testEnv(t)
 
 	rnA, bufA := testdigest.RandomCASResourceBuf(t, dirtools.BatchReadLimitBytes+1)
-	env.GetCache().Set(ctx, rnA, bufA)
+	env.GetCache().Set(ctx, rnA, interfaces.CacheValue{Data: bufA})
 	fileADigest := rnA.GetDigest()
 
 	childDir := &repb.Directory{
@@ -1387,7 +1387,7 @@ func TestDownloadTreeBytestreamDownloadDeduped(t *testing.T) {
 	tmpDirB := testfs.MakeTempDir(t)
 
 	largeRN, largeFileContent := testdigest.RandomCASResourceBuf(t, 5*1024*1024)
-	err := env.GetCache().Set(ctx, largeRN, largeFileContent)
+	err := env.GetCache().Set(ctx, largeRN, interfaces.CacheValue{Data: largeFileContent})
 	require.NoError(t, err)
 
 	directory := &repb.Tree{
@@ -1623,7 +1623,7 @@ func TestDownloadTree_InputFetchMetadataTracksBytestreamDownloads(t *testing.T) 
 	tmpDir := testfs.MakeTempDir(t)
 
 	largeRN, largeFileContent := testdigest.RandomCASResourceBuf(t, dirtools.BatchReadLimitBytes+1)
-	err := env.GetCache().Set(ctx, largeRN, largeFileContent)
+	err := env.GetCache().Set(ctx, largeRN, interfaces.CacheValue{Data: largeFileContent})
 	require.NoError(t, err)
 
 	tree := &repb.Tree{
@@ -2090,7 +2090,7 @@ func (cc *controlledCache) Reader(ctx context.Context, r *rspb.ResourceName, unc
 	return cc.Cache.Reader(ctx, r, uncompressedOffset, limit)
 }
 
-func (cc *controlledCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (cc *controlledCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	var calls chan struct{}
 	delays := make([]chan struct{}, 0)
 	cc.mu.Lock()
@@ -2153,7 +2153,7 @@ func TestDownloadTreeDirectlyToFileCache(t *testing.T) {
 	addToFileCache(t, ctx, env, tmp, file1Contents)
 
 	largeRN, largeFileContent := testdigest.RandomCASResourceBuf(t, rpcutil.GRPCMaxSizeBytes+1)
-	err := env.GetCache().Set(ctx, largeRN, largeFileContent)
+	err := env.GetCache().Set(ctx, largeRN, interfaces.CacheValue{Data: largeFileContent})
 	require.NoError(t, err)
 
 	fileNode1 := &repb.FileNode{
@@ -2271,7 +2271,7 @@ func TestDownloadTree_ChunkedInputFiles_ReusesCachedChunksAndUpdatesLocations(t 
 		d, err := digest.Compute(bytes.NewReader(data), repb.DigestFunction_SHA256)
 		require.NoError(t, err)
 		rn := digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256)
-		require.NoError(t, env.GetCache().Set(ctx, rn.ToProto(), data))
+		require.NoError(t, env.GetCache().Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: data}))
 		return d
 	}
 	chunkADigest := putChunk(chunkA)
@@ -2380,7 +2380,7 @@ func TestDownloadTree_InputDownloadConcurrency(t *testing.T) {
 						size = 3 * 1024 * 1024
 					}
 					rn, content := testdigest.RandomCASResourceBuf(t, size)
-					err := env.GetCache().Set(ctx, rn, content)
+					err := env.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: content})
 					require.NoError(t, err)
 					root.Files = append(root.Files, &repb.FileNode{Name: fmt.Sprintf("file-%d", i), Digest: rn.GetDigest()})
 				}
@@ -2723,7 +2723,7 @@ func setFile(t *testing.T, env *testenv.TestEnv, ctx context.Context, instanceNa
 		CacheType:    rspb.CacheType_CAS,
 		InstanceName: instanceName,
 	}
-	err := env.GetCache().Set(ctx, r, dataBytes)
+	err := env.GetCache().Set(ctx, r, interfaces.CacheValue{Data: dataBytes})
 	require.NoError(t, err)
 	t.Logf("Added digest %s/%d to cache (content: %q)", d.GetHash(), d.GetSizeBytes(), data)
 	return d

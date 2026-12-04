@@ -1108,7 +1108,7 @@ func TestBatchCASUploader_DedupesUploads(t *testing.T) {
 
 	data, err := te.GetCache().Get(ctx, rn)
 	require.NoError(t, err)
-	assert.Equal(t, buf, data)
+	assert.Equal(t, buf, data.Data)
 }
 
 func TestUploadWriterAndGetBlob(t *testing.T) {

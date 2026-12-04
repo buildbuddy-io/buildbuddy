@@ -132,7 +132,7 @@ func makeDigests(t testing.TB, numDigests int, digestSizeBytes int64, cacheType 
 
 func setDigestsInCache(t testing.TB, ctx context.Context, c interfaces.Cache, dbufs []*digestBuf) {
 	for _, dbuf := range dbufs {
-		if err := c.Set(ctx, dbuf.d, dbuf.buf); err != nil {
+		if err := c.Set(ctx, dbuf.d, interfaces.CacheValue{Data: dbuf.buf}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -271,7 +271,7 @@ func benchmarkSet(ctx context.Context, c interfaces.Cache, digestSizeBytes int64
 	for b.Loop() {
 		dbuf := digestBufs[i%len(digestBufs)]
 		i++
-		err := c.Set(ctx, dbuf.d, dbuf.buf)
+		err := c.Set(ctx, dbuf.d, interfaces.CacheValue{Data: dbuf.buf})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -493,7 +493,7 @@ func BenchmarkParallel(b *testing.B) {
 
 						// Set the digest in the cache.
 						if i%2 == 0 {
-							require.NoError(b, cache.Cache.Set(ctx, dbuf.d, dbuf.buf))
+							require.NoError(b, cache.Cache.Set(ctx, dbuf.d, interfaces.CacheValue{Data: dbuf.buf}))
 						} else {
 							w, err := cache.Cache.Writer(ctx, dbuf.d)
 							require.NoError(b, err)
@@ -515,7 +515,7 @@ func BenchmarkParallel(b *testing.B) {
 						// Get the digest from the cache.
 						res, err := cache.Cache.Get(ctx, dbuf.d)
 						require.NoError(b, err)
-						require.Equal(b, dbuf.buf, res)
+						require.Equal(b, dbuf.buf, res.Data)
 
 						missing, err := cache.Cache.FindMissing(ctx, []*rspb.ResourceName{dbuf.d})
 						require.NoError(b, err)

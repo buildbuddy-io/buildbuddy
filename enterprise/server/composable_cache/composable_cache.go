@@ -68,7 +68,7 @@ func (c *ComposableCache) FindMissing(ctx context.Context, resources []*rspb.Res
 	return c.inner.FindMissing(ctx, missingResources)
 }
 
-func (c *ComposableCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *ComposableCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	outerRsp, err := c.outer.Get(ctx, r)
 	if err == nil {
 		return outerRsp, nil
@@ -76,7 +76,7 @@ func (c *ComposableCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte
 
 	innerRsp, err := c.inner.Get(ctx, r)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	if c.mode&ModeReadThrough != 0 {
 		c.outer.Set(ctx, r, innerRsp)
@@ -85,26 +85,26 @@ func (c *ComposableCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte
 	return innerRsp, nil
 }
 
-func (c *ComposableCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *ComposableCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := c.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := c.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (c *ComposableCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *ComposableCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	if len(resources) == 0 {
 		return nil, nil
 	}
 	cacheType := resources[0].GetCacheType()
 	instanceName := resources[0].GetInstanceName()
 
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	if outerFoundMap, err := c.outer.GetMulti(ctx, resources); err == nil {
 		maps.Copy(foundMap, outerFoundMap)
 	}
@@ -131,7 +131,7 @@ func (c *ComposableCache) GetMulti(ctx context.Context, resources []*rspb.Resour
 	return foundMap, nil
 }
 
-func (c *ComposableCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *ComposableCache) Set(ctx context.Context, r *rspb.ResourceName, data interfaces.CacheValue) error {
 	// Special case -- we call set on the inner cache first (in case of
 	// error) and then if no error we'll maybe set on the outer.
 	if err := c.inner.Set(ctx, r, data); err != nil {
@@ -143,7 +143,7 @@ func (c *ComposableCache) Set(ctx context.Context, r *rspb.ResourceName, data []
 	return nil
 }
 
-func (c *ComposableCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (c *ComposableCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	if err := c.inner.SetMulti(ctx, kvs); err != nil {
 		return err
 	}

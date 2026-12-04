@@ -181,32 +181,33 @@ func (c *Cache) FindMissing(ctx context.Context, resources []*rspb.ResourceName)
 	return missing, nil
 }
 
-func (c *Cache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *Cache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	d := r.GetDigest()
 	if !eligibleForMc(d) {
-		return nil, status.ResourceExhaustedErrorf("Get: Digest %v too big for memcache", d)
+		return interfaces.CacheValue{}, status.ResourceExhaustedErrorf("Get: Digest %v too big for memcache", d)
 	}
 	k, err := c.key(ctx, r)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 
-	return c.mcGet(k)
+	b, err := c.mcGet(k)
+	return interfaces.CacheValue{Data: b}, err
 }
 
-func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := c.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := c.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	keys := make([]string, 0, len(resources))
 	digestsByKey := make(map[string]*repb.Digest, len(resources))
 	for _, r := range resources {
@@ -224,18 +225,18 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 	}
 
 	// Assemble results.
-	response := make(map[*repb.Digest][]byte, len(keys))
+	response := make(map[*repb.Digest]interfaces.CacheValue, len(keys))
 	for _, k := range keys {
 		d := digestsByKey[k]
 		item, ok := mcMap[k]
 		if ok {
-			response[d] = item.Value
+			response[d] = interfaces.CacheValue{Data: item.Value}
 		}
 	}
 	return response, nil
 }
 
-func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
 	if !eligibleForMc(r.GetDigest()) {
 		return status.ResourceExhaustedErrorf("Set: Digest %v too big for memcache", r.GetDigest())
 	}
@@ -244,14 +245,14 @@ func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) erro
 		return err
 	}
 
-	return c.mcSet(k, data)
+	return c.mcSet(k, val.Data)
 }
 
-func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	eg, ctx := errgroup.WithContext(ctx)
 
 	for r, data := range kvs {
-		setFn := func(r *rspb.ResourceName, data []byte) {
+		setFn := func(r *rspb.ResourceName, data interfaces.CacheValue) {
 			eg.Go(func() error {
 				return c.Set(ctx, r, data)
 			})

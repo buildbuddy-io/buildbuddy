@@ -159,19 +159,19 @@ func (g *GCSCache) key(ctx context.Context, r *rspb.ResourceName) (string, error
 	return userPrefix + isolationPrefix + rn.GetDigest().GetHash(), nil
 }
 
-func (g *GCSCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (g *GCSCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	k, err := g.key(ctx, r)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 
 	reader, err := g.bucketHandle.Object(k).NewReader(ctx)
 	if err != nil {
 		if err == storage.ErrObjectNotExist {
 			d := r.GetDigest()
-			return nil, status.NotFoundErrorf("Digest '%s/%d' not found in cache", d.GetHash(), d.GetSizeBytes())
+			return interfaces.CacheValue{}, status.NotFoundErrorf("Digest '%s/%d' not found in cache", d.GetHash(), d.GetSizeBytes())
 		}
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	timer := cache_metrics.NewCacheTimer(cacheLabels)
 	_, spn := tracing.StartSpan(ctx)
@@ -180,24 +180,24 @@ func (g *GCSCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error
 	timer.ObserveGet(len(b), err)
 	// Note, if we decide to retry reads in the future, be sure to
 	// add a new metric for retry count.
-	return b, err
+	return interfaces.CacheValue{Data: b}, err
 }
 
-func (g *GCSCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (g *GCSCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := g.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := g.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (g *GCSCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (g *GCSCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	lock := sync.RWMutex{} // protects(foundMap)
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	eg, ctx := errgroup.WithContext(ctx)
 
 	for _, r := range resources {
@@ -245,7 +245,8 @@ func swallowGCSAlreadyExistsError(err error) error {
 	return err
 }
 
-func (g *GCSCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (g *GCSCache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
+	data := val.Data
 	k, err := g.key(ctx, r)
 	if err != nil {
 		return err
@@ -272,11 +273,11 @@ func (g *GCSCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) e
 	return err
 }
 
-func (g *GCSCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (g *GCSCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	eg, ctx := errgroup.WithContext(ctx)
 
 	for r, data := range kvs {
-		setFn := func(r *rspb.ResourceName, data []byte) {
+		setFn := func(r *rspb.ResourceName, data interfaces.CacheValue) {
 			eg.Go(func() error {
 				return g.Set(ctx, r, data)
 			})

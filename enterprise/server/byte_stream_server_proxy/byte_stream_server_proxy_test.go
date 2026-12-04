@@ -576,7 +576,7 @@ func TestRead(t *testing.T) {
 	for _, tc := range cases {
 		rn, data := testdigest.NewRandomResourceAndBuf(t, tc.size, rspb.CacheType_CAS, "")
 		// Set the value in the remote cache.
-		err := remoteEnv.GetCache().Set(tc.ctx, rn, data)
+		err := remoteEnv.GetCache().Set(tc.ctx, rn, interfaces.CacheValue{Data: data})
 		require.NoError(t, err)
 
 		// Read it through the proxied bytestream API several times, ensuring
@@ -1286,7 +1286,7 @@ func TestReadChunked(t *testing.T) {
 		}
 		chunkDigests = append(chunkDigests, chunkDigest)
 		chunkRN := digest.NewCASResourceName(chunkDigest, "", repb.DigestFunction_BLAKE3)
-		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), chunkDataCopy)
+		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunkDataCopy})
 	}
 	cdcChunker, err := chunking.NewChunker(ctx, 64*1024, writeChunkFn)
 	require.NoError(t, err)
@@ -1517,7 +1517,7 @@ func testReadChunkedFastPath(t *testing.T, fastPath bool) {
 		}
 		chunkDigests = append(chunkDigests, chunkDigest)
 		chunkRN := digest.NewCASResourceName(chunkDigest, "", repb.DigestFunction_BLAKE3)
-		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), chunkDataCopy)
+		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunkDataCopy})
 	}
 	cdcChunker, err := chunking.NewChunker(ctx, 64*1024, writeChunkFn)
 	require.NoError(t, err)
@@ -1654,7 +1654,7 @@ func TestReadChunkedEncryptedRemoteOnly(t *testing.T) {
 		}
 		chunkDigests = append(chunkDigests, chunkDigest)
 		chunkRN := digest.NewCASResourceName(chunkDigest, "", repb.DigestFunction_BLAKE3)
-		return remoteEnv.GetCache().Set(anonCtx, chunkRN.ToProto(), chunkDataCopy)
+		return remoteEnv.GetCache().Set(anonCtx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunkDataCopy})
 	}
 	cdcChunker, err := chunking.NewChunker(anonCtx, 64*1024, writeChunkFn)
 	require.NoError(t, err)
@@ -1776,7 +1776,7 @@ func TestReadChunkedEncryptedRemoteOnlyFallsBackToFullBlob(t *testing.T) {
 	blobDigest, err := digest.Compute(bytes.NewReader(originalData), repb.DigestFunction_BLAKE3)
 	require.NoError(t, err)
 	blobRN := digest.NewCASResourceName(blobDigest, "", repb.DigestFunction_BLAKE3)
-	require.NoError(t, remoteEnv.GetCache().Set(remoteCtx, blobRN.ToProto(), originalData))
+	require.NoError(t, remoteEnv.GetCache().Set(remoteCtx, blobRN.ToProto(), interfaces.CacheValue{Data: originalData}))
 
 	readBlob := func() []byte {
 		downloadStream, err := proxy.Read(encryptedUserCtx, &bspb.ReadRequest{ResourceName: blobRN.DownloadString()})
@@ -2097,7 +2097,7 @@ func TestReadChunkedWithOffset(t *testing.T) {
 		chunkDigests = append(chunkDigests, chunkDigest)
 		chunkDataCopies = append(chunkDataCopies, chunkDataCopy)
 		chunkRN := digest.NewCASResourceName(chunkDigest, "", repb.DigestFunction_BLAKE3)
-		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), chunkDataCopy)
+		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunkDataCopy})
 	}
 	cdcChunker, err := chunking.NewChunker(ctx, 64*1024, writeChunkFn)
 	require.NoError(t, err)
@@ -2118,7 +2118,7 @@ func TestReadChunkedWithOffset(t *testing.T) {
 	t.Run("MidFirstChunkOffsetWarmLocal", func(t *testing.T) {
 		for i, chunkDigest := range chunkDigests {
 			chunkRN := digest.NewCASResourceName(chunkDigest, "", repb.DigestFunction_BLAKE3)
-			require.NoError(t, proxyEnv.GetCache().Set(ctx, chunkRN.ToProto(), chunkDataCopies[i]))
+			require.NoError(t, proxyEnv.GetCache().Set(ctx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunkDataCopies[i]}))
 		}
 
 		readLabels := prometheus.Labels{
@@ -2241,7 +2241,7 @@ func TestReadChunkedFallsBackToLocalBlob(t *testing.T) {
 	blobDigest, err := digest.Compute(bytes.NewReader(originalData), repb.DigestFunction_BLAKE3)
 	require.NoError(t, err)
 	blobRN := digest.NewCASResourceName(blobDigest, "", repb.DigestFunction_BLAKE3)
-	require.NoError(t, proxyEnv.GetCache().Set(ctx, blobRN.ToProto(), originalData))
+	require.NoError(t, proxyEnv.GetCache().Set(ctx, blobRN.ToProto(), interfaces.CacheValue{Data: originalData}))
 
 	downloadStream, err := proxy.Read(ctx, &bspb.ReadRequest{ResourceName: blobRN.DownloadString()})
 	require.NoError(t, err)
@@ -2301,7 +2301,7 @@ func TestReadChunkedPartialLocalFailure(t *testing.T) {
 		}
 		chunkDigests = append(chunkDigests, chunkDigest)
 		chunkRN := digest.NewCASResourceName(chunkDigest, "", repb.DigestFunction_BLAKE3)
-		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), chunkDataCopy)
+		return remoteEnv.GetCache().Set(ctx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunkDataCopy})
 	}
 	cdcChunker, err := chunking.NewChunker(ctx, 64*1024, writeChunkFn)
 	require.NoError(t, err)
@@ -2324,7 +2324,7 @@ func TestReadChunkedPartialLocalFailure(t *testing.T) {
 	fc := &faultyCache{
 		Cache:       proxyEnv.GetCache(),
 		faultDigest: chunkDigests[1].GetHash(),
-		failAfter:   int64(len(chunk1Data) / 3),
+		failAfter:   int64(len(chunk1Data.Data) / 3),
 		failErr:     status.UnavailableError("injected fault"),
 	}
 	proxyEnv.SetCache(fc)
@@ -3186,9 +3186,9 @@ func publishChunkedReadBenchmarkBlob(b *testing.B, env *chunkedReadBenchmarkEnv,
 		chunkDigests = append(chunkDigests, chunk.digest)
 		chunkRN := digest.NewCASResourceName(chunk.digest, instanceName, repb.DigestFunction_BLAKE3)
 		chunkRN.SetCompressor(repb.Compressor_ZSTD)
-		require.NoError(b, env.remoteEnv.GetCache().Set(env.ctx, chunkRN.ToProto(), chunk.compressedData))
+		require.NoError(b, env.remoteEnv.GetCache().Set(env.ctx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunk.compressedData}))
 		if _, ok := localSet[digest.NewKey(chunk.digest)]; ok {
-			require.NoError(b, env.proxyEnv.GetCache().Set(env.ctx, chunkRN.ToProto(), chunk.compressedData))
+			require.NoError(b, env.proxyEnv.GetCache().Set(env.ctx, chunkRN.ToProto(), interfaces.CacheValue{Data: chunk.compressedData}))
 		} else if err := env.proxyEnv.GetCache().Delete(env.ctx, chunkRN.ToProto()); err != nil && !status.IsNotFoundError(err) {
 			// Left by an earlier read: CAS keys ignore the instance name.
 			require.NoError(b, err)
@@ -3598,9 +3598,9 @@ func TestWriteAlreadyExists(t *testing.T) {
 				_, err := writeBlob(ctx, env.proxy, rn, data)
 				require.NoError(t, err)
 			case localOnly:
-				require.NoError(t, env.proxyEnv.GetCache().Set(ctx, rn.ToProto(), data))
+				require.NoError(t, env.proxyEnv.GetCache().Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: data}))
 			case remoteOnly:
-				require.NoError(t, env.remoteEnv.GetCache().Set(ctx, rn.ToProto(), data))
+				require.NoError(t, env.remoteEnv.GetCache().Set(ctx, rn.ToProto(), interfaces.CacheValue{Data: data}))
 			}
 
 			resp, err := writeBlob(clientCtx, env.proxy, rn, data)
@@ -3686,7 +3686,7 @@ func TestWriteSkipValidationDropsUnvalidatedUpload(t *testing.T) {
 			rnProto, data := testdigest.RandomCASResourceBuf(t, size)
 			rn, err := digest.CASResourceNameFromProto(rnProto)
 			require.NoError(t, err)
-			require.NoError(t, env.remoteEnv.GetCache().Set(ctx, rnProto, data))
+			require.NoError(t, env.remoteEnv.GetCache().Set(ctx, rnProto, interfaces.CacheValue{Data: data}))
 
 			upload := bytes.Clone(data)
 			upload[0] = ^upload[0]

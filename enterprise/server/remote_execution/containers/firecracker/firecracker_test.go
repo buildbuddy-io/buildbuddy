@@ -535,7 +535,7 @@ func TestFirecrackerRunVFS(t *testing.T) {
 	workDir := testfs.MakeTempDir(t)
 
 	inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
-	require.NoError(t, env.GetCache().Set(ctx, inputResource, inputContents))
+	require.NoError(t, env.GetCache().Set(ctx, inputResource, interfaces.CacheValue{Data: inputContents}))
 	cmd := &repb.Command{
 		Arguments:   []string{"sh", "-c", "cat input.txt; printf result > out/result.txt; printf ignored > ignored.txt"},
 		OutputFiles: []string{"out/result.txt"},

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/server/cache_server"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
@@ -22,7 +23,7 @@ func TestGetMetadata(t *testing.T) {
 	require.NoError(t, err)
 
 	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = env.GetCache().Set(ctx, rn, buf)
+	err = env.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	resp, err := service.GetMetadata(ctx, &capb.GetCacheMetadataRequest{

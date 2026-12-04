@@ -268,15 +268,15 @@ func isNotFoundErr(err error) bool {
 	return false
 }
 
-func (s3c *S3Cache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (s3c *S3Cache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	k, err := s3c.key(ctx, r)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	timer := cache_metrics.NewCacheTimer(cacheLabels)
 	b, err := s3c.get(ctx, r.GetDigest(), k)
 	timer.ObserveGet(len(b), err)
-	return b, err
+	return interfaces.CacheValue{Data: b}, err
 }
 
 func (s3c *S3Cache) get(ctx context.Context, d *repb.Digest, key string) ([]byte, error) {
@@ -293,21 +293,21 @@ func (s3c *S3Cache) get(ctx context.Context, d *repb.Digest, key string) ([]byte
 	return buff.Bytes(), err
 }
 
-func (s3c *S3Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (s3c *S3Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := s3c.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := s3c.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (s3c *S3Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (s3c *S3Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	lock := sync.RWMutex{} // protects(foundMap)
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	eg, ctx := errgroup.WithContext(ctx)
 
 	for _, r := range resources {
@@ -333,7 +333,8 @@ func (s3c *S3Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName
 	return foundMap, nil
 }
 
-func (s3c *S3Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (s3c *S3Cache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
+	data := val.Data
 	k, err := s3c.key(ctx, r)
 	if err != nil {
 		return err
@@ -351,11 +352,11 @@ func (s3c *S3Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) 
 	return err
 }
 
-func (s3c *S3Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (s3c *S3Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	eg, ctx := errgroup.WithContext(ctx)
 
 	for r, data := range kvs {
-		setFn := func(r *rspb.ResourceName, data []byte) {
+		setFn := func(r *rspb.ResourceName, data interfaces.CacheValue) {
 			eg.Go(func() error {
 				return s3c.Set(ctx, r, data)
 			})

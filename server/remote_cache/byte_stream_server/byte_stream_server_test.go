@@ -177,7 +177,7 @@ type casCompressionCache struct {
 	interfaces.Cache
 }
 
-func (c *casCompressionCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *casCompressionCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	if r.GetCacheType() != rspb.CacheType_CAS {
 		return c.Cache.Get(ctx, r)
 	}
@@ -191,8 +191,8 @@ func (c *casCompressionCache) Reader(ctx context.Context, r *rspb.ResourceName, 
 	return (&testcompression.CompressionCache{Cache: c.Cache}).Reader(ctx, r, offset, limit)
 }
 
-func (c *casCompressionCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
-	foundMap := make(map[*repb.Digest][]byte, len(resources))
+func (c *casCompressionCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
+	foundMap := make(map[*repb.Digest]interfaces.CacheValue, len(resources))
 	for _, r := range resources {
 		data, err := c.Get(ctx, r)
 		if status.IsNotFoundError(err) {
@@ -293,7 +293,7 @@ func TestRPCRead(t *testing.T) {
 
 	for _, tc := range cases {
 		// Set the value in the cache.
-		if err := te.GetCache().Set(ctx, tc.resourceName.ToProto(), []byte(tc.wantData)); err != nil {
+		if err := te.GetCache().Set(ctx, tc.resourceName.ToProto(), interfaces.CacheValue{Data: []byte(tc.wantData)}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -477,7 +477,7 @@ func TestWriteSkipValidationSkipsZstdDecompression(t *testing.T) {
 	require.NoError(t, err)
 	got, err := te.GetCache().Get(cacheCtx, rn.ToProto())
 	require.NoError(t, err)
-	require.Equal(t, invalidZstd, got)
+	require.Equal(t, invalidZstd, got.Data)
 }
 
 func TestRPCTooLongWrite(t *testing.T) {
@@ -882,9 +882,9 @@ func TestReadChunked(t *testing.T) {
 	blobDigest, err := digest.Compute(bytes.NewReader(fullBlob), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
 
-	require.NoError(t, te.GetCache().Set(ctx, chunk1RN, chunk1))
-	require.NoError(t, te.GetCache().Set(ctx, chunk2RN, chunk2))
-	require.NoError(t, te.GetCache().Set(ctx, chunk3RN, chunk3))
+	require.NoError(t, te.GetCache().Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3}))
 
 	manifest := &chunking.Manifest{
 		BlobDigest:     blobDigest,
@@ -919,9 +919,9 @@ func TestReadChunked_NonZeroOffset(t *testing.T) {
 	blobDigest, err := digest.Compute(bytes.NewReader(fullBlob), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
 
-	require.NoError(t, te.GetCache().Set(ctx, chunk1RN, chunk1))
-	require.NoError(t, te.GetCache().Set(ctx, chunk2RN, chunk2))
-	require.NoError(t, te.GetCache().Set(ctx, chunk3RN, chunk3))
+	require.NoError(t, te.GetCache().Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3}))
 
 	manifest := &chunking.Manifest{
 		BlobDigest:     blobDigest,
@@ -1000,9 +1000,9 @@ func TestReadChunked_NonZeroOffset_ZstdBLAKE3(t *testing.T) {
 	chunk1RN := digest.NewCASResourceName(chunk1Digest, "", repb.DigestFunction_BLAKE3)
 	chunk2RN := digest.NewCASResourceName(chunk2Digest, "", repb.DigestFunction_BLAKE3)
 	chunk3RN := digest.NewCASResourceName(chunk3Digest, "", repb.DigestFunction_BLAKE3)
-	require.NoError(t, te.GetCache().Set(ctx, chunk1RN.ToProto(), chunk1))
-	require.NoError(t, te.GetCache().Set(ctx, chunk2RN.ToProto(), chunk2))
-	require.NoError(t, te.GetCache().Set(ctx, chunk3RN.ToProto(), chunk3))
+	require.NoError(t, te.GetCache().Set(ctx, chunk1RN.ToProto(), interfaces.CacheValue{Data: chunk1}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk2RN.ToProto(), interfaces.CacheValue{Data: chunk2}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk3RN.ToProto(), interfaces.CacheValue{Data: chunk3}))
 
 	manifest := &chunking.Manifest{
 		BlobDigest:     blobDigest,
@@ -1267,9 +1267,9 @@ func TestReadChunked_ZstdBLAKE3_PassthroughIncompressible(t *testing.T) {
 	chunk1RN := digest.NewCASResourceName(chunk1Digest, "", repb.DigestFunction_BLAKE3)
 	chunk2RN := digest.NewCASResourceName(chunk2Digest, "", repb.DigestFunction_BLAKE3)
 	chunk3RN := digest.NewCASResourceName(chunk3Digest, "", repb.DigestFunction_BLAKE3)
-	require.NoError(t, baseCache.Set(ctx, chunk1RN.ToProto(), chunk1))
-	require.NoError(t, baseCache.Set(ctx, chunk2RN.ToProto(), chunk2))
-	require.NoError(t, baseCache.Set(ctx, chunk3RN.ToProto(), chunk3))
+	require.NoError(t, baseCache.Set(ctx, chunk1RN.ToProto(), interfaces.CacheValue{Data: chunk1}))
+	require.NoError(t, baseCache.Set(ctx, chunk2RN.ToProto(), interfaces.CacheValue{Data: chunk2}))
+	require.NoError(t, baseCache.Set(ctx, chunk3RN.ToProto(), interfaces.CacheValue{Data: chunk3}))
 
 	manifest := &chunking.Manifest{
 		BlobDigest:     blobDigest,
@@ -1339,8 +1339,8 @@ func TestReadChunked_ZstdPassthroughCompressedChunkLargerThanCompressBound(t *te
 	baseCache := te.GetCache().(*casCompressionCache).Cache
 	chunk1RN := digest.NewCASResourceName(chunk1Digest, "", repb.DigestFunction_BLAKE3)
 	chunk2RN := digest.NewCASResourceName(chunk2Digest, "", repb.DigestFunction_BLAKE3)
-	require.NoError(t, baseCache.Set(ctx, chunk1RN.ToProto(), compressedChunk1))
-	require.NoError(t, baseCache.Set(ctx, chunk2RN.ToProto(), chunk2))
+	require.NoError(t, baseCache.Set(ctx, chunk1RN.ToProto(), interfaces.CacheValue{Data: compressedChunk1}))
+	require.NoError(t, baseCache.Set(ctx, chunk2RN.ToProto(), interfaces.CacheValue{Data: chunk2}))
 
 	manifest := &chunking.Manifest{
 		BlobDigest:     blobDigest,
@@ -1388,9 +1388,9 @@ func TestReadChunked_MissingManifest(t *testing.T) {
 	blobDigest, err := digest.Compute(bytes.NewReader(fullBlob), repb.DigestFunction_SHA256)
 	require.NoError(t, err)
 
-	require.NoError(t, te.GetCache().Set(ctx, chunk1RN, chunk1))
-	require.NoError(t, te.GetCache().Set(ctx, chunk2RN, chunk2))
-	require.NoError(t, te.GetCache().Set(ctx, chunk3RN, chunk3))
+	require.NoError(t, te.GetCache().Set(ctx, chunk1RN, interfaces.CacheValue{Data: chunk1}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk2RN, interfaces.CacheValue{Data: chunk2}))
+	require.NoError(t, te.GetCache().Set(ctx, chunk3RN, interfaces.CacheValue{Data: chunk3}))
 
 	blobRN := digest.NewCASResourceName(blobDigest, "", repb.DigestFunction_SHA256)
 	var buf bytes.Buffer
@@ -1452,7 +1452,7 @@ func TestReadChunked_UsesParallelReads(t *testing.T) {
 			bsClient := bspb.NewByteStreamClient(clientConn)
 
 			chunkRN, chunkData := testdigest.RandomCASResourceBuf(t, 1024*1024)
-			require.NoError(t, cache.Set(ctx, chunkRN, chunkData))
+			require.NoError(t, cache.Set(ctx, chunkRN, interfaces.CacheValue{Data: chunkData}))
 
 			fullBlob := bytes.Repeat(chunkData, tc.chunkCount)
 			blobDigest, err := digest.Compute(bytes.NewReader(fullBlob), repb.DigestFunction_SHA256)

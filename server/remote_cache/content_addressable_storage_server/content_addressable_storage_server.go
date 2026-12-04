@@ -273,7 +273,7 @@ func (s *ContentAddressableStorageServer) BatchUpdateBlobs(ctx context.Context, 
 	rsp.Responses = make([]*repb.BatchUpdateBlobsResponse_Response, 0, len(req.Requests))
 
 	ht := s.env.GetHitTrackerFactory().NewCASHitTracker(ctx, bazel_request.GetRequestMetadata(ctx))
-	kvs := make(map[*rspb.ResourceName][]byte, len(req.Requests))
+	kvs := make(map[*rspb.ResourceName]interfaces.CacheValue, len(req.Requests))
 	for _, uploadRequest := range req.Requests {
 		rn := digest.NewResourceName(uploadRequest.GetDigest(), req.GetInstanceName(), rspb.CacheType_CAS, req.GetDigestFunction())
 		if err := rn.Validate(); err != nil {
@@ -348,7 +348,7 @@ func (s *ContentAddressableStorageServer) BatchUpdateBlobs(ctx context.Context, 
 			// If cache supports saving compressed data, pass through compressed data from the request
 			dataToCache = uploadRequest.GetData()
 		}
-		kvs[rn.ToProto()] = dataToCache
+		kvs[rn.ToProto()] = interfaces.CacheValue{Data: dataToCache}
 		bytesWrittenToCache = len(dataToCache)
 	}
 
@@ -474,7 +474,8 @@ func (s *ContentAddressableStorageServer) BatchReadBlobs(ctx context.Context, re
 			continue
 		}
 
-		data, ok := cacheRsp[rn.GetDigest()]
+		val, ok := cacheRsp[rn.GetDigest()]
+		data := val.Data
 
 		// It's unexpected, but BatchReadBlobs may be used for blobs that are
 		// large enough to be chunked. If the blob was not found and it's large
@@ -566,7 +567,7 @@ func (s *ContentAddressableStorageServer) fetchDir(ctx context.Context, dirName 
 	}
 
 	dir := &repb.Directory{}
-	if err := proto.Unmarshal(blob, dir); err != nil {
+	if err := proto.Unmarshal(blob.Data, dir); err != nil {
 		return nil, err
 	}
 	return dir, nil
@@ -636,7 +637,7 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 					return err
 				}
 				if !present {
-					if err := s.cache.Set(egCtx, rn, childBuf); err != nil {
+					if err := s.cache.Set(egCtx, rn, interfaces.CacheValue{Data: childBuf}); err != nil {
 						return err
 					}
 					metrics.TreeCacheSplitWriteCount.Inc()
@@ -680,7 +681,7 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 	if err != nil {
 		return err
 	}
-	if err := s.cache.Set(ctx, treeCacheBlob.ToProto(), buf); err != nil {
+	if err := s.cache.Set(ctx, treeCacheBlob.ToProto(), interfaces.CacheValue{Data: buf}); err != nil {
 		return err
 	}
 	pointerBuf, err := proto.Marshal(&capb.TreeCachePointer{
@@ -692,7 +693,7 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 		return err
 	}
 
-	if err = s.cache.Set(ctx, treeCachePointer.ToProto(), pointerBuf); err == nil {
+	if err = s.cache.Set(ctx, treeCachePointer.ToProto(), interfaces.CacheValue{Data: pointerBuf}); err == nil {
 		metrics.TreeCacheSetCount.With(prometheus.Labels{
 			metrics.TreeCacheSetStatus: "success",
 		}).Inc()
@@ -723,7 +724,7 @@ func (s *ContentAddressableStorageServer) readTreeCache(ctx context.Context, rn 
 		if err != nil {
 			return nil, 0, err
 		}
-		return unmarshalTreeCache(data)
+		return unmarshalTreeCache(data.Data)
 	}
 
 	rc, err := s.cache.Reader(ctx, rn, 0, 0)
@@ -827,10 +828,11 @@ func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.C
 // Reads a pointer (TreeCachePointer proto) from the cache.
 // Currently contains a fallback for legacy cache entries, which were stored as ActionResults.
 func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName) (*digest.ResourceName, *capb.TreeCachePointer, error) {
-	pointerBuf, err := s.cache.Get(ctx, treeCachePointer.ToProto())
+	pointerVal, err := s.cache.Get(ctx, treeCachePointer.ToProto())
 	if err != nil {
 		return nil, nil, err
 	}
+	pointerBuf := pointerVal.Data
 	ptr := &capb.TreeCachePointer{}
 	if err := proto.Unmarshal(pointerBuf, ptr); err == nil && ptr.GetTreeCacheDigest() != nil {
 		treeCacheRN := digest.NewResourceName(ptr.GetTreeCacheDigest(), treeCachePointer.GetInstanceName(), rspb.CacheType_CAS, treeCachePointer.GetDigestFunction())
@@ -931,7 +933,7 @@ func (s *ContentAddressableStorageServer) fetchDirectory(ctx context.Context, re
 			return nil, digest.MissingDigestError(d)
 		}
 		subDir := &repb.Directory{}
-		if err := proto.Unmarshal(blob, subDir); err != nil {
+		if err := proto.Unmarshal(blob.Data, subDir); err != nil {
 			return nil, err
 		}
 		if len(subDir.Directories) == 0 && len(subDir.Files) == 0 && len(subDir.Symlinks) == 0 {

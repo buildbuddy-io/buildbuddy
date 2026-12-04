@@ -12,6 +12,7 @@ go_library(
         "//proto:resource_go_proto",
         "//proto:workspace_go_proto",
         "//server/environment",
+        "//server/interfaces",
         "//server/real_environment",
         "//server/remote_cache/digest",
         "//server/util/git",

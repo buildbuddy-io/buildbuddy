@@ -392,7 +392,7 @@ func (cm *Manifest) store(ctx context.Context, cache interfaces.Cache) error {
 		return err
 	}
 
-	if err := cache.Set(ctx, acRNProto, arBytes); err != nil {
+	if err := cache.Set(ctx, acRNProto, interfaces.CacheValue{Data: arBytes}); err != nil {
 		if status.IsInternalError(err) {
 			log.CtxInfof(ctx, "Failed to set chunking manifest (blob %s, manifest key %s): %v", cm.BlobDigest.GetHash(), acRNProto.GetDigest().GetHash(), err)
 		}
@@ -452,7 +452,7 @@ func GetBlob(ctx context.Context, cache interfaces.Cache, blobDigest *repb.Diges
 			if !ok {
 				return nil, status.NotFoundErrorf("chunk %s missing for blob %s", d.GetHash(), blobDigest.GetHash())
 			}
-			buf = append(buf, data...)
+			buf = append(buf, data.Data...)
 		}
 	}
 	if compressor == repb.Compressor_IDENTITY && int64(len(buf)) != blobDigest.GetSizeBytes() {
@@ -471,7 +471,7 @@ func loadManifestFrom(ctx context.Context, cache interfaces.Cache, blobDigest *r
 	}
 
 	ar := &repb.ActionResult{}
-	if err := proto.Unmarshal(arBytes, ar); err != nil {
+	if err := proto.Unmarshal(arBytes.Data, ar); err != nil {
 		return nil, status.InternalErrorf("unmarshal chunked manifest from ActionResult: %w", err)
 	}
 
@@ -519,7 +519,7 @@ func (cm *Manifest) checkOrVerifyChunks(ctx context.Context, cache interfaces.Ca
 		return err
 	}
 	metrics.ChunkedManifestValidationCount.WithLabelValues(metrics.MissStatusLabel).Inc()
-	if err := cache.Set(ctx, sharedValRN, sharedValContent); err != nil {
+	if err := cache.Set(ctx, sharedValRN, interfaces.CacheValue{Data: sharedValContent}); err != nil {
 		log.CtxWarningf(ctx, "Failed to set shared validation marker for blob %s: %v", cm.BlobDigest.GetHash(), err)
 	}
 	return nil
@@ -578,7 +578,8 @@ func (cm *Manifest) verifyChunks(ctx context.Context, cache interfaces.Cache) er
 			return status.WrapErrorf(err, "read chunks for blob %s from CAS", cm.BlobDigest.GetHash())
 		}
 		for _, r := range resources {
-			chunkData, ok := chunks[r.GetDigest()]
+			chunk, ok := chunks[r.GetDigest()]
+			chunkData := chunk.Data
 			if !ok {
 				return status.InvalidArgumentErrorf("invalid manifest: chunk %v not found in the CAS for blob %v", r.GetDigest().GetHash(), cm.BlobDigest.GetHash())
 			}

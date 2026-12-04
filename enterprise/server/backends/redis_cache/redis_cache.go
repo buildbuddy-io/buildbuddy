@@ -216,34 +216,34 @@ func (c *Cache) FindMissing(ctx context.Context, resources []*rspb.ResourceName)
 	return missing, nil
 }
 
-func (c *Cache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (c *Cache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	if !c.eligibleForCache(r.GetDigest()) {
-		return nil, status.ResourceExhaustedErrorf("Get: Digest %v too big for redis", r.GetDigest())
+		return interfaces.CacheValue{}, status.ResourceExhaustedErrorf("Get: Digest %v too big for redis", r.GetDigest())
 	}
 	k, err := c.key(ctx, r)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 
 	timer := cache_metrics.NewCacheTimer(cacheLabels)
 	b, err := c.rdbGet(ctx, k)
 	timer.ObserveGet(len(b), err)
-	return b, err
+	return interfaces.CacheValue{Data: b}, err
 }
 
-func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := c.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := c.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	if len(resources) == 0 {
 		return nil, nil
 	}
@@ -264,12 +264,12 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 	}
 
 	// Assemble results.
-	response := make(map[*repb.Digest][]byte, len(keys))
+	response := make(map[*repb.Digest]interfaces.CacheValue, len(keys))
 	for i, k := range keys {
 		d := digestsByKey[k]
 		item, ok := (rMap[i]).(string)
 		if ok {
-			response[d] = stringToBytes(item)
+			response[d] = interfaces.CacheValue{Data: stringToBytes(item)}
 		}
 	}
 	return response, nil
@@ -286,7 +286,8 @@ func stringToBytes(s string) []byte {
 	))
 }
 
-func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
+	data := val.Data
 	if !c.eligibleForCache(r.GetDigest()) {
 		return status.ResourceExhaustedErrorf("Set: Digest %v too big for redis", r.GetDigest())
 	}
@@ -301,7 +302,7 @@ func (c *Cache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) erro
 	return err
 }
 
-func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	if len(kvs) == 0 {
 		return nil
 	}
@@ -311,7 +312,7 @@ func (c *Cache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte)
 		if err != nil {
 			return err
 		}
-		setMap[k] = v
+		setMap[k] = v.Data
 	}
 	return c.rdbMultiSet(ctx, setMap)
 }

@@ -309,7 +309,7 @@ func (c *Proxy) GetWithMetadata(ctx context.Context, req *dcpb.GetWithMetadataRe
 		return nil, err
 	}
 	return &dcpb.GetWithMetadataResponse{
-		Data: data,
+		Data: data.Data,
 		Metadata: &dcpb.MetadataResponse{
 			StoredSizeBytes: md.StoredSizeBytes,
 			DigestSizeBytes: md.DigestSizeBytes,
@@ -395,7 +395,8 @@ func (c *Proxy) GetMulti(ctx context.Context, req *dcpb.GetMultiRequest) (*dcpb.
 	if err != nil {
 		return nil, err
 	}
-	for d, buf := range found {
+	for d, val := range found {
+		buf := val.Data
 		if len(buf) == 0 {
 			c.log.Warningf("returned a zero-length response for digest %q", d.GetHash())
 		}
@@ -745,7 +746,7 @@ func (c *Proxy) RemoteDelete(ctx context.Context, peer string, r *rspb.ResourceN
 	return err
 }
 
-func (c *Proxy) RemoteGetMulti(ctx context.Context, peer string, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (c *Proxy) RemoteGetMulti(ctx context.Context, peer string, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	req := &dcpb.GetMultiRequest{}
 	hashResources := make(map[string]*rspb.ResourceName, len(resources))
 	compressedHashes := make(set.Set[string], len(resources))
@@ -766,7 +767,7 @@ func (c *Proxy) RemoteGetMulti(ctx context.Context, peer string, resources []*rs
 	if err != nil {
 		return nil, err
 	}
-	resultMap := make(map[*repb.Digest][]byte, len(rsp.GetKeyValue()))
+	resultMap := make(map[*repb.Digest]interfaces.CacheValue, len(rsp.GetKeyValue()))
 	var references []*dcpb.KV
 	for _, keyValue := range rsp.GetKeyValue() {
 		rn, ok := hashResources[keyValue.GetKey().GetKey()]
@@ -788,7 +789,7 @@ func (c *Proxy) RemoteGetMulti(ctx context.Context, peer string, resources []*rs
 			}
 		}
 		recordGetMultiResponseMetrics("bytes", rn, codes.OK.String())
-		resultMap[d] = buf
+		resultMap[d] = interfaces.CacheValue{Data: buf}
 	}
 	if len(references) == 0 {
 		return resultMap, nil
@@ -803,7 +804,7 @@ func (c *Proxy) RemoteGetMulti(ctx context.Context, peer string, resources []*rs
 // peer into resultMap, dereferencing concurrently.
 //
 // TODO(iain): merge dereferenced references across peers.
-func (c *Proxy) dereferenceMulti(ctx context.Context, peer string, kvs []*dcpb.KV, requested map[string]*rspb.ResourceName, resultMap map[*repb.Digest][]byte) error {
+func (c *Proxy) dereferenceMulti(ctx context.Context, peer string, kvs []*dcpb.KV, requested map[string]*rspb.ResourceName, resultMap map[*repb.Digest]interfaces.CacheValue) error {
 	refCache, ok := c.cache.(interfaces.ReferenceCache)
 	if !ok {
 		for _, kv := range kvs {
@@ -829,7 +830,7 @@ func (c *Proxy) dereferenceMulti(ctx context.Context, peer string, kvs []*dcpb.K
 				continue
 			}
 			mu.Lock()
-			resultMap[rn.GetDigest()] = buf
+			resultMap[rn.GetDigest()] = interfaces.CacheValue{Data: buf}
 			mu.Unlock()
 		}
 	}

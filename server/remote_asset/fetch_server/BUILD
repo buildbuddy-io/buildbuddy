@@ -51,6 +51,7 @@ go_test(
         "//proto:resource_go_proto",
         "//server/buildbuddy_server",
         "//server/cache_server",
+        "//server/interfaces",
         "//server/metrics",
         "//server/remote_cache/byte_stream_server",
         "//server/remote_cache/cachetools",

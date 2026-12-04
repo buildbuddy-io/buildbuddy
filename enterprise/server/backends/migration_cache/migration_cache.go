@@ -490,19 +490,19 @@ func (mc *MigrationCache) FindMissing(ctx context.Context, resources []*rspb.Res
 	return srcMissing, srcErr
 }
 
-func (mc *MigrationCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+func (mc *MigrationCache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, *interfaces.CacheMetadata, error) {
 	data, err := mc.Get(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	md, err := mc.Metadata(ctx, r)
 	if err != nil {
-		return nil, nil, err
+		return interfaces.CacheValue{}, nil, err
 	}
 	return data, md, nil
 }
 
-func (mc *MigrationCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (mc *MigrationCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	conf, err := mc.config(ctx)
 	if err != nil {
 		return nil, err
@@ -518,7 +518,7 @@ func (mc *MigrationCache) GetMulti(ctx context.Context, resources []*rspb.Resour
 		defer cancel()
 		doubleRead := conf.doubleRead()
 		var dstErr error
-		var dstData map[*repb.Digest][]byte
+		var dstData map[*repb.Digest]interfaces.CacheValue
 		if doubleRead {
 			dstData, dstErr = conf.dest.GetMulti(ctx, resources)
 			if dstErr != nil {
@@ -558,7 +558,7 @@ func (mc *MigrationCache) GetMulti(ctx context.Context, resources []*rspb.Resour
 	return srcData, srcErr
 }
 
-func (mc *MigrationCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName][]byte) error {
+func (mc *MigrationCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceName]interfaces.CacheValue) error {
 	conf, err := mc.config(ctx)
 	if err != nil {
 		return err
@@ -595,7 +595,7 @@ func (mc *MigrationCache) SetMulti(ctx context.Context, kvs map[*rspb.ResourceNa
 	return srcErr
 }
 
-func deleteMulti(ctx context.Context, dest interfaces.Cache, kvs map[*rspb.ResourceName][]byte) {
+func deleteMulti(ctx context.Context, dest interfaces.Cache, kvs map[*rspb.ResourceName]interfaces.CacheValue) {
 	eg, gctx := errgroup.WithContext(ctx)
 	for r := range kvs {
 		eg.Go(func() error {
@@ -949,10 +949,10 @@ func (mc *MigrationCache) Writer(ctx context.Context, r *rspb.ResourceName) (int
 	}, nil
 }
 
-func (mc *MigrationCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+func (mc *MigrationCache) Get(ctx context.Context, r *rspb.ResourceName) (interfaces.CacheValue, error) {
 	conf, err := mc.config(ctx)
 	if err != nil {
-		return nil, err
+		return interfaces.CacheValue{}, err
 	}
 	srcBuf, srcErr := conf.src.Get(ctx, r)
 	if conf.dest == nil || srcErr != nil {
@@ -1024,13 +1024,13 @@ func (mc *MigrationCache) sendNonBlockingCopy(ctx context.Context, r *rspb.Resou
 	}
 }
 
-func (mc *MigrationCache) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
+func (mc *MigrationCache) Set(ctx context.Context, r *rspb.ResourceName, val interfaces.CacheValue) error {
 	wc, err := mc.Writer(ctx, r)
 	if err != nil {
 		return err
 	}
 	defer wc.Close()
-	if _, err := wc.Write(data); err != nil {
+	if _, err := wc.Write(val.Data); err != nil {
 		return err
 	}
 	return wc.Commit()

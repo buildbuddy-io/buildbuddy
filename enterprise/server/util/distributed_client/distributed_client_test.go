@@ -66,7 +66,7 @@ func (s *spyCache) Reader(ctx context.Context, rn *rspb.ResourceName, offset, li
 	return s.Cache.Reader(ctx, rn, offset, limit)
 }
 
-func (s *spyCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+func (s *spyCache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest]interfaces.CacheValue, error) {
 	s.mu.Lock()
 	if s.getMultiCompressors == nil {
 		s.getMultiCompressors = map[string]repb.Compressor_Value{}
@@ -192,7 +192,7 @@ func TestReaderMaxOffset(t *testing.T) {
 		InstanceName: instanceName,
 	}
 	// Set the random bytes in the cache (with a prefix)
-	err = te.GetCache().Set(ctx, rn, buf.Bytes())
+	err = te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf.Bytes()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +417,7 @@ func TestReader(t *testing.T) {
 		readSeeker.Seek(0, 0)
 
 		// Set the random bytes in the cache (with a prefix)
-		err = te.GetCache().Set(ctx, rn, buf.Bytes())
+		err = te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf.Bytes()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -450,7 +450,7 @@ func TestReadOffsetLimit(t *testing.T) {
 
 	size := int64(10)
 	r, buf := testdigest.RandomCASResourceBuf(t, size)
-	err = te.GetCache().Set(ctx, r, buf)
+	err = te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf})
 	require.NoError(t, err)
 
 	offset := int64(2)
@@ -704,7 +704,7 @@ func TestContains(t *testing.T) {
 		}
 
 		// Set the random bytes in the cache (with a prefix)
-		err = te.GetCache().Set(ctx, r, buf.Bytes())
+		err = te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf.Bytes()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -861,7 +861,7 @@ func TestFindMissing(t *testing.T) {
 			}
 			existingDigests = append(existingDigests, r)
 			// Set the random bytes in the cache (with a prefix)
-			err = te.GetCache().Set(ctx, r, buf.Bytes())
+			err = te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf.Bytes()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -924,7 +924,7 @@ func TestGetMulti(t *testing.T) {
 			}
 			digests = append(digests, r)
 			// Set the random bytes in the cache (with a prefix)
-			err = te.GetCache().Set(ctx, r, buf.Bytes())
+			err = te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf.Bytes()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -937,7 +937,7 @@ func TestGetMulti(t *testing.T) {
 		}
 		for _, d := range digests {
 			buf, ok := gotMap[d.GetDigest()]
-			if !ok || int64(len(buf)) != d.GetDigest().GetSizeBytes() {
+			if !ok || int64(len(buf.Data)) != d.GetDigest().GetSizeBytes() {
 				t.Fatalf("Digest %q was uploaded but is not contained in cache", d.GetDigest().GetHash())
 			}
 		}
@@ -970,7 +970,7 @@ func TestEmptyRead(t *testing.T) {
 		CacheType:    rspb.CacheType_CAS,
 		InstanceName: remoteInstanceName,
 	}
-	err = te.GetCache().Set(ctx, rn, []byte{})
+	err = te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: []byte{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1006,7 +1006,7 @@ func TestDelete(t *testing.T) {
 
 	// Write to the cache (with a prefix)
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = te.GetCache().Set(ctx, r, buf)
+	err = te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1041,7 +1041,7 @@ func TestMetadata(t *testing.T) {
 
 	// Write to the cache
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	err = te.GetCache().Set(ctx, r, buf)
+	err = te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1077,7 +1077,7 @@ func TestGetWithMetadata(t *testing.T) {
 	waitUntilServerIsAlive(peer)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, te.GetCache().Set(ctx, r, buf))
+	require.NoError(t, te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf}))
 
 	// Server handler: data + every metadata field matches the underlying cache.
 	rsp, err := c.GetWithMetadata(ctx, &dcpb.GetWithMetadataRequest{Resource: r})
@@ -1105,7 +1105,7 @@ func TestRemoteGetWithMetadata(t *testing.T) {
 	waitUntilServerIsAlive(peer)
 
 	r, buf := testdigest.RandomCASResourceBuf(t, 100)
-	require.NoError(t, te.GetCache().Set(ctx, r, buf))
+	require.NoError(t, te.GetCache().Set(ctx, r, interfaces.CacheValue{Data: buf}))
 
 	// Client-side: data and metadata round-trip through the RPC.
 	before := getWithMetadataResponseCount(t, "bytes", "OK")
@@ -1331,7 +1331,7 @@ func BenchmarkRead(b *testing.B) {
 				}
 				readSeeker.Seek(0, 0)
 				// Set the random bytes in the cache (with a prefix)
-				err = te.GetCache().Set(ctx, rn, buf.Bytes())
+				err = te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf.Bytes()})
 				require.NoError(b, err)
 				b.StartTimer()
 				// Remote-read the random bytes back.
@@ -1376,7 +1376,7 @@ func TestRemoteReader_PullsCompressedFromPeer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			te, c, spy, peer, ctx := setupCompressedReadProxy(t, tc.enabled)
 			rn, buf := testdigest.RandomCASResourceBuf(t, tc.sizeBytes)
-			require.NoError(t, te.GetCache().Set(ctx, rn, buf))
+			require.NoError(t, te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 
 			r, err := c.RemoteReader(ctx, peer, rn, tc.offset, tc.limit)
 			require.NoError(t, err)
@@ -1399,13 +1399,13 @@ func TestRemoteGetMulti_PullsCompressedFromPeer(t *testing.T) {
 
 	smallRN, smallBuf := testdigest.RandomCASResourceBuf(t, 50)
 	largeRN, largeBuf := testdigest.RandomCASResourceBuf(t, 200)
-	require.NoError(t, te.GetCache().Set(ctx, smallRN, smallBuf))
-	require.NoError(t, te.GetCache().Set(ctx, largeRN, largeBuf))
+	require.NoError(t, te.GetCache().Set(ctx, smallRN, interfaces.CacheValue{Data: smallBuf}))
+	require.NoError(t, te.GetCache().Set(ctx, largeRN, interfaces.CacheValue{Data: largeBuf}))
 
 	got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{smallRN, largeRN})
 	require.NoError(t, err)
-	require.Equal(t, smallBuf, got[smallRN.GetDigest()])
-	require.Equal(t, largeBuf, got[largeRN.GetDigest()])
+	require.Equal(t, smallBuf, got[smallRN.GetDigest()].Data)
+	require.Equal(t, largeBuf, got[largeRN.GetDigest()].Data)
 
 	require.Equal(t, repb.Compressor_IDENTITY, spy.getMultiCompressors[smallRN.GetDigest().GetHash()])
 	require.Equal(t, repb.Compressor_ZSTD, spy.getMultiCompressors[largeRN.GetDigest().GetHash()])
@@ -1419,13 +1419,13 @@ func TestRemoteGetMulti_MultipleCompressedBlobs(t *testing.T) {
 	bufs := make([][]byte, n)
 	for i := range n {
 		rns[i], bufs[i] = testdigest.RandomCASResourceBuf(t, 200+int64(i)*50)
-		require.NoError(t, te.GetCache().Set(ctx, rns[i], bufs[i]))
+		require.NoError(t, te.GetCache().Set(ctx, rns[i], interfaces.CacheValue{Data: bufs[i]}))
 	}
 
 	got, err := c.RemoteGetMulti(ctx, peer, rns)
 	require.NoError(t, err)
 	for i, rn := range rns {
-		require.Equalf(t, bufs[i], got[rn.GetDigest()], "blob %d mismatch", i)
+		require.Equalf(t, bufs[i], got[rn.GetDigest()].Data, "blob %d mismatch", i)
 	}
 }
 
@@ -1671,7 +1671,7 @@ func TestRemoteGetMultiReference(t *testing.T) {
 		got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{rn})
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-		require.Equal(t, buf, got[rn.GetDigest()])
+		require.Equal(t, buf, got[rn.GetDigest()].Data)
 		gotRN, gotOffset, gotLimit := fake.LastDereference()
 		require.Equal(t, repb.Compressor_IDENTITY, gotRN.GetCompressor())
 		require.Zero(t, gotOffset)
@@ -1687,7 +1687,7 @@ func TestRemoteGetMultiReference(t *testing.T) {
 		c.SetEnableCompressedReads(true)
 		got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{rn})
 		require.NoError(t, err)
-		require.Equal(t, buf, got[rn.GetDigest()])
+		require.Equal(t, buf, got[rn.GetDigest()].Data)
 		gotRN, _, _ := fake.LastDereference()
 		require.Equal(t, repb.Compressor_IDENTITY, gotRN.GetCompressor())
 	})
@@ -1699,7 +1699,7 @@ func TestRemoteGetMultiReference(t *testing.T) {
 		c, fake := newReferenceTestProxy(t, te, map[string][]byte{})
 		got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{rn})
 		require.NoError(t, err)
-		require.Equal(t, buf, got[rn.GetDigest()])
+		require.Equal(t, buf, got[rn.GetDigest()].Data)
 		gotRN, _, _ := fake.LastDereference()
 		require.Nil(t, gotRN, "expected no dereference")
 	})
@@ -1711,8 +1711,8 @@ func TestRemoteGetMultiReference(t *testing.T) {
 		got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{rn, inlineRN})
 		require.NoError(t, err)
 		require.Len(t, got, 2)
-		require.Equal(t, buf, got[rn.GetDigest()])
-		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()])
+		require.Equal(t, buf, got[rn.GetDigest()].Data)
+		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()].Data)
 		require.Equal(t, refBefore+1, getMultiResponseCount(t, "reference", "OK"))
 		require.Equal(t, bytesBefore+1, getMultiResponseCount(t, "bytes", "OK"))
 	})
@@ -1725,7 +1725,7 @@ func TestRemoteGetMultiReference(t *testing.T) {
 		got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{rn, inlineRN})
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()])
+		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()].Data)
 		require.Equal(t, before+1, getMultiResponseCount(t, "reference", "Internal"))
 	})
 
@@ -1736,7 +1736,7 @@ func TestRemoteGetMultiReference(t *testing.T) {
 		got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{rn, inlineRN})
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()])
+		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()].Data)
 		require.Equal(t, before+1, getMultiResponseCount(t, "reference", "NotFound"))
 	})
 
@@ -1760,7 +1760,7 @@ func TestRemoteGetMultiReference(t *testing.T) {
 		waitUntilServerIsAlive(localPeer)
 		got, err := c.RemoteGetMulti(ctx, peer, []*rspb.ResourceName{inlineRN})
 		require.NoError(t, err)
-		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()])
+		require.Equal(t, inlineBuf, got[inlineRN.GetDigest()].Data)
 	})
 }
 
@@ -2152,8 +2152,8 @@ func TestReadReferenceExperiments(t *testing.T) {
 	c := newProxy(t, te, cache, peer)
 	require.NoError(t, c.StartListening())
 	waitUntilServerIsAlive(peer)
-	require.NoError(t, te.GetCache().Set(ctx, rn, buf))
-	require.NoError(t, te.GetCache().Set(ctx, noRefRN, noRefBuf))
+	require.NoError(t, te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf}))
+	require.NoError(t, te.GetCache().Set(ctx, noRefRN, interfaces.CacheValue{Data: noRefBuf}))
 
 	t.Run("no experiment provider", func(t *testing.T) {
 		ref, data := readRawResponses(t, peer, rn)
@@ -2227,8 +2227,8 @@ func TestGetWithMetadataReferenceExperiment(t *testing.T) {
 	c := newProxy(t, te, cache, peer)
 	require.NoError(t, c.StartListening())
 	waitUntilServerIsAlive(peer)
-	require.NoError(t, te.GetCache().Set(ctx, rn, buf))
-	require.NoError(t, te.GetCache().Set(ctx, noRefRN, noRefBuf))
+	require.NoError(t, te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf}))
+	require.NoError(t, te.GetCache().Set(ctx, noRefRN, interfaces.CacheValue{Data: noRefBuf}))
 
 	expectBytes := func(t *testing.T, rn *rspb.ResourceName, buf []byte) {
 		rsp, err := c.GetWithMetadata(ctx, &dcpb.GetWithMetadataRequest{Resource: rn})
@@ -2308,8 +2308,8 @@ func TestGetMultiReferenceExperiment(t *testing.T) {
 	c := newProxy(t, te, cache, peer)
 	require.NoError(t, c.StartListening())
 	waitUntilServerIsAlive(peer)
-	require.NoError(t, te.GetCache().Set(ctx, rn, buf))
-	require.NoError(t, te.GetCache().Set(ctx, noRefRN, noRefBuf))
+	require.NoError(t, te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf}))
+	require.NoError(t, te.GetCache().Set(ctx, noRefRN, interfaces.CacheValue{Data: noRefBuf}))
 
 	expectAllBytes := func(t *testing.T) {
 		kvs := getMultiRaw(t, peer, rn, noRefRN)
@@ -2453,7 +2453,7 @@ func TestWriteReferenceAccept(t *testing.T) {
 		require.Equal(t, int64(len(earlyBuf)), rsp.GetCommittedSize())
 		got, err := te.GetCache().Get(ctx, earlyRN)
 		require.NoError(t, err)
-		require.Equal(t, earlyBuf, got)
+		require.Equal(t, earlyBuf, got.Data)
 		// The early reference is not installed.
 		_, gotRN, _ := cache.lastWriteReference()
 		require.NotEqual(t, earlyRN.GetDigest().GetHash(), gotRN.GetDigest().GetHash())
@@ -2473,7 +2473,7 @@ func TestWriteReferenceAccept(t *testing.T) {
 		// The bytes are the write; the reference is not installed.
 		got, err := te.GetCache().Get(ctx, shadowRN)
 		require.NoError(t, err)
-		require.Equal(t, shadowBuf, got)
+		require.Equal(t, shadowBuf, got.Data)
 		_, gotRN, _ := cache.lastWriteReference()
 		require.NotEqual(t, shadowRN.GetDigest().GetHash(), gotRN.GetDigest().GetHash())
 	})
@@ -2489,14 +2489,14 @@ func TestWriteReferenceAccept(t *testing.T) {
 		require.Equal(t, int64(len(lateBuf)), rsp.GetCommittedSize())
 		got, err := te.GetCache().Get(ctx, lateRN)
 		require.NoError(t, err)
-		require.Equal(t, lateBuf, got)
+		require.Equal(t, lateBuf, got.Data)
 		_, gotRN, _ := cache.lastWriteReference()
 		require.NotEqual(t, lateRN.GetDigest().GetHash(), gotRN.GetDigest().GetHash())
 	})
 
 	t.Run("existing CAS digest still dedupes", func(t *testing.T) {
 		existingRN, existingBuf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, te.GetCache().Set(ctx, existingRN, existingBuf))
+		require.NoError(t, te.GetCache().Set(ctx, existingRN, interfaces.CacheValue{Data: existingBuf}))
 		_, err := writeRawRequests(t, peer, []*dcpb.WriteRequest{{
 			Resource:           existingRN,
 			Reference:          makeReference(existingRN, "blobs/other-blob", repb.Compressor_IDENTITY),
@@ -2593,7 +2593,7 @@ func TestRemoteReferenceWriter(t *testing.T) {
 	t.Run("existing digests are deduped without error", func(t *testing.T) {
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		ref := makeReference(rn, "blobs/rpc-blob", repb.Compressor_IDENTITY)
-		require.NoError(t, te.GetCache().Set(ctx, rn, buf))
+		require.NoError(t, te.GetCache().Set(ctx, rn, interfaces.CacheValue{Data: buf}))
 		peer, cache, _ := newPeer(t)
 		dedupedLabels := prometheus.Labels{
 			metrics.DistributedCacheWriteRequestType: "reference",

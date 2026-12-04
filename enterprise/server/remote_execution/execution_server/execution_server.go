@@ -728,7 +728,7 @@ func (s *ExecutionServer) getUnvalidatedActionResult(ctx context.Context, r *dig
 		return nil, err
 	}
 	actionResult := &repb.ActionResult{}
-	if err := proto.Unmarshal(data, actionResult); err != nil {
+	if err := proto.Unmarshal(data.Data, actionResult); err != nil {
 		return nil, err
 	}
 	return actionResult, nil
@@ -2122,7 +2122,7 @@ func fixedComputeUnits(execution *repb.StoredExecution) float64 {
 }
 
 func (s *ExecutionServer) fetchAction(ctx context.Context, actionResourceName *digest.CASResourceName) (*repb.Action, error) {
-	actionBytes, err := s.cache.Get(ctx, actionResourceName.ToProto())
+	actionVal, err := s.cache.Get(ctx, actionResourceName.ToProto())
 	if err != nil {
 		if gstatus.Code(err) == gcodes.NotFound {
 			err = digest.MissingDigestError(actionResourceName.GetDigest())
@@ -2130,6 +2130,7 @@ func (s *ExecutionServer) fetchAction(ctx context.Context, actionResourceName *d
 		log.CtxWarningf(ctx, "Error fetching action: %s", err.Error())
 		return nil, err
 	}
+	actionBytes := actionVal.Data
 
 	action := &repb.Action{}
 	if err := proto.Unmarshal(actionBytes, action); err != nil {
