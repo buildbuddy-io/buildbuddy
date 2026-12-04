@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
 	"github.com/buildbuddy-io/buildbuddy/cli/explain/compactgraph"
@@ -220,6 +221,7 @@ func Diff(oldPath, newPath string, nondeterministicOnly bool) (*spawn_diff.DiffR
 	if err != nil {
 		return nil, err
 	}
+	compactgraph.SortByImpact(result.SpawnDiffs)
 	if nondeterministicOnly {
 		result.SpawnDiffs = filterNondeterministicSpawns(result.SpawnDiffs)
 	}
@@ -357,7 +359,7 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 					} else {
 						_, _ = fmt.Fprintln(w, "old only (pass --verbose to see details):")
 					}
-					writeMnemonicCounts(w, oldOnly, "  ")
+					writeMnemonicCounts(w, oldOnly, nil, "  ")
 					_, _ = fmt.Fprintln(w)
 				}
 			case newOnlyState:
@@ -367,7 +369,7 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 					} else {
 						_, _ = fmt.Fprintln(w, "new only (pass --verbose to see details):")
 					}
-					writeMnemonicCounts(w, newOnly, "  ")
+					writeMnemonicCounts(w, newOnly, nil, "  ")
 					_, _ = fmt.Fprintln(w)
 				}
 			default:
@@ -410,16 +412,26 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 			for _, sd := range td.Modified.Diffs {
 				writeSingleDiff(w, sd)
 			}
+			if t := td.Modified.GetUncachedExecutionTime().AsDuration(); t > 0 {
+				_, _ = fmt.Fprintf(w, "  uncached execution time (including transitively invalidated spawns): %s\n", formatDuration(t))
+			}
 			if len(td.Modified.TransitivelyInvalidated) > 0 {
 				_, _ = fmt.Fprintf(w, "  transitively invalidated:\n")
-				writeMnemonicCounts(w, td.Modified.TransitivelyInvalidated, "    ")
+				writeMnemonicCounts(w, td.Modified.TransitivelyInvalidated, td.Modified.TransitivelyInvalidatedUncached, "    ")
 			}
 			_, _ = fmt.Fprintln(w)
 		}
 	}
 }
 
-func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, indent string) {
+func formatDuration(d time.Duration) string {
+	if d >= time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return d.Round(time.Millisecond).String()
+}
+
+func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, mnemonicsAndUncachedCounts map[string]uint32, indent string) {
 	type kv struct {
 		Mnemonic string
 		Count    uint32
@@ -437,7 +449,12 @@ func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, inde
 	})
 
 	for _, mc := range sorted {
-		_, _ = fmt.Fprintf(w, "%s%6d %s\n", indent, mc.Count, mc.Mnemonic)
+		uncachedCount := mnemonicsAndUncachedCounts[mc.Mnemonic]
+		if uncachedCount > 0 {
+			_, _ = fmt.Fprintf(w, "%s%6d %s (%d not cached)\n", indent, mc.Count, mc.Mnemonic, uncachedCount)
+		} else {
+			_, _ = fmt.Fprintf(w, "%s%6d %s\n", indent, mc.Count, mc.Mnemonic)
+		}
 	}
 }
 
