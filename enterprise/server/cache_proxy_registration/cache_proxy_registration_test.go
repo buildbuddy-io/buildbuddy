@@ -355,11 +355,13 @@ func TestStreamHeartbeats_AnswersDetailsRequestWithRequestID(t *testing.T) {
 
 	heartbeat := <-registry.received
 	assert.Empty(t, heartbeat.GetRequestId(), "heartbeats should not carry a request ID")
+	assert.NotNil(t, heartbeat.GetSummary().GetStatistics())
 
 	select {
 	case reply := <-registry.received:
 		assert.Equal(t, "req-1", reply.GetRequestId())
 		assert.Equal(t, "id", reply.GetDetails().GetSummary().GetProxyId())
+		assert.NotNil(t, reply.GetDetails().GetSummary().GetStatistics())
 		assert.NotNil(t, reply.GetDetails().GetStatistics())
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "proxy did not answer the details request")
