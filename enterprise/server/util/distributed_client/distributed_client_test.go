@@ -663,78 +663,6 @@ func TestReadWrite_Compressed(t *testing.T) {
 	}
 }
 
-func TestContains(t *testing.T) {
-	ctx := context.Background()
-	te := getTestEnv(t, emptyUserMap)
-
-	ctx, err := prefix.AttachUserPrefixToContext(ctx, te.GetAuthenticator())
-	if err != nil {
-		t.Errorf("error attaching user prefix: %v", err)
-	}
-
-	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
-	c := newProxy(t, te, te.GetCache(), peer)
-	if err := c.StartListening(); err != nil {
-		t.Fatalf("Error setting up distributed_client: %s", err)
-	}
-	waitUntilServerIsAlive(peer)
-
-	randomSrc := &randomDataMaker{rand.NewSource(time.Now().Unix())}
-	testSizes := []int64{
-		1, 10, 100, 1000, 10000, 1000000, 10000000,
-	}
-
-	for _, testSize := range testSizes {
-		remoteInstanceName := fmt.Sprintf("prefix/%d", testSize)
-
-		// Read some random bytes.
-		buf := new(bytes.Buffer)
-		io.CopyN(buf, randomSrc, testSize)
-		readSeeker := bytes.NewReader(buf.Bytes())
-
-		// Compute a digest for the random bytes.
-		d, err := digest.Compute(readSeeker, repb.DigestFunction_SHA256)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := &rspb.ResourceName{
-			Digest:       d,
-			CacheType:    rspb.CacheType_CAS,
-			InstanceName: remoteInstanceName,
-		}
-
-		// Set the random bytes in the cache (with a prefix)
-		err = te.GetCache().Set(ctx, r, buf.Bytes())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Ensure key exists.
-		ok, err := c.RemoteContains(ctx, peer, r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			t.Fatalf("Digest %q was uploaded but is not contained in cache", d.GetHash())
-		}
-
-		// Delete the key.
-		err = te.GetCache().Delete(ctx, r)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Ensure it no longer exists.
-		ok, err = c.RemoteContains(ctx, peer, r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok {
-			t.Fatalf("Digest %q was removed but is still contained in cache", d.GetHash())
-		}
-	}
-}
-
 func TestOversizeBlobs(t *testing.T) {
 	ctx := context.Background()
 	te := getTestEnv(t, emptyUserMap)
@@ -1010,17 +938,17 @@ func TestDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exists, err := c.RemoteContains(ctx, peer, r)
+	missing, err := c.RemoteFindMissing(ctx, peer, []*rspb.ResourceName{r})
 	require.NoError(t, err)
-	require.True(t, exists)
+	require.Empty(t, missing)
 
 	err = c.RemoteDelete(ctx, peer, r)
 	require.NoError(t, err)
 
 	// Ensure it no longer exists
-	exists, err = c.RemoteContains(ctx, peer, r)
+	missing, err = c.RemoteFindMissing(ctx, peer, []*rspb.ResourceName{r})
 	require.NoError(t, err)
-	require.False(t, exists)
+	require.Len(t, missing, 1)
 }
 
 func TestMetadata(t *testing.T) {
@@ -2708,9 +2636,9 @@ func TestCloseInactiveClients(t *testing.T) {
 	target2 := "grpc://" + peer2
 
 	rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-	_, err = local.RemoteContains(ctx, peer1, rn)
+	_, err = local.RemoteFindMissing(ctx, peer1, []*rspb.ResourceName{rn})
 	require.NoError(t, err)
-	_, err = local.RemoteContains(ctx, peer2, rn)
+	_, err = local.RemoteFindMissing(ctx, peer2, []*rspb.ResourceName{rn})
 	require.NoError(t, err)
 	pool1 := onlyPoolID(t, pendingRPCSeriesByPool(t, target1))
 	pool2 := onlyPoolID(t, pendingRPCSeriesByPool(t, target2))
@@ -2722,20 +2650,20 @@ func TestCloseInactiveClients(t *testing.T) {
 	require.Empty(t, pendingRPCSeriesByPool(t, target2))
 
 	// The surviving pool still works.
-	_, err = local.RemoteContains(ctx, peer1, rn)
+	_, err = local.RemoteFindMissing(ctx, peer1, []*rspb.ResourceName{rn})
 	require.NoError(t, err)
 	require.Equal(t, pool1, onlyPoolID(t, pendingRPCSeriesByPool(t, target1)))
 
 	// A removed peer is re-dialed on demand, creating a fresh pool; the closed
 	// pool's series must not come back.
-	_, err = local.RemoteContains(ctx, peer2, rn)
+	_, err = local.RemoteFindMissing(ctx, peer2, []*rspb.ResourceName{rn})
 	require.NoError(t, err)
 	require.NotEqual(t, pool2, onlyPoolID(t, pendingRPCSeriesByPool(t, target2)))
 
 	// An update in which every dialed peer is still active closes nothing.
 	local.CloseInactiveClients(set.From(peer1, peer2))
-	_, err = local.RemoteContains(ctx, peer1, rn)
+	_, err = local.RemoteFindMissing(ctx, peer1, []*rspb.ResourceName{rn})
 	require.NoError(t, err)
-	_, err = local.RemoteContains(ctx, peer2, rn)
+	_, err = local.RemoteFindMissing(ctx, peer2, []*rspb.ResourceName{rn})
 	require.NoError(t, err)
 }

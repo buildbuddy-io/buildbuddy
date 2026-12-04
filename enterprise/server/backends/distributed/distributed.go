@@ -822,10 +822,11 @@ func (c *Cache) readPeers(r *rspb.ResourceName) *peerset.PeerSet {
 }
 
 func (c *Cache) remoteContains(ctx context.Context, peer string, r *rspb.ResourceName) (bool, error) {
-	if !c.opts.DisableLocalLookup && peer == c.opts.ListenAddr {
-		return c.local.Contains(ctx, r)
+	missing, err := c.remoteFindMissing(findmissing.ContextWithPurpose(ctx, repb.FindMissingBlobsRequest_CONTAINS), peer, []*rspb.ResourceName{r})
+	if err != nil {
+		return false, err
 	}
-	return c.distributedProxy.RemoteContains(ctx, peer, r)
+	return len(missing) == 0, nil
 }
 
 func (c *Cache) remoteMetadata(ctx context.Context, peer string, r *rspb.ResourceName) (*interfaces.CacheMetadata, error) {
@@ -1004,7 +1005,7 @@ func (c *Cache) remoteDelete(ctx context.Context, peer string, r *rspb.ResourceN
 func (c *Cache) sendFile(ctx context.Context, rn *rspb.ResourceName, dest string) error {
 	ctx, cancel := background.ExtendContextForFinalization(ctx, 10*time.Second)
 	defer cancel()
-	if exists, err := c.distributedProxy.RemoteContains(ctx, dest, rn); err == nil && exists {
+	if exists, err := c.remoteContains(ctx, dest, rn); err == nil && exists {
 		return nil
 	}
 
@@ -1186,33 +1187,14 @@ func (c *Cache) getBackfillOrders(r *rspb.ResourceName, ps *peerset.PeerSet) []*
 	}}
 }
 
-// The first contains result that finds the digest will be returned. If all
-// potential peers for the digest are exhausted, then return false.
-//
-// This is like setting READ_CONSISTENCY = ONE.
-//
-// Values found on a non-primary replica will be backfilled to the primary.
+// Contains reports whether r is in the cache. It is FindMissing for a single
+// resource, so it has the same consistency and backfill behavior.
 func (c *Cache) Contains(ctx context.Context, r *rspb.ResourceName) (bool, error) {
-	if _, found := c.getLookasideEntry(ctx, r); found {
-		return true, nil
+	missing, err := c.FindMissing(findmissing.ContextWithPurpose(ctx, repb.FindMissingBlobsRequest_CONTAINS), []*rspb.ResourceName{r})
+	if err != nil {
+		return false, err
 	}
-	ps := c.readPeers(r)
-	for peer := ps.GetNextPeer(); peer != ""; peer = ps.GetNextPeer() {
-		exists, err := c.remoteContains(ctx, peer, r)
-		if err == nil {
-			if exists {
-				c.log.CtxDebugf(ctx, "Contains(%q) found on peer %q", r.GetDigest(), peer)
-				c.backfillPeers(ctx, c.getBackfillOrders(r, ps))
-				return exists, err
-			}
-			c.log.CtxDebugf(ctx, "Contains(%q) not found on peer %q (err: %+v)", r.GetDigest(), peer, err)
-			continue
-		}
-
-		// Got an error -- mark this peer as failed and try the next one.
-		ps.MarkPeerAsFailed(peer)
-	}
-	return false, nil
+	return len(missing) == 0, nil
 }
 
 func (c *Cache) Metadata(ctx context.Context, r *rspb.ResourceName) (*interfaces.CacheMetadata, error) {
@@ -1326,6 +1308,13 @@ func (c *Cache) findMissingOnAllReplicas(ctx context.Context, hashResources map[
 	return present, missing, nil
 }
 
+// FindMissing returns the digests of the resources that are not in the cache.
+//
+// By default this is like READ_CONSISTENCY = ONE: a resource is present if it
+// is in the lookaside cache or on any one of its read peers. If the request
+// requires quorum (see findmissing.RequiresQuorum), it must instead be on a
+// majority of its write replicas. Replicas found to lack a digest that
+// another peer has are backfilled.
 func (c *Cache) FindMissing(ctx context.Context, resources []*rspb.ResourceName) ([]*repb.Digest, error) {
 	if len(resources) == 0 {
 		return nil, nil
