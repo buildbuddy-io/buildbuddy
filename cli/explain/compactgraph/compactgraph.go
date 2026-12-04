@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
@@ -20,6 +21,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protodelim"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	spawnproto "github.com/buildbuddy-io/buildbuddy/proto/spawn"
 )
@@ -314,12 +316,21 @@ func Diff(old, new *CompactGraph) (*spawn_diff.DiffResult, error) {
 			}
 		}
 		if result.localChange || !foundTransitiveCause {
-			if len(result.invalidates) > 0 {
-				// result.invalidates isn't modified after this point as the spawns are visited in topological order.
-				diffWG.Go(func() {
-					result.spawnDiff.GetModified().TransitivelyInvalidated = flattenInvalidates(result.invalidates, isExecOutputPath(output))
-				})
-			}
+			// result.invalidates isn't modified after this point as the spawns are visited in topological order.
+			diffWG.Go(func() {
+				m := result.spawnDiff.GetModified()
+				impact := computeTransitiveImpact(result.invalidates, isExecOutputPath(output))
+				if len(impact.invalidates) > 0 {
+					m.TransitivelyInvalidated = impact.invalidates
+				}
+				uncachedExecutionTime := impact.uncachedExecutionTime
+				if !spawn.CacheHit {
+					uncachedExecutionTime += spawn.ExecutionTime
+				}
+				if uncachedExecutionTime > 0 {
+					m.UncachedExecutionTime = durationpb.New(uncachedExecutionTime)
+				}
+			})
 			spawnDiffs = append(spawnDiffs, result.spawnDiff)
 		}
 	}
@@ -332,13 +343,53 @@ func Diff(old, new *CompactGraph) (*spawn_diff.DiffResult, error) {
 	}, nil
 }
 
-// flattenInvalidates flattens a tree of Spawn nodes into a deduplicated map of mnemonic to count of transitively
-// invalidated spawns.
-// Mnemonics of spawns are suffixed with " (as tool)" if the invalidating spawn is a tool and the invalidated spawn is
-// not, that is, if the dependency path crosses an edge with an "exec" transition (ignoring "exec" transitions on
-// targets that are already in the "exec" configuration).
-func flattenInvalidates(invalidates []any, isTool bool) map[string]uint32 {
-	transitivelyInvalidated := make(map[string]uint32)
+type transitiveImpact struct {
+	// invalidates maps mnemonics of transitively invalidated spawns to the count of such spawns.
+	// Mnemonics of spawns are suffixed with " (as tool)" if the invalidating spawn is a tool and the invalidated spawn is
+	// not, that is, if the dependency path crosses an edge with an "exec" transition (ignoring "exec" transitions on
+	// targets that are already in the "exec" configuration).
+	invalidates map[string]uint32
+	// uncachedExecutionTime is the total wall time spent executing the transitively invalidated spawns that weren't
+	// cache hits.
+	uncachedExecutionTime time.Duration
+}
+
+// SortByImpact sorts the given diffs stably so that modified spawns come last, ordered by decreasing impact: primarily
+// the execution time of the uncached spawns they are responsible for, including themselves, and secondarily the number
+// of spawns they transitively invalidated, which also provides an order for logs without timing information.
+func SortByImpact(spawnDiffs []*spawn_diff.SpawnDiff) {
+	slices.SortStableFunc(spawnDiffs, func(a, b *spawn_diff.SpawnDiff) int {
+		_, aIsModified := a.Diff.(*spawn_diff.SpawnDiff_Modified)
+		_, bIsModified := b.Diff.(*spawn_diff.SpawnDiff_Modified)
+		if aIsModified != bIsModified {
+			if aIsModified {
+				return 1
+			}
+			return -1
+		}
+		if !aIsModified {
+			return 0
+		}
+		return cmp.Or(
+			cmp.Compare(b.GetModified().GetUncachedExecutionTime().AsDuration(), a.GetModified().GetUncachedExecutionTime().AsDuration()),
+			cmp.Compare(countInvalidated(b.GetModified()), countInvalidated(a.GetModified())),
+		)
+	})
+}
+
+// countInvalidated returns the total number of spawns transitively invalidated by the given modified spawn.
+func countInvalidated(m *spawn_diff.Modified) uint32 {
+	var count uint32
+	for _, c := range m.GetTransitivelyInvalidated() {
+		count += c
+	}
+	return count
+}
+
+// computeTransitiveImpact flattens a tree of transitively invalidated Spawn nodes into their deduplicated impact.
+func computeTransitiveImpact(invalidates []any, isTool bool) transitiveImpact {
+	var impact transitiveImpact
+	impact.invalidates = make(map[string]uint32)
 	spawnsSeen := make(map[*Spawn]struct{})
 	slicesSeen := make(map[*any]struct{})
 	toVisit := invalidates
@@ -353,7 +404,10 @@ func flattenInvalidates(invalidates []any, isTool bool) map[string]uint32 {
 				if isTool && !isExecOutputPath(n.PrimaryOutputPath()) {
 					suffix = " (as tool)"
 				}
-				transitivelyInvalidated[n.Mnemonic+suffix]++
+				impact.invalidates[n.Mnemonic+suffix]++
+				if !n.CacheHit {
+					impact.uncachedExecutionTime += n.ExecutionTime
+				}
 			}
 		case []any:
 			// The invalidates argument and any slices it transitively references are reachable and not modified while
@@ -367,7 +421,7 @@ func flattenInvalidates(invalidates []any, isTool bool) map[string]uint32 {
 			log.Fatalf("unexpected type in invalidates: %T", n)
 		}
 	}
-	return transitivelyInvalidated
+	return impact
 }
 
 func diffSettings(old, new *globalSettings) []string {

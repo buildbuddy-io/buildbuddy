@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
 	"github.com/buildbuddy-io/buildbuddy/cli/explain/compactgraph"
@@ -220,6 +221,7 @@ func Diff(oldPath, newPath string, nondeterministicOnly bool) (*spawn_diff.DiffR
 	if err != nil {
 		return nil, err
 	}
+	compactgraph.SortByImpact(result.SpawnDiffs)
 	if nondeterministicOnly {
 		result.SpawnDiffs = filterNondeterministicSpawns(result.SpawnDiffs)
 	}
@@ -334,6 +336,7 @@ func WriteText(w io.Writer, diffResult *spawn_diff.DiffResult, verbose bool) {
 func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 	// Diffs come in the order "old only", "new only", then "modified".
 	var oldOnly, newOnly map[string]uint32
+	var withExecutionTime []*spawn_diff.SpawnDiff
 	previousState := initialState
 	// Append a nil diff as a sentinel to ensure the final state is processed.
 	for _, d := range append(diffs, nil) {
@@ -415,8 +418,42 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 				writeMnemonicCounts(w, td.Modified.TransitivelyInvalidated, "    ")
 			}
 			_, _ = fmt.Fprintln(w)
+			if td.Modified.GetUncachedExecutionTime().AsDuration() > 0 {
+				withExecutionTime = append(withExecutionTime, d)
+			}
 		}
 	}
+	writeExecutionTimeByCause(w, withExecutionTime, verbose)
+}
+
+// maxCausesByExecutionTime is the number of causes listed by execution time unless --verbose is passed.
+const maxCausesByExecutionTime = 10
+
+// writeExecutionTimeByCause summarizes the execution time attributed to each of the given modified spawns, which
+// includes the spawns they transitively invalidated. The diffs are expected to be sorted by decreasing impact.
+func writeExecutionTimeByCause(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
+	if len(diffs) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(w, "execution time by cause:")
+	for i, d := range diffs {
+		if !verbose && i == maxCausesByExecutionTime {
+			_, _ = fmt.Fprintf(w, "  ... and %d more (pass --verbose to see all)\n", len(diffs)-i)
+			break
+		}
+		label := d.TargetLabel
+		if label == "" {
+			label = "<unknown target>"
+		}
+		_, _ = fmt.Fprintf(w, "  %8s %s %s\n", formatDuration(d.GetModified().GetUncachedExecutionTime().AsDuration()), d.Mnemonic, label)
+	}
+}
+
+func formatDuration(d time.Duration) string {
+	if d >= time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return d.Round(time.Millisecond).String()
 }
 
 func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, indent string) {
