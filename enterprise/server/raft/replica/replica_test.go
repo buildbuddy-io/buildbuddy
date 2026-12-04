@@ -1731,6 +1731,92 @@ func TestClearStateBeforeApplySnapshot(t *testing.T) {
 	require.True(t, status.IsNotFoundError(err), "CommitTransaction should return NotFound error")
 }
 
+func TestRecoverFromSnapshotMappedRangeLock(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prepared=%t", prepared), func(t *testing.T) {
+			source := testutil.NewTestingReplica(t, 1, 1)
+			destination := testutil.NewTestingReplica(t, 1, 2)
+			for _, repl := range []*testutil.TestingReplica{source, destination} {
+				_, err := repl.Open(make(chan struct{}))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, repl.Close()) })
+			}
+
+			rd := &rfpb.RangeDescriptor{
+				Start:      keys.Key("a"),
+				End:        keys.Key("z"),
+				RangeId:    1,
+				Generation: 1,
+			}
+			splitRD := rd.CloneVT()
+			splitRD.End = keys.Key("m")
+			splitRD.Generation++
+			rdBuf, err := proto.Marshal(splitRD)
+			require.NoError(t, err)
+			// Lock the mapped range without taking a per-key lock on "foo".
+			prepare, err := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+				Kv: &rfpb.KV{Key: constants.LocalRangeKey, Value: rdBuf},
+			}).SetLockMappedRange(true).ToProto()
+			require.NoError(t, err)
+			write := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+				Kv: &rfpb.KV{Key: []byte("foo"), Value: []byte("after-recovery")},
+			})
+
+			// Both replicas apply the same prefix, ending with a prepared txn.
+			oldTXID := []byte("old-txn")
+			for _, repl := range []*testutil.TestingReplica{source, destination} {
+				em := newEntryMaker(t)
+				writeLocalRangeDescriptor(t, em, repl.Replica, rd)
+				require.NoError(t, applyTransaction(t, em, repl.Replica, oldTXID, prepare))
+				rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(write)})
+				require.NoError(t, err)
+				require.True(t, status.IsUnavailableError(rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()))
+			}
+
+			// Only the source advances past the old txn. Its snapshot either
+			// has no range lock or has a range lock owned by a new txn.
+			em := newEntryMaker(t)
+			require.NoError(t, applyTransaction(t, em, source.Replica, oldTXID, &rfpb.BatchCmdRequest{
+				FinalizeOperation:  rfpb.FinalizeOperation_ROLLBACK.Enum(),
+				TxnFinalizedAtUsec: time.Now().UnixMicro(),
+			}))
+			newTXID := []byte("new-txn")
+			if prepared {
+				require.NoError(t, applyTransaction(t, em, source.Replica, newTXID, prepare))
+			}
+			snapshot, err := source.PrepareSnapshot()
+			require.NoError(t, err)
+			var buf bytes.Buffer
+			require.NoError(t, source.SaveSnapshot(snapshot, &buf, nil))
+			require.NoError(t, destination.RecoverFromSnapshot(&buf, nil))
+			index, err := destination.LastAppliedIndex()
+			require.NoError(t, err)
+			require.Equal(t, em.index, index)
+			verifyReplicaHasLocalRange(t, destination, rd)
+
+			rsp, err := destination.Update([]dbsm.Entry{em.makeEntry(write)})
+			require.NoError(t, err)
+			writeErr := rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()
+			if prepared {
+				require.True(t, status.IsUnavailableError(writeErr), "got %v", writeErr)
+				_, err := directRead(t, destination, []byte("foo"))
+				require.True(t, status.IsNotFoundError(err), "rejected write must not persist")
+				require.NoError(t, applyTransaction(t, em, destination.Replica, newTXID, &rfpb.BatchCmdRequest{
+					FinalizeOperation: rfpb.FinalizeOperation_COMMIT.Enum(),
+				}))
+				verifyReplicaHasLocalRange(t, destination, splitRD)
+				rsp, err = destination.Update([]dbsm.Entry{em.makeEntry(write)})
+				require.NoError(t, err)
+				writeErr = rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()
+			}
+			require.NoError(t, writeErr)
+			read, err := directRead(t, destination, []byte("foo"))
+			require.NoError(t, err)
+			require.Equal(t, []byte("after-recovery"), read.GetKv().GetValue())
+		})
+	}
+}
+
 func TestReplicaFileWriteDelete(t *testing.T) {
 	fs := filestore.New()
 	repl := testutil.NewTestingReplica(t, 1, 1)

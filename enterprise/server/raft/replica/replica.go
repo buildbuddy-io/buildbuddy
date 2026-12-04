@@ -713,6 +713,7 @@ func (sm *Replica) clearInMemoryReplicaState() {
 	}
 	sm.prepared = make(map[string]pebble.Batch)
 	sm.lockedKeys = make(map[string][]byte)
+	sm.mappedRangeLockingTXID = nil
 	sm.lastAppliedIndex = 0
 }
 
