@@ -1862,6 +1862,25 @@ type skipFetchFixture struct {
 	splitRootBlob, splitChildBlob *rspb.ResourceName
 }
 
+// makePointersLegacy replaces every pointer with what older servers wrote.
+func (c *treeCacheSpy) makePointersLegacy(ctx context.Context, t *testing.T) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, rn := range c.pointerRNs {
+		buf, err := proto.Marshal(&repb.ActionResult{
+			OutputFiles: []*repb.OutputFile{{Path: digest.TreeCacheRemoteInstanceName, Digest: c.pointers[i].GetTreeCacheDigest()}},
+		})
+		require.NoError(t, err)
+		require.NoError(t, c.Cache.Set(ctx, rn, buf))
+	}
+}
+
+func (c *treeCacheSpy) blobWrite(i int) *capb.TreeCache {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.blobWrites[i]
+}
+
 func setupSkipFetch(t *testing.T) *skipFetchFixture {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	// Only the roots of the depth-10 trees are large enough to be cached.
@@ -1946,16 +1965,7 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	require.Len(t, want.subtrees, 1)
 
-	// Rewrite every pointer exactly as older servers write it.
-	f.spy.mu.Lock()
-	for i, rn := range f.spy.pointerRNs {
-		buf, err := proto.Marshal(&repb.ActionResult{
-			OutputFiles: []*repb.OutputFile{{Path: digest.TreeCacheRemoteInstanceName, Digest: f.spy.pointers[i].GetTreeCacheDigest()}},
-		})
-		require.NoError(t, err)
-		require.NoError(t, f.cache.Set(f.ctx, rn, buf))
-	}
-	f.spy.mu.Unlock()
+	f.spy.makePointersLegacy(f.ctx, t)
 	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 
 	f.spy.resetCounts()
@@ -1966,6 +1976,74 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	assert.Positive(t, gets)
 	assert.Zero(t, findMissing)
 	assert.Equal(t, pointers, f.spy.pointerCount(), "legacy pointers are not rewritten")
+}
+
+func TestGetTree_RewritesLegacyTreeCacheEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		splittingMinSize int
+		setup            func(t *testing.T) *skipFetchFixture
+	}{
+		{"unsplit", 10000, setupSkipFetch},
+		{"split", 1000, setupSplitSkipFetch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "cache.tree_cache_splitting_min_size", tc.splittingMinSize)
+			f := tc.setup(t)
+			flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
+			flags.Set(t, "cache.tree_cache_dedupe_entries", true)
+			f.spy.makePointersLegacy(f.ctx, t)
+
+			flags.Set(t, "cache.tree_cache_legacy_rewrite_probability", 1.0)
+			pointers := f.spy.pointerCount()
+			legacyHits := testmetrics.CounterValue(t, metrics.TreeCacheLegacyHitCount)
+			legacy := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
+			require.Len(t, legacy.subtrees, 1)
+			assert.Equal(t, 1.0, testmetrics.CounterValue(t, metrics.TreeCacheLegacyHitCount)-legacyHits)
+			f.spy.waitForPointers(t, pointers+1)
+
+			// The rewritten entry can be skipped, isn't rewritten again, and is complete.
+			f.spy.resetCounts()
+			got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
+			gets, findMissing := f.spy.counts()
+			require.Len(t, got.subtrees, 1)
+			assert.Zero(t, gets)
+			assert.Positive(t, findMissing)
+			assert.Equal(t, 1.0, testmetrics.CounterValue(t, metrics.TreeCacheLegacyHitCount)-legacyHits)
+			f.assertCompleteTree(t, f.rootDigest2, got)
+		})
+	}
+}
+
+func TestGetTree_RewriteOfLegacyTreeCacheEntryDedupes(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
+	flags.Set(t, "cache.tree_cache_dedupe_entries", false)
+	te := testenv.GetTestEnv(t)
+	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
+	require.NoError(t, err)
+	mc, err := memory_cache.NewMemoryCache(1000000000)
+	require.NoError(t, err)
+	spy := &treeCacheSpy{Cache: mc}
+	te.SetCache(spy)
+	clientConn := runCASServer(ctx, t, te)
+	bsClient := bspb.NewByteStreamClient(clientConn)
+	casClient := repb.NewContentAddressableStorageClient(clientConn)
+
+	shared, _ := cas.MakeTree(ctx, t, bsClient, "", 1, 1)
+	n := uploadDirOf(ctx, t, bsClient, dirNode("a", shared), dirNode("b", shared))
+	top := uploadDirOf(ctx, t, bsClient, dirNode("n", n))
+	want := readTreeHashes(ctx, t, casClient, top)
+	spy.waitForPointers(t, 1)
+	require.Len(t, spy.blobWrite(0).GetChildren(), 5)
+	spy.makePointersLegacy(ctx, t)
+
+	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
+	flags.Set(t, "cache.tree_cache_dedupe_entries", true)
+	flags.Set(t, "cache.tree_cache_legacy_rewrite_probability", 1.0)
+	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, top))
+	spy.waitForPointers(t, 2)
+	assert.Len(t, spy.blobWrite(1).GetChildren(), 3)
+	assert.Equal(t, distinct(want), readTreeHashes(ctx, t, casClient, top))
 }
 
 // Tests a rollback scenario where newer servers have written TreeCachePointer protos, but
