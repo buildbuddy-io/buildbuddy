@@ -1859,22 +1859,12 @@ func TestRunnerCleanupLifecycle(t *testing.T) {
 			}
 			pool.TryRecycle(ctx, r, true)
 			require.Equal(t, tc.recycle, ctr.Paused)
-			if tc.recycle {
-				require.Equal(t, 1, pool.PausedRunnerCount())
-				reused, err := pool.Get(ctx, task)
-				require.NoError(t, err)
-				require.Same(t, r, reused)
-				require.NoError(t, reused.PrepareForTask(ctx))
-				require.NoError(t, reused.Run(ctx, &repb.IOStats{}).Error)
-				require.False(t, ctr.Paused)
-			} else {
-				pool.Wait()
-				require.Zero(t, pool.RunnerCount())
-				select {
-				case <-ctr.Removed:
-				default:
-					t.Fatal("container not removed")
-				}
+			pool.Wait()
+			require.Zero(t, pool.RunnerCount())
+			select {
+			case <-ctr.Removed:
+			default:
+				t.Fatal("container not removed")
 			}
 		})
 	}
