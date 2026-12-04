@@ -18,6 +18,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/sender"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/store"
 	"github.com/buildbuddy-io/buildbuddy/server/gossip"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/mockgcs"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
@@ -161,6 +162,9 @@ func (sf *StoreFactory) RecreateStore(t *testing.T, ts *TestingStore) {
 		FileStorer:        fileStorer,
 		GossipManager:     ts.gm,
 	}
+	if ts.wrapGossip != nil {
+		serverConfig.GossipManager = ts.wrapGossip(ts.gm)
+	}
 
 	store, err := store.New(te, serverConfig,
 		store.WithNodeRegistryFactory(nrf),
@@ -184,6 +188,11 @@ type StoreOptions struct {
 
 	// CrashablePebble lets Crash drop unsynced Pebble writes, preserving Raft logs.
 	CrashablePebble bool
+
+	// WrapGossip, if set, wraps the gossip service passed to the store. The
+	// node registry still uses the unwrapped gossip manager because
+	// RecreateStore installs its own node registry factory.
+	WrapGossip func(interfaces.GossipService) interfaces.GossipService
 }
 
 // newCrashableFS syncs dir and its parents so they survive CrashClone.
@@ -221,6 +230,7 @@ func (sf *StoreFactory) NewStore(t *testing.T, opts StoreOptions) *TestingStore 
 		nhid:             id.String(),
 		Zone:             opts.Zone,
 		GRPCServerConfig: opts.GrpcServerConfig,
+		wrapGossip:       opts.WrapGossip,
 	}
 	if opts.CrashablePebble {
 		ts.pebbleFS = newCrashableFS(t, ts.RootDir)
@@ -278,6 +288,7 @@ type TestingStore struct {
 	GRPCServerConfig grpc_server.GRPCServerConfig
 	GossipAddress    string
 	closed           bool
+	wrapGossip       func(interfaces.GossipService) interfaces.GossipService
 
 	pebbleFS *vfs.MemFS
 }
