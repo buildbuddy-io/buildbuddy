@@ -82,6 +82,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"github.com/buildbuddy-io/buildbuddy/server/xcode"
 	"github.com/go-redis/redis/v8"
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -1092,7 +1093,8 @@ func (r *Env) waitForExecutorRegistration() {
 type CacheProxyOptions struct {
 	// EnvModifier modifies the proxy environment before registering services.
 	// Use this to replace the default cache (e.g., with a pebble cache).
-	EnvModifier func(env *testenv.TestEnv)
+	EnvModifier          func(env *testenv.TestEnv)
+	IPRulesEnforcerClock clockwork.Clock
 }
 
 type CacheProxy struct {
@@ -1134,7 +1136,14 @@ func (r *Env) AddCacheProxyWithOptions(opts *CacheProxyOptions) *CacheProxy {
 	}
 
 	require.NoError(r.t, clientidentity.Register(proxyEnv))
-	require.NoError(r.t, ip_rules_enforcer.Register(proxyEnv))
+	if opts.IPRulesEnforcerClock != nil {
+		realClock := proxyEnv.GetClock()
+		proxyEnv.SetClock(opts.IPRulesEnforcerClock)
+		require.NoError(r.t, ip_rules_enforcer.Register(proxyEnv))
+		proxyEnv.SetClock(realClock)
+	} else {
+		require.NoError(r.t, ip_rules_enforcer.Register(proxyEnv))
+	}
 
 	// Dial a connection to the app that includes client identity interceptors,
 	// similar to what the real cache proxy does with DialInternal, but using

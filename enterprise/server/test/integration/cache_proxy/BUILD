@@ -14,7 +14,6 @@ go_test(
         "//enterprise/server/capabilities_server_proxy",
         "//enterprise/server/clientidentity",
         "//enterprise/server/content_addressable_storage_server_proxy",
-        "//enterprise/server/ip_rules_enforcer",
         "//enterprise/server/local_crypter",
         "//enterprise/server/test/integration/remote_execution/rbetest",
         "//proto:buildbuddy_service_go_proto",

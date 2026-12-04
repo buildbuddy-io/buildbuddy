@@ -25,7 +25,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/capabilities_server_proxy"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/clientidentity"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/content_addressable_storage_server_proxy"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/ip_rules_enforcer"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/local_crypter"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/test/integration/remote_execution/rbetest"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -735,12 +734,7 @@ func TestIPRulesRefresh(t *testing.T) {
 	enableIPRules(t, bbs, adminCtx, rbe.GroupID1, ipA)
 	fakeClock := clockwork.NewFakeClock()
 	cas := rbe.AddCacheProxyWithOptions(&rbetest.CacheProxyOptions{
-		EnvModifier: func(env *testenv.TestEnv) {
-			realClock := env.GetClock()
-			env.SetClock(fakeClock)
-			require.NoError(t, ip_rules_enforcer.Register(env))
-			env.SetClock(realClock)
-		},
+		IPRulesEnforcerClock: fakeClock,
 	}).GetContentAddressableStorageClient()
 
 	findMissingFrom := func(ip string) error {
@@ -773,7 +767,11 @@ func TestIPRulesRefresh(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	fakeClock.BlockUntil(1)
+	require.NoError(t, findMissingFrom(ipA))
+	require.True(t, status.IsPermissionDeniedError(findMissingFrom(ipB)))
+	blockCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, fakeClock.BlockUntilContext(blockCtx, 1))
 	fakeClock.Advance(6 * time.Minute)
 	require.Eventually(t, func() bool {
 		return findMissingFrom(ipB) == nil && status.IsPermissionDeniedError(findMissingFrom(ipA))
