@@ -26,6 +26,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/background"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bytebufferpool"
+	"github.com/buildbuddy-io/buildbuddy/server/util/cacheopts"
 	"github.com/buildbuddy-io/buildbuddy/server/util/capabilities"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cdc"
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
@@ -63,9 +64,10 @@ var (
 	getTreeSubtreeSupport     = flag.Bool("cache.get_tree_subtree_support", true, "If true, respect the 'send_cache_subtrees' field on GetTree")
 	getTreeSubtreeMinDirCount = flag.Int("cache.get_tree_subtree_min_dir_count", 10, "The minimum number of directory children a subtree must have before we're willing to tell the client to cache it (inclusive).")
 
-	treeCacheSeed                 = expflag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
-	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
-	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
+	treeCacheSeed                      = expflag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
+	getTreeSkipCachedSubtreeFetch      = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
+	treeCacheDedupeEntries             = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
+	treeCachePointerNearestReplicaOnly = expflag.Bool("cache.tree_cache_pointer_nearest_replica_only", false, "If true, tree cache pointer lookups ask only the nearest replica, so a pointer held only by a farther replica reads as a miss.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
 )
@@ -826,8 +828,12 @@ func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.C
 
 // Reads a pointer (TreeCachePointer proto) from the cache.
 // Currently contains a fallback for legacy cache entries, which were stored as ActionResults.
-func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName) (*digest.ResourceName, *capb.TreeCachePointer, error) {
-	pointerBuf, err := s.cache.Get(ctx, treeCachePointer.ToProto())
+func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName, nearestReplicaOnly bool) (*digest.ResourceName, *capb.TreeCachePointer, error) {
+	pointerCtx := ctx
+	if nearestReplicaOnly {
+		pointerCtx = cacheopts.WithMaxReadReplicas(ctx, 1)
+	}
+	pointerBuf, err := s.cache.Get(pointerCtx, treeCachePointer.ToProto())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -853,7 +859,7 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 // If allowed (by skipReadAllowed), and if the cached directory is large enough, the contents are
 // not actually read, and a digest is returned instead. Otherwise, the blob is read and returned in
 // the hit.
-func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed bool) (*treeCacheHit, error) {
+func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed, nearestReplicaOnly bool) (*treeCacheHit, error) {
 	levelLabel := fmt.Sprintf("%d", min(level, 12))
 	miss := func() (*treeCacheHit, error) {
 		metrics.TreeCacheLookupCount.With(prometheus.Labels{
@@ -863,7 +869,7 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 		return nil, status.NotFoundErrorf("tree-cache-not-found")
 	}
 
-	treeCacheRN, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer)
+	treeCacheRN, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer, nearestReplicaOnly)
 	if err != nil {
 		return miss()
 	}
@@ -1075,6 +1081,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	skipSubtreeFetch := subtreesRequested && getTreeSkipCachedSubtreeFetch.Get(ctx)
 	// Evaluated once: a request must not mix seeds.
 	seed := treeCacheSeed.Get(ctx)
+	nearestReplicaOnly := treeCachePointerNearestReplicaOnly.Get(ctx)
 
 	var fetch func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error)
 	fetch = func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error) {
@@ -1092,7 +1099,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			// The root is never sent as a digest.
 			digestAllowed := subtreesRequested && level > 0
 			skipReadAllowed := digestAllowed && skipSubtreeFetch && !contentsNeeded
-			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, skipReadAllowed); err == nil {
+			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, skipReadAllowed, nearestReplicaOnly); err == nil {
 				return &fetchResult{
 					mainDirectories: hit.dirs,
 					cachedRoot:      hit.rn,
