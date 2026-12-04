@@ -367,7 +367,6 @@ func TestActionDigest(t *testing.T) {
 		"//pkg:remotable Genrule",
 		"//pkg:cacheable Genrule",
 		"//pkg:timeout_test TestRunner",
-		"//pkg:timeout_test TestRunner (XML generation)",
 	}, slices.Collect(maps.Keys(diffs)))
 
 	{
@@ -382,14 +381,12 @@ func TestActionDigest(t *testing.T) {
 		assert.NotEqual(t, d.GetOld().GetHash(), d.GetNew().GetHash())
 	}
 	{
-		// The timeout is part of the action digest and thus reported rather than an unexplained digest change.
+		// The timeout is part of the action digest and thus reported rather than an unexplained digest change. The
+		// TEST_TIMEOUT env var of both the test and the XML generation spawn is implied by it.
 		sd := diffs["//pkg:timeout_test TestRunner"]
-		require.Len(t, sd.GetModified().GetDiffs(), 2)
-		env := sd.GetModified().GetDiffs()[0].GetEnv()
-		require.NotNil(t, env)
-		assert.Equal(t, map[string]string{"TEST_TIMEOUT": "60"}, env.GetOldChanged())
-		assert.Equal(t, map[string]string{"TEST_TIMEOUT": "120"}, env.GetNewChanged())
-		timeout := sd.GetModified().GetDiffs()[1].GetTimeout()
+		assert.Equal(t, map[string]uint32{"TestRunner (XML generation)": 1}, sd.GetModified().GetTransitivelyInvalidated())
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		timeout := sd.GetModified().GetDiffs()[0].GetTimeout()
 		require.NotNil(t, timeout)
 		assert.Equal(t, time.Minute, timeout.GetOld().AsDuration())
 		assert.Equal(t, 2*time.Minute, timeout.GetNew().AsDuration())

@@ -592,6 +592,7 @@ type Spawn struct {
 }
 
 const testRunnerXmlGeneration = "TestRunner (XML generation)"
+const testTimeoutEnv = "TEST_TIMEOUT"
 const testRunnerCoverageCollection = "TestRunner (coverage collection)"
 
 // Names of environment variables whose set of values is expected to be closer
