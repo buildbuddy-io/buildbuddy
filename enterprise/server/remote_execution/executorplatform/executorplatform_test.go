@@ -9,10 +9,12 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/clientidentity"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_env"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
@@ -467,6 +469,101 @@ func TestApplyOverrides_PersistentVolumesExperiment(t *testing.T) {
 	want, err := platform.ParsePersistentVolumes("cache:/tmp/.cache", "other:/other")
 	require.NoError(t, err)
 	require.Equal(t, want, platformProps.PersistentVolumes)
+}
+
+func TestApplyOverrides_LazyInputsExperiment(t *testing.T) {
+	expflag.SetFlagProvider(expflag.NewContextProvider())
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
+	flags.Set(t, "executor.enable_vfs", true)
+	for _, tc := range []struct {
+		name           string
+		experimentOn   bool
+		isolationType  platform.ContainerType
+		props          map[string]string
+		arguments      []string
+		wantLazyInputs bool
+		wantEnableVFS  bool
+	}{
+		{
+			name:           "FirecrackerTask_LazyInputsReplaceVFS",
+			experimentOn:   true,
+			isolationType:  platform.FirecrackerContainerType,
+			props:          map[string]string{"enable-vfs": "true"},
+			arguments:      []string{"true"},
+			wantLazyInputs: true,
+			wantEnableVFS:  false,
+		},
+		{
+			name:           "ExperimentOff_NoLazyInputs",
+			experimentOn:   false,
+			isolationType:  platform.FirecrackerContainerType,
+			props:          map[string]string{"enable-vfs": "true"},
+			arguments:      []string{"true"},
+			wantLazyInputs: false,
+			wantEnableVFS:  true,
+		},
+		{
+			name:           "PodmanTask_NoLazyInputs",
+			experimentOn:   true,
+			isolationType:  platform.PodmanContainerType,
+			props:          map[string]string{"enable-vfs": "true"},
+			arguments:      []string{"true"},
+			wantLazyInputs: false,
+			wantEnableVFS:  true,
+		},
+		{
+			name:           "PreserveWorkspace_NoLazyInputs",
+			experimentOn:   true,
+			isolationType:  platform.FirecrackerContainerType,
+			props:          map[string]string{"enable-vfs": "true", "preserve-workspace": "true"},
+			arguments:      []string{"true"},
+			wantLazyInputs: false,
+			wantEnableVFS:  true,
+		},
+		{
+			name:           "CIRunnerTask_NoLazyInputs",
+			experimentOn:   true,
+			isolationType:  platform.FirecrackerContainerType,
+			props:          map[string]string{"enable-vfs": "true"},
+			arguments:      []string{"./" + platform.CIRunnerExecutableBaseName},
+			wantLazyInputs: false,
+			wantEnableVFS:  true,
+		},
+		{
+			name:           "PersistentWorker_NoLazyInputs",
+			experimentOn:   true,
+			isolationType:  platform.FirecrackerContainerType,
+			props:          map[string]string{"enable-vfs": "true", "persistentWorkerKey": "worker"},
+			arguments:      []string{"true"},
+			wantLazyInputs: false,
+			wantEnableVFS:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plat := &repb.Platform{Properties: []*repb.Platform_Property{
+				{Name: "workload-isolation-type", Value: string(tc.isolationType)},
+			}}
+			for name, value := range tc.props {
+				plat.Properties = append(plat.Properties, &repb.Platform_Property{Name: name, Value: value})
+			}
+			task := &repb.ExecutionTask{Command: &repb.Command{Arguments: tc.arguments, Platform: plat}}
+			platformProps, err := platform.ParseProperties(task)
+			require.NoError(t, err)
+			env := testenv.GetTestEnv(t)
+			fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1e9, false)
+			require.NoError(t, err)
+			env.SetFileCache(fc)
+			ctx := expflag.ContextWithEvaluatedFlags(t.Context(), []*expb.EvaluatedFlag{
+				{Name: execution_experiments.FirecrackerVEXT4LazyInputsEnabled.Name(), Variant: "treatment", Value: &expb.EvaluatedFlag_BoolValue{BoolValue: tc.experimentOn}},
+			})
+
+			err = ApplyOverrides(ctx, env, podmanAndFirecracker, platformProps, task)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantLazyInputs, platformProps.LazyInputs)
+			require.Equal(t, tc.wantEnableVFS, platformProps.EnableVFS)
+		})
+	}
 }
 
 func TestEnvAndArgOverrides(t *testing.T) {

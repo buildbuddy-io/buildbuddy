@@ -56,6 +56,8 @@ var (
 	FirecrackerGuestKvmClock = register(expflag.Bool("executor.firecracker_guest_kvm_clock", false, "If true, boot Firecracker guests with kvm-clock as the clocksource instead of the TSC, and stop passing tsc=reliable."))
 	SnapshotSalt             = register(expflag.String("executor.firecracker_snapshot_salt", "", "Can be set to invalidate all existing Firecracker snapshots, forcing new workloads to start from a clean VM."))
 	FirecrackerVEXT4Enabled  = register(expflag.Bool("executor.firecracker_vext4_enabled", false, "If true, serve each Firecracker workspace disk as a virtual ext4 (VEXT4) image. The executor writes only the filesystem metadata to the image file, and serves file contents to the VM from the workspace directory when the guest reads them, instead of copying the workspace into an image with mke2fs.", flag.Internal))
+	// See executorplatform.ApplyOverrides for the tasks that this applies to.
+	FirecrackerVEXT4LazyInputsEnabled = register(expflag.Bool("executor.firecracker_vext4_lazy_inputs_enabled", false, "If true, create Firecracker workspace disks as virtual ext4 (VEXT4) images of the action's input tree, and fetch each input file when the guest first reads it, instead of downloading every input before the action starts.", flag.Internal))
 )
 
 type protoGetter interface {

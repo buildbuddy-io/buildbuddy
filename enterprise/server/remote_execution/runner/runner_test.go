@@ -750,6 +750,30 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 	require.Equal(t, workspace.InputPrefetchModeAll, r.Workspace.Opts.InputPrefetchMode)
 }
 
+func TestNewRunner_LazyInputs_PrefetchesWithoutVFS(t *testing.T) {
+	env := newTestEnv(t)
+	p := &pool{
+		env:       env,
+		buildRoot: testfs.MakeTempDir(t),
+		overrideProvider: providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+			return bare.NewBareCommandContainer(&bare.Opts{}), nil
+		}),
+	}
+	props := &platform.Properties{
+		LazyInputs:            true,
+		InputPrefetchMode:     platform.InputPrefetchModeNone,
+		WorkloadIsolationType: string(platform.FirecrackerContainerType),
+	}
+	r, err := p.newRunner(t.Context(), &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, newTask())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, r.Remove(context.Background()))
+	})
+
+	require.False(t, r.Workspace.Opts.UseVFS)
+	require.Equal(t, workspace.InputPrefetchModeNone, r.Workspace.Opts.InputPrefetchMode)
+}
+
 // Returns containers that only consume disk resources when paused (like firecracker).
 type DiskOnlyContainerProvider struct{}
 

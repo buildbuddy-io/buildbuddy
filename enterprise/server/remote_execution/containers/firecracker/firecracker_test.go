@@ -617,6 +617,107 @@ func TestFirecrackerRunVFSDownloadError(t *testing.T) {
 	require.Contains(t, string(res.Stderr), "Input/output error")
 }
 
+func TestFirecrackerRun_LazyInputs_ServesInputsAndCopiesOutputs(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, inputResource, inputContents)
+	require.NoError(t, err)
+	cmd := &repb.Command{
+		Arguments:   []string{"sh", "-c", "cat input.txt; printf result > out/result.txt; printf ignored > ignored.txt"},
+		OutputFiles: []string{"out/result.txt"},
+	}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	// There's no prefetcher, so the container downloads the input when the
+	// guest reads it.
+	c.SetLazyInputs(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+		OutputFiles: cmd.GetOutputFiles(),
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, res.Error)
+	require.Equal(t, 0, res.ExitCode)
+	require.Equal(t, inputContents, res.Stdout)
+	require.Equal(t, "result", testfs.ReadFileAsString(t, workDir, "out/result.txt"))
+	// The input never reaches the workspace directory, and only the declared
+	// outputs are copied back to it.
+	_, err = os.Stat(filepath.Join(workDir, "input.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(filepath.Join(workDir, "ignored.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	// The input isn't in the cache, and the command ignores the read error and
+	// exits successfully. The result must still have the download error.
+	inputResource, _ := testdigest.RandomCASResourceBuf(t, 32)
+	cmd := &repb.Command{Arguments: []string{"sh", "-c", "cat input.txt || true"}}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	c.SetLazyInputs(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.True(t, status.IsFailedPreconditionError(res.Error), "%v", res.Error)
+	require.Equal(t, commandutil.NoExitCode, res.ExitCode)
+	require.Contains(t, string(res.Stderr), "Input/output error")
+}
+
 func TestFirecrackerLifecycle(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})
