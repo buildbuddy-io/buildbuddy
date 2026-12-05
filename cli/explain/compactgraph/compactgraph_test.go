@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"os"
 	"path"
+	"slices"
 	"testing"
 	"time"
 
@@ -350,6 +352,62 @@ func TestExecPropertiesChange(t *testing.T) {
 		"old_and_new": "new",
 		"new_only":    "new_only",
 	}, d.GetExecProperties().GetNewChanged())
+}
+
+func TestActionDigest(t *testing.T) {
+	spawnDiffs := diffLogs(t, "action_digest", "8.1.0")
+	diffs := make(map[string]*spawn_diff.SpawnDiff)
+	for _, sd := range spawnDiffs {
+		diffs[sd.TargetLabel+" "+sd.Mnemonic] = sd
+	}
+	// //pkg:scrubbed isn't reported since its args only changed in a way that doesn't affect its action digest.
+	// //pkg:downstream has the same action digest since //pkg:salted produced the same output.
+	require.ElementsMatch(t, []string{
+		"//pkg:salted Genrule",
+		"//pkg:remotable Genrule",
+		"//pkg:cacheable Genrule",
+		"//pkg:timeout_test TestRunner",
+	}, slices.Collect(maps.Keys(diffs)))
+
+	{
+		sd := diffs["//pkg:salted Genrule"]
+		assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/salted.out$", sd.PrimaryOutput)
+		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		d := sd.GetModified().GetDiffs()[0].GetActionDigest()
+		require.NotNil(t, d)
+		assert.NotEmpty(t, d.GetOld().GetHash())
+		assert.NotEmpty(t, d.GetNew().GetHash())
+		assert.NotEqual(t, d.GetOld().GetHash(), d.GetNew().GetHash())
+	}
+	{
+		// The timeout is part of the action digest and thus reported rather than an unexplained digest change. The
+		// TEST_TIMEOUT env var of both the test and the XML generation spawn is implied by it.
+		sd := diffs["//pkg:timeout_test TestRunner"]
+		assert.Equal(t, map[string]uint32{"TestRunner (XML generation)": 1}, sd.GetModified().GetTransitivelyInvalidated())
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		timeout := sd.GetModified().GetDiffs()[0].GetTimeout()
+		require.NotNil(t, timeout)
+		assert.Equal(t, time.Minute, timeout.GetOld().AsDuration())
+		assert.Equal(t, 2*time.Minute, timeout.GetNew().AsDuration())
+	}
+	{
+		sd := diffs["//pkg:remotable Genrule"]
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		d := sd.GetModified().GetDiffs()[0].GetRemotable()
+		require.NotNil(t, d)
+		assert.True(t, d.GetOld())
+		assert.False(t, d.GetNew())
+	}
+	{
+		// The spawn also stopped being remote cacheable, which isn't reported separately since it's implied.
+		sd := diffs["//pkg:cacheable Genrule"]
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		d := sd.GetModified().GetDiffs()[0].GetCacheable()
+		require.NotNil(t, d)
+		assert.True(t, d.GetOld())
+		assert.False(t, d.GetNew())
+	}
 }
 
 func TestTransitiveInvalidation(t *testing.T) {

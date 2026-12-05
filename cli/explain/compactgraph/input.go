@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
 	"github.com/buildbuddy-io/buildbuddy/proto/spawn"
@@ -581,9 +582,17 @@ type Spawn struct {
 	Tools          *InputSet
 	Outputs        []Input
 	ExitCode       int32
+	// Only set for test spawns.
+	Timeout         time.Duration
+	Remotable       bool
+	Cacheable       bool
+	RemoteCacheable bool
+	// The action digest, which is only known if a disk or remote cache was used.
+	Digest *spawn.Digest
 }
 
 const testRunnerXmlGeneration = "TestRunner (XML generation)"
+const testTimeoutEnv = "TEST_TIMEOUT"
 const testRunnerCoverageCollection = "TestRunner (coverage collection)"
 
 // Names of environment variables whose set of values is expected to be closer
@@ -711,16 +720,21 @@ func protoToSpawn(s *spawn.ExecLogEntry_Spawn, previousInputs map[uint32]Input, 
 	}
 
 	return &Spawn{
-		Mnemonic:       mnemonic,
-		TargetLabel:    s.TargetLabel,
-		Args:           s.Args,
-		ParamFiles:     paramFiles,
-		Env:            env,
-		ExecProperties: execProperties,
-		Inputs:         inputs,
-		Tools:          previousInputs[s.ToolSetId].(*InputSet),
-		Outputs:        outputs,
-		ExitCode:       s.ExitCode,
+		Mnemonic:        mnemonic,
+		TargetLabel:     s.TargetLabel,
+		Args:            s.Args,
+		ParamFiles:      paramFiles,
+		Env:             env,
+		ExecProperties:  execProperties,
+		Inputs:          inputs,
+		Tools:           previousInputs[s.ToolSetId].(*InputSet),
+		Outputs:         outputs,
+		ExitCode:        s.ExitCode,
+		Timeout:         time.Duration(s.TimeoutMillis) * time.Millisecond,
+		Remotable:       s.Remotable,
+		Cacheable:       s.Cacheable,
+		RemoteCacheable: s.RemoteCacheable,
+		Digest:          s.Digest,
 	}, outputPaths
 }
 

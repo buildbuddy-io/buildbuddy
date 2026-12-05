@@ -466,6 +466,9 @@ func writeSingleDiff(w io.Writer, diff *spawn_diff.Diff) {
 	case *spawn_diff.Diff_ExecProperties:
 		_, _ = fmt.Fprintln(w, "  exec properties changed:")
 		writeDictDiff(w, d.ExecProperties)
+	case *spawn_diff.Diff_ActionDigest:
+		_, _ = fmt.Fprintln(w, "  action digest changed (cause not recorded in the execution log):")
+		_, _ = fmt.Fprintf(w, "    %s/%d -> %s/%d\n", d.ActionDigest.GetOld().GetHash(), d.ActionDigest.GetOld().GetSizeBytes(), d.ActionDigest.GetNew().GetHash(), d.ActionDigest.GetNew().GetSizeBytes())
 	case *spawn_diff.Diff_Args:
 		_, _ = fmt.Fprintln(w, "  args changed:")
 		writeListDiff(w, d.Args)
@@ -481,6 +484,14 @@ func writeSingleDiff(w io.Writer, diff *spawn_diff.Diff) {
 	case *spawn_diff.Diff_OutputContents:
 		_, _ = fmt.Fprintln(w, "  outputs changed (action is non-hermetic):")
 		writeFileSetDiff(w, d.OutputContents)
+	case *spawn_diff.Diff_Timeout:
+		_, _ = fmt.Fprintf(w, "  timeout changed: %s -> %s\n", d.Timeout.GetOld().AsDuration(), d.Timeout.GetNew().AsDuration())
+	case *spawn_diff.Diff_Remotable:
+		_, _ = fmt.Fprintf(w, "  remotable changed: %t -> %t\n", d.Remotable.GetOld(), d.Remotable.GetNew())
+	case *spawn_diff.Diff_Cacheable:
+		_, _ = fmt.Fprintf(w, "  cacheable changed: %t -> %t\n", d.Cacheable.GetOld(), d.Cacheable.GetNew())
+	case *spawn_diff.Diff_RemoteCacheable:
+		_, _ = fmt.Fprintf(w, "  remote cacheable changed: %t -> %t\n", d.RemoteCacheable.GetOld(), d.RemoteCacheable.GetNew())
 	case *spawn_diff.Diff_ExitCode:
 		_, _ = fmt.Fprintf(w, "  exit code changed (action is flaky): %d -> %d\n", d.ExitCode.Old, d.ExitCode.New)
 	default:
