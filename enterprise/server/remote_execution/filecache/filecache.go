@@ -493,6 +493,9 @@ func (c *fileCache) scanDir() {
 	fileCount := 0
 	scanStart := time.Now()
 	walkFn := func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -511,7 +514,8 @@ func (c *fileCache) scanDir() {
 			return nil
 		}
 		if err := c.addFileWithKeyPrefix(keyPrefix, node, path); err != nil {
-			if status.IsInvalidArgumentError(err) {
+			// Skip invalid names and entries removed since the walk found them.
+			if status.IsInvalidArgumentError(err) || status.IsNotFoundError(err) {
 				return nil
 			}
 			// Any errors here are unexpected - this addFileWithKeyPrefix call should
