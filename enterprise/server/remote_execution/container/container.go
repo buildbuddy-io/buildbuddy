@@ -616,6 +616,11 @@ type VM interface {
 	// SetTaskFileSystemLayout sets the VFS layout for use inside the guest.
 	SetTaskFileSystemLayout(layout *FileSystemLayout)
 
+	// SetLazyInputs makes the next Exec create the workspace from the input
+	// tree in layout, and fetch each input file when the guest first reads
+	// it, instead of copying the workspace directory.
+	SetLazyInputs(layout *FileSystemLayout)
+
 	// SnapshotDebugString returns a string representing the cache key used for
 	// VM snapshots, if applicable.
 	SnapshotDebugString(ctx context.Context) string

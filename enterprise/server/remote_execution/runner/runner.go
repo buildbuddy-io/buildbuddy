@@ -345,6 +345,13 @@ func (r *taskRunner) DownloadInputs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if r.PlatformProperties.LazyInputs {
+		// The workspace directory has no input files, so the container serves
+		// them from the file cache instead.
+		if vm, ok := r.Container.Delegate.(container.VM); ok {
+			vm.SetLazyInputs(layout)
+		}
+	}
 	if err := r.Workspace.CreateOutputDirs(); err != nil {
 		return status.UnavailableErrorf("Error creating output directory: %s", err)
 	}
@@ -1388,7 +1395,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	}
 	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
 	var inputPrefetchMode workspace.InputPrefetchMode
-	if props.EnableVFS {
+	if props.EnableVFS || props.LazyInputs {
 		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
 	}
 	wsOpts := &workspace.Opts{
@@ -1402,7 +1409,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	// We only pool workspaces if all of these are true:
 	//  - The executor.workspace_pool.enabled experiment is on for the task.
 	//  - It's a "normal," ephemeral action workspace (non-FUSE, non-overlayfs,
-	//    non-recycled, not preserved).
+	//    non-recycled, not preserved, with its inputs on the host).
 	//  - It's a hardlinked workspace, not copy-on-write, with a file cache.
 	//    When the workspace returns to the pool, we only detect inputs that
 	//    the task added, removed or replaced, not inputs that it wrote to in
@@ -1419,7 +1426,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	//    the same rule as for runner recycling, since on a shared executor,
 	//    unrelated users can send anonymous tasks under one group.
 	if p.workspacePool != nil && execution_experiments.WorkspacePoolEnabled.Get(ctx) &&
-		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS &&
+		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS && !props.LazyInputs &&
 		!filecache.ClonesInputs(ctx) && p.env.GetFileCache() != nil &&
 		slices.Contains(workspacePoolIsolationTypes, platform.ContainerType(props.WorkloadIsolationType)) &&
 		(key.GetGroupId() != "" || container.AnonymousRecyclingEnabled()) {

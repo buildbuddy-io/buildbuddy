@@ -312,7 +312,11 @@ type Properties struct {
 
 	EnableVFS         bool
 	InputPrefetchMode string
-	IncludeSecrets    bool
+	// LazyInputs is set by the executor, not by a platform property. If true,
+	// the workspace directory on the host has no input files, and the
+	// container fetches each input file when the task first reads it.
+	LazyInputs     bool
+	IncludeSecrets bool
 	// EnvSecrets is a list of specific secret names to inject as env vars.
 	// Takes precedence over IncludeSecrets for targeted injection.
 	EnvSecrets []string

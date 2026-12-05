@@ -1003,6 +1003,12 @@ type FirecrackerContainer struct {
 	// points at it until we detach the workspace in Pause, Remove, or the next
 	// Exec.
 	workspaceVBD *vbd.FS
+	// lazyInputs is the layout of the current task if the task has lazy
+	// inputs. See SetLazyInputs.
+	lazyInputs *container.FileSystemLayout
+	// lazyInputFiles opens the input files that the workspace image serves,
+	// when the current task has lazy inputs.
+	lazyInputFiles *vfs_server.CASFiles
 
 	uffdHandler *uffd.Handler
 	memoryStore *copy_on_write.COWStore
@@ -1969,6 +1975,9 @@ func (c *FirecrackerContainer) createWorkspaceImage(ctx context.Context, workspa
 // and mounts it with VBD. The image file at imagePath only contains metadata.
 // File contents are served from workspaceDir when the guest reads them.
 // Returns the image size in bytes.
+//
+// If the task has lazy inputs, createVEXT4WorkspaceImage creates the image
+// from the input tree instead, and ignores workspaceDir.
 func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, workspaceDir, imagePath string) (int64, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -1986,9 +1995,20 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	if err := os.RemoveAll(imagePath); err != nil {
 		return 0, status.WrapError(err, "delete existing workspace disk image")
 	}
-	store, err := vext4.DirectoryToImage(ctx, workspaceDir, imagePath, *workspaceDiskSlackSpaceMB*1e6)
-	if err != nil {
-		return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
+	c.lazyInputFiles = nil
+	var store *vext4.Store
+	if c.lazyInputs != nil {
+		s, err := c.inputTreeToImage(ctx, imagePath)
+		if err != nil {
+			return 0, status.WrapError(err, "convert input tree to VEXT4 image")
+		}
+		store = s
+	} else {
+		s, err := vext4.DirectoryToImage(ctx, workspaceDir, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+		if err != nil {
+			return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
+		}
+		store = s
 	}
 	d, err := vbd.New(store)
 	if err != nil {
@@ -2004,6 +2024,30 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	c.workspaceStore = store
 	c.workspaceVBD = d
 	return store.SizeBytes()
+}
+
+// inputTreeToImage creates a VEXT4 image of the input tree of the current task,
+// with the output directories added. The returned Store opens each input file
+// from the file cache when the guest reads it, and downloads the file first if
+// the file cache doesn't have it.
+func (c *FirecrackerContainer) inputTreeToImage(ctx context.Context, imagePath string) (*vext4.Store, error) {
+	layout := c.lazyInputs
+	dirs, err := vfs_server.OutputDirectories(layout)
+	if err != nil {
+		return nil, err
+	}
+	files := vfs_server.NewCASFiles(c.env, layout, layout.InputFetcher)
+	// The guest only reads the workspace while Exec runs, so the Store can
+	// download files with the ctx of Exec.
+	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+		return files.Open(ctx, path, node)
+	}
+	store, err := vext4.InputTreeToImage(ctx, layout.Inputs, layout.DigestFunction, dirs, openFile, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+	if err != nil {
+		return nil, err
+	}
+	c.lazyInputFiles = files
+	return store, nil
 }
 
 // detachVEXT4Workspace points the workspace drive at an empty file, then
@@ -2133,7 +2177,7 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	// chrootRelativeImagePath is the file that backs the workspace drive.
 	chrootRelativeImagePath := workspaceFSName
 	var imageSizeBytes int64
-	if execution_experiments.FirecrackerVEXT4Enabled.Get(ctx) {
+	if c.lazyInputs != nil || execution_experiments.FirecrackerVEXT4Enabled.Get(ctx) {
 		sizeBytes, err := c.createVEXT4WorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path)
 		if err != nil {
 			return status.WrapError(err, "failed to create workspace image")
@@ -2757,6 +2801,10 @@ func (c *FirecrackerContainer) cleanupNetworking(ctx context.Context) error {
 
 func (c *FirecrackerContainer) SetTaskFileSystemLayout(fsLayout *container.FileSystemLayout) {
 	c.fsLayout = fsLayout
+}
+
+func (c *FirecrackerContainer) SetLazyInputs(layout *container.FileSystemLayout) {
+	c.lazyInputs = layout
 }
 
 func (c *FirecrackerContainer) IsolationType() string {
@@ -3826,11 +3874,18 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetrics.VmExecReadySignalReceived = c.vmExec.readySignalReceived
 		result.VMMetrics.GuestKernelImageHash = c.vmConfig.GetGuestKernelVersion()
 
-		// If a VFS (FUSE) download failed, always return that as the command
-		// error so that the task can be retried (even if the task ignored the
-		// FS error and succeeded, it may have produced an incorrect result).
+		// If a VFS (FUSE) or lazy input download failed, always return that as
+		// the command error so that the task can be retried (even if the task
+		// ignored the FS error and succeeded, it may have produced an incorrect
+		// result).
 		if c.fsLayout != nil && c.vfsServer != nil {
 			if err := c.vfsServer.TaskError(); err != nil {
+				result.Error = err
+				result.ExitCode = commandutil.NoExitCode
+			}
+		}
+		if c.lazyInputFiles != nil {
+			if err := c.lazyInputFiles.TaskError(); err != nil {
 				result.Error = err
 				result.ExitCode = commandutil.NoExitCode
 			}

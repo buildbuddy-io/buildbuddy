@@ -337,6 +337,27 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 		return status.InvalidArgumentErrorf("The requested workload isolation type %q is unsupported by this executor. Supported types: %s)", platformProps.WorkloadIsolationType, executorProps.SupportedIsolationTypes)
 	}
 
+	// With lazy inputs, the Firecracker workspace image contains only the
+	// input tree and the output directories, and the executor fetches each
+	// input file into the file cache when the guest first reads it. Tasks
+	// whose workspace needs anything else don't get lazy inputs:
+	//   - preserve-workspace keeps the files of earlier tasks in the workspace;
+	//   - the executor can add the CI runner binary to the workspace of CI
+	//     runner tasks;
+	//   - persistent workers read flagfiles from the workspace directory on
+	//     the host.
+	// Lazy inputs replace guest VFS for the tasks they apply to, so those
+	// tasks ignore enable-vfs.
+	if platformProps.WorkloadIsolationType == string(platform.FirecrackerContainerType) &&
+		execution_experiments.FirecrackerVEXT4LazyInputsEnabled.Get(ctx) &&
+		env.GetFileCache() != nil &&
+		!platformProps.PreserveWorkspace &&
+		!platform.IsCIRunner(command, platform.GetProto(task.GetAction(), command)) &&
+		!platformProps.PersistentWorker && platformProps.PersistentWorkerKey == "" {
+		platformProps.LazyInputs = true
+		platformProps.EnableVFS = false
+	}
+
 	if platformProps.WorkloadIsolationType == string(platform.FirecrackerContainerType) && platformProps.RecycleRunner {
 		if salt := execution_experiments.SnapshotSalt.Get(ctx); salt != "" {
 			// Include the salt in the platform hash used for snapshot and runner keys.
