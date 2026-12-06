@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,42 +25,12 @@ import (
 
 func TestJavaNoopImplChange_7_3_1(t *testing.T) {
 	spawnDiffs := diffLogs(t, "java_noop_impl_change", "7.3.1")
-	require.Len(t, spawnDiffs, 3)
+	require.Len(t, spawnDiffs, 2)
 
-	{
-		sd := spawnDiffs[0]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Javac", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
+	assertLibCompileGroup(t, spawnDiffs[0], "Turbine", nil)
 
 	{
 		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib-hjar.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Turbine", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
-
-	{
-		sd := spawnDiffs[2]
 		assert.Regexp(t, "^bazel-out/[^/]+/testlogs/src/test/java/com/example/lib/lib_test/test.log$", sd.PrimaryOutput)
 		assert.Equal(t, "//src/test/java/com/example/lib:lib_test", sd.TargetLabel)
 		assert.Equal(t, "TestRunner", sd.Mnemonic)
@@ -76,7 +47,7 @@ func TestJavaNoopImplChange_7_3_1(t *testing.T) {
 
 func TestJavaNoopImplChange_8_0_0(t *testing.T) {
 	spawnDiffs := diffLogs(t, "java_noop_impl_change", "8.0.0")
-	require.Len(t, spawnDiffs, 3)
+	require.Len(t, spawnDiffs, 2)
 
 	{
 		sd := spawnDiffs[0]
@@ -93,77 +64,17 @@ func TestJavaNoopImplChange_8_0_0(t *testing.T) {
 		assert.Regexp(t, "^bazel-out/[^/]+/testlogs/src/test/java/com/example/lib/lib_test/test.xml$", fd.GetOldFile().GetPath())
 	}
 
-	{
-		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib-hjar.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Turbine", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
-
-	{
-		sd := spawnDiffs[2]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Javac", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
+	assertLibCompileGroup(t, spawnDiffs[1], "Javac", nil)
 }
 
 func TestJavaImplChange_7_3_1(t *testing.T) {
 	spawnDiffs := diffLogs(t, "java_impl_change", "7.3.1")
-	require.Len(t, spawnDiffs, 3)
+	require.Len(t, spawnDiffs, 2)
 
-	{
-		sd := spawnDiffs[0]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Javac", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
+	assertLibCompileGroup(t, spawnDiffs[0], "Turbine", nil)
 
 	{
 		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib-hjar.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Turbine", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
-
-	{
-		sd := spawnDiffs[2]
 		assert.Regexp(t, "^bazel-out/[^/]+/testlogs/src/test/java/com/example/lib/lib_test/test.log$", sd.PrimaryOutput)
 		assert.Equal(t, "//src/test/java/com/example/lib:lib_test", sd.TargetLabel)
 		assert.Equal(t, "TestRunner", sd.Mnemonic)
@@ -179,82 +90,22 @@ func TestJavaImplChange_7_3_1(t *testing.T) {
 }
 func TestJavaImplChange_8_0_0(t *testing.T) {
 	spawnDiffs := diffLogs(t, "java_impl_change", "8.0.0")
-	require.Len(t, spawnDiffs, 2)
+	require.Len(t, spawnDiffs, 1)
 
-	{
-		sd := spawnDiffs[0]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib-hjar.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Turbine", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
-
-	{
-		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Javac", sd.Mnemonic)
-		assert.Equal(t, map[string]uint32{
-			"Runfiles directory": 1,
-			"TestRunner":         1,
-		}, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
+	assertLibCompileGroup(t, spawnDiffs[0], "Javac", map[string]uint32{
+		"Runfiles directory": 1,
+		"TestRunner":         1,
+	})
 }
 
 func TestJavaHeaderChange_7_3_1(t *testing.T) {
 	spawnDiffs := diffLogs(t, "java_header_change", "7.3.1")
-	require.Len(t, spawnDiffs, 3)
+	require.Len(t, spawnDiffs, 2)
 
-	{
-		sd := spawnDiffs[0]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Javac", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
+	assertLibCompileGroup(t, spawnDiffs[0], "Turbine", map[string]uint32{"Javac": 2})
 
 	{
 		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib-hjar.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Turbine", sd.Mnemonic)
-		assert.Equal(t, map[string]uint32{"Javac": 2}, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
-
-	{
-		sd := spawnDiffs[2]
 		assert.Regexp(t, "^bazel-out/[^/]+/testlogs/src/test/java/com/example/lib/lib_test/test.log$", sd.PrimaryOutput)
 		assert.Equal(t, "//src/test/java/com/example/lib:lib_test", sd.TargetLabel)
 		assert.Equal(t, "TestRunner", sd.Mnemonic)
@@ -271,42 +122,13 @@ func TestJavaHeaderChange_7_3_1(t *testing.T) {
 
 func TestJavaHeaderChange_8_0_0(t *testing.T) {
 	spawnDiffs := diffLogs(t, "java_header_change", "8.0.0")
-	require.Len(t, spawnDiffs, 2)
+	require.Len(t, spawnDiffs, 1)
 
-	{
-		sd := spawnDiffs[0]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib-hjar.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Turbine", sd.Mnemonic)
-		assert.Equal(t, map[string]uint32{"Javac": 2}, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
-
-	{
-		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib.jar$", sd.PrimaryOutput)
-		assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
-		assert.Equal(t, "Javac", sd.Mnemonic)
-		assert.Equal(t, map[string]uint32{
-			"Runfiles directory": 1,
-			"TestRunner":         1,
-		}, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		d := sd.GetModified().Diffs[0]
-		require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-		require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		fd := d.GetInputContents().GetFileDiffs()[0]
-		assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
-		assert.NotNil(t, fd.GetOldFile().GetDigest())
-		assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
-	}
+	assertLibCompileGroup(t, spawnDiffs[0], "Javac", map[string]uint32{
+		"Javac":              2,
+		"Runfiles directory": 1,
+		"TestRunner":         1,
+	})
 }
 
 func TestEnvChange(t *testing.T) {
@@ -492,29 +314,24 @@ func TestTransitiveInvalidation(t *testing.T) {
 
 func TestTransitiveInvalidationForTool(t *testing.T) {
 	spawnDiffs := diffLogs(t, "transitive_invalidation_for_tool", "8.0.0")
-	require.Len(t, spawnDiffs, 2)
+	require.Len(t, spawnDiffs, 1)
 
-	{
-		sd := spawnDiffs[0]
-		assert.Regexp(t, "^bazel-out/[^/]+-fastbuild/bin/pkg/lib.out$", sd.PrimaryOutput)
-		assert.Equal(t, "//pkg:library", sd.TargetLabel)
-		assert.Equal(t, "Genrule", sd.Mnemonic)
-		assert.Equal(t, map[string]uint32{"Genrule": 1}, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		assert.Len(t, sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs(), 1)
-	}
-	{
-		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+-exec-[^/]+/bin/pkg/lib.out$", sd.PrimaryOutput)
-		assert.Equal(t, "//pkg:library", sd.TargetLabel)
-		assert.Equal(t, "Genrule", sd.Mnemonic)
-		assert.Equal(t, map[string]uint32{
-			"Genrule":           1,
-			"Genrule (as tool)": 3,
-		}, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		assert.Len(t, sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs(), 1)
-	}
+	// The changed spawn is reported once for both of its configurations. Spawns invalidated through the target
+	// configuration aren't counted as invalidated "as tool".
+	sd := spawnDiffs[0]
+	assert.Regexp(t, "^bazel-out/[^/]+-exec-[^/]+/bin/pkg/lib.out$", sd.PrimaryOutput)
+	assert.Equal(t, "//pkg:library", sd.TargetLabel)
+	assert.Equal(t, "Genrule", sd.Mnemonic)
+	assert.Equal(t, map[string]uint32{
+		"Genrule":           2,
+		"Genrule (as tool)": 2,
+	}, sd.GetModified().GetTransitivelyInvalidated())
+	require.Len(t, sd.GetModified().GetSimilarSpawns(), 1)
+	similar := sd.GetModified().GetSimilarSpawns()[0]
+	assert.Regexp(t, "^bazel-out/[^/]+-fastbuild/bin/pkg/lib.out$", similar.GetPrimaryOutput())
+	assert.Equal(t, "//pkg:library", similar.GetTargetLabel())
+	require.Len(t, sd.GetModified().GetDiffs(), 1)
+	assert.Len(t, sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs(), 1)
 }
 
 func TestNonHermetic(t *testing.T) {
@@ -896,60 +713,27 @@ func TestEmptyVsNonempty(t *testing.T) {
 
 func TestChainOfLocalChanges(t *testing.T) {
 	spawnDiffs := diffLogs(t, "chain_of_local_changes", "8.1.0")
-	require.Len(t, spawnDiffs, 3)
+	// All three spawns have the same local change, so they are reported as a single group represented by the most
+	// upstream one. The changed inputs of gen2 and gen3 are explained by gen1 and gen2, respectively.
+	require.Len(t, spawnDiffs, 1)
 
-	{
-		sd := spawnDiffs[0]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/out3$", sd.PrimaryOutput)
-		assert.Equal(t, "//pkg:gen3", sd.TargetLabel)
-		assert.Equal(t, "Genrule", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 2)
-		{
-			d := sd.GetModified().Diffs[0]
-			require.IsType(t, &spawn_diff.Diff_Env{}, d.Diff)
-			assert.Equal(t, d.GetEnv().GetOldChanged(), map[string]string{"FOO": "old"})
-			assert.Equal(t, d.GetEnv().GetNewChanged(), map[string]string{"FOO": "new"})
-		}
-		{
-			d := sd.GetModified().Diffs[1]
-			require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-			assert.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		}
-	}
-	{
-		sd := spawnDiffs[1]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/out2$", sd.PrimaryOutput)
-		assert.Equal(t, "//pkg:gen2", sd.TargetLabel)
-		assert.Equal(t, "Genrule", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 2)
-		{
-			d := sd.GetModified().Diffs[0]
-			require.IsType(t, &spawn_diff.Diff_Env{}, d.Diff)
-			assert.Equal(t, d.GetEnv().GetOldChanged(), map[string]string{"FOO": "old"})
-			assert.Equal(t, d.GetEnv().GetNewChanged(), map[string]string{"FOO": "new"})
-		}
-		{
-			d := sd.GetModified().Diffs[1]
-			require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
-			assert.Len(t, d.GetInputContents().GetFileDiffs(), 1)
-		}
-	}
-	{
-		sd := spawnDiffs[2]
-		assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/out1$", sd.PrimaryOutput)
-		assert.Equal(t, "//pkg:gen1", sd.TargetLabel)
-		assert.Equal(t, "Genrule", sd.Mnemonic)
-		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
-		require.Len(t, sd.GetModified().GetDiffs(), 1)
-		{
-			d := sd.GetModified().Diffs[0]
-			require.IsType(t, &spawn_diff.Diff_Env{}, d.Diff)
-			assert.Equal(t, d.GetEnv().GetOldChanged(), map[string]string{"FOO": "old"})
-			assert.Equal(t, d.GetEnv().GetNewChanged(), map[string]string{"FOO": "new"})
-		}
-	}
+	sd := spawnDiffs[0]
+	assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/out1$", sd.PrimaryOutput)
+	assert.Equal(t, "//pkg:gen1", sd.TargetLabel)
+	assert.Equal(t, "Genrule", sd.Mnemonic)
+	assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
+	require.Len(t, sd.GetModified().GetDiffs(), 1)
+	d := sd.GetModified().Diffs[0]
+	require.IsType(t, &spawn_diff.Diff_Env{}, d.Diff)
+	assert.Equal(t, map[string]string{"FOO": "old"}, d.GetEnv().GetOldChanged())
+	assert.Equal(t, map[string]string{"FOO": "new"}, d.GetEnv().GetNewChanged())
+	similar := sd.GetModified().GetSimilarSpawns()
+	require.Len(t, similar, 2)
+	assert.Equal(t, "//pkg:gen2", similar[0].GetTargetLabel())
+	assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/out2$", similar[0].GetPrimaryOutput())
+	assert.Equal(t, "//pkg:gen3", similar[1].GetTargetLabel())
+	assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/out3$", similar[1].GetPrimaryOutput())
+	assert.Positive(t, sd.GetModified().GetUncachedExecutionTime().AsDuration())
 }
 
 func TestParamFileContents(t *testing.T) {
@@ -1053,6 +837,27 @@ func digest(content string) *spawn.Digest {
 	}
 }
 
+func TestArgsChange(t *testing.T) {
+	spawnDiffs := diffLogs(t, "args_change", "8.1.0")
+	require.Len(t, spawnDiffs, 1)
+
+	// Both spawns gained the same arg, so they are grouped even though the args next to it differ.
+	sd := spawnDiffs[0]
+	assert.Equal(t, "Copy", sd.Mnemonic)
+	require.Len(t, sd.GetModified().GetSimilarSpawns(), 1)
+	similar := sd.GetModified().GetSimilarSpawns()[0]
+	assert.ElementsMatch(t, []string{"//pkg:a", "//pkg:b"}, []string{sd.TargetLabel, similar.GetTargetLabel()})
+	require.Len(t, sd.GetModified().GetDiffs(), 1)
+	args := sd.GetModified().GetDiffs()[0].GetArgs()
+	require.NotNil(t, args)
+	prefixLength, suffixLength := int(args.GetCommonPrefixLength()), int(args.GetCommonSuffixLength())
+	assert.Empty(t, args.GetOld()[prefixLength:len(args.GetOld())-suffixLength])
+	require.Equal(t, []string{"-DFOO"}, args.GetNew()[prefixLength:len(args.GetNew())-suffixLength])
+	// The args are those of the representative spawn.
+	assert.Equal(t, "--flag", args.GetNew()[prefixLength-1])
+	assert.Equal(t, "pkg/"+strings.TrimPrefix(sd.TargetLabel, "//pkg:")+".txt", args.GetNew()[prefixLength+1])
+}
+
 // assertArgsDiff asserts that exactly one argument differs, that it contains the given substrings and the lengths of
 // the common prefix and suffix.
 func assertArgsDiff(t *testing.T, d *spawn_diff.ListDiff, oldSubstring, newSubstring string, commonPrefixLength, commonSuffixLength int) {
@@ -1065,4 +870,32 @@ func assertArgsDiff(t *testing.T, d *spawn_diff.ListDiff, oldSubstring, newSubst
 	assert.Equal(t, d.GetOld()[commonPrefixLength+1:], d.GetNew()[commonPrefixLength+1:])
 	assert.Contains(t, d.GetOld()[commonPrefixLength], oldSubstring)
 	assert.Contains(t, d.GetNew()[commonPrefixLength], newSubstring)
+}
+
+// assertLibCompileGroup asserts that the given diff is the group of the Javac and Turbine spawns of
+// //src/main/java/com/example/lib, whose only change is Lib.java.
+func assertLibCompileGroup(t *testing.T, sd *spawn_diff.SpawnDiff, representativeMnemonic string, transitivelyInvalidated map[string]uint32) {
+	t.Helper()
+	outputs := map[string]string{
+		"Javac":   "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib.jar$",
+		"Turbine": "^bazel-out/[^/]+/bin/src/main/java/com/example/lib/liblib-hjar.jar$",
+	}
+	similarMnemonic := map[string]string{"Javac": "Turbine", "Turbine": "Javac"}[representativeMnemonic]
+	assert.Regexp(t, outputs[representativeMnemonic], sd.PrimaryOutput)
+	assert.Equal(t, "//src/main/java/com/example/lib:lib", sd.TargetLabel)
+	assert.Equal(t, representativeMnemonic, sd.Mnemonic)
+	assert.Equal(t, transitivelyInvalidated, sd.GetModified().GetTransitivelyInvalidated())
+	require.Len(t, sd.GetModified().GetSimilarSpawns(), 1)
+	similar := sd.GetModified().GetSimilarSpawns()[0]
+	assert.Regexp(t, outputs[similarMnemonic], similar.GetPrimaryOutput())
+	assert.Equal(t, "//src/main/java/com/example/lib:lib", similar.GetTargetLabel())
+	assert.Equal(t, similarMnemonic, similar.GetMnemonic())
+	require.Len(t, sd.GetModified().GetDiffs(), 1)
+	d := sd.GetModified().Diffs[0]
+	require.IsType(t, &spawn_diff.Diff_InputContents{}, d.Diff)
+	require.Len(t, d.GetInputContents().GetFileDiffs(), 1)
+	fd := d.GetInputContents().GetFileDiffs()[0]
+	assert.Equal(t, "src/main/java/com/example/lib/Lib.java", fd.GetOldFile().GetPath())
+	assert.NotNil(t, fd.GetOldFile().GetDigest())
+	assert.NotEqual(t, fd.GetOldFile().GetDigest().GetHash(), fd.GetNewFile().GetDigest().GetHash())
 }

@@ -26,16 +26,18 @@ func runfilePath(t *testing.T, rlocationPath string) string {
 }
 
 // The two compact execution logs are for builds of the same two genrule
-// targets but with different output contents, so we expect bb explain to
-// report both spawns as modified.
+// targets whose only changed inputs are the workspace status files, so we
+// expect bb explain to report them as a single group of modified spawns.
 func assertExpectedDiff(t *testing.T, result *spawn_diff.DiffResult) {
-	require.Len(t, result.GetSpawnDiffs(), 2)
-	var labels []string
-	for _, sd := range result.GetSpawnDiffs() {
-		labels = append(labels, sd.GetTargetLabel())
-		assert.Equal(t, "Genrule", sd.GetMnemonic())
-		assert.NotNil(t, sd.GetModified(), "expected spawn %q to be modified", sd.GetTargetLabel())
-		assert.NotEmpty(t, sd.GetModified().GetDiffs(), "expected spawn %q to have at least one diff", sd.GetTargetLabel())
+	require.Len(t, result.GetSpawnDiffs(), 1)
+	sd := result.GetSpawnDiffs()[0]
+	assert.Equal(t, "Genrule", sd.GetMnemonic())
+	require.NotNil(t, sd.GetModified(), "expected spawn %q to be modified", sd.GetTargetLabel())
+	assert.NotEmpty(t, sd.GetModified().GetDiffs(), "expected spawn %q to have at least one diff", sd.GetTargetLabel())
+	labels := []string{sd.GetTargetLabel()}
+	for _, similar := range sd.GetModified().GetSimilarSpawns() {
+		labels = append(labels, similar.GetTargetLabel())
+		assert.Equal(t, "Genrule", similar.GetMnemonic())
 	}
 	assert.ElementsMatch(t, []string{
 		"//server/version:populate_commit",

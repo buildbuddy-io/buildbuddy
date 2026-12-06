@@ -39,6 +39,17 @@ message Modified {
   // The total execution wall time of this spawn and the spawns it
   // transitively invalidated, excluding cache hits.
   google.protobuf.Duration uncached_execution_time = 4;
+  // Other spawns that changed in the same way as this one, ignoring changes
+  // to inputs produced by other changed spawns. If non-empty, diffs only
+  // contains the changes shared by all these spawns and the fields above
+  // describe the impact of all of them.
+  repeated SpawnRef similar_spawns = 5;
+}
+
+message SpawnRef {
+  string primary_output = 1;
+  string target_label = 2;
+  string mnemonic = 3;
 }
 
 message Diff {
