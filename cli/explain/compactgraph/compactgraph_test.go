@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protodelim"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func TestJavaNoopImplChange_7_3_1(t *testing.T) {
@@ -428,6 +429,41 @@ func TestActionDigest(t *testing.T) {
 	}
 }
 
+func TestSortByImpact(t *testing.T) {
+	modified := func(label string, uncachedExecutionTime time.Duration, transitivelyInvalidated map[string]uint32) *spawn_diff.SpawnDiff {
+		m := &spawn_diff.Modified{TransitivelyInvalidated: transitivelyInvalidated}
+		if uncachedExecutionTime > 0 {
+			m.UncachedExecutionTime = durationpb.New(uncachedExecutionTime)
+		}
+		return &spawn_diff.SpawnDiff{TargetLabel: label, Diff: &spawn_diff.SpawnDiff_Modified{Modified: m}}
+	}
+	spawnDiffs := []*spawn_diff.SpawnDiff{
+		modified("//:fast", time.Second, map[string]uint32{"Genrule": 10}),
+		{TargetLabel: "//:old_only", Diff: &spawn_diff.SpawnDiff_OldOnly{OldOnly: &spawn_diff.OldOnly{}}},
+		modified("//:no_time_few", 0, map[string]uint32{"Genrule": 4}),
+		{TargetLabel: "//:new_only", Diff: &spawn_diff.SpawnDiff_NewOnly{NewOnly: &spawn_diff.NewOnly{}}},
+		modified("//:slow", time.Minute, nil),
+		modified("//:no_time_many", 0, map[string]uint32{"Genrule": 2, "CppCompile": 3}),
+		modified("//:fast_same", time.Second, map[string]uint32{"Genrule": 10}),
+	}
+
+	compactgraph.SortByImpact(spawnDiffs)
+
+	var labels []string
+	for _, sd := range spawnDiffs {
+		labels = append(labels, sd.TargetLabel)
+	}
+	assert.Equal(t, []string{
+		"//:old_only",
+		"//:new_only",
+		"//:slow",
+		"//:fast",
+		"//:fast_same",
+		"//:no_time_many",
+		"//:no_time_few",
+	}, labels)
+}
+
 func TestTransitiveInvalidation(t *testing.T) {
 	spawnDiffs := diffLogs(t, "transitive_invalidation", "8.0.0")
 	require.Len(t, spawnDiffs, 2)
@@ -438,6 +474,7 @@ func TestTransitiveInvalidation(t *testing.T) {
 		assert.Equal(t, "//pkg:direct1", sd.TargetLabel)
 		assert.Equal(t, "Genrule", sd.Mnemonic)
 		assert.Equal(t, map[string]uint32{"Genrule": 3}, sd.GetModified().GetTransitivelyInvalidated())
+		assert.Positive(t, sd.GetModified().GetUncachedExecutionTime().AsDuration())
 		require.Len(t, sd.GetModified().GetDiffs(), 1)
 		assert.Len(t, sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs(), 1)
 	}
@@ -447,6 +484,7 @@ func TestTransitiveInvalidation(t *testing.T) {
 		assert.Equal(t, "//pkg:direct2", sd.TargetLabel)
 		assert.Equal(t, "Genrule", sd.Mnemonic)
 		assert.Equal(t, map[string]uint32{"Genrule": 3}, sd.GetModified().GetTransitivelyInvalidated())
+		assert.Positive(t, sd.GetModified().GetUncachedExecutionTime().AsDuration())
 		require.Len(t, sd.GetModified().GetDiffs(), 1)
 		assert.Len(t, sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs(), 1)
 	}

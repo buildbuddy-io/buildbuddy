@@ -33,8 +33,12 @@ message NewOnly {
 
 message Modified {
   repeated Diff diffs = 1;
+  // The number of spawns transitively invalidated by this spawn, by mnemonic.
   map<string, uint32> transitively_invalidated = 2;
   bool expected = 3;
+  // The total execution wall time of this spawn and the spawns it
+  // transitively invalidated, excluding cache hits.
+  google.protobuf.Duration uncached_execution_time = 4;
 }
 
 message Diff {
