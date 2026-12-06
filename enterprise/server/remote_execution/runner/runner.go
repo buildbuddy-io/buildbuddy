@@ -215,6 +215,9 @@ type taskRunner struct {
 	Container *container.TracedCommandContainer
 	// Workspace holds the data which is used by this runner.
 	Workspace *workspace.Workspace
+	// lazyInputs is whether the container fetches each input file when the
+	// task first reads it. The workspace directory has no input files then.
+	lazyInputs bool
 
 	// task is the current task assigned to the runner.
 	task *repb.ExecutionTask
@@ -344,6 +347,11 @@ func (r *taskRunner) DownloadInputs(ctx context.Context) error {
 	err = r.Workspace.DownloadInputs(ctx, layout)
 	if err != nil {
 		return err
+	}
+	if r.lazyInputs {
+		if vm, ok := r.Container.Delegate.(container.VM); ok {
+			vm.SetLazyInputs(layout)
+		}
 	}
 	if err := r.Workspace.CreateOutputDirs(); err != nil {
 		return status.UnavailableErrorf("Error creating output directory: %s", err)
@@ -1386,9 +1394,14 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	if err != nil {
 		return nil, err
 	}
+	lazyInputs := lazyInputsEnabledForAction(ctx, p.env, props, st.GetExecutionTask())
+	if lazyInputs {
+		// Lazy inputs replace guest VFS, so the task ignores enable-vfs.
+		props.EnableVFS = false
+	}
 	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
 	var inputPrefetchMode workspace.InputPrefetchMode
-	if props.EnableVFS {
+	if props.EnableVFS || lazyInputs {
 		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
 	}
 	wsOpts := &workspace.Opts{
@@ -1402,7 +1415,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	// We only pool workspaces if all of these are true:
 	//  - The executor.workspace_pool.enabled experiment is on for the task.
 	//  - It's a "normal," ephemeral action workspace (non-FUSE, non-overlayfs,
-	//    non-recycled, not preserved).
+	//    non-recycled, not preserved, with its inputs on the host).
 	//  - It's a hardlinked workspace, not copy-on-write, with a file cache.
 	//    When the workspace returns to the pool, we only detect inputs that
 	//    the task added, removed or replaced, not inputs that it wrote to in
@@ -1419,7 +1432,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	//    the same rule as for runner recycling, since on a shared executor,
 	//    unrelated users can send anonymous tasks under one group.
 	if p.workspacePool != nil && execution_experiments.WorkspacePoolEnabled.Get(ctx) &&
-		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS &&
+		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS && !lazyInputs &&
 		!filecache.ClonesInputs(ctx) && p.env.GetFileCache() != nil &&
 		slices.Contains(workspacePoolIsolationTypes, platform.ContainerType(props.WorkloadIsolationType)) &&
 		(key.GetGroupId() != "" || container.AnonymousRecyclingEnabled()) {
@@ -1450,6 +1463,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 		PlatformProperties: props,
 		Container:          ctr,
 		Workspace:          ws,
+		lazyInputs:         lazyInputs,
 	}
 
 	p.mu.Lock()
@@ -1497,6 +1511,32 @@ func (p *pool) newContainer(ctx context.Context, props *platform.Properties, tas
 		return nil, err
 	}
 	return container.NewTracedCommandContainer(c), nil
+}
+
+// lazyInputsEnabledForAction returns whether the task gets lazy inputs. With
+// lazy inputs, the Firecracker workspace image contains only the input tree
+// and the output directories, and the executor fetches each input file into
+// the file cache when the guest first reads it. Tasks whose workspace needs
+// anything else don't get lazy inputs:
+//   - preserve-workspace keeps the files of earlier tasks in the workspace;
+//   - the executor can add the CI runner binary to the workspace of CI runner
+//     tasks;
+//   - persistent workers read flagfiles from the workspace directory on the
+//     host.
+func lazyInputsEnabledForAction(ctx context.Context, env environment.Env, props *platform.Properties, task *repb.ExecutionTask) bool {
+	if props.WorkloadIsolationType != string(platform.FirecrackerContainerType) {
+		return false
+	}
+	if !execution_experiments.FirecrackerVEXT4LazyInputsEnabled.Get(ctx) || env.GetFileCache() == nil {
+		return false
+	}
+	if props.PreserveWorkspace {
+		return false
+	}
+	if _, ok := persistentworker.Key(props, task.GetCommand().GetArguments()); ok {
+		return false
+	}
+	return !platform.IsCIRunner(task.GetCommand(), platform.GetProto(task.GetAction(), task.GetCommand()))
 }
 
 func isOverlayfsEnabledForAction(ctx context.Context, props *platform.Properties) (bool, error) {
