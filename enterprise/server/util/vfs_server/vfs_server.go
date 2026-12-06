@@ -22,17 +22,13 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vfscommon"
 	"github.com/buildbuddy-io/buildbuddy/server/cache/dirtools"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
-	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
-	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
-	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/random"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
-	"github.com/buildbuddy-io/buildbuddy/third_party/singleflight"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
@@ -384,11 +380,9 @@ type Server struct {
 	nodes              map[uint64]*fsNode
 	internalTaskCtx    context.Context
 	root               *fsNode
-	inputFetcher       container.InputFetcher
-	retryInputFetcher  *casFetcher
+	inputFiles         *dirtools.InputFileOpener
 	remoteInstanceName string
 	fileHandles        map[uint64]*fileHandle
-	taskError          error
 
 	// total number of CAS files in the tree.
 	casFileCount int64
@@ -428,8 +422,12 @@ func (p *Server) Path() string {
 // or nil if no download failed after retries. Prepare clears this error.
 func (p *Server) TaskError() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.taskError
+	inputFiles := p.inputFiles
+	p.mu.Unlock()
+	if inputFiles == nil {
+		return nil
+	}
+	return inputFiles.TaskError()
 }
 
 func (p *Server) generateScratchPath() (string, error) {
@@ -711,21 +709,17 @@ func (p *Server) ComputeStats() *repb.VfsStats {
 		}
 	}
 	walkNode(p.root)
-	inputFetcher := p.inputFetcher
-	retryInputFetcher := p.retryInputFetcher
+	inputFiles := p.inputFiles
 	p.mu.Unlock()
-	if statsProvider, ok := inputFetcher.(interface{ UpdateIOStats(*repb.VfsStats) }); ok {
-		statsProvider.UpdateIOStats(stats)
-	}
-	if _, ok := inputFetcher.(*casFetcher); !ok && retryInputFetcher != nil {
-		retryInputFetcher.UpdateIOStats(stats)
+	if inputFiles != nil {
+		inputFiles.UpdateIOStats(stats)
 	}
 
 	return stats
 }
 
 // Prepare is used to inform the VFS server about files that can be lazily loaded on the first open attempt.
-func (p *Server) Prepare(ctx context.Context, layout *container.FileSystemLayout, inputFetcher container.InputFetcher) (*vfscommon.InodeInvalidations, error) {
+func (p *Server) Prepare(ctx context.Context, layout *container.FileSystemLayout, inputFetcher dirtools.InputFetcher) (*vfscommon.InodeInvalidations, error) {
 	p.mu.Lock()
 	p.casFileCount = 0
 	p.casFileSizeBytes = 0
@@ -742,14 +736,8 @@ func (p *Server) Prepare(ctx context.Context, layout *container.FileSystemLayout
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	retryInputFetcher := newCASFetcher(p.env, layout.RemoteInstanceName, layout.DigestFunction)
-	if inputFetcher == nil {
-		inputFetcher = retryInputFetcher
-	}
-	p.inputFetcher = inputFetcher
-	p.retryInputFetcher = retryInputFetcher
+	p.inputFiles = dirtools.NewInputFileOpener(p.env, layout.RemoteInstanceName, layout.DigestFunction, inputFetcher)
 	p.internalTaskCtx = ctx
-	p.taskError = nil
 	return invalidatedInodes, nil
 }
 
@@ -1051,136 +1039,21 @@ func (p *Server) createFile(ctx context.Context, mode uint32, parentNode *fsNode
 	return p.createNode(fsFileNode, localFilePath, mode, parentNode, name, owner)
 }
 
-func groupIDStringFromContext(ctx context.Context) string {
-	if c, err := claims.ClaimsFromContext(ctx); err == nil {
-		return c.GroupID
+func (p *Server) inputFileOpener() (*dirtools.InputFileOpener, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inputFiles == nil {
+		return nil, status.FailedPreconditionError("no input fetcher is configured")
 	}
-	return interfaces.AuthAnonymousUser
-}
-
-var downloadDeduper = singleflight.Group[string, struct{}]{}
-
-type casFetcher struct {
-	env                environment.Env
-	remoteInstanceName string
-	digestFunction     repb.DigestFunction_Value
-
-	mu                sync.Mutex
-	fetchStart        time.Time
-	fetchesInProgress int
-
-	downloadCount     int
-	downloadDuration  time.Duration
-	downloadSizeBytes int64
-}
-
-func newCASFetcher(env environment.Env, remoteInstanceName string, digestFunction repb.DigestFunction_Value) *casFetcher {
-	return &casFetcher{
-		env:                env,
-		remoteInstanceName: remoteInstanceName,
-		digestFunction:     digestFunction,
-	}
-}
-
-func (cf *casFetcher) downloadToFileCache(ctx context.Context, node *repb.FileNode) error {
-	bsClient := cf.env.GetByteStreamClient()
-	rn := digest.NewCASResourceName(node.GetDigest(), cf.remoteInstanceName, cf.digestFunction)
-	rn.SetCompressor(repb.Compressor_ZSTD)
-	w, err := cf.env.GetFileCache().Writer(ctx, node, cf.digestFunction)
-	if err != nil {
-		return err
-	}
-	defer w.Close()
-
-	if err := cachetools.GetBlob(ctx, bsClient, rn, w); err != nil {
-		return err
-	}
-
-	if err := w.Commit(); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (cf *casFetcher) dedupeDownloadToFileCache(ctx context.Context, node *repb.FileNode) error {
-	cf.mu.Lock()
-	cf.fetchesInProgress++
-	// Don't include concurrent downloads in total fetch time.
-	// The final download duration will reflect the amount of wall time the
-	// action was blocked on CAS fetches.
-	if cf.fetchesInProgress == 1 {
-		cf.fetchStart = time.Now()
-	}
-	cf.mu.Unlock()
-
-	defer func() {
-		cf.mu.Lock()
-		cf.fetchesInProgress--
-		if cf.fetchesInProgress == 0 {
-			cf.downloadDuration += time.Since(cf.fetchStart)
-		}
-		cf.mu.Unlock()
-	}()
-
-	dedupeKey := groupIDStringFromContext(ctx) + "-" + node.GetDigest().GetHash()
-	_, _, err := downloadDeduper.Do(ctx, dedupeKey, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, cf.downloadToFileCache(ctx, node)
-	})
-	return err
-}
-
-func (cf *casFetcher) Fetch(ctx context.Context, node *repb.FileNode) error {
-	if cf.env.GetFileCache().ContainsFile(ctx, node) {
-		return nil
-	}
-
-	if err := cf.dedupeDownloadToFileCache(ctx, node); err != nil {
-		return err
-	}
-
-	cf.mu.Lock()
-	// N.B. in case of deduping, the download will be counted in the stats of
-	// all deduped actions.
-	cf.downloadCount++
-	cf.downloadSizeBytes += node.GetDigest().GetSizeBytes()
-	cf.mu.Unlock()
-	return nil
-}
-
-func (cf *casFetcher) UpdateIOStats(stats *repb.VfsStats) {
-	cf.mu.Lock()
-	defer cf.mu.Unlock()
-	stats.FileDownloadSizeBytes += cf.downloadSizeBytes
-	stats.FileDownloadCount += int64(cf.downloadCount)
-	stats.FileDownloadDurationUsec += cf.downloadDuration.Microseconds()
+	return p.inputFiles, nil
 }
 
 func (p *Server) openCASFile(ctx context.Context, node *fsNode) (*os.File, error) {
-	p.mu.Lock()
-	inputFetcher := p.inputFetcher
-	retryInputFetcher := p.retryInputFetcher
-	p.mu.Unlock()
-	if inputFetcher == nil || retryInputFetcher == nil {
-		return nil, status.FailedPreconditionError("no input fetcher is configured")
-	}
-	if err := inputFetcher.Fetch(ctx, node.fileNode); err != nil {
-		// The CAS downloader already handles retryable failures.
-		if inputFetcher == retryInputFetcher {
-			return nil, err
-		}
-	} else {
-		f, err := p.env.GetFileCache().Open(ctx, node.fileNode)
-		if err == nil {
-			return f, nil
-		}
-	}
-	// A failed prefetcher cannot restart its downloads. Fetch directly from
-	// CAS if prefetch failed or the file was evicted before it could be opened.
-	if err := retryInputFetcher.Fetch(ctx, node.fileNode); err != nil {
+	inputFiles, err := p.inputFileOpener()
+	if err != nil {
 		return nil, err
 	}
-	return p.env.GetFileCache().Open(ctx, node.fileNode)
+	return inputFiles.Open(ctx, node.fileNode)
 }
 
 func (p *Server) lookupPath(path string) (*fsNode, error) {
@@ -1415,24 +1288,14 @@ func (p *Server) Open(ctx context.Context, request *vfspb.OpenRequest) (*vfspb.O
 		}
 		openedFile = f
 	} else if node.fileNode != nil {
-		f, err := p.openCASFile(p.taskCtx(), node)
+		inputFiles, err := p.inputFileOpener()
 		if err != nil {
-			// FUSE can only return an errno to the process. Record the gRPC
-			// error here so that we can later return it, taking precedence
-			// over any result that might be returned by command execution.
-			if s := gstatus.FromContextError(err); s.Code() != codes.Unknown {
-				err = s.Err()
-			}
-			err = status.WrapErrorf(gstatus.Convert(err).Err(), "download VFS input %q", node.Path())
-			p.mu.Lock()
-			if p.taskError == nil {
-				p.taskError = err
-			}
-			p.mu.Unlock()
-			// TODO: Cancel action execution here to avoid work whose result will
-			// be discarded because of this error. Keep the original download error
-			// as the action failure so cancellation does not hide its cause.
-			log.CtxWarningf(p.taskCtx(), "Open %q could not fetch file from CAS: %s", node.Path(), err)
+			return nil, err
+		}
+		// FUSE can only return an errno to the process, so OpenForTask keeps
+		// the download error for TaskError.
+		f, err := inputFiles.OpenForTask(p.taskCtx(), node.Path(), node.fileNode)
+		if err != nil {
 			return nil, err
 		}
 		openedFile = f

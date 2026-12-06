@@ -314,7 +314,7 @@ func (ws *Workspace) CreateOutputDirs() error {
 	return ws.dirHelper.CreateOutputDirs()
 }
 
-func (ws *Workspace) prepareVFS(ctx context.Context, layout *container.FileSystemLayout, inputFetcher container.InputFetcher) error {
+func (ws *Workspace) prepareVFS(ctx context.Context, layout *container.FileSystemLayout, inputFetcher dirtools.InputFetcher) error {
 	if ws.vfs == nil {
 		return status.FailedPreconditionError("vfs cannot be null if vfsServer is set")
 	}
