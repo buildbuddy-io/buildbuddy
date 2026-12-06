@@ -14,6 +14,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
+	"github.com/buildbuddy-io/buildbuddy/server/cache/dirtools"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
@@ -504,16 +505,11 @@ type FileSystemLayout struct {
 	RemoteInstanceName string
 	DigestFunction     repb.DigestFunction_Value
 	Inputs             *repb.Tree
-	InputFetcher       InputFetcher
+	InputFetcher       dirtools.InputFetcher
 	WorkingDirectory   string
 	OutputDirectories  []string
 	OutputFiles        []string
 	OutputPaths        []string
-}
-
-// InputFetcher ensures that an input file is available in the local file cache.
-type InputFetcher interface {
-	Fetch(ctx context.Context, node *repb.FileNode) error
 }
 
 // CommandContainer provides an execution environment for commands.
@@ -615,6 +611,11 @@ type StatsRecorder interface {
 type VM interface {
 	// SetTaskFileSystemLayout sets the VFS layout for use inside the guest.
 	SetTaskFileSystemLayout(layout *FileSystemLayout)
+
+	// SetLazyInputs makes the next Exec create the workspace from the input
+	// tree in layout, and fetch each input file when the guest first reads
+	// it, instead of copying the workspace directory.
+	SetLazyInputs(layout *FileSystemLayout)
 
 	// SnapshotDebugString returns a string representing the cache key used for
 	// VM snapshots, if applicable.

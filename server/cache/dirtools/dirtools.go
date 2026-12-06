@@ -37,6 +37,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	bspb "github.com/buildbuddy-io/buildbuddy/proto/bytestream"
@@ -56,6 +57,10 @@ var (
 	inputTreeWranglerInstance *inputTreeWrangler
 
 	inputDownloadLimit = &inputDownloadLimiter{}
+
+	// casFetchDeduper lets tasks in a group share a download when their
+	// casFetchers fetch the same file at the same time.
+	casFetchDeduper = singleflight.Group[string, struct{}]{}
 )
 
 const (
@@ -2039,4 +2044,202 @@ func nodesEqual(a *repb.FileNode, b *repb.FileNode) bool {
 		a.GetDigest().GetHash() == b.GetDigest().GetHash() &&
 		a.GetDigest().GetSizeBytes() == b.GetDigest().GetSizeBytes() &&
 		a.GetIsExecutable() == b.GetIsExecutable()
+}
+
+// InputFetcher ensures that an input file is available in the local file cache.
+type InputFetcher interface {
+	Fetch(ctx context.Context, node *repb.FileNode) error
+}
+
+// casFetcher is an InputFetcher that downloads each file from the CAS when
+// Fetch is called for it, unless the file cache already has the file.
+type casFetcher struct {
+	env                environment.Env
+	remoteInstanceName string
+	digestFunction     repb.DigestFunction_Value
+
+	mu                sync.Mutex
+	fetchStart        time.Time
+	fetchesInProgress int
+
+	downloadCount     int
+	downloadDuration  time.Duration
+	downloadSizeBytes int64
+}
+
+func newCASFetcher(env environment.Env, remoteInstanceName string, digestFunction repb.DigestFunction_Value) *casFetcher {
+	return &casFetcher{
+		env:                env,
+		remoteInstanceName: remoteInstanceName,
+		digestFunction:     digestFunction,
+	}
+}
+
+func (cf *casFetcher) downloadToFileCache(ctx context.Context, node *repb.FileNode) error {
+	bsClient := cf.env.GetByteStreamClient()
+	rn := digest.NewCASResourceName(node.GetDigest(), cf.remoteInstanceName, cf.digestFunction)
+	rn.SetCompressor(repb.Compressor_ZSTD)
+	w, err := cf.env.GetFileCache().Writer(ctx, node, cf.digestFunction)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+
+	if err := cachetools.GetBlob(ctx, bsClient, rn, w); err != nil {
+		return err
+	}
+
+	if err := w.Commit(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (cf *casFetcher) dedupeDownloadToFileCache(ctx context.Context, node *repb.FileNode) error {
+	cf.mu.Lock()
+	cf.fetchesInProgress++
+	// Don't include concurrent downloads in total fetch time.
+	// The final download duration will reflect the amount of wall time the
+	// action was blocked on CAS fetches.
+	if cf.fetchesInProgress == 1 {
+		cf.fetchStart = time.Now()
+	}
+	cf.mu.Unlock()
+
+	defer func() {
+		cf.mu.Lock()
+		cf.fetchesInProgress--
+		if cf.fetchesInProgress == 0 {
+			cf.downloadDuration += time.Since(cf.fetchStart)
+		}
+		cf.mu.Unlock()
+	}()
+
+	dedupeKey := groupIDStringFromContext(ctx) + "-" + node.GetDigest().GetHash()
+	_, _, err := casFetchDeduper.Do(ctx, dedupeKey, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, cf.downloadToFileCache(ctx, node)
+	})
+	return err
+}
+
+func (cf *casFetcher) Fetch(ctx context.Context, node *repb.FileNode) error {
+	if cf.env.GetFileCache().ContainsFile(ctx, node) {
+		return nil
+	}
+
+	if err := cf.dedupeDownloadToFileCache(ctx, node); err != nil {
+		return err
+	}
+
+	cf.mu.Lock()
+	// N.B. in case of deduping, the download will be counted in the stats of
+	// all deduped actions.
+	cf.downloadCount++
+	cf.downloadSizeBytes += node.GetDigest().GetSizeBytes()
+	cf.mu.Unlock()
+	return nil
+}
+
+func (cf *casFetcher) UpdateIOStats(stats *repb.VfsStats) {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	stats.FileDownloadSizeBytes += cf.downloadSizeBytes
+	stats.FileDownloadCount += int64(cf.downloadCount)
+	stats.FileDownloadDurationUsec += cf.downloadDuration.Microseconds()
+}
+
+// InputFileOpener opens the input files of a task from the file cache, and
+// downloads each file first if the file cache doesn't have it yet. Workspaces
+// that don't download every input before the task starts use it to serve the
+// files that the task reads.
+type InputFileOpener struct {
+	env environment.Env
+	// prefetcher downloads the inputs in the background if the workspace
+	// prefetches them. Otherwise it's the same as casFetcher.
+	prefetcher InputFetcher
+	casFetcher *casFetcher
+
+	mu        sync.Mutex
+	taskError error
+}
+
+// NewInputFileOpener returns an InputFileOpener for the inputs of a task.
+// prefetcher is the fetcher that downloads the inputs in the background, or
+// nil if the workspace doesn't prefetch them.
+func NewInputFileOpener(env environment.Env, instanceName string, digestFunction repb.DigestFunction_Value, prefetcher InputFetcher) *InputFileOpener {
+	casFetcher := newCASFetcher(env, instanceName, digestFunction)
+	if prefetcher == nil {
+		prefetcher = casFetcher
+	}
+	return &InputFileOpener{
+		env:        env,
+		prefetcher: prefetcher,
+		casFetcher: casFetcher,
+	}
+}
+
+// Open opens the input file node, and downloads it first if the file cache
+// doesn't have it.
+func (o *InputFileOpener) Open(ctx context.Context, node *repb.FileNode) (*os.File, error) {
+	if err := o.prefetcher.Fetch(ctx, node); err != nil {
+		// The CAS downloader already handles retryable failures.
+		if o.prefetcher == o.casFetcher {
+			return nil, err
+		}
+	} else {
+		f, err := o.env.GetFileCache().Open(ctx, node)
+		if err == nil {
+			return f, nil
+		}
+	}
+	// A failed prefetcher cannot restart its downloads. Fetch directly from
+	// CAS if prefetch failed or the file was evicted before it could be opened.
+	if err := o.casFetcher.Fetch(ctx, node); err != nil {
+		return nil, err
+	}
+	return o.env.GetFileCache().Open(ctx, node)
+}
+
+// OpenForTask is like Open, but for reads that the task makes. node is at
+// path in the input tree. If the download fails, OpenForTask also keeps the
+// error for TaskError, because the task only sees an I/O error and may still
+// succeed with a wrong result.
+func (o *InputFileOpener) OpenForTask(ctx context.Context, path string, node *repb.FileNode) (*os.File, error) {
+	f, err := o.Open(ctx, node)
+	if err == nil {
+		return f, nil
+	}
+	if s := gstatus.FromContextError(err); s.Code() != codes.Unknown {
+		err = s.Err()
+	}
+	err = status.WrapErrorf(gstatus.Convert(err).Err(), "download input %q", path)
+	o.mu.Lock()
+	if o.taskError == nil {
+		o.taskError = err
+	}
+	o.mu.Unlock()
+	// TODO: Cancel action execution here to avoid work whose result will
+	// be discarded because of this error. Keep the original download error
+	// as the action failure so cancellation does not hide its cause.
+	log.CtxWarningf(ctx, "Could not fetch input %q from CAS: %s", path, err)
+	return nil, err
+}
+
+// TaskError returns the first download error from OpenForTask, or nil if no
+// download failed after retries.
+func (o *InputFileOpener) TaskError() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.taskError
+}
+
+// UpdateIOStats adds the downloads made for the task to stats.
+func (o *InputFileOpener) UpdateIOStats(stats *repb.VfsStats) {
+	if statsProvider, ok := o.prefetcher.(interface{ UpdateIOStats(*repb.VfsStats) }); ok {
+		statsProvider.UpdateIOStats(stats)
+	}
+	if o.prefetcher != o.casFetcher {
+		o.casFetcher.UpdateIOStats(stats)
+	}
 }

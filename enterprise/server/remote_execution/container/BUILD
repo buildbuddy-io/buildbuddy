@@ -14,6 +14,7 @@ go_library(
         "//proto:execution_stats_go_proto",
         "//proto:firecracker_go_proto",
         "//proto:remote_execution_go_proto",
+        "//server/cache/dirtools",
         "//server/environment",
         "//server/interfaces",
         "//server/metrics",

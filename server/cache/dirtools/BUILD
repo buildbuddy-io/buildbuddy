@@ -31,6 +31,7 @@ go_library(
         "//third_party/singleflight",
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_roaringbitmap_roaring//:roaring",
+        "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
         "@org_golang_google_protobuf//types/known/durationpb",
         "@org_golang_x_sync//errgroup",

@@ -78,6 +78,7 @@ go_library(
         "//proto:scheduler_go_proto",
         "//proto:vmexec_go_proto",
         "//proto:vmvfs_go_proto",
+        "//server/cache/dirtools",
         "//server/environment",
         "//server/interfaces",
         "//server/metrics",
