@@ -3974,6 +3974,17 @@ var (
 		StatusLabel,
 	})
 
+	PebbleCacheEvictionLookups = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_eviction_lookups",
+		Help:      "Eviction candidates by whether eviction looked them up again: `skipped` (no key in the candidate's slot of the table of last write times was written since it was sampled, so the sampled metadata was used), `changed` (one was) or `untracked` (sampled before the table started). Only counted while `cache.pebble.eviction_last_write_slots` is set.",
+	}, []string{
+		PartitionID,
+		CacheNameLabel,
+		StatusLabel,
+	})
+
 	PebbleCachePebbleCompactCount = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: bbNamespace,
 		Subsystem: "remote_cache",

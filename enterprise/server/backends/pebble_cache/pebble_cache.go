@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"maps"
@@ -36,6 +37,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/bytebufferpool"
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
+	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/ioutil"
@@ -119,6 +121,8 @@ var (
 	// Presence cache. If the experiment framework is enabled, the experiment values take precedence.
 	presenceCacheMaxEntries = flag.Int64("cache.pebble.presence_cache.max_entries", 1_000_000, "Maximum number of digests remembered by the presence cache to satisfy FindMissing requests. Set to 0 to disable. Each entry is about 190 bytes, so 1 million entries take about 190MB of memory.")
 	presenceCacheTTL        = flag.Duration("cache.pebble.presence_cache.ttl", 1*time.Minute, "TTL for the presence cache. Should be configured well below cache.pebble.atime_update_threshold")
+
+	evictionLastWriteSlots = expflag.Int64("cache.pebble.eviction_last_write_slots", 0, "If positive, the cache keeps the time of the last write to the keys in each of this many hash slots (8 bytes each), and eviction deletes a sampled key without looking it up again when no key in its slot was written since it was sampled. 0 always looks keys up.")
 )
 
 var (
@@ -288,6 +292,8 @@ type PebbleCache struct {
 	leaser pebble.Leaser
 	locker lockmap.Locker[string]
 	clock  clockwork.Clock
+
+	lastWriteTracker atomic.Pointer[lastWriteTracker]
 
 	edits    chan *sizeUpdate
 	accesses chan *accessTimeUpdate
@@ -799,6 +805,7 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 		gcsBlobstore:                gcsBlobstore,
 		fileStorer:                  fileStorer,
 	}
+	pc.locker = &writeRecordingLocker{Locker: pc.locker, lastWriteTracker: &pc.lastWriteTracker}
 	zstdLabels := prometheus.Labels{metrics.CacheNameLabel: pc.name, metrics.CompressionType: "zstd"}
 	pc.metrics.compressedBlobSizeWrite = metrics.CompressedBlobSizeWrite.With(zstdLabels)
 	pc.metrics.decompressedBlobSizeWrite = metrics.DecompressedBlobSizeWrite.With(zstdLabels)
@@ -916,6 +923,7 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 			if err != nil {
 				return err
 			}
+			pe.lastWritesTracker = &pc.lastWriteTracker
 			peMu.Lock()
 			pc.evictors[i] = pe
 			peMu.Unlock()
@@ -1159,9 +1167,37 @@ func (p *PebbleCache) watchPresenceCacheSize(quitChan chan struct{}) {
 	}
 }
 
-// watchPresenceCacheConfig periodically rechecks the experiment state and
-// propagates config changes to the presence cache.
-func (p *PebbleCache) watchPresenceCacheConfig(quitChan chan struct{}) {
+// refreshExperiments applies the current experiment state.
+func (p *PebbleCache) refreshExperiments(ctx context.Context, efp interfaces.ExperimentFlagProvider) {
+	p.refreshPresenceCacheConfig(ctx, efp)
+	p.refreshEvictionLastWrites(ctx)
+}
+
+// refreshEvictionLastWrites starts, restarts or stops the table of last
+// write times to match cache.pebble.eviction_last_write_slots. Only one
+// goroutine at a time may call it.
+func (p *PebbleCache) refreshEvictionLastWrites(ctx context.Context) {
+	slots := int(max(0, evictionLastWriteSlots.Get(ctx)))
+	old := p.lastWriteTracker.Load()
+	if old != nil && len(old.slots) == slots {
+		return
+	}
+	if slots == 0 {
+		if old != nil {
+			p.lastWriteTracker.Store(nil)
+			log.Infof("Pebble Cache [%s]: stopped recording last write times for eviction", p.name)
+		}
+		return
+	}
+	w := newLastWriteTracker(slots)
+	p.lastWriteTracker.Store(w)
+	w.begin()
+	log.Infof("Pebble Cache [%s]: recording last write times in %d slots for eviction", p.name, slots)
+}
+
+// watchExperiments periodically rechecks the experiment state and applies
+// changes.
+func (p *PebbleCache) watchExperiments(quitChan chan struct{}) {
 	efp := p.env.GetExperimentFlagProvider()
 	if efp == nil {
 		return
@@ -1177,9 +1213,9 @@ func (p *PebbleCache) watchPresenceCacheConfig(quitChan chan struct{}) {
 		case <-quitChan:
 			return
 		case <-ticker.Chan():
-			p.refreshPresenceCacheConfig(ctx, efp)
+			p.refreshExperiments(ctx, efp)
 		case <-ch:
-			p.refreshPresenceCacheConfig(ctx, efp)
+			p.refreshExperiments(ctx, efp)
 		}
 	}
 }
@@ -3033,8 +3069,104 @@ func (p *PebbleCache) TestingWaitForGC(ctx context.Context) error {
 	return nil
 }
 
+// lastWriteTracker keeps in-memory state of when keys are written.
+// It can answer the question "has key X been written since timestamp Y?"
+// without consulting the pebble database.
+// Due to key hash collisions, false positive are possible: the tracker
+// can indicate that a key has been updated when it hasn't been. It is expected
+// to be used in places where that is acceptable.
+type lastWriteTracker struct {
+	seed maphash.Seed
+	base time.Time
+	// slots hold the time of the last write, in nanoseconds since base.
+	slots []atomic.Int64
+	// horizon is when, in nanoseconds since base, the tracker has captured
+	// every write.
+	horizon atomic.Int64
+}
+
+func newLastWriteTracker(slots int) *lastWriteTracker {
+	w := &lastWriteTracker{
+		seed:  maphash.MakeSeed(),
+		base:  time.Now(),
+		slots: make([]atomic.Int64, slots),
+	}
+	w.horizon.Store(math.MaxInt64)
+	return w
+}
+
+// begin sets the table's horizon to now. It must be called after the tracker
+// is guaranteed to be informed of every write.
+func (w *lastWriteTracker) begin() {
+	w.horizon.Store(int64(time.Since(w.base)))
+}
+
+func (w *lastWriteTracker) slot(key string) *atomic.Int64 {
+	return &w.slots[maphash.String(w.seed, key)%uint64(len(w.slots))]
+}
+
+// add records that key was written.
+func (w *lastWriteTracker) add(key string) {
+	storeMax(w.slot(key), int64(time.Since(w.base)))
+}
+
+// storeMax sets s to v unless it holds a later time, so that a writer that
+// read the clock earlier cannot hide a later write to the same slot.
+func storeMax(s *atomic.Int64, v int64) {
+	for old := s.Load(); old < v && !s.CompareAndSwap(old, v); old = s.Load() {
+	}
+}
+
+type lastWriteCheckResult int
+
+const (
+	// keyUnchanged means no write to the key finished after the time asked
+	// about.
+	keyUnchanged lastWriteCheckResult = iota
+	// keyMayHaveChanged means the key, or another in its slot, was written
+	// after that time.
+	keyMayHaveChanged
+	// keyUntracked means the time is not after the table's horizon.
+	keyUntracked
+)
+
+// check reports whether key may have been written after t.
+func (w *lastWriteTracker) check(key string, t time.Time) lastWriteCheckResult {
+	at := int64(t.Sub(w.base))
+	if at <= w.horizon.Load() {
+		return keyUntracked
+	}
+	if w.slot(key).Load() < at {
+		return keyUnchanged
+	}
+	return keyMayHaveChanged
+}
+
+// writeRecordingLocker informs lastWriteTracker about a write on every
+// exclusive Lock, before the lock is released.
+type writeRecordingLocker struct {
+	lockmap.Locker[string]
+	lastWriteTracker *atomic.Pointer[lastWriteTracker]
+}
+
+func (l *writeRecordingLocker) Lock(key string) func() {
+	unlock := l.Locker.Lock(key)
+	return func() {
+		if w := l.lastWriteTracker.Load(); w != nil {
+			w.add(key)
+		}
+		unlock()
+	}
+}
+
 type evictionKey struct {
 	bytes []byte
+	// value is the metadata the sampler read, kept only while last write
+	// times are recorded, so that doEvict can use it instead of looking the
+	// key up (see lastWriteTracker).
+	value []byte
+	// validAsOf is a time when value was the key's current metadata.
+	validAsOf time.Time
 }
 
 func (k *evictionKey) ID() string {
@@ -3077,11 +3209,20 @@ type partitionEvictor struct {
 
 	includeMetadataSize bool
 
+	lastWritesTracker *atomic.Pointer[lastWriteTracker]
+
 	metrics struct {
 		numEvictions        prometheus.Counter
 		bytesEvicted        prometheus.Counter
 		evictionAgeMsec     prometheus.Observer
 		lastEvictionAgeUsec prometheus.Gauge
+
+		// Eviction lookups skipped because the sampled key is unchanged, and
+		// those done because it may have changed or was sampled before the
+		// table's horizon.
+		lookupsSkipped   prometheus.Counter
+		lookupsChanged   prometheus.Counter
+		lookupsUntracked prometheus.Counter
 	}
 }
 
@@ -3152,6 +3293,12 @@ func newPartitionEvictor(
 	pe.metrics.bytesEvicted = metrics.DiskCacheBytesEvicted.With(metricLbls)
 	pe.metrics.evictionAgeMsec = metrics.DiskCacheEvictionAgeMsec.With(metricLbls)
 	pe.metrics.lastEvictionAgeUsec = metrics.DiskCacheLastEvictionAgeUsec.With(metricLbls)
+	lookups := func(status string) prometheus.Counter {
+		return metrics.PebbleCacheEvictionLookups.WithLabelValues(part.ID, cacheName, status)
+	}
+	pe.metrics.lookupsSkipped = lookups("skipped")
+	pe.metrics.lookupsChanged = lookups("changed")
+	pe.metrics.lookupsUntracked = lookups("untracked")
 
 	start := time.Now()
 	log.Infof("Pebble Cache [%s]: Initializing cache partition %q...", pe.cacheName, part.ID)
@@ -3312,12 +3459,16 @@ func (e *partitionEvictor) generateSamplesForEviction(quitChan chan struct{}) er
 			}
 		}
 
-		e.maybeAddToSampleChan(iter, &fileMetadataView, quitChan, timer)
+		// The iterator reads the DB as of its creation.
+		e.maybeAddToSampleChan(iter, iterCreatedAt, &fileMetadataView, quitChan, timer)
 		iter.Next()
 	}
 }
 
-func (e *partitionEvictor) maybeAddToSampleChan(iter pebble.Iterator, view *sgpb.FileMetadataEvictionView, quitChan chan struct{}, timer clockwork.Timer) {
+// maybeAddToSampleChan enqueues the iterator's current entry, whose metadata
+// is view and was current at validAsOf, as an eviction sample if it's old
+// enough.
+func (e *partitionEvictor) maybeAddToSampleChan(iter pebble.Iterator, validAsOf time.Time, view *sgpb.FileMetadataEvictionView, quitChan chan struct{}, timer clockwork.Timer) {
 	atime := time.UnixMicro(view.LastAccessUsec)
 	age := e.clock.Since(atime)
 	if age < *e.part.MinEvictionAge {
@@ -3334,6 +3485,10 @@ func (e *partitionEvictor) maybeAddToSampleChan(iter pebble.Iterator, view *sgpb
 		},
 		SizeBytes: sizeBytes,
 		Timestamp: atime,
+	}
+	if e.lastWritesTracker != nil && e.lastWritesTracker.Load() != nil {
+		sample.Key.value = slices.Clone(iter.Value())
+		sample.Key.validAsOf = validAsOf
 	}
 	timer.Reset(SamplerSleepDuration)
 	select {
@@ -3604,8 +3759,18 @@ func (e *partitionEvictor) doEvict(sample *approxlru.Sample[*evictionKey]) {
 	defer unlockFn()
 
 	md := sgpb.FileMetadataFromVTPool()
-	err = pebble.GetProto(db, sample.Key.bytes, md)
 	defer md.ReturnToVTPool()
+	// Check if the sampled key/value can be used as-is without consulting the
+	// pebble DB. If we know the key hasn't been written to since we sampled it
+	// we can use the already-read value and avoid the pebble DB read.
+	// Reading the same data twice in a short period of time marks the data
+	// "hot" in the block cache even though that data is not likely to be read
+	// again. By leaving it cold it can be a victim for eviction.
+	if e.isSampledKeyUnchanged(key, sample) {
+		err = md.UnmarshalVT(sample.Key.value)
+	} else {
+		err = pebble.GetProto(db, sample.Key.bytes, md)
+	}
 	if err != nil {
 		if !status.IsNotFoundError(err) && !os.IsNotExist(err) {
 			log.Infof("[%s] failed to read file metadata for key %s: %s", e.cacheName, sample.Key, err)
@@ -3627,6 +3792,29 @@ func (e *partitionEvictor) doEvict(sample *approxlru.Sample[*evictionKey]) {
 	e.metrics.bytesEvicted.Add(float64(sample.SizeBytes))
 	e.metrics.evictionAgeMsec.Observe(float64(age.Milliseconds()))
 	e.metrics.lastEvictionAgeUsec.Set(float64(age.Microseconds()))
+}
+
+// isSampledKeyUnchanged reports whether the sample holds the key's metadata and
+// no write has touched the key since that metadata was current, so that doEvict
+// can use it.
+func (e *partitionEvictor) isSampledKeyUnchanged(key filestore.PebbleKey, sample *approxlru.Sample[*evictionKey]) bool {
+	if sample.Key.value == nil || e.lastWritesTracker == nil {
+		return false
+	}
+	w := e.lastWritesTracker.Load()
+	if w == nil {
+		return false
+	}
+	switch w.check(key.LockID(), sample.Key.validAsOf) {
+	case keyUnchanged:
+		e.metrics.lookupsSkipped.Inc()
+		return true
+	case keyMayHaveChanged:
+		e.metrics.lookupsChanged.Inc()
+	default:
+		e.metrics.lookupsUntracked.Inc()
+	}
+	return false
 }
 
 func (e *partitionEvictor) sample(ctx context.Context, k int) ([]*approxlru.Sample[*evictionKey], error) {
@@ -3933,6 +4121,9 @@ func (p *PebbleCache) readerForMetadata(ctx context.Context, r *rspb.ResourceNam
 
 func (p *PebbleCache) Start() error {
 	p.quitChan = make(chan struct{})
+	// Load initial experiment state before we start the cache, so that the
+	// eviction samplers start with the table of last write times.
+	p.refreshExperiments(p.env.GetServerContext(), p.env.GetExperimentFlagProvider())
 	for _, evictor := range p.evictors {
 		p.eg.Go(func() error {
 			return evictor.run(p.quitChan)
@@ -3978,10 +4169,8 @@ func (p *PebbleCache) Start() error {
 		p.refreshMetrics(p.quitChan)
 		return nil
 	})
-	// Load initial experiment state before we start the cache.
-	p.refreshPresenceCacheConfig(p.env.GetServerContext(), p.env.GetExperimentFlagProvider())
 	p.eg.Go(func() error {
-		p.watchPresenceCacheConfig(p.quitChan)
+		p.watchExperiments(p.quitChan)
 		return nil
 	})
 	p.eg.Go(func() error {
