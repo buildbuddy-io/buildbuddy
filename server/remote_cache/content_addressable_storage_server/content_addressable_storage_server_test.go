@@ -34,7 +34,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cdc"
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
-	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
@@ -2068,84 +2067,6 @@ func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
 		hit := len(ar.OutputFiles) >= 1 && ar.OutputFiles[0].Path == digest.TreeCacheRemoteInstanceName
 		assert.False(t, hit)
 	}
-}
-
-// Serves a mutable cache.tree_cache_seed and counts its evaluations.
-type seedProvider struct {
-	mu    sync.Mutex
-	seed  string
-	evals int
-}
-
-func (p *seedProvider) setSeed(seed string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.seed = seed
-}
-
-func (p *seedProvider) evaluations() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.evals
-}
-
-func (p *seedProvider) StringDetails(ctx context.Context, name string, defaultValue string, opts ...any) (string, interfaces.ExperimentFlagDetails) {
-	if name != "cache.tree_cache_seed" {
-		return defaultValue, nil
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.evals++
-	return p.seed, nil
-}
-
-func (p *seedProvider) BooleanDetails(ctx context.Context, name string, defaultValue bool, opts ...any) (bool, interfaces.ExperimentFlagDetails) {
-	return defaultValue, nil
-}
-
-func (p *seedProvider) Int64Details(ctx context.Context, name string, defaultValue int64, opts ...any) (int64, interfaces.ExperimentFlagDetails) {
-	return defaultValue, nil
-}
-
-func (p *seedProvider) Float64Details(ctx context.Context, name string, defaultValue float64, opts ...any) (float64, interfaces.ExperimentFlagDetails) {
-	return defaultValue, nil
-}
-
-func (p *seedProvider) ObjectDetails(ctx context.Context, name string, defaultValue map[string]any, opts ...any) (map[string]any, interfaces.ExperimentFlagDetails) {
-	return defaultValue, nil
-}
-
-func TestGetTree_TreeCacheSeedExperiment(t *testing.T) {
-	const seedA = "seed-a"
-	flags.Set(t, "cache.tree_cache_seed", seedA)
-	f := setupSkipFetch(t)
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
-	p := &seedProvider{seed: seedA}
-	expflag.SetFlagProvider(p)
-	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
-
-	hit := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	require.Len(t, hit.subtrees, 1)
-
-	p.setSeed("other-seed")
-	miss := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	assert.Empty(t, miss.subtrees, "entries written under another seed are not used")
-
-	p.setSeed(seedA)
-	assert.Equal(t, hit, getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2), "switching back hits the old entries")
-}
-
-func TestGetTree_TreeCacheSeedEvaluatedOncePerRequest(t *testing.T) {
-	flags.Set(t, "cache.tree_cache_seed", "seed-a")
-	f := setupSkipFetch(t)
-	p := &seedProvider{seed: "seed-a"}
-	expflag.SetFlagProvider(p)
-	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
-
-	// Looks up pointers for the root, child2 and child3.
-	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	require.Len(t, got.subtrees, 1)
-	assert.Equal(t, 1, p.evaluations())
 }
 
 func TestGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) {

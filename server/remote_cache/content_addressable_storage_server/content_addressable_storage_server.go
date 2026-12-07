@@ -63,7 +63,7 @@ var (
 	getTreeSubtreeSupport     = flag.Bool("cache.get_tree_subtree_support", true, "If true, respect the 'send_cache_subtrees' field on GetTree")
 	getTreeSubtreeMinDirCount = flag.Int("cache.get_tree_subtree_min_dir_count", 10, "The minimum number of directory children a subtree must have before we're willing to tell the client to cache it (inclusive).")
 
-	treeCacheSeed                 = expflag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
+	treeCacheSeed                 = flag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
 	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
 	treeCacheLegacyRewriteProb    = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
 	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
@@ -840,7 +840,7 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 		return treeCacheRN, ptr, nil
 	}
 	// Pointers written by older servers are ActionResults. Remove this fallback
-	// once the tree cache seed has moved past them.
+	// once the legacy rewrite has turned them over.
 	ar := &repb.ActionResult{}
 	if err := proto.Unmarshal(pointerBuf, ar); err != nil {
 		return nil, nil, err
@@ -1079,8 +1079,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 
 	subtreesRequested := *getTreeSubtreeSupport && req.GetSendCachedSubtreeDigests()
 	skipSubtreeFetch := subtreesRequested && getTreeSkipCachedSubtreeFetch.Get(ctx)
-	// Evaluated once: a request must not mix seeds.
-	seed := treeCacheSeed.Get(ctx)
+	seed := *treeCacheSeed
 	legacyRewriteProbability := treeCacheLegacyRewriteProb.Get(ctx)
 
 	var fetch func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error)
