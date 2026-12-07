@@ -1,0 +1,48 @@
+diff --git a/client/models/machine_configuration.go b/client/models/machine_configuration.go
+--- a/client/models/machine_configuration.go
++++ b/client/models/machine_configuration.go
+@@ -33,6 +33,9 @@
+ 	// cpu template
+ 	CPUTemplate CPUTemplate `json:"cpu_template,omitempty"`
+ 
++	// Huge pages configuration: "None", "2M", or "Transparent".
++	HugePages string `json:"huge_pages,omitempty"`
++
+ 	// Memory size of VM
+ 	// Required: true
+ 	MemSizeMib *int64 `json:"mem_size_mib"`
+diff --git a/client/models/snapshot_load_params.go b/client/models/snapshot_load_params.go
+--- a/client/models/snapshot_load_params.go
++++ b/client/models/snapshot_load_params.go
+@@ -33,6 +33,9 @@
+ 	// Enable support for incremental (diff) snapshots by tracking dirty guest pages.
+ 	EnableDiffSnapshots bool `json:"enable_diff_snapshots,omitempty"`
+ 
++	// Huge pages configuration: "None", "2M", or "Transparent".
++	HugePages string `json:"huge_pages,omitempty"`
++
+ 	// Configuration for the backend that handles memory load. If this field is specified, `mem_file_path` is forbidden. Either `mem_backend` or `mem_file_path` must be present at a time.
+ 	MemBackend *MemoryBackend `json:"mem_backend,omitempty"`
+ 
+diff --git a/machine.go b/machine.go
+--- a/machine.go
++++ b/machine.go
+@@ -1181,6 +1181,7 @@
+ 		SnapshotPath:        &snapshot.SnapshotPath,
+ 		EnableDiffSnapshots: snapshot.EnableDiffSnapshots,
+ 		ResumeVM:            snapshot.ResumeVM,
++		HugePages:           snapshot.HugePages,
+ 	}
+ 
+ 	if _, err := m.client.LoadSnapshot(ctx, snapshotParams); err != nil {
+diff --git a/snapshot.go b/snapshot.go
+--- a/snapshot.go
++++ b/snapshot.go
+@@ -21,6 +21,7 @@
+ 	SnapshotPath        string
+ 	EnableDiffSnapshots bool
+ 	ResumeVM            bool
++	HugePages           string
+ }
+ 
+ // GetMemBackendPath returns the effective memory backend path. If MemBackend

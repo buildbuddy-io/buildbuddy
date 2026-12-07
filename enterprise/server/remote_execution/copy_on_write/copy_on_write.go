@@ -366,6 +366,26 @@ func (c *COWStore) SortedChunks() []*Mmap {
 	return chunks
 }
 
+// HoleRanges returns the coalesced [start, end) byte ranges of chunks that
+// have no data and read as zeroes.
+func (c *COWStore) HoleRanges() [][2]int64 {
+	c.storeLock.RLock()
+	defer c.storeLock.RUnlock()
+	var holes [][2]int64
+	for off := int64(0); off < c.totalSizeBytes; off += c.chunkSizeBytes {
+		if c.chunks[off] != nil {
+			continue
+		}
+		end := min(off+c.chunkSizeBytes, c.totalSizeBytes)
+		if n := len(holes); n > 0 && holes[n-1][1] == off {
+			holes[n-1][1] = end
+		} else {
+			holes = append(holes, [2]int64{off, end})
+		}
+	}
+	return holes
+}
+
 // ChunkStartOffset returns the chunk start offset for an offset within the
 // store.
 func (c *COWStore) ChunkStartOffset(off int64) int64 {

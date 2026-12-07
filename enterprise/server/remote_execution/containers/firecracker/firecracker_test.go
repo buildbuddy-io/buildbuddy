@@ -5567,11 +5567,11 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	genericSnapshotCtx := snaploader.WithGenericSnapshotNamespace(context.Background(), env)
 	vmConfig := func(cpus int64, mode fcpb.NetworkMode) *fcpb.VMConfiguration {
 		return &fcpb.VMConfiguration{
-			NumCpus: cpus, MemSizeMb: (cpus*2_500_000_000 + mib - 1) / mib,
+			NumCpus: cpus, MemSizeMb: (cpus*2_500_000_000 + 2*mib - 1) / (2 * mib) * 2,
 			ScratchDiskSizeMb: 100, NetworkMode: mode,
 		}
 	}
-	for _, cpus := range []int64{1, 2} {
+	for _, cpus := range []int64{1, 2, 4} {
 		err := firecracker.BuildGenericSnapshot(ctx, env, experiments, firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig(cpus, fcpb.NetworkMode_NETWORK_MODE_LOCAL)})
 		require.NoError(t, err)
 	}
@@ -5733,6 +5733,31 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		require.NoError(t, result.Error)
 		require.Equal(t, 0, result.ExitCode)
 	})
+	t.Run("transparent huge pages", func(t *testing.T) {
+		thp, err := os.ReadFile("/sys/kernel/mm/transparent_hugepage/enabled")
+		require.NoError(t, err)
+		if strings.Contains(string(thp), "[never]") {
+			t.Skip("transparent huge pages are disabled on this host")
+		}
+		for _, enabled := range []bool{false, true} {
+			flags.Set(t, "executor.firecracker_transparent_huge_pages", enabled)
+			// 4 CPUs puts guest memory in two regions, around the MMIO gap.
+			c := newContainer(t, ctx, busyboxImage, "", 4, off)
+			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
+			pid := firecrackerPID(t)
+			before := anonHugePagesKB(t, pid)
+			result := c.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-ec", "dd if=/dev/zero of=/dev/null bs=512M count=1; grep -c '^processor' /proc/cpuinfo"}}, nil)
+			require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
+			require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
+			assert.Equal(t, "4\n", string(result.Stdout))
+			if enabled {
+				assert.Greater(t, anonHugePagesKB(t, pid), before)
+			} else {
+				assert.Equal(t, before, anonHugePagesKB(t, pid))
+			}
+			require.NoError(t, c.Remove(ctx))
+		}
+	})
 	t.Run("pooled", func(t *testing.T) {
 		flags.Set(t, "executor.firecracker_generic_vm_pool_max_size", 1)
 		// The executor starts the pool without task credentials.
@@ -5828,6 +5853,40 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	})
 }
 
+// firecrackerPID returns the PID of the only firecracker process started by
+// this test process.
+func firecrackerPID(t *testing.T) int {
+	entries, err := os.ReadDir("/proc")
+	require.NoError(t, err)
+	var pids []int
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		// The stat fields after comm start with the state and the parent PID.
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil || !bytes.HasPrefix(stat, fmt.Appendf(nil, "%d (firecracker) ", pid)) {
+			continue
+		}
+		if fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:])); len(fields) > 1 && fields[0] != "Z" && fields[1] == strconv.Itoa(os.Getpid()) {
+			pids = append(pids, pid)
+		}
+	}
+	require.Len(t, pids, 1)
+	return pids[0]
+}
+
+func anonHugePagesKB(t *testing.T, pid int) int64 {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+	require.NoError(t, err)
+	m := regexp.MustCompile(`(?m)^AnonHugePages:\s+(\d+) kB$`).FindSubmatch(b)
+	require.NotNil(t, m)
+	kb, err := strconv.ParseInt(string(m[1]), 10, 64)
+	require.NoError(t, err)
+	return kb
+}
+
 func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, b, envOpts{})
@@ -5835,7 +5894,7 @@ func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
 	require.NoError(b, err)
 	cfg := getExecutorConfig(b)
-	vmConfig := &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2385, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL}
+	vmConfig := &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2386, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL}
 	require.NoError(b, firecracker.BuildGenericSnapshot(ctx, env, nil /*=experiments*/, firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig}))
 	for _, tc := range []struct {
 		name    string
@@ -5907,7 +5966,7 @@ func BenchmarkFirecrackerGenericSnapshotPool(b *testing.B) {
 	cfg := getExecutorConfig(b)
 	opts := firecracker.ContainerOpts{
 		ExecutorConfig: cfg, GenericSnapshot: true,
-		VMConfiguration: &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2385, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL},
+		VMConfiguration: &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2386, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL},
 	}
 	require.NoError(b, firecracker.BuildGenericSnapshot(ctx, env, nil, opts))
 	command := &repb.Command{Arguments: []string{"/bin/true"}}
@@ -6040,14 +6099,14 @@ func setExecutorSize(t *testing.T, milliCPU, memoryBytes int64) {
 
 func TestGenericSnapshotShape(t *testing.T) {
 	require.Nil(t, firecracker.GenericSnapshotShape(nil))
-	// The shape's memory is 2.5GB per CPU, rounded up to a whole MiB.
-	wantMemoryMiB := map[int64]int64{1: 2385, 2: 4769, 3: 7153, 8: 19074, 10: 23842, 16: 38147}
+	// The shape's memory is 2.5GB per CPU, rounded up to a multiple of 2 MiB.
+	wantMemoryMiB := map[int64]int64{1: 2386, 2: 4770, 3: 7154, 8: 19074, 10: 23842, 16: 38148}
 	for _, tc := range []struct{ executorCPU, executorMemory, cpu, memory, wantCPU int64 }{
 		{64000, 64e9, 250, 200_000_000, 1}, {64000, 64e9, 1000, 2_500_000_000, 1},
-		{64000, 64e9, 1001, 200_000_000, 2}, {64000, 64e9, 1000, 2385*mib + 1, 2},
+		{64000, 64e9, 1001, 200_000_000, 2}, {64000, 64e9, 1000, 2386*mib + 1, 2},
 		{64000, 64e9, 8001, 200_000_000, 10}, {64000, 64e9, 1000, 19074*mib + 1, 10},
 		{64000, 64e9, 14001, 200_000_000, 16}, {64000, 64e9, 16000, 40_000_000_000, 16},
-		{64000, 64e9, 16001, 200_000_000, 0}, {64000, 64e9, 1000, 38147*mib + 1, 0},
+		{64000, 64e9, 16001, 200_000_000, 0}, {64000, 64e9, 1000, 38148*mib + 1, 0},
 		// Shapes larger than the executor aren't used.
 		{8000, 64e9, 7001, 200_000_000, 8}, {8000, 64e9, 8001, 200_000_000, 0},
 		{64000, 10e9, 2001, 200_000_000, 3}, {64000, 10e9, 3001, 200_000_000, 0},
