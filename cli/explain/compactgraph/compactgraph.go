@@ -20,6 +20,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protodelim"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	spawnproto "github.com/buildbuddy-io/buildbuddy/proto/spawn"
 )
@@ -537,15 +538,68 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 	m := &spawn_diff.Modified{}
 	diff.Diff = &spawn_diff.SpawnDiff_Modified{Modified: m}
 
+	// The action digest covers everything that determines whether the spawn is a cache hit: its arguments, environment,
+	// platform, output paths, input paths and contents, timeout and execution requirements. If it is unchanged, any
+	// differences in these as recorded in the execution log didn't result in a cache miss (e.g. because they have been
+	// scrubbed from the cache key with --experimental_remote_scrubbing_config) and shouldn't be reported, unless the
+	// spawn was executed again and its outputs changed. In that case, these differences are the likely cause and
+	// reported as usual.
+	digestsKnown := old.Digest != nil && new.Digest != nil
+	if digestsKnown && old.Digest.GetHash() == new.Digest.GetHash() && slices.EqualFunc(old.Outputs, new.Outputs, func(a, b Input) bool { return a.Path() == b.Path() }) {
+		if !diffOutputs(old, new, &spawn_diff.Modified{}, oldResolveSymlinks, newResolveSymlinks) {
+			return
+		}
+	}
+
 	envDiff := diffDicts(old.Env, new.Env)
+	if old.Timeout != new.Timeout {
+		// TEST_TIMEOUT is set to the timeout of a test spawn, which is reported separately below.
+		envDiff = withoutKey(envDiff, testTimeoutEnv)
+	}
 	if envDiff != nil {
-		localChange = true
+		if new.Mnemonic == testRunnerXmlGeneration && withoutKey(envDiff, testTimeoutEnv) == nil {
+			// The XML generation spawn has no timeout itself, but inherits TEST_TIMEOUT from the test spawn, which is
+			// where the change is reported.
+			invalidatedBy = append(invalidatedBy, path.Dir(new.PrimaryOutputPath())+"/test.log")
+		} else {
+			localChange = true
+		}
 		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Env{Env: envDiff}})
 	}
 	execPropertiesDiff := diffDicts(old.ExecProperties, new.ExecProperties)
 	if execPropertiesDiff != nil {
 		localChange = true
 		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_ExecProperties{ExecProperties: execPropertiesDiff}})
+	}
+	if old.Timeout != new.Timeout {
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Timeout{Timeout: &spawn_diff.DurationDiff{
+			Old: durationpb.New(old.Timeout),
+			New: durationpb.New(new.Timeout),
+		}}})
+	}
+	if old.Remotable != new.Remotable {
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Remotable{Remotable: &spawn_diff.BoolDiff{
+			Old: old.Remotable,
+			New: new.Remotable,
+		}}})
+	}
+	if old.Cacheable != new.Cacheable {
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_Cacheable{Cacheable: &spawn_diff.BoolDiff{
+			Old: old.Cacheable,
+			New: new.Cacheable,
+		}}})
+	} else if old.RemoteCacheable != new.RemoteCacheable && new.Mnemonic != testRunnerXmlGeneration {
+		// A spawn that isn't cacheable isn't remote cacheable either, so this is only reported if it's not implied.
+		// Bazel 7 marks the XML generation spawn as not remote cacheable if the test failed, which is a consequence
+		// of a change to the test spawn rather than a change to the XML generation spawn itself.
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_RemoteCacheable{RemoteCacheable: &spawn_diff.BoolDiff{
+			Old: old.RemoteCacheable,
+			New: new.RemoteCacheable,
+		}}})
 	}
 	inputPathsDiff, inputContentsDiff := diffInputSets(old.Inputs, new.Inputs, oldResolveSymlinks, newResolveSymlinks)
 	if inputPathsDiff != nil {
@@ -631,11 +685,30 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 		}})
 	}
 
+	if digestsKnown && old.Digest.GetHash() != new.Digest.GetHash() && len(m.Diffs) == 0 {
+		// The action digest changed even though nothing it covers did according to the execution log, e.g. due to a
+		// change to --experimental_remote_scrubbing_config.
+		localChange = true
+		m.Diffs = append(m.Diffs, &spawn_diff.Diff{Diff: &spawn_diff.Diff_ActionDigest{
+			ActionDigest: &spawn_diff.DigestDiff{
+				Old: old.Digest,
+				New: new.Digest,
+			},
+		}})
+	}
+
 	// Do not report changes in the outputs of a spawn whose inputs changed.
 	if len(m.Diffs) > 0 {
 		return
 	}
 
+	localChange = diffOutputs(old, new, m, oldResolveSymlinks, newResolveSymlinks)
+	return
+}
+
+// diffOutputs adds diffs for the exit code and output contents of a spawn whose inputs didn't change and returns
+// whether there were any such changes.
+func diffOutputs(old, new *Spawn, m *spawn_diff.Modified, oldResolveSymlinks, newResolveSymlinks func(string) string) (localChange bool) {
 	if new.ExitCode != old.ExitCode {
 		// This action is flaky, always report it.
 		localChange = true
@@ -884,6 +957,23 @@ func diffDicts(old, new map[string]string) *spawn_diff.DictDiff {
 		}
 	}
 	return diff
+}
+
+// withoutKey returns a copy of the given diff without changes to the given key, or nil if there are no other changes.
+func withoutKey(diff *spawn_diff.DictDiff, key string) *spawn_diff.DictDiff {
+	if diff == nil {
+		return nil
+	}
+	result := &spawn_diff.DictDiff{
+		OldChanged: maps.Clone(diff.OldChanged),
+		NewChanged: maps.Clone(diff.NewChanged),
+	}
+	delete(result.OldChanged, key)
+	delete(result.NewChanged, key)
+	if len(result.OldChanged) == 0 && len(result.NewChanged) == 0 {
+		return nil
+	}
+	return result
 }
 
 func newDiff(s *Spawn) *spawn_diff.SpawnDiff {
