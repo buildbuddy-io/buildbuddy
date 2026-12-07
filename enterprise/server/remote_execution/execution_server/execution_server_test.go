@@ -80,27 +80,31 @@ const (
 type schedulerServerMock struct {
 	interfaces.SchedulerService
 
-	canceledCount int
-	scheduleReqs  []*scpb.ScheduleTaskRequest
-	scheduleErr   error
+	mu               sync.Mutex
+	canceledCount    int
+	scheduleReqs     []*scpb.ScheduleTaskRequest
+	scheduleErr      error
+	emptyDefaultPool bool
 	// WatchTaskLiveness returns taskLost for every task. Tests close it to
 	// simulate the scheduler losing a task.
 	taskLost chan struct{}
 }
 
 func (s *schedulerServerMock) GetPoolInfo(_ context.Context, os, arch, requestedPool, originalPool, workflowID string, poolType platform.PoolType) (*interfaces.PoolInfo, error) {
+	isSelfHosted := poolType == platform.PoolTypeSelfHosted
 	groupID := sharedPoolGroupID
-	if poolType == platform.PoolTypeSelfHosted {
+	if isSelfHosted {
 		groupID = selfHostedPoolGroupID
 	}
 
 	effectivePool := requestedPool
-	if effectivePool == "" {
+	if effectivePool == "" && !s.emptyDefaultPool {
 		effectivePool = "default-pool"
 	}
 	return &interfaces.PoolInfo{
 		GroupID:      groupID,
-		IsSelfHosted: poolType == platform.PoolTypeSelfHosted,
+		IsShared:     !isSelfHosted,
+		IsSelfHosted: isSelfHosted,
 		Name:         effectivePool,
 	}, nil
 }
@@ -109,11 +113,19 @@ func (s *schedulerServerMock) GetSharedExecutorPoolGroupID() string {
 }
 
 func (s *schedulerServerMock) ScheduleTask(ctx context.Context, req *scpb.ScheduleTaskRequest) (*scpb.ScheduleTaskResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.scheduleReqs = append(s.scheduleReqs, req)
 	if s.scheduleErr != nil {
 		return nil, s.scheduleErr
 	}
 	return &scpb.ScheduleTaskResponse{}, nil
+}
+
+func (s *schedulerServerMock) getScheduleReqs() []*scpb.ScheduleTaskRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.scheduleReqs)
 }
 
 func (s *schedulerServerMock) AuthorizeTaskWrites(ctx context.Context, taskID string) error {
@@ -3666,6 +3678,206 @@ func TestPublishOperation_RecordsSnapshotSaveQuotaUsage(t *testing.T) {
 			// loses the command, so workflow quota is not forced in that case.
 			// No usage is recorded (and so nothing is forced) if nothing was saved.
 			assert.Equal(t, tc.wantForce && !tc.reconnect && tc.wantLocalBytesRecorded > 0, recordForced)
+		})
+	}
+}
+
+func TestTeeExecution_IsolatedFromActionCacheSizerAndUsage(t *testing.T) {
+	for _, flushAfterCleanup := range []bool{false, true} {
+		name := "FlushOnComplete"
+		if flushAfterCleanup {
+			name = "FlushAfterCleanup"
+		}
+		t.Run(name, func(t *testing.T) {
+			const (
+				originalInstanceName = "prod-instance"
+				teePrefix            = "tee-prefix-"
+				teeSuffix            = "lab"
+				teeInstanceName      = teePrefix + teeSuffix
+				teePool              = "isolation-lab"
+			)
+			flags.Set(t, "remote_execution.tee_instance_name_prefix", teePrefix)
+			flags.Set(t, "remote_execution.use_measured_task_sizes", true)
+			flags.Set(t, "app.enable_write_executions_to_olap_db", true)
+			flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
+
+			env, conn, _ := setupEnv(t)
+			sched := env.GetSchedulerService().(*schedulerServerMock)
+			sched.emptyDefaultPool = true
+			qm := newFakeQuotaManager()
+			env.SetQuotaManager(qm)
+
+			testProvider := memprovider.NewInMemoryProvider(map[string]memprovider.InMemoryFlag{
+				"remote_execution.task_teeing": {
+					State:          memprovider.Enabled,
+					DefaultVariant: "lab",
+					Variants: map[string]any{
+						"lab": map[string]any{
+							"rate":          100.0,
+							"pool":          teePool,
+							"instance-name": teeSuffix,
+						},
+					},
+				},
+				"remote_execution.flush_executions_after_cleanup": {
+					State:          memprovider.Enabled,
+					DefaultVariant: "default",
+					Variants:       map[string]any{"default": flushAfterCleanup},
+				},
+			})
+			require.NoError(t, openfeature.SetProviderAndWait(testProvider))
+			fp, err := experiments.NewFlagProvider("test")
+			require.NoError(t, err)
+			env.SetExperimentFlagProvider(fp)
+
+			client := repb.NewExecutionClient(conn)
+			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "US1")
+			require.NoError(t, err)
+			clientCtx, err := bazel_request.WithRequestMetadata(ctx, &repb.RequestMetadata{
+				ToolInvocationId: uuid.NewString(),
+				TargetId:         "//some:target",
+				ActionMnemonic:   "TestRunner",
+			})
+			require.NoError(t, err)
+
+			cmd := &repb.Command{Arguments: []string{"echo", "hello"}}
+			arn := uploadActionWithCommand(clientCtx, t, env, originalInstanceName, repb.DigestFunction_SHA256, &repb.Action{}, cmd)
+
+			execCtx, cancelExec := context.WithCancel(clientCtx)
+			defer cancelExec()
+			executionClient, err := client.Execute(execCtx, &repb.ExecuteRequest{
+				InstanceName:   originalInstanceName,
+				ActionDigest:   arn.GetDigest(),
+				DigestFunction: arn.GetDigestFunction(),
+			})
+			require.NoError(t, err)
+			require.NoError(t, executionClient.CloseSend())
+			_, err = executionClient.Recv()
+			require.NoError(t, err)
+
+			// Wait for the background teeExecution goroutine to schedule the teed task.
+			var teedReq *scpb.ScheduleTaskRequest
+			require.Eventually(t, func() bool {
+				reqs := sched.getScheduleReqs()
+				if len(reqs) < 2 {
+					return false
+				}
+				teedReq = reqs[1]
+				return true
+			}, 5*time.Second, 10*time.Millisecond)
+
+			assert.Equal(t, teePool, teedReq.GetMetadata().GetPool())
+			teedTaskID := teedReq.GetTaskId()
+			teedRN, err := digest.ParseUploadResourceName(teedTaskID)
+			require.NoError(t, err)
+			assert.Equal(t, teeInstanceName, teedRN.GetInstanceName())
+
+			var teedTask repb.ExecutionTask
+			require.NoError(t, proto.Unmarshal(teedReq.GetSerializedTask(), &teedTask))
+			assert.Equal(t, teeInstanceName, teedTask.GetExecuteRequest().GetInstanceName())
+
+			// Publish completion (including post-completion snapshot stats) for the teed task.
+			executorCtx := metadata.AppendToOutgoingContext(clientCtx, usageutil.ClientHeaderName, "executor")
+			stream, err := client.PublishOperation(executorCtx)
+			require.NoError(t, err)
+
+			start := time.Unix(100, 0)
+			auxAny, err := anypb.New(&espb.ExecutionAuxiliaryMetadata{
+				PlatformOverrides: teedTask.GetPlatformOverrides(),
+				SchedulingMetadata: &scpb.SchedulingMetadata{
+					ExecutorGroupId: sharedPoolGroupID,
+					Pool:            teePool,
+				},
+			})
+			require.NoError(t, err)
+			completedOp, err := operation.Assemble(teedTaskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{
+					ExecutionMetadata: &repb.ExecutedActionMetadata{
+						QueuedTimestamp:          tspb.New(start),
+						WorkerStartTimestamp:     tspb.New(start.Add(time.Second)),
+						WorkerCompletedTimestamp: tspb.New(start.Add(6 * time.Second)),
+						UsageStats: &repb.UsageStats{
+							PeakMemoryBytes: 512_000_000,
+							CpuNanos:        5_000_000_000,
+						},
+						AuxiliaryMetadata: []*anypb.Any{auxAny},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, stream.Send(completedOp))
+
+			statsAny, err := anypb.New(&espb.PostCompletionStats{
+				FirecrackerPostExecStats: &espb.FirecrackerPostExecStats{
+					SnapshotSavedLocally:  true,
+					SnapshotSavedRemotely: true,
+					SnapshotSavedBytes:    12345,
+				},
+			})
+			require.NoError(t, err)
+			postExecOp, err := operation.Assemble(teedTaskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{
+					ExecutionMetadata: &repb.ExecutedActionMetadata{
+						AuxiliaryMetadata: []*anypb.Any{statsAny},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, stream.Send(postExecOp))
+			_, err = stream.CloseAndRecv()
+			require.NoError(t, err)
+
+			// Cancel the original Execute stream before assertions so it doesn't linger.
+			cancelExec()
+			for {
+				if _, err := executionClient.Recv(); err != nil {
+					break
+				}
+			}
+
+			// The teed result must populate the tee AC, not the real AC.
+			cacheCtx, err := prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+			require.NoError(t, err)
+			realAC := digest.NewACResourceName(arn.GetDigest(), originalInstanceName, arn.GetDigestFunction())
+			realCached, err := env.GetCache().Contains(cacheCtx, realAC.ToProto())
+			require.NoError(t, err)
+			assert.False(t, realCached, "teed execution must not populate the original action cache")
+
+			teeAC := digest.NewACResourceName(arn.GetDigest(), teeInstanceName, arn.GetDigestFunction())
+			teeCached, err := env.GetCache().Contains(cacheCtx, teeAC.ToProto())
+			require.NoError(t, err)
+			assert.True(t, teeCached, "teed execution should populate the tee action cache")
+
+			// Task sizer must not be updated by teed work.
+			assert.Nil(t, env.GetTaskSizer().Get(cacheCtx, cmd, &platform.Properties{}), "teed execution must not update task sizer")
+
+			// Execution usage and quota must not be recorded for teed work.
+			ut := env.GetUsageTracker().(*testusage.Tracker)
+			for _, u := range ut.Totals() {
+				assert.Zero(t, u.Counts.LinuxExecutionDurationUsec, "teed execution must not record execution duration usage")
+				assert.Zero(t, u.Counts.SelfHostedLinuxExecutionDurationUsec, "teed execution must not record self-hosted execution duration usage")
+				assert.Zero(t, u.Counts.CPUNanos, "teed execution must not record CPU usage")
+			}
+			for _, u := range ut.OLAPTotals() {
+				for _, execSKU := range []sku.SKU{
+					sku.RemoteExecutionExecuteWorkerCPUNanos,
+					sku.RemoteExecutionExecuteWorkerDurationNanos,
+					sku.RemoteExecutionExecuteWorkerMemoryGBNanos,
+					sku.RemoteExecutionExecuteFixedComputeNanos,
+					sku.RemoteExecutionExecuteFlexibleComputeNanos,
+					sku.RemoteExecutionExecuteLocalSnapshotSavedBytes,
+					sku.RemoteExecutionExecuteRemoteSnapshotSavedBytes,
+				} {
+					assert.Zero(t, u.Counts[execSKU], "teed execution must not record OLAP SKU %s", execSKU)
+				}
+			}
+			assert.Zero(t, qm.Recorded(quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)))
+			assert.Zero(t, qm.Recorded(localSnapshotQuotaKey))
+			assert.Zero(t, qm.Recorded(remoteSnapshotQuotaKey))
+
+			// Redis in-progress state should still be cleaned up.
+			_, err = env.GetExecutionCollector().GetInProgressExecution(ctx, teedTaskID)
+			assert.True(t, status.IsNotFoundError(err), "teed execution in-progress state should be cleaned up from redis, got err: %v", err)
 		})
 	}
 }
