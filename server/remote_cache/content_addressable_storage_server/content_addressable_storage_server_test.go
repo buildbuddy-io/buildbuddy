@@ -2842,3 +2842,51 @@ func TestGetTreeCachingDedupeEntriesExecutorPath(t *testing.T) {
 		})
 	}
 }
+
+func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
+	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
+
+	// Siblings with nested children of differing depth, so completion order
+	// differs from child order.
+	var kids []*repb.DirectoryNode
+	for i := range 16 {
+		leaf, _ := cas.MakeTree(ctx, t, bsClient, "", 1, i+1)
+		mid := uploadDirOf(ctx, t, bsClient, dirNode("m", leaf))
+		kids = append(kids, dirNode(fmt.Sprintf("k%02d", i), mid))
+	}
+	top := uploadDirOf(ctx, t, bsClient, kids...)
+	// The root (level 0) is never cached; top is level 1.
+	root := uploadDirOf(ctx, t, bsClient, dirNode("top", top))
+
+	want := []string{top.GetHash()}
+	var preorder func(d *repb.Digest)
+	preorder = func(d *repb.Digest) {
+		dir := &repb.Directory{}
+		require.NoError(t, cachetools.GetBlobAsProto(ctx, bsClient, digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256), dir))
+		for _, n := range dir.GetDirectories() {
+			want = append(want, n.GetDigest().GetHash())
+			preorder(n.GetDigest())
+		}
+	}
+	preorder(top)
+
+	readTreeHashes(ctx, t, casClient, root)
+	var got []string
+	require.Eventually(t, func() bool {
+		spy.mu.Lock()
+		n := len(spy.pointers)
+		spy.mu.Unlock()
+		for _, e := range spy.treeCaches(t, n) {
+			if e.GetChildren()[0].GetResourceName().GetDigest().GetHash() == top.GetHash() {
+				got = got[:0]
+				for _, c := range e.GetChildren() {
+					got = append(got, c.GetResourceName().GetDigest().GetHash())
+				}
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 10*time.Millisecond)
+	assert.Equal(t, want, got)
+}
