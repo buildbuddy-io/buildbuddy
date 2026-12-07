@@ -67,7 +67,11 @@ var (
 	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
 	treeCacheLegacyRewriteProb    = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
 	treeCacheAdmitOnSecondWalk    = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within about an hour), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
-	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
+	// A full filter would admit nearly every first walk, writing the most when
+	// load is highest. Rotating early instead shortens the window, so fewer
+	// writes are admitted.
+	treeCacheSeenFilterCapacity = flag.Int("cache.tree_cache_seen_filter_capacity", 15_000_000, "With cache.tree_cache_admit_on_second_walk, the number of directories after which the filter of recently walked directories rotates early. The default keeps false positives near 0.3%.")
+	treeCacheDedupeEntries      = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
 )
@@ -1592,9 +1596,7 @@ func (s *ContentAddressableStorageServer) splitBlob(ctx context.Context, req *re
 }
 
 const (
-	// 32 MiB per filter: busy apps miss on up to ~11M directories per
-	// rotation, which keeps false positives around 0.1%.
-	seenFilterBits     = 1 << 28
+	seenFilterBits     = 1 << 28 // 32 MiB per filter
 	seenFilterHashes   = 4
 	seenFilterRotation = 30 * time.Minute
 )
@@ -1606,6 +1608,7 @@ type seenFilter struct {
 	mu        sync.Mutex
 	cur, prev *bloom.BloomFilter // prev may be nil
 	rotatedAt time.Time
+	added     int // keys new to cur
 	rotating  bool
 	buf       []byte
 }
@@ -1618,13 +1621,21 @@ func (f *seenFilter) checkAndAdd(now time.Time, group, key string) bool {
 		f.cur = bloom.New(seenFilterBits, seenFilterHashes)
 		f.rotatedAt = now
 	}
-	if elapsed := now.Sub(f.rotatedAt); elapsed >= seenFilterRotation && !f.rotating {
+	elapsed := now.Sub(f.rotatedAt)
+	if (elapsed >= seenFilterRotation || f.added >= *treeCacheSeenFilterCapacity) && !f.rotating {
+		reason := "time"
+		if elapsed < seenFilterRotation {
+			reason = "full"
+		}
 		// Allocate the new filter outside the lock: zeroing 32 MiB would
 		// stall every GetTree on this app. Other callers keep using the old
 		// filters meanwhile.
 		f.rotating = true
 		f.mu.Unlock()
 		fresh := bloom.New(seenFilterBits, seenFilterHashes)
+		metrics.TreeCacheSeenFilterRotationCount.With(prometheus.Labels{
+			metrics.TreeCacheSeenFilterRotationReason: reason,
+		}).Inc()
 		f.mu.Lock()
 		f.rotating = false
 		f.cur, f.prev = fresh, f.cur
@@ -1632,9 +1643,13 @@ func (f *seenFilter) checkAndAdd(now time.Time, group, key string) bool {
 			f.prev = nil
 		}
 		f.rotatedAt = now
+		f.added = 0
 	}
 	f.buf = append(append(f.buf[:0], group...), key...)
 	// Evaluate both so the key is always added to cur.
 	inCur := f.cur.TestAndAdd(f.buf)
+	if !inCur {
+		f.added++
+	}
 	return (f.prev != nil && f.prev.Test(f.buf)) || inCur
 }
