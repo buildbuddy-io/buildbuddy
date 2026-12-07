@@ -2469,6 +2469,34 @@ func dirNode(name string, d *repb.Digest) *repb.DirectoryNode {
 	return &repb.DirectoryNode{Name: name, Digest: d}
 }
 
+func (c *dedupeSpy) pointerCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.pointers)
+}
+
+func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
+	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
+	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
+
+	// A chain of directories below the root, each of which could be cached.
+	chain, _ := cas.MakeTree(ctx, t, bsClient, "", 4, 1)
+	root := uploadDirOf(ctx, t, bsClient, dirNode("n", chain))
+
+	want := readTreeHashes(ctx, t, casClient, root)
+	assert.Equal(t, 0, spy.pointerCount(), "the first walk writes nothing")
+
+	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, root))
+	spy.treeCaches(t, 1)
+
+	// The third walk reads the highest entry: only the root's children are fetched.
+	fetchesBefore := spy.getMultiCalls()
+	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, root))
+	assert.Equal(t, 1, spy.getMultiCalls()-fetchesBefore)
+	assert.Equal(t, 1, spy.pointerCount(), "only the highest directory is written")
+}
+
 func uploadDirOf(ctx context.Context, t *testing.T, bsClient bspb.ByteStreamClient, nodes ...*repb.DirectoryNode) *repb.Digest {
 	d, err := cachetools.UploadProto(ctx, bsClient, "", repb.DigestFunction_SHA256, &repb.Directory{Directories: nodes})
 	require.NoError(t, err)

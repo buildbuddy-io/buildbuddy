@@ -2,7 +2,10 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "content_addressable_storage_server",
-    srcs = ["content_addressable_storage_server.go"],
+    srcs = [
+        "content_addressable_storage_server.go",
+        "seen_filter.go",
+    ],
     importpath = "github.com/buildbuddy-io/buildbuddy/server/remote_cache/content_addressable_storage_server",
     visibility = ["//visibility:public"],
     deps = [
@@ -38,6 +41,7 @@ go_library(
         "//server/util/quota",
         "//server/util/rpcutil",
         "//server/util/status",
+        "@com_github_cespare_xxhash_v2//:xxhash",
         "@com_github_prometheus_client_golang//prometheus",
         "@org_golang_google_genproto_googleapis_rpc//status",
         "@org_golang_google_grpc//codes",
@@ -49,11 +53,14 @@ go_library(
 go_test(
     name = "content_addressable_storage_server_test",
     size = "small",
-    srcs = ["content_addressable_storage_server_test.go"],
+    srcs = [
+        "content_addressable_storage_server_test.go",
+        "seen_filter_test.go",
+    ],
     data = glob(["testdata/**"]),
+    embed = [":content_addressable_storage_server"],
     shard_count = 6,
     deps = [
-        ":content_addressable_storage_server",
         "//enterprise/server/clientidentity",
         "//proto:bytestream_go_proto",
         "//proto:cache_go_proto",
