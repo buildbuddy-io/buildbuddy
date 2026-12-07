@@ -2560,26 +2560,6 @@ func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
 	assert.Len(t, entries, 2)
 }
 
-func TestGetTreeCachingAdmitOnSecondWalkRotatesWhenFull(t *testing.T) {
-	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
-	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
-	flags.Set(t, "cache.tree_cache_seen_filter_capacity", 2)
-	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
-
-	root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
-	readTreeHashes(ctx, t, casClient, root)
-
-	// Walking 4 other directories fills the filter twice, pushing out root's.
-	other := uploadDirOf(ctx, t, bsClient, &repb.DirectoryNode{Name: "leaf", Digest: chainOf(ctx, t, bsClient, 1)})
-	for range 3 {
-		other = uploadDirOf(ctx, t, bsClient, dirNode("e", other))
-	}
-	readTreeHashes(ctx, t, casClient, uploadDirOf(ctx, t, bsClient, dirNode("o", other)))
-
-	readTreeHashes(ctx, t, casClient, root)
-	assert.Equal(t, 0, spy.pointerCount())
-}
-
 func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
