@@ -988,7 +988,7 @@ type FirecrackerContainer struct {
 	hostResolvConf         string
 
 	// when VFS is enabled, this contains the layout for the next execution
-	fsLayout  *container.FileSystemLayout
+	vfsLayout *container.FileSystemLayout
 	vfsServer *vfs_server.Server
 
 	scratchStore            *copy_on_write.COWStore
@@ -1000,6 +1000,13 @@ type FirecrackerContainer struct {
 	// VBD mount, or is nil. The workspace drive points at it until we detach
 	// the workspace in Pause, Remove, or the next Exec.
 	workspaceStore *vext4.Store
+	// vext4Layout is the layout of the current task if the task has lazy
+	// inputs. See SetTaskFileSystemLayout.
+	vext4Layout *container.FileSystemLayout
+	// lazyInputOpener opens the input files that the workspace image serves,
+	// when the current task has lazy inputs.
+	// TODO: move InputFileOpener somewhere more generic.
+	lazyInputOpener *vfs_server.InputFileOpener
 
 	uffdHandler *uffd.Handler
 	memoryStore *copy_on_write.COWStore
@@ -1966,6 +1973,9 @@ func (c *FirecrackerContainer) createWorkspaceImage(ctx context.Context, workspa
 // and adds it as a file on the root VBD mount. The image file at imagePath only contains metadata.
 // File contents are served from workspaceDir when the guest reads them.
 // Returns the image size in bytes.
+//
+// If the task has lazy inputs, createVEXT4WorkspaceImage creates the image
+// from the input tree instead, and ignores workspaceDir.
 func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, workspaceDir, imagePath string) (int64, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -1988,21 +1998,69 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	if err := os.RemoveAll(imagePath); err != nil {
 		return 0, status.WrapError(err, "delete existing workspace disk image")
 	}
-	store, err := vext4.DirectoryToImage(ctx, workspaceDir, imagePath, *workspaceDiskSlackSpaceMB*1e6)
-	if err != nil {
-		return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
+	c.lazyInputOpener = nil
+	var store *vext4.Store
+	var opener *vfs_server.InputFileOpener
+	if c.vext4Layout != nil {
+		s, o, err := c.inputTreeToImage(ctx, imagePath)
+		if err != nil {
+			return 0, status.WrapError(err, "convert input tree to VEXT4 image")
+		}
+		store, opener = s, o
+	} else {
+		s, err := vext4.DirectoryToImage(ctx, workspaceDir, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+		if err != nil {
+			return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
+		}
+		store = s
 	}
 	if err := c.rootVBD.AddFile(ctx, workspaceDriveID, store); err != nil {
 		store.Close()
 		return 0, status.WrapError(err, "add workspace to root VBD")
 	}
 	c.workspaceStore = store
+	c.lazyInputOpener = opener
 	return store.SizeBytes()
 }
 
 // workspaceVBDPath is the chroot-relative path of the VEXT4 workspace image.
 func workspaceVBDPath() string {
 	return filepath.Join(rootDriveID+vbdMountDirSuffix, workspaceDriveID)
+}
+
+// inputTreeToImage creates a VEXT4 image from the input tree for the current
+// task, with the output directories added. The returned Store opens each input
+// file from the file cache when the guest reads the file, downloading the file
+// first if the file cache doesn't have it. The Store opens files with the
+// returned InputFileOpener, which keeps the first download error for the task.
+func (c *FirecrackerContainer) inputTreeToImage(ctx context.Context, imagePath string) (*vext4.Store, *vfs_server.InputFileOpener, error) {
+	layout := c.vext4Layout
+	// For a regular workspace, the runner creates the parent directory of each
+	// output path, and each output directory, before the task runs. This image
+	// is created from the input tree and not from the workspace directory, so
+	// add those directories here.
+	outputPaths := layout.OutputPaths
+	if len(outputPaths) == 0 {
+		outputPaths = slices.Concat(layout.OutputFiles, layout.OutputDirectories)
+	}
+	var dirs []string
+	for _, outputPath := range outputPaths {
+		dirs = append(dirs, filepath.Dir(filepath.Join(layout.WorkingDirectory, outputPath)))
+	}
+	for _, outputDirectory := range layout.OutputDirectories {
+		dirs = append(dirs, filepath.Join(layout.WorkingDirectory, outputDirectory))
+	}
+	opener := vfs_server.NewInputFileOpener(c.env, layout.RemoteInstanceName, layout.DigestFunction, layout.InputFetcher)
+	// The guest only reads the workspace while Exec runs, so the Store can
+	// download files with the ctx of Exec.
+	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+		return opener.OpenForTask(ctx, path, node)
+	}
+	store, err := vext4.InputTreeToImage(ctx, layout.Inputs, layout.DigestFunction, dirs, openFile, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, opener, nil
 }
 
 // detachVEXT4Workspace points the workspace drive at an empty file, then
@@ -2123,7 +2181,7 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	// chrootRelativeImagePath is the file that backs the workspace drive.
 	chrootRelativeImagePath := workspaceFSName
 	var imageSizeBytes int64
-	if execution_experiments.FirecrackerVEXT4Enabled.Get(ctx) {
+	if c.vext4Layout != nil || execution_experiments.FirecrackerVEXT4Enabled.Get(ctx) {
 		sizeBytes, err := c.createVEXT4WorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path)
 		if err != nil {
 			return status.WrapError(err, "failed to create workspace image")
@@ -2618,7 +2676,7 @@ func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
 }
 
 func (c *FirecrackerContainer) setupVFSServer(ctx context.Context) error {
-	if c.fsLayout == nil {
+	if c.vfsLayout == nil {
 		return nil
 	}
 	if c.vfsServer != nil {
@@ -2742,7 +2800,11 @@ func (c *FirecrackerContainer) cleanupNetworking(ctx context.Context) error {
 }
 
 func (c *FirecrackerContainer) SetTaskFileSystemLayout(fsLayout *container.FileSystemLayout) {
-	c.fsLayout = fsLayout
+	if c.vmConfig.GetEnableVfs() {
+		c.vfsLayout = fsLayout
+		return
+	}
+	c.vext4Layout = fsLayout
 }
 
 func (c *FirecrackerContainer) IsolationType() string {
@@ -3731,10 +3793,10 @@ func (c *FirecrackerContainer) SendPrepareFileSystemRequestToGuest(ctx context.C
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 
-	if c.vfsServer == nil || c.fsLayout == nil {
+	if c.vfsServer == nil || c.vfsLayout == nil {
 		return nil, status.FailedPreconditionError("Firecracker VFS server is not configured")
 	}
-	if _, err := c.vfsServer.Prepare(ctx, c.fsLayout, c.fsLayout.InputFetcher); err != nil {
+	if _, err := c.vfsServer.Prepare(ctx, c.vfsLayout, c.vfsLayout.InputFetcher); err != nil {
 		return nil, status.WrapError(err, "prepare host VFS server")
 	}
 
@@ -3796,7 +3858,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 
 	stage := "init"
 	result := &interfaces.CommandResult{ExitCode: commandutil.NoExitCode, DoNotRecycle: c.genericSnapshot}
-	if c.fsLayout != nil {
+	if c.vfsLayout != nil {
 		// Recycling is not supported for firecracker + fuse yet.
 		result.DoNotRecycle = true
 	}
@@ -3812,11 +3874,18 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetrics.VmExecReadySignalReceived = c.vmExec.readySignalReceived
 		result.VMMetrics.GuestKernelImageHash = c.vmConfig.GetGuestKernelVersion()
 
-		// If a VFS (FUSE) download failed, always return that as the command
-		// error so that the task can be retried (even if the task ignored the
-		// FS error and succeeded, it may have produced an incorrect result).
-		if c.fsLayout != nil && c.vfsServer != nil {
+		// If a VFS (FUSE) or lazy input download failed, always return that as
+		// the command error so that the task can be retried (even if the task
+		// ignored the FS error and succeeded, it may have produced an incorrect
+		// result).
+		if c.vfsLayout != nil && c.vfsServer != nil {
 			if err := c.vfsServer.TaskError(); err != nil {
+				result.Error = err
+				result.ExitCode = commandutil.NoExitCode
+			}
+		}
+		if c.lazyInputOpener != nil {
+			if err := c.lazyInputOpener.TaskError(); err != nil {
 				result.Error = err
 				result.ExitCode = commandutil.NoExitCode
 			}
@@ -3846,7 +3915,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		c.emitFirecrackerErrorMetric(result, string(logTail))
 	}()
 
-	if c.fsLayout == nil {
+	if c.vfsLayout == nil {
 		if err := c.createAndAttachWorkspace(ctx); err != nil {
 			result.Error = status.WrapError(err, "failed to sync workspace")
 			return result
@@ -3869,7 +3938,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 	}
 
 	guestWorkspaceMountDir := "/workspace/"
-	if c.fsLayout != nil {
+	if c.vfsLayout != nil {
 		guestWorkspaceMountDir = guestVFSMountDir
 	}
 
@@ -3925,16 +3994,16 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 	stage = "exec"
 	result, vmHealthy := c.sendExecRequestToGuest(ctx, conn, cmd, filepath.Join(guestWorkspaceMountDir, cmd.GetWorkingDirectory()), stdio)
 	// Recycling is not supported for firecracker + fuse or generic snapshots yet.
-	if c.fsLayout != nil || c.genericSnapshot {
+	if c.vfsLayout != nil || c.genericSnapshot {
 		result.DoNotRecycle = true
 	}
 
 	ctx, cancel = background.ExtendContextForFinalization(ctx, finalizationTimeout)
 	defer cancel()
 
-	if c.fsLayout != nil {
+	if c.vfsLayout != nil {
 		stage = "materialize_vfs_outputs"
-		if err := c.vfsServer.MaterializeOutputs(ctx, c.fsLayout, c.actionWorkingDir); err != nil {
+		if err := c.vfsServer.MaterializeOutputs(ctx, c.vfsLayout, c.actionWorkingDir); err != nil {
 			result.Error = status.WrapError(err, "materialize VFS outputs")
 			return result
 		}

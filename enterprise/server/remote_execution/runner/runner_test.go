@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/bare"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor/oomkiller"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
@@ -44,6 +46,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	expb "github.com/buildbuddy-io/buildbuddy/proto/experiments"
+	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rnpb "github.com/buildbuddy-io/buildbuddy/proto/runner"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
@@ -748,6 +751,145 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 
 	require.False(t, r.Workspace.Opts.UseVFS)
 	require.Equal(t, workspace.InputPrefetchModeAll, r.Workspace.Opts.InputPrefetchMode)
+}
+
+func TestLazyInputsEnabledForAction(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		experimentOn bool
+		props        *platform.Properties
+		arguments    []string
+		want         bool
+	}{
+		{
+			name:         "FirecrackerTask_Enabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType)},
+			arguments:    []string{"/bin/true"},
+			want:         true,
+		},
+		{
+			name:         "ExperimentOff_Disabled",
+			experimentOn: false,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType)},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+		{
+			name:         "NonFirecrackerTask_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.OCIContainerType)},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+		{
+			name:         "PreserveWorkspace_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType), PreserveWorkspace: true},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+		{
+			name:         "CIRunnerTask_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType)},
+			arguments:    []string{"./" + platform.CIRunnerExecutableBaseName},
+			want:         false,
+		},
+		{
+			name:         "PersistentWorker_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType), PersistentWorkerKey: "worker"},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.firecracker_vext4_lazy_inputs_enabled", tc.experimentOn)
+			task := &repb.ExecutionTask{Command: &repb.Command{Arguments: tc.arguments}}
+
+			got := lazyInputsEnabledForAction(t.Context(), tc.props, task)
+
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// fakeVM is a bare container that records the file system layout that the
+// runner gives it, as a Firecracker container does.
+type fakeVM struct {
+	container.CommandContainer
+	fsLayout *container.FileSystemLayout
+}
+
+func (c *fakeVM) SetTaskFileSystemLayout(layout *container.FileSystemLayout) {
+	c.fsLayout = layout
+}
+
+func (c *fakeVM) SnapshotDebugString(ctx context.Context) string {
+	return ""
+}
+
+func (c *fakeVM) VMConfig() *fcpb.VMConfiguration {
+	return &fcpb.VMConfiguration{}
+}
+
+func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) {
+	flags.Set(t, "executor.firecracker_vext4_lazy_inputs_enabled", true)
+	env := newTestEnv(t)
+	_, runServer, lis := testenv.RegisterLocalGRPCServer(t, env)
+	testcache.Setup(t, env, lis)
+	go runServer()
+	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1e9, false)
+	require.NoError(t, err)
+	fc.WaitForDirectoryScanToComplete()
+	env.SetFileCache(fc)
+	ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+	vm := &fakeVM{CommandContainer: bare.NewBareCommandContainer(&bare.Opts{})}
+	p := &pool{
+		env:       env,
+		buildRoot: testfs.MakeTempDir(t),
+		overrideProvider: providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+			return vm, nil
+		}),
+	}
+	inputDir := testfs.MakeTempDir(t)
+	testfs.WriteFile(t, inputDir, "input.txt", "input")
+	inputRootDigest, _, err := cachetools.UploadDirectoryToCAS(ctx, env, "", repb.DigestFunction_SHA256, inputDir)
+	require.NoError(t, err)
+	task := newTask()
+	task.ExecutionTask.Action = &repb.Action{InputRootDigest: inputRootDigest}
+	// The task asks for VFS, which lazy inputs replace.
+	props := &platform.Properties{
+		EnableVFS:             true,
+		InputPrefetchMode:     platform.InputPrefetchModeAll,
+		WorkloadIsolationType: string(platform.FirecrackerContainerType),
+	}
+	r, err := p.newRunner(ctx, &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, task)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := r.Remove(context.Background())
+		require.NoError(t, err)
+	})
+	err = r.PrepareForTask(ctx)
+	require.NoError(t, err)
+
+	err = r.DownloadInputs(ctx)
+
+	require.NoError(t, err)
+	require.False(t, props.EnableVFS)
+	require.NotNil(t, vm.fsLayout)
+	inputs := vm.fsLayout.Inputs.GetRoot().GetFiles()
+	require.Len(t, inputs, 1)
+	require.Equal(t, "input.txt", inputs[0].GetName())
+	// The workspace prefetches the input into the file cache, and doesn't
+	// write it to the workspace directory.
+	_, err = r.Workspace.TaskFinished()
+	require.NoError(t, err)
+	cached := fc.ContainsFile(ctx, inputs[0])
+	require.True(t, cached)
+	_, err = os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 // Returns containers that only consume disk resources when paused (like firecracker).

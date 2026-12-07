@@ -67,17 +67,6 @@ func (p *pool) registerContainerProviders(ctx context.Context, providers map[pla
 	return nil
 }
 
-func (r *taskRunner) prepareVFS(ctx context.Context, layout *container.FileSystemLayout) error {
-	if r.PlatformProperties.EnableVFS {
-		// Unlike other "container" implementations, for Firecracker VFS is mounted inside the guest VM so we need to
-		// pass the layout information to the implementation.
-		if fc, ok := r.Container.Delegate.(container.VM); ok {
-			fc.SetTaskFileSystemLayout(layout)
-		}
-	}
-	return nil
-}
-
 // If a firecracker runner has exceeded a certain % of allocated memory or disk, don't try to recycle
 // it, because that may cause failures if it's reused, and we don't want to save
 // bad snapshots to the cache.
