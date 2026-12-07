@@ -55,6 +55,12 @@ message Diff {
 message ListDiff {
   repeated string old = 1;
   repeated string new = 2;
+  // The number of elements at the start and end that are equal in both lists.
+  // They don't overlap, so the elements that differ are
+  // old[common_prefix_length:len(old)-common_suffix_length] and similarly for
+  // new.
+  uint32 common_prefix_length = 3;
+  uint32 common_suffix_length = 4;
 }
 
 message DictDiff {
