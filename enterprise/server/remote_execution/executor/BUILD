@@ -20,7 +20,6 @@ go_library(
         "//server/metrics",
         "//server/remote_cache/cachetools",
         "//server/remote_cache/digest",
-        "//server/rpc/interceptors",
         "//server/util/alert",
         "//server/util/authutil",
         "//server/util/background",
