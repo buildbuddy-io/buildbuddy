@@ -311,6 +311,9 @@ const (
 	// The TreeCache split lookup status: hit/miss/failure
 	TreeCacheSplitLookupStatus = "status"
 
+	// Why GetTree's seen filter rotated: time/full
+	TreeCacheSeenFilterRotationReason = "reason"
+
 	// Where data was read from or written to, such as `filecache` (executor
 	// local filecache) or `remote` (remote cache).
 	CacheLocationLabel = "location"
@@ -1360,6 +1363,15 @@ var (
 		Subsystem: "remote_cache",
 		Name:      "tree_cache_split_write_count",
 		Help:      "Total number of splits written to TreeCache.",
+	})
+
+	TreeCacheSeenFilterRotationCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "tree_cache_seen_filter_rotation_count",
+		Help:      "Number of rotations of the filter of directories GetTree recently walked, by reason. Rotations because it is full shorten the window in which a second walk admits a TreeCache write.",
+	}, []string{
+		TreeCacheSeenFilterRotationReason,
 	})
 
 	TreeCacheSetCount = promauto.NewCounterVec(prometheus.CounterOpts{

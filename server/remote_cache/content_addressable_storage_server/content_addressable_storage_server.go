@@ -1599,9 +1599,7 @@ func (s *ContentAddressableStorageServer) splitBlob(ctx context.Context, req *re
 }
 
 const (
-	// 32 MiB per filter: busy apps miss on up to ~11M directories per
-	// rotation, which keeps false positives around 0.1%.
-	seenFilterBits     = 1 << 28
+	seenFilterBits     = 1 << 28 // 32 MiB per filter
 	seenFilterHashes   = 4
 	seenFilterRotation = 30 * time.Minute
 )
@@ -1613,6 +1611,7 @@ type seenFilter struct {
 	mu        sync.Mutex
 	cur, prev *bloom.BloomFilter // prev may be nil
 	rotatedAt time.Time
+	added     int // keys new to cur
 	rotating  bool
 	buf       []byte
 }
@@ -1625,13 +1624,21 @@ func (f *seenFilter) checkAndAdd(now time.Time, group, key string) bool {
 		f.cur = bloom.New(seenFilterBits, seenFilterHashes)
 		f.rotatedAt = now
 	}
-	if elapsed := now.Sub(f.rotatedAt); elapsed >= seenFilterRotation && !f.rotating {
+	elapsed := now.Sub(f.rotatedAt)
+	if (elapsed >= seenFilterRotation || f.added >= *treeCacheSeenFilterCapacity) && !f.rotating {
+		reason := "time"
+		if elapsed < seenFilterRotation {
+			reason = "full"
+		}
 		// Allocate the new filter outside the lock: zeroing 32 MiB would
 		// stall every GetTree on this app. Other callers keep using the old
 		// filters meanwhile.
 		f.rotating = true
 		f.mu.Unlock()
 		fresh := bloom.New(seenFilterBits, seenFilterHashes)
+		metrics.TreeCacheSeenFilterRotationCount.With(prometheus.Labels{
+			metrics.TreeCacheSeenFilterRotationReason: reason,
+		}).Inc()
 		f.mu.Lock()
 		f.rotating = false
 		f.cur, f.prev = fresh, f.cur
@@ -1639,9 +1646,13 @@ func (f *seenFilter) checkAndAdd(now time.Time, group, key string) bool {
 			f.prev = nil
 		}
 		f.rotatedAt = now
+		f.added = 0
 	}
 	f.buf = append(append(f.buf[:0], group...), key...)
 	// Evaluate both so the key is always added to cur.
 	inCur := f.cur.TestAndAdd(f.buf)
+	if !inCur {
+		f.added++
+	}
 	return (f.prev != nil && f.prev.Test(f.buf)) || inCur
 }
