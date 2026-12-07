@@ -116,6 +116,7 @@ var (
 	requireACWriteForLocalSnapshots       = flag.Bool("executor.firecracker_require_ac_write_for_local_snapshots", false, "Require action cache write capability to save task snapshots locally.")
 	genericErofsRoot                      = flag.Bool("executor.firecracker_generic_erofs_root", true, "Give generic snapshot VMs a read-only EROFS container root under an overlay whose writes go to a sparse ext4 scratch disk.", flag.Internal)
 	enablePCI                             = flag.Bool("executor.firecracker_enable_pci", true, "Enable PCI for firecracker VMs. Should only be enabled if firecracker version is v1.14.4+.", flag.Internal)
+	enableTransparentHugePages            = flag.Bool("executor.firecracker_transparent_huge_pages", false, "Enable transparent huge pages for non-recyclable Firecracker VMs.")
 	dnsOverrides                          = flag.Slice("executor.firecracker_dns_overrides", []*networking.DNSOverride{}, "DNS entries to override in the guest.")
 
 	forceRemoteSnapshotting = flag.Bool("debug_force_remote_snapshots", false, "When remote snapshotting is enabled, force remote snapshotting even for tasks which otherwise wouldn't support it.")
@@ -820,7 +821,7 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 	}
 	// Transparent huge pages require an even MiB memory size. Recycled VMs
 	// keep the exact size so their snapshot keys don't change.
-	if !args.Props.RecycleRunner && vmConfig.MemSizeMb%2 == 1 {
+	if !args.Props.RecycleRunner && args.Props.OverrideSnapshotKey == nil && *enableTransparentHugePages && vmConfig.MemSizeMb%2 == 1 {
 		vmConfig.MemSizeMb++
 	}
 	vmConfig.BootArgs = getBootArgs(vmConfig, false /*=genericSnapshot*/)
@@ -965,8 +966,9 @@ type FirecrackerContainer struct {
 	// genericSnapshot is set if the VM boots without a container root, which
 	// attachContainerRoot adds later. This lets one snapshot of the booted VM
 	// serve any container image.
-	genericSnapshot       bool
-	guestMemoryLimitBytes int64
+	genericSnapshot         bool
+	buildingGenericSnapshot bool
+	guestMemoryLimitBytes   int64
 
 	// TODO: Cleanup after remote container image reads/writes are fully rolled out.
 	// remoteContainerImageAccess is resolved once per container so the remote
@@ -1717,6 +1719,7 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 	if err != nil {
 		return status.WrapError(err, "get jailer config")
 	}
+	useTHP := c.genericSnapshot && c.useTransparentHugePages()
 	cfg := fcclient.Config{
 		SocketPath:        firecrackerSocketPath,
 		NetNS:             netnsPath,
@@ -1727,11 +1730,13 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 			// Generic VMs are never snapshotted again, so they don't need
 			// dirty page tracking.
 			EnableDiffSnapshots: !c.genericSnapshot,
-			ResumeVM:            true,
+			// With THP, keep the VM paused until UFFD prep (hole unregistration
+			// and PMD seeding) finishes, then resume below.
+			ResumeVM: !useTHP,
 		},
 		ForwardSignals: make([]os.Signal, 0),
 	}
-	if c.genericSnapshot && c.vmConfig.GetMemSizeMb()%2 == 0 {
+	if useTHP {
 		cfg.Snapshot.HugePages = "Transparent"
 	}
 	if c.vmConfig.GetEnablePci() {
@@ -1828,6 +1833,15 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 		return status.UnavailableErrorf("start machine: %s. vmlog: %s", err, c.vmLog.Tail())
 	}
 	c.machine = machine
+
+	if useTHP && c.uffdHandler != nil {
+		if err := c.uffdHandler.WaitReady(ctx); err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return status.WrapError(err, "wait for uffd handler")
+		}
+	}
 
 	if err := c.machine.ResumeVM(ctx); err != nil {
 		if cause := context.Cause(ctx); cause != nil {
@@ -2353,11 +2367,10 @@ func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, scratchFS,
 			VcpuCount:       new(c.vmConfig.NumCpus),
 			MemSizeMib:      new(c.vmConfig.MemSizeMb),
 			Smt:             new(false),
-			TrackDirtyPages: new(c.recyclingEnabled || c.genericSnapshot),
+			TrackDirtyPages: new(c.recyclingEnabled || c.buildingGenericSnapshot),
 		},
 	}
-	// Firecracker requires an even MiB memory size for transparent huge pages.
-	if !c.recyclingEnabled && !c.genericSnapshot && c.vmConfig.GetMemSizeMb()%2 == 0 {
+	if c.useTransparentHugePages() {
 		cfg.MachineCfg.HugePages = "Transparent"
 	}
 	// The EROFS root's scratch disk is /dev/vdc.
@@ -2583,7 +2596,8 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 	if *uffdNUMABinding {
 		numaNode = c.cgroupSettings.NumaNode
 	}
-	h, err := uffd.NewHandler(numaNode, c.genericSnapshot /*=unregisterHoles*/)
+	useTHP := c.genericSnapshot && c.useTransparentHugePages()
+	h, err := uffd.NewHandler(numaNode, useTHP)
 	if err != nil {
 		return status.WrapError(err, "create uffd handler")
 	}
@@ -2846,6 +2860,13 @@ func (c *FirecrackerContainer) Create(ctx context.Context, actionWorkingDir stri
 // Generic VMs with other configurations boot from scratch.
 var genericSnapshots sync.Map
 
+// useTransparentHugePages reports whether the VM should back guest memory with
+// transparent huge pages. Firecracker requires an even MiB memory size and
+// cannot combine THP with dirty page tracking.
+func (c *FirecrackerContainer) useTransparentHugePages() bool {
+	return *enableTransparentHugePages && !c.recyclingEnabled && !c.buildingGenericSnapshot && c.vmConfig.GetMemSizeMb()%2 == 0
+}
+
 // BuildGenericSnapshot boots a VM with opts' generic configuration and no
 // container root, and saves it as the snapshot that VMs with that
 // configuration start from.
@@ -2857,6 +2878,7 @@ func BuildGenericSnapshot(ctx context.Context, env environment.Env, experiments 
 	if err != nil {
 		return err
 	}
+	c.buildingGenericSnapshot = true
 	defer func() {
 		ctx, cancel := background.ExtendContextForFinalization(ctx, finalizationTimeout)
 		defer cancel()

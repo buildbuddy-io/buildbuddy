@@ -5638,16 +5638,24 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		if strings.Contains(string(thp), "[never]") {
 			t.Skip("transparent huge pages are disabled on this host")
 		}
-		// 4 CPUs puts guest memory in two regions, around the MMIO gap.
-		c := newContainer(t, ctx, busyboxImage, "", 4, off)
-		require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
-		pid := firecrackerPID(t)
-		before := anonHugePagesKB(t, pid)
-		result := c.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-ec", "dd if=/dev/zero of=/dev/null bs=512M count=1; grep -c '^processor' /proc/cpuinfo"}}, nil)
-		require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
-		require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
-		assert.Equal(t, "4\n", string(result.Stdout))
-		assert.Greater(t, anonHugePagesKB(t, pid), before)
+		for _, enabled := range []bool{false, true} {
+			flags.Set(t, "executor.firecracker_transparent_huge_pages", enabled)
+			// 4 CPUs puts guest memory in two regions, around the MMIO gap.
+			c := newContainer(t, ctx, busyboxImage, "", 4, off)
+			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
+			pid := firecrackerPID(t)
+			before := anonHugePagesKB(t, pid)
+			result := c.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-ec", "dd if=/dev/zero of=/dev/null bs=512M count=1; grep -c '^processor' /proc/cpuinfo"}}, nil)
+			require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
+			require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
+			assert.Equal(t, "4\n", string(result.Stdout))
+			if enabled {
+				assert.Greater(t, anonHugePagesKB(t, pid), before)
+			} else {
+				assert.Equal(t, before, anonHugePagesKB(t, pid))
+			}
+			require.NoError(t, c.Remove(ctx))
+		}
 	})
 	t.Run("pooled", func(t *testing.T) {
 		flags.Set(t, "executor.firecracker_generic_vm_pool_max_size", 1)
@@ -5760,7 +5768,7 @@ func firecrackerPID(t *testing.T) int {
 		if err != nil || !bytes.HasPrefix(stat, fmt.Appendf(nil, "%d (firecracker) ", pid)) {
 			continue
 		}
-		if fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:])); len(fields) > 1 && fields[1] == strconv.Itoa(os.Getpid()) {
+		if fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:])); len(fields) > 1 && fields[0] != "Z" && fields[1] == strconv.Itoa(os.Getpid()) {
 			pids = append(pids, pid)
 		}
 	}
