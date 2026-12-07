@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1007,6 +1008,10 @@ type FirecrackerContainer struct {
 	// when the current task has lazy inputs.
 	// TODO: move InputFileOpener somewhere more generic.
 	lazyInputOpener *vfs_server.InputFileOpener
+	// lazyInputCtx is the context that the workspace store fetches lazy inputs
+	// with. Exec replaces it when the command finishes, since the task context
+	// may have expired by then.
+	lazyInputCtx atomic.Pointer[context.Context]
 
 	uffdHandler *uffd.Handler
 	memoryStore *copy_on_write.COWStore
@@ -2002,6 +2007,7 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	var store *vext4.Store
 	var opener *vfs_server.InputFileOpener
 	if c.vext4Layout != nil {
+		c.lazyInputCtx.Store(&ctx)
 		s, o, err := c.inputTreeToImage(ctx, imagePath)
 		if err != nil {
 			return 0, status.WrapError(err, "convert input tree to VEXT4 image")
@@ -2051,10 +2057,10 @@ func (c *FirecrackerContainer) inputTreeToImage(ctx context.Context, imagePath s
 		dirs = append(dirs, filepath.Join(layout.WorkingDirectory, outputDirectory))
 	}
 	opener := vfs_server.NewInputFileOpener(c.env, layout.RemoteInstanceName, layout.DigestFunction, layout.InputFetcher)
-	// The guest only reads the workspace while Exec runs, so the Store can
-	// download files with the ctx of Exec.
+	// Fetch with c.lazyInputCtx instead of ctx, because Exec replaces the
+	// context when the command finishes.
 	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
-		return opener.OpenForTask(ctx, path, node)
+		return opener.OpenForTask(*c.lazyInputCtx.Load(), path, node)
 	}
 	store, err := vext4.InputTreeToImage(ctx, layout.Inputs, layout.DigestFunction, dirs, openFile, imagePath, *workspaceDiskSlackSpaceMB*1e6)
 	if err != nil {
@@ -4000,6 +4006,11 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 
 	ctx, cancel = background.ExtendContextForFinalization(ctx, finalizationTimeout)
 	defer cancel()
+	// The task context may have expired, but the workspace store may still
+	// have to fetch lazy inputs, for example when we copy an output that the
+	// command never read. Fetch with the extended context from here on.
+	finalizationCtx := ctx
+	c.lazyInputCtx.Store(&finalizationCtx)
 
 	if c.vfsLayout != nil {
 		stage = "materialize_vfs_outputs"
