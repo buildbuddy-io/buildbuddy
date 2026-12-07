@@ -50,7 +50,6 @@ go_test(
     shard_count = 1,
     tags = ["block-network"],
     deps = [
-        "//enterprise/server/experiments",
         "//proto:reference_go_proto",
         "//proto:remote_execution_go_proto",
         "//proto:resource_go_proto",
@@ -76,8 +75,6 @@ go_test(
         "//server/util/proto",
         "//server/util/status",
         "//server/util/testing/flags",
-        "@com_github_open_feature_go_sdk//openfeature",
-        "@com_github_open_feature_go_sdk//openfeature/memprovider",
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",

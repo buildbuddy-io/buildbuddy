@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/server/backends/memory_cache"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -33,8 +32,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
-	"github.com/open-feature/go-sdk/openfeature"
-	"github.com/open-feature/go-sdk/openfeature/memprovider"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3902,32 +3899,6 @@ func (w *referenceMemoryCacheWriter) Close() error {
 	return w.inner.Close()
 }
 
-// setWriteReferenceExperiments swaps the process-global openfeature provider,
-// which is safe to do while servers are running; the env's experiment flag
-// provider must be installed before any servers start (background goroutines
-// read it without synchronization).
-func setWriteReferenceExperiments(t *testing.T, writeReferences bool) {
-	setReferenceExperiments(t, map[string]bool{
-		"distributed_cache.write_gcs_references": writeReferences,
-	})
-}
-
-func setReferenceExperiments(t *testing.T, flags map[string]bool) {
-	memFlags := make(map[string]memprovider.InMemoryFlag, len(flags))
-	for name, value := range flags {
-		memFlags[name] = memprovider.InMemoryFlag{
-			State:          memprovider.Enabled,
-			DefaultVariant: "on",
-			Variants:       map[string]any{"on": value},
-		}
-	}
-	provider := memprovider.NewInMemoryProvider(memFlags)
-	require.NoError(t, openfeature.SetProviderAndWait(provider))
-	t.Cleanup(func() {
-		require.NoError(t, openfeature.SetProviderAndWait(openfeature.NoopProvider{}))
-	})
-}
-
 // backfillMetrics holds successful backfills by request type: how many, and
 // the total digest size.
 type backfillMetrics struct {
@@ -3954,12 +3925,6 @@ func backfillCounts(t *testing.T) backfillMetrics {
 func TestWriteByReference(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)
-
-	// Install the experiment flag provider once, before any servers start;
-	// subtests control flag values through the openfeature provider.
-	fp, err := experiments.NewFlagProvider("")
-	require.NoError(t, err)
-	env.SetExperimentFlagProvider(fp)
 
 	newCluster := func(t *testing.T, n int, configure ...func(*Options)) ([]string, []*Cache, []*referenceMemoryCache, *sharedBlobStore) {
 		store := &sharedBlobStore{blobs: map[string][]byte{}}
@@ -4019,30 +3984,7 @@ func TestWriteByReference(t *testing.T) {
 		}
 	}
 
-	t.Run("write flag uploads once and distributes references", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": true,
-			"distributed_cache.share_gcs_references": false,
-		})
-		_, dcs, locals, store := newCluster(t, 3)
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
-
-		// The blob was staged in shared storage once, and every node
-		// received a reference instead of bytes.
-		require.Equal(t, 1, store.uploadCount())
-		byteCommits, refWrites, refWritesCloned := totals(locals)
-		require.Equal(t, 0, byteCommits)
-		require.Equal(t, 3, refWrites)
-		require.Equal(t, 2, refWritesCloned) // Only 2 of the 3 should clone.
-		assertReplicated(t, locals, dcs, rn)
-	})
-
-	t.Run("share flag distributes shared references without cloning", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": true,
-			"distributed_cache.share_gcs_references": true,
-		})
+	t.Run("writes upload once and distribute shared references without cloning", func(t *testing.T) {
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
@@ -4060,11 +4002,7 @@ func TestWriteByReference(t *testing.T) {
 		assertReplicated(t, locals, dcs, rn)
 	})
 
-	t.Run("share flag with local writes", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": true,
-			"distributed_cache.share_gcs_references": true,
-		})
+	t.Run("shared references with local writes", func(t *testing.T) {
 		// With 3 nodes and a replication factor of 3, the coordinator is
 		// always a write peer, so its reference write goes through the local
 		// path instead of the peer protocol.
@@ -4083,22 +4021,7 @@ func TestWriteByReference(t *testing.T) {
 		assertReplicated(t, locals, dcs, rn)
 	})
 
-	t.Run("share flag alone leaves the byte path alone", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": false,
-			"distributed_cache.share_gcs_references": true,
-		})
-		_, dcs, locals, _ := newCluster(t, 3)
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
-		byteCommits, refWrites, _ := totals(locals)
-		require.Equal(t, 3, byteCommits)
-		require.Equal(t, 0, refWrites)
-		assertReplicated(t, locals, dcs, rn)
-	})
-
 	t.Run("duplicate writes are not staged again", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
@@ -4121,7 +4044,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("dedupe probe ignores the lookaside cache", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3, func(o *Options) { o.LookasideCacheSizeBytes = 1_000_000 })
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
@@ -4140,7 +4062,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("coordinator outside the write peerset stages the blob", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		peers, dcs, locals, store := newCluster(t, 4)
 		coordinator := dcs[3]
 		// Find a resource whose write peers exclude the coordinator, then
@@ -4172,7 +4093,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("unstageable blobs fall back to bytes", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3)
 		store.mu.Lock()
 		store.disabled = true
@@ -4188,7 +4108,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("unreferenceable blobs skip the dedupe probe", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, _ := newCluster(t, 3)
 		for _, l := range locals {
 			l.minReferenceableSizeBytes = 100
@@ -4220,19 +4139,7 @@ func TestWriteByReference(t *testing.T) {
 		assertReplicated(t, locals, dcs, largeRN)
 	})
 
-	t.Run("experiments off leave the byte path alone", func(t *testing.T) {
-		setWriteReferenceExperiments(t, false)
-		_, dcs, locals, _ := newCluster(t, 3)
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
-		byteCommits, refWrites, _ := totals(locals)
-		require.Equal(t, 3, byteCommits)
-		require.Equal(t, 0, refWrites)
-		assertReplicated(t, locals, dcs, rn)
-	})
-
 	t.Run("caches without reference support write bytes", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		var peers []string
 		for range 3 {
 			peers = append(peers, fmt.Sprintf("localhost:%d", testport.FindFree(t)))
@@ -4271,12 +4178,6 @@ func TestBackfillByReference(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)
 
-	// Install the experiment flag provider once, before any servers start;
-	// subtests control flag values through the openfeature provider.
-	fp, err := experiments.NewFlagProvider("")
-	require.NoError(t, err)
-	env.SetExperimentFlagProvider(fp)
-
 	// newCluster starts a 3-node cluster and returns it with a blob written
 	// by bytes to every node, so each node holds it locally and it is in
 	// shared storage.
@@ -4304,8 +4205,13 @@ func TestBackfillByReference(t *testing.T) {
 			waitForReady(t, peer)
 		}
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
 		for _, local := range locals {
+			w, err := local.Writer(ctx, rn)
+			require.NoError(t, err)
+			_, err = w.Write(buf)
+			require.NoError(t, err)
+			require.NoError(t, w.Commit())
+			require.NoError(t, w.Close())
 			byteCommits, refWrites, _ := local.counts()
 			require.Equal(t, 1, byteCommits)
 			require.Equal(t, 0, refWrites)
@@ -4344,11 +4250,6 @@ func TestBackfillByReference(t *testing.T) {
 	}
 
 	t.Run("forwards the source's reference", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": true,
-		})
 		peers, dcs, locals, store, rn := newCluster(t)
 		require.NoError(t, locals[1].Delete(ctx, rn))
 		require.NoError(t, locals[2].Delete(ctx, rn))
@@ -4371,11 +4272,6 @@ func TestBackfillByReference(t *testing.T) {
 	})
 
 	t.Run("forwards a shared reference without cloning", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": true,
-		})
 		peers, dcs, locals, store, rn := newCluster(t)
 		locals[0].setShareReferences(true)
 		require.NoError(t, locals[1].Delete(ctx, rn))
@@ -4399,34 +4295,7 @@ func TestBackfillByReference(t *testing.T) {
 		assertBackfillCounts(t, countsBefore, "reference", rn)
 	})
 
-	t.Run("falls back to bytes when the source sends bytes", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     false,
-			"distributed_cache.backfill_gcs_references": true,
-		})
-		peers, dcs, locals, _, rn := newCluster(t)
-		require.NoError(t, locals[1].Delete(ctx, rn))
-		require.NoError(t, locals[2].Delete(ctx, rn))
-		countsBefore := backfillCounts(t)
-
-		backfill(t, peers, dcs, rn)
-
-		for _, local := range locals[1:] {
-			byteCommits, refWrites, _ := local.counts()
-			require.Equal(t, 2, byteCommits)
-			require.Equal(t, 0, refWrites)
-		}
-		assertBackfilled(t, locals, rn)
-		assertBackfillCounts(t, countsBefore, "bytes", rn)
-	})
-
 	t.Run("falls back to bytes when the reference write fails", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": true,
-		})
 		peers, dcs, locals, _, rn := newCluster(t)
 		require.NoError(t, locals[1].Delete(ctx, rn))
 		require.NoError(t, locals[2].Delete(ctx, rn))
@@ -4446,28 +4315,6 @@ func TestBackfillByReference(t *testing.T) {
 		assertBackfilled(t, locals, rn)
 		// A repair that falls back is counted once, under the mechanism
 		// that succeeded.
-		assertBackfillCounts(t, countsBefore, "bytes", rn)
-	})
-
-	t.Run("experiment off copies bytes", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": false,
-		})
-		peers, dcs, locals, _, rn := newCluster(t)
-		require.NoError(t, locals[1].Delete(ctx, rn))
-		require.NoError(t, locals[2].Delete(ctx, rn))
-		countsBefore := backfillCounts(t)
-
-		backfill(t, peers, dcs, rn)
-
-		for _, local := range locals[1:] {
-			byteCommits, refWrites, _ := local.counts()
-			require.Equal(t, 2, byteCommits)
-			require.Equal(t, 0, refWrites)
-		}
-		assertBackfilled(t, locals, rn)
 		assertBackfillCounts(t, countsBefore, "bytes", rn)
 	})
 }
