@@ -320,10 +320,6 @@ func (c *Proxy) GetWithMetadata(ctx context.Context, req *dcpb.GetWithMetadataRe
 }
 
 func (c *Proxy) getWithMetadataReference(ctx context.Context, rn *rspb.ResourceName) *refpb.Reference {
-	fp := c.env.GetExperimentFlagProvider()
-	if fp == nil || !fp.Boolean(ctx, "distributed_cache.get_with_metadata_gcs_references", true) {
-		return nil
-	}
 	refCache, ok := c.cache.(interfaces.ReferenceCache)
 	if !ok {
 		return nil
@@ -372,7 +368,7 @@ func (c *Proxy) GetMulti(ctx context.Context, req *dcpb.GetMultiRequest) (*dcpb.
 	}
 	rsp := &dcpb.GetMultiResponse{}
 	resources := req.GetResources()
-	if refCache, ok := c.cache.(interfaces.ReferenceCache); ok && c.getMultiSendsReferences(ctx) {
+	if refCache, ok := c.cache.(interfaces.ReferenceCache); ok {
 		byteResources := make([]*rspb.ResourceName, 0, len(resources))
 		for _, rn := range resources {
 			// Minting a reference is best-effort: values that are not backed
@@ -407,22 +403,6 @@ func (c *Proxy) GetMulti(ctx context.Context, req *dcpb.GetMultiRequest) (*dcpb.
 	return rsp, nil
 }
 
-func (c *Proxy) getMultiSendsReferences(ctx context.Context) bool {
-	fp := c.env.GetExperimentFlagProvider()
-	if fp == nil {
-		return false
-	}
-	return fp.Boolean(ctx, "distributed_cache.get_multi_gcs_references", true)
-}
-
-func (c *Proxy) sendReadReferences(ctx context.Context) bool {
-	fp := c.env.GetExperimentFlagProvider()
-	if fp == nil {
-		return false
-	}
-	return fp.Boolean(ctx, "distributed_cache.read_gcs_references", true)
-}
-
 func (c *Proxy) Read(req *dcpb.ReadRequest, stream dcpb.DistributedCache_ReadServer) error {
 	ctx, err := c.readWriteContext(stream.Context())
 	if err != nil {
@@ -432,7 +412,7 @@ func (c *Proxy) Read(req *dcpb.ReadRequest, stream dcpb.DistributedCache_ReadSer
 	rn := req.GetResource()
 
 	// If no reference can be minted, fall through and stream the bytes.
-	if refCache, ok := c.cache.(interfaces.ReferenceCache); ok && c.sendReadReferences(ctx) {
+	if refCache, ok := c.cache.(interfaces.ReferenceCache); ok {
 		if ref, err := refCache.ReadReference(ctx, rn); err == nil && ref != nil {
 			return stream.Send(&dcpb.ReadResponse{Reference: ref})
 		}
