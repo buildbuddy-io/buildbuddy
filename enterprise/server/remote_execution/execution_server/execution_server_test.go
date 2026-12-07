@@ -67,6 +67,7 @@ import (
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
+	sipb "github.com/buildbuddy-io/buildbuddy/proto/stored_invocation"
 	flagd "github.com/open-feature/go-sdk-contrib/providers/flagd/pkg"
 	gstatus "google.golang.org/grpc/status"
 	tspb "google.golang.org/protobuf/types/known/timestamppb"
@@ -166,6 +167,28 @@ type secretServiceMock struct {
 
 func (s *secretServiceMock) GetSecretEnvVars(ctx context.Context, groupID string, secretNames ...string) ([]*repb.Command_EnvironmentVariable, error) {
 	return s.envVars, nil
+}
+
+type fakeOLAPDBHandle struct {
+	interfaces.OLAPDBHandle
+
+	mu         sync.Mutex
+	executions []*repb.StoredExecution
+}
+
+func (f *fakeOLAPDBHandle) FlushExecutionStats(_ context.Context, _ *sipb.StoredInvocation, executions []*repb.StoredExecution) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range executions {
+		f.executions = append(f.executions, e.CloneVT())
+	}
+	return nil
+}
+
+func (f *fakeOLAPDBHandle) FlushedExecutions() []*repb.StoredExecution {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.executions)
 }
 
 func setupEnvWithClock(t *testing.T, clock clockwork.Clock) (*testenv.TestEnv, *grpc.ClientConn, *testredis.Handle) {
@@ -3706,6 +3729,8 @@ func TestTeeExecution_IsolatedFromActionCacheSizerAndUsage(t *testing.T) {
 			sched.emptyDefaultPool = true
 			qm := newFakeQuotaManager()
 			env.SetQuotaManager(qm)
+			olapDB := &fakeOLAPDBHandle{}
+			env.SetOLAPDBHandle(olapDB)
 
 			testProvider := memprovider.NewInMemoryProvider(map[string]memprovider.InMemoryFlag{
 				"remote_execution.task_teeing": {
@@ -3733,8 +3758,9 @@ func TestTeeExecution_IsolatedFromActionCacheSizerAndUsage(t *testing.T) {
 			client := repb.NewExecutionClient(conn)
 			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "US1")
 			require.NoError(t, err)
+			invocationID := uuid.NewString()
 			clientCtx, err := bazel_request.WithRequestMetadata(ctx, &repb.RequestMetadata{
-				ToolInvocationId: uuid.NewString(),
+				ToolInvocationId: invocationID,
 				TargetId:         "//some:target",
 				ActionMnemonic:   "TestRunner",
 			})
@@ -3878,6 +3904,20 @@ func TestTeeExecution_IsolatedFromActionCacheSizerAndUsage(t *testing.T) {
 			// Redis in-progress state should still be cleaned up.
 			_, err = env.GetExecutionCollector().GetInProgressExecution(ctx, teedTaskID)
 			assert.True(t, status.IsNotFoundError(err), "teed execution in-progress state should be cleaned up from redis, got err: %v", err)
+
+			// Teed execution should be flushed to ClickHouse under the shared
+			// executor group ID so it is not visible to customer queries.
+			flushed := olapDB.FlushedExecutions()
+			require.Len(t, flushed, 1)
+			assert.Equal(t, sharedPoolGroupID, flushed[0].GetGroupId())
+			assert.Empty(t, flushed[0].GetUserId())
+			assert.Equal(t, teedTaskID, flushed[0].GetExecutionId())
+			assert.Equal(t, teePool, flushed[0].GetEffectivePool())
+			assert.Equal(t, strings.ReplaceAll(invocationID, "-", ""), flushed[0].GetInvocationUuid())
+			if flushAfterCleanup {
+				assert.True(t, flushed[0].GetSnapshotSavedLocally())
+				assert.Equal(t, int64(12345), flushed[0].GetSnapshotSavedBytes())
+			}
 		})
 	}
 }

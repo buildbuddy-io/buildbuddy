@@ -664,6 +664,21 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 		executionProto.CreatedAtUsec = executionProto.GetQueuedTimestampUsec()
 	}
 
+	if isTeedTaskID(executionID) {
+		if olapDB, scheduler := s.env.GetOLAPDBHandle(), s.env.GetSchedulerService(); olapDB != nil && scheduler != nil {
+			if sharedGroupID := scheduler.GetSharedExecutorPoolGroupID(); sharedGroupID != "" {
+				teedExecution := executionProto.CloneVT()
+				teedExecution.GroupId = sharedGroupID
+				teedExecution.UserId = ""
+				teedExecution.InvocationUuid = strings.ReplaceAll(bazel_request.GetRequestMetadata(ctx).GetToolInvocationId(), "-", "")
+				if err := olapDB.FlushExecutionStats(ctx, nil, []*repb.StoredExecution{teedExecution}); err != nil {
+					log.CtxErrorf(ctx, "failed to flush teed execution %q to clickhouse: %s", executionID, err)
+				}
+			}
+		}
+		return executionProto, nil
+	}
+
 	links, err = s.executionCollector.GetExecutionInvocationLinks(ctx, executionID)
 	if err != nil {
 		return nil, status.InternalErrorf("failed to get invocations for execution %q: %s", executionID, err)
