@@ -294,8 +294,11 @@ func main() {
 		changes      string
 		changedArgs  []string
 		// Whether to share a disk cache between the two builds, which results in action digests being logged.
-		diskCache     bool
-		bazelVersions []string
+		diskCache bool
+		// Whether to give each build its own empty disk cache instead, so that all spawns are executed in both builds
+		// while their action digests are still logged.
+		separateDiskCaches bool
+		bazelVersions      []string
 	}{
 		{
 			name:     "java_noop_impl_change",
@@ -491,6 +494,46 @@ rules {
 			changedArgs:   []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg", "--test_timeout=120"},
 			diskCache:     true,
 			bazelVersions: []string{"8.1.0"},
+		},
+		{
+			// Both genrules have a changed input that is omitted from their action digest. Since each build uses its own
+			// disk cache, both are executed again, but only the output of //pkg:uses_input changes.
+			name: "scrubbed_inputs",
+			baseline: `
+-- MODULE.bazel --
+-- pkg/BUILD --
+genrule(
+    name = "ignores_input",
+    srcs = ["ignored.txt"],
+    outs = ["ignores_input.out"],
+    cmd = "echo constant > $@",
+)
+genrule(
+    name = "uses_input",
+    srcs = ["used.txt"],
+    outs = ["uses_input.out"],
+    cmd = "cat $< > $@",
+)
+-- pkg/ignored.txt --
+old
+-- pkg/used.txt --
+old
+-- scrubbing.cfg --
+rules {
+  matcher { label: ".*//pkg:.*" }
+  transform { omitted_inputs: "pkg/.*[.]txt" }
+}
+`,
+			changes: `
+-- pkg/ignored.txt --
+new
+-- pkg/used.txt --
+new
+`,
+			baselineArgs:       []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
+			changedArgs:        []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
+			separateDiskCaches: true,
+			bazelVersions:      []string{"8.1.0"},
 		},
 		{
 			name: "non_hermetic",
@@ -1233,21 +1276,30 @@ param_file(
 			}
 			defer os.RemoveAll(tmpDir)
 
-			var diskCacheArgs []string
-			if tc.diskCache {
+			var oldDiskCacheArgs, newDiskCacheArgs []string
+			if tc.diskCache || tc.separateDiskCaches {
 				diskCache, err := os.MkdirTemp("", "explain-disk-cache-*")
 				if err != nil {
 					log.Fatalf("Failed to create disk cache dir: %s", err)
 				}
 				defer os.RemoveAll(diskCache)
-				diskCacheArgs = []string{"--disk_cache=" + diskCache}
+				oldDiskCacheArgs = []string{"--disk_cache=" + diskCache}
+				newDiskCacheArgs = oldDiskCacheArgs
+			}
+			if tc.separateDiskCaches {
+				diskCache, err := os.MkdirTemp("", "explain-disk-cache-*")
+				if err != nil {
+					log.Fatalf("Failed to create disk cache dir: %s", err)
+				}
+				defer os.RemoveAll(diskCache)
+				newDiskCacheArgs = []string{"--disk_cache=" + diskCache}
 			}
 
 			extractTxtar(tmpDir, tc.baseline)
-			collectLog(bazelisk, slices.Concat(tc.baselineArgs, diskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_old.pb.zstd"), bazelVersion)
+			collectLog(bazelisk, slices.Concat(tc.baselineArgs, oldDiskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_old.pb.zstd"), bazelVersion)
 
 			extractTxtar(tmpDir, tc.changes)
-			collectLog(bazelisk, slices.Concat(tc.changedArgs, diskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_new.pb.zstd"), bazelVersion)
+			collectLog(bazelisk, slices.Concat(tc.changedArgs, newDiskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_new.pb.zstd"), bazelVersion)
 		}
 	}
 }

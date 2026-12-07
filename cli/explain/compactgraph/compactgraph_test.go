@@ -354,6 +354,24 @@ func TestExecPropertiesChange(t *testing.T) {
 	}, d.GetExecProperties().GetNewChanged())
 }
 
+func TestScrubbedInputs(t *testing.T) {
+	spawnDiffs := diffLogs(t, "scrubbed_inputs", "8.1.0")
+	// //pkg:ignores_input isn't reported since its changed input is omitted from its action digest and its output
+	// didn't change.
+	require.Len(t, spawnDiffs, 1)
+
+	// //pkg:uses_input was executed again and its output changed, which is explained by the change to its scrubbed
+	// input rather than by the spawn being non-hermetic.
+	sd := spawnDiffs[0]
+	assert.Equal(t, "//pkg:uses_input", sd.TargetLabel)
+	assert.Equal(t, "Genrule", sd.Mnemonic)
+	assert.False(t, sd.GetModified().GetExpected())
+	require.Len(t, sd.GetModified().GetDiffs(), 1)
+	fileDiffs := sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs()
+	require.Len(t, fileDiffs, 1)
+	assert.Equal(t, "pkg/used.txt", fileDiffs[0].GetLogicalPath())
+}
+
 func TestActionDigest(t *testing.T) {
 	spawnDiffs := diffLogs(t, "action_digest", "8.1.0")
 	diffs := make(map[string]*spawn_diff.SpawnDiff)

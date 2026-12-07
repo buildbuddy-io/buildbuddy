@@ -541,11 +541,14 @@ func diffSpawns(old, new *Spawn, oldResolveSymlinks, newResolveSymlinks func(str
 	// The action digest covers everything that determines whether the spawn is a cache hit: its arguments, environment,
 	// platform, output paths, input paths and contents, timeout and execution requirements. If it is unchanged, any
 	// differences in these as recorded in the execution log didn't result in a cache miss (e.g. because they have been
-	// scrubbed from the cache key with --experimental_remote_scrubbing_config) and shouldn't be reported.
+	// scrubbed from the cache key with --experimental_remote_scrubbing_config) and shouldn't be reported, unless the
+	// spawn was executed again and its outputs changed. In that case, these differences are the likely cause and
+	// reported as usual.
 	digestsKnown := old.Digest != nil && new.Digest != nil
 	if digestsKnown && old.Digest.GetHash() == new.Digest.GetHash() && slices.EqualFunc(old.Outputs, new.Outputs, func(a, b Input) bool { return a.Path() == b.Path() }) {
-		localChange = diffOutputs(old, new, m, oldResolveSymlinks, newResolveSymlinks)
-		return
+		if !diffOutputs(old, new, &spawn_diff.Modified{}, oldResolveSymlinks, newResolveSymlinks) {
+			return
+		}
 	}
 
 	envDiff := diffDicts(old.Env, new.Env)
