@@ -3,10 +3,13 @@ package vbd_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
@@ -48,6 +51,25 @@ func TestVBD(t *testing.T) {
 	s, err := os.Stat(filepath.Join(dir, vbd.FileName))
 	require.NoError(t, err)
 	require.Equal(t, int64(fSize), s.Size())
+
+	// Reusing a name must expose the new device, not a cached old inode.
+	for _, content := range []string{"first", "replacement"} {
+		backing, err := os.CreateTemp(root, "extra-*")
+		require.NoError(t, err)
+		_, err = backing.WriteString(content)
+		require.NoError(t, err)
+		require.NoError(t, backing.Truncate(4096))
+		require.NoError(t, v.AddFile(ctx, "workspace", &FileBlockDevice{backing}))
+		require.Error(t, v.AddFile(ctx, "workspace", &FileBlockDevice{backing}))
+		got, err := os.ReadFile(filepath.Join(dir, "workspace"))
+		require.NoError(t, err)
+		require.Len(t, got, 4096)
+		require.Equal(t, content, string(got[:len(content)]))
+		v.RemoveFile("workspace")
+		_, err = os.Stat(filepath.Join(dir, "workspace"))
+		require.True(t, os.IsNotExist(err))
+		require.NoError(t, backing.Close())
+	}
 
 	// Try cleaning up VBD mounts while the VBD is mounted; this should succeed,
 	// and should not affect our currently mounted VBD.
@@ -93,6 +115,113 @@ func TestVBD(t *testing.T) {
 		// least not fail)
 		err = f.Sync()
 		require.NoError(t, err)
+	}
+}
+
+// Removed files must be forgotten by the kernel once they're closed, so a
+// long-lived mount doesn't accumulate inodes and page cache.
+func TestRemoveFileReleasesInode(t *testing.T) {
+	ctx := context.Background()
+	root := testfs.MakeTempDir(t)
+	backing, err := os.Create(filepath.Join(root, "backing"))
+	require.NoError(t, err)
+	t.Cleanup(func() { backing.Close() })
+	require.NoError(t, backing.Truncate(1024*1024))
+	store := &FileBlockDevice{backing}
+
+	v, err := vbd.New(store)
+	require.NoError(t, err)
+	dir := filepath.Join(root, "mount")
+	require.NoError(t, v.Mount(ctx, dir))
+	t.Cleanup(func() { require.NoError(t, v.Unmount(ctx)) })
+	baseline := v.LiveFiles()
+
+	const n = 20
+	for i := range n {
+		require.NoError(t, v.AddFile(ctx, "workspace", store))
+		// Read through the page cache, like copying outputs from the image.
+		_, err := os.ReadFile(filepath.Join(dir, "workspace"))
+		require.NoError(t, err)
+
+		// Hold the file open across removal, like Firecracker does until the
+		// drive is swapped.
+		f, err := os.Open(filepath.Join(dir, "workspace"))
+		require.NoError(t, err)
+		v.RemoveFile("workspace")
+		require.Equal(t, baseline+1, v.LiveFiles(), "inode forgotten while still open")
+		require.NoError(t, f.Close())
+
+		require.Eventually(t, func() bool {
+			return v.LiveFiles() == baseline
+		}, 5*time.Second, 10*time.Millisecond, "removed inode %d was not forgotten", i)
+	}
+}
+
+// Compare workspace attach/detach with an already-mounted scratch device.
+// Use -test.cpu to vary the number of concurrent simulated VMs.
+func BenchmarkWorkspaceVBD(b *testing.B) {
+	for _, reuse := range []bool{false, true} {
+		name := "separate_mount"
+		if reuse {
+			name = "reuse_scratch_mount"
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := context.Background()
+			root := b.TempDir()
+			backing, err := os.Create(filepath.Join(root, "backing"))
+			require.NoError(b, err)
+			b.Cleanup(func() { require.NoError(b, backing.Close()) })
+			require.NoError(b, backing.Truncate(4096))
+			store := &FileBlockDevice{backing}
+			mounts := make(chan *vbd.FS, runtime.GOMAXPROCS(0))
+			for i := 0; i < cap(mounts); i++ {
+				scratch, err := vbd.New(store)
+				require.NoError(b, err)
+				require.NoError(b, scratch.Mount(ctx, filepath.Join(root, fmt.Sprint(i))))
+				b.Cleanup(func() { require.NoError(b, scratch.Unmount(ctx)) })
+				mounts <- scratch
+			}
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				scratch := <-mounts
+				path, _ := scratch.FilePath() // Mounted during setup.
+				mountPath := filepath.Dir(path) + "-workspace"
+				path = filepath.Join(filepath.Dir(path), "workspace")
+				for pb.Next() {
+					var workspace *vbd.FS
+					filePath := path
+					if reuse {
+						if err := scratch.AddFile(ctx, "workspace", store); err != nil {
+							b.Error(err)
+							return
+						}
+					} else {
+						var err error
+						workspace, err = vbd.New(store)
+						if err == nil {
+							err = workspace.Mount(ctx, mountPath)
+						}
+						if err != nil {
+							b.Error(err)
+							return
+						}
+						filePath = filepath.Join(mountPath, vbd.FileName)
+					}
+					// Exercise kernel lookup so both paths expose a usable device.
+					_, statErr := os.Stat(filePath)
+					var unmountErr error
+					if reuse {
+						scratch.RemoveFile("workspace")
+					} else {
+						unmountErr = workspace.Unmount(ctx)
+					}
+					if statErr != nil || unmountErr != nil {
+						b.Errorf("lookup: %v; unmount: %v", statErr, unmountErr)
+						return
+					}
+				}
+			})
+		})
 	}
 }
 
