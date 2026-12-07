@@ -1339,6 +1339,13 @@ var (
 		TreeCacheContentsStatus,
 	})
 
+	TreeCacheLegacyHitCount = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "tree_cache_legacy_hit_count",
+		Help:      "Total number of TreeCache hits on entries whose pointer is a legacy ActionResult.",
+	})
+
 	TreeCacheSplitLookupCount = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: bbNamespace,
 		Subsystem: "remote_cache",

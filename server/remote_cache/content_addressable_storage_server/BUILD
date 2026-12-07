@@ -79,7 +79,6 @@ go_test(
         "//server/util/bazel_request",
         "//server/util/cdc",
         "//server/util/compression",
-        "//server/util/expflag",
         "//server/util/prefix",
         "//server/util/proto",
         "//server/util/status",
