@@ -376,14 +376,6 @@ func (rc *Server) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (rc *Server) fileMetadataKey(fr *sgpb.FileRecord) ([]byte, error) {
-	pebbleKey, err := rc.fileStorer.PebbleKey(fr)
-	if err != nil {
-		return nil, err
-	}
-	return pebbleKey.Bytes(filestore.Version6)
-}
-
 // Key types for the sender's multi-key operations, one per meta type.
 type (
 	fileRecordKeyMeta = sender.KeyMeta[*sgpb.FileRecord]
@@ -395,7 +387,7 @@ type (
 func (rc *Server) fileRecordsToKeyMetas(fileRecords []*sgpb.FileRecord) ([]*fileRecordKeyMeta, error) {
 	keys := make([]*fileRecordKeyMeta, 0, len(fileRecords))
 	for _, fileRecord := range fileRecords {
-		fileMetadataKey, err := rc.fileMetadataKey(fileRecord)
+		fileMetadataKey, err := filestore.RaftKey(fileRecord)
 		if err != nil {
 			return nil, err
 		}
@@ -749,7 +741,7 @@ func (rc *Server) Find(ctx context.Context, req *mdpb.FindRequest) (*mdpb.FindRe
 func (rc *Server) setOperationsToKeyMetas(setOperations []*mdpb.SetRequest_SetOperation) ([]*setKeyMeta, error) {
 	keys := make([]*setKeyMeta, 0, len(setOperations))
 	for _, setOperation := range setOperations {
-		fileMetadataKey, err := rc.fileMetadataKey(setOperation.GetFileMetadata().GetFileRecord())
+		fileMetadataKey, err := filestore.RaftKey(setOperation.GetFileMetadata().GetFileRecord())
 		if err != nil {
 			return nil, err
 		}
@@ -814,7 +806,7 @@ func (rc *Server) Set(ctx context.Context, req *mdpb.SetRequest) (*mdpb.SetRespo
 func (rc *Server) deleteOperationsToKeyMetas(deleteOperations []*mdpb.DeleteRequest_DeleteOperation) ([]*deleteKeyMeta, error) {
 	var keys []*deleteKeyMeta
 	for _, deleteOperation := range deleteOperations {
-		fileMetadataKey, err := rc.fileMetadataKey(deleteOperation.GetFileRecord())
+		fileMetadataKey, err := filestore.RaftKey(deleteOperation.GetFileRecord())
 		if err != nil {
 			return nil, err
 		}

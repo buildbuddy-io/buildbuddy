@@ -1155,9 +1155,8 @@ func (sm *Replica) scan(db ReplicaReader, req *rfpb.ScanRequest) (*rfpb.ScanResp
 }
 
 func (sm *Replica) get(db ReplicaReader, req *rfpb.GetRequest) (*rfpb.GetResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
@@ -1260,9 +1259,8 @@ func DeleteRangeDataAndAtimeIndexEntries(db pebble.IPebbleDB, start, end []byte,
 }
 
 func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 	// Check that value is non-nil.
@@ -1313,9 +1311,8 @@ func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse
 }
 
 func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.DeleteResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 	iter, err := wb.NewIter(nil /*default iter options*/)
@@ -1344,9 +1341,8 @@ func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.Delet
 }
 
 func (sm *Replica) find(db ReplicaReader, req *rfpb.FindRequest) (*rfpb.FindResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
@@ -1384,9 +1380,8 @@ func (sm *Replica) find(db ReplicaReader, req *rfpb.FindRequest) (*rfpb.FindResp
 }
 
 func (sm *Replica) updateAtime(wb pebble.Batch, req *rfpb.UpdateAtimeRequest) (*rfpb.UpdateAtimeResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
