@@ -436,3 +436,54 @@ func BenchmarkSplitTree(b *testing.B) {
 		}
 	}
 }
+
+// TestNestedNodeModules reports how often node_modules directories nest
+// inside other node_modules directories in sampled tree cache writes.
+func TestNestedNodeModules(t *testing.T) {
+	samples := loadSamples(t)
+	var withNM, nested, bigOuterNested int
+	for _, s := range samples {
+		if !s.hasNM {
+			continue
+		}
+		withNM++
+		all := map[string]*capb.DirectoryWithDigest{}
+		for _, c := range s.cache.GetChildren() {
+			all[c.GetResourceName().GetDigest().GetHash()] = c
+		}
+		lc := &lazyCounter{all: all}
+		foundNested, foundBig := false, false
+		var walk func(d *capb.DirectoryWithDigest, inNM, inBigNM bool, seen map[string]bool)
+		walk = func(d *capb.DirectoryWithDigest, inNM, inBigNM bool, seen map[string]bool) {
+			for _, c := range d.GetDirectory().GetDirectories() {
+				cd, ok := all[c.GetDigest().GetHash()]
+				if !ok {
+					continue
+				}
+				key := c.GetDigest().GetHash() + fmt.Sprint(inNM, inBigNM, c.GetName() == "node_modules")
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				nm := c.GetName() == "node_modules"
+				if nm && inNM {
+					foundNested = true
+				}
+				if nm && inBigNM {
+					foundBig = true
+				}
+				big := nm && lc.GetChildCount(c.GetDigest().GetHash()) > int64(*treeCacheSplittingMinSize)
+				walk(cd, inNM || nm, inBigNM || big, seen)
+			}
+		}
+		walk(s.root, false, false, map[string]bool{})
+		if foundNested {
+			nested++
+		}
+		if foundBig {
+			bigOuterNested++
+		}
+	}
+	t.Logf("writes with node_modules: %d; with nested node_modules: %d; with node_modules nested inside a splittable (>%d) node_modules: %d",
+		withNM, nested, *treeCacheSplittingMinSize, bigOuterNested)
+}
