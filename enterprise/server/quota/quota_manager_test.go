@@ -409,8 +409,9 @@ func TestNegativeQuantity(t *testing.T) {
 
 	err = qm.Allow(ctx, "test", -1, false /* force */)
 	require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
-	_, err = qm.RecordUsage(ctx, "test", -1, false /* force */)
+	withinQuota, err := qm.RecordUsage(ctx, "test", -1, false /* force */)
 	require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
+	require.False(t, withinQuota)
 	require.Equal(t, int64(0), bucket.numRequests)
 }
 
