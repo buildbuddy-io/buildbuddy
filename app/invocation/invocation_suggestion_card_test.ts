@@ -60,6 +60,47 @@ describe("getSuggestions", () => {
     capabilities.config.expandedSuggestionsEnabled = previousExpandedSuggestionsEnabled;
   });
 
+  it("omits build-only flag suggestions for plain query but keeps gRPC logging", () => {
+    const cases = [
+      { command: "query", expectBuildFlags: false },
+      { command: "build", expectBuildFlags: true },
+    ];
+
+    for (const { command, expectBuildFlags } of cases) {
+      const model = new InvocationModel(
+        new invocation.Invocation({
+          event: [
+            {
+              buildEvent: {
+                started: { command, buildToolVersion: "9.3.3" },
+              },
+            },
+          ],
+          structuredCommandLine: [
+            {
+              commandLineLabel: "canonical",
+              sections: [
+                {
+                  sectionLabel: "command options",
+                  optionList: {
+                    option: [{ optionName: "remote_executor", optionValue: "grpcs://executor.example.com" }],
+                  },
+                },
+              ],
+            },
+          ],
+        })
+      );
+      const suggestions = getSuggestions({ model, buildLogs: "ordinary build logs", user: testUser() });
+
+      expect(hasSuggestion(suggestions, "--jobs")).withContext(command).toBe(expectBuildFlags);
+      expect(hasSuggestion(suggestions, "--execution_log_compact_file=execution_log.binpb.zst"))
+        .withContext(command)
+        .toBe(expectBuildFlags);
+      expect(hasSuggestion(suggestions, "--remote_grpc_log=bazel-remote-grpc.log")).withContext(command).toBe(true);
+    }
+  });
+
   it("shows the disconnected suggestion independently of deadline exceeded errors", () => {
     const model = new InvocationModel(
       new invocation.Invocation({

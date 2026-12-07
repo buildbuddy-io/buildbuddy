@@ -584,6 +584,7 @@ ${yamlSuggestions.map((s) => `      ${s}`).join("\n")}`}
   ({ model }) => {
     if (!capabilities.config.expandedSuggestionsEnabled) return null;
     if (!model.isBazelInvocation()) return null;
+    if (model.isQuery()) return null;
 
     if (!model.optionsMap.get("remote_executor")) return null;
     if (model.optionsMap.get("jobs")) return null;
@@ -608,6 +609,7 @@ ${yamlSuggestions.map((s) => `      ${s}`).join("\n")}`}
 
     const version = model.getBazelVersion();
     const compactExecutionLogFlag =
+      !model.isQuery() &&
       !hasAnyOption(model, [
         "execution_log_compact_file",
         "experimental_execution_log_compact_file",
