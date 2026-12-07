@@ -54,6 +54,17 @@ func TestForgetsEverythingAfterTwoRotations(t *testing.T) {
 	assert.False(t, f.TestAndAdd("", "a"))
 }
 
+func TestRepeatedKeysDoNotCountTowardCapacity(t *testing.T) {
+	f, _, rotations := newFilter(3)
+	f.TestAndAdd("", "a")
+	f.TestAndAdd("", "b")
+	for range 10 {
+		f.TestAndAdd("", "b")
+	}
+	assert.True(t, f.TestAndAdd("", "a"))
+	assert.Empty(t, *rotations)
+}
+
 func TestRotatesEarlyWhenFull(t *testing.T) {
 	f, _, rotations := newFilter(2)
 	f.TestAndAdd("", "a")
