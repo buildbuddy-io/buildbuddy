@@ -847,7 +847,7 @@ func diffContents(old, new Input, logicalPath string, oldResolveSymlinks, newRes
 	return fileDiff
 }
 
-// diffLists returns the elements that differ between the old and new list, omitting their common prefix and suffix.
+// diffLists returns a diff of the old and new list that records the lengths of their common prefix and suffix.
 func diffLists(old, new []string) *spawn_diff.ListDiff {
 	prefix := 0
 	for prefix < len(old) && prefix < len(new) && old[prefix] == new[prefix] {
@@ -858,10 +858,10 @@ func diffLists(old, new []string) *spawn_diff.ListDiff {
 		suffix++
 	}
 	return &spawn_diff.ListDiff{
-		Old:                 old[prefix : len(old)-suffix],
-		New:                 new[prefix : len(new)-suffix],
-		CommonPrefixOmitted: prefix > 0,
-		CommonSuffixOmitted: suffix > 0,
+		Old:                old,
+		New:                new,
+		CommonPrefixLength: uint32(prefix),
+		CommonSuffixLength: uint32(suffix),
 	}
 }
 

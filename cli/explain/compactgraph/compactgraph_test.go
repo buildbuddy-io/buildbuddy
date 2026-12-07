@@ -574,7 +574,7 @@ func TestTreeArtifactPaths(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assertArgsDiff(t, d.GetArgs(), "file1.txt", "file3.txt", true, true)
+	assertArgsDiff(t, d.GetArgs(), "file1.txt", "file3.txt", 2, 2)
 }
 
 func TestTreeArtifactContents(t *testing.T) {
@@ -589,7 +589,7 @@ func TestTreeArtifactContents(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assertArgsDiff(t, d.GetArgs(), "\nold\n", "\nnew\n", true, true)
+	assertArgsDiff(t, d.GetArgs(), "\nold\n", "\nnew\n", 2, 2)
 }
 
 func TestToolRunfilesPaths(t *testing.T) {
@@ -641,7 +641,7 @@ func TestToolRunfilesContentsTransitive(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assertArgsDiff(t, d.GetArgs(), `echo "Tool"`, `echo "Different Tool"`, true, false)
+	assertArgsDiff(t, d.GetArgs(), `echo "Tool"`, `echo "Different Tool"`, 2, 0)
 }
 
 func TestToolRunfilesSetStructure(t *testing.T) {
@@ -714,7 +714,7 @@ func TestToolRunfilesSymlinksContentsTransitive(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assertArgsDiff(t, d.GetArgs(), `echo 'Generated' `, `echo 'Generated (but different)' `, true, false)
+	assertArgsDiff(t, d.GetArgs(), `echo 'Generated' `, `echo 'Generated (but different)' `, 2, 0)
 }
 
 func TestToolRunfilesSymlinksSetStructure(t *testing.T) {
@@ -939,14 +939,16 @@ func digest(content string) *spawn.Digest {
 	}
 }
 
-// assertArgsDiff asserts that exactly one argument differs, that it contains the given substrings and whether a
-// common prefix and suffix have been omitted.
-func assertArgsDiff(t *testing.T, d *spawn_diff.ListDiff, oldSubstring, newSubstring string, commonPrefixOmitted, commonSuffixOmitted bool) {
+// assertArgsDiff asserts that exactly one argument differs, that it contains the given substrings and the lengths of
+// the common prefix and suffix.
+func assertArgsDiff(t *testing.T, d *spawn_diff.ListDiff, oldSubstring, newSubstring string, commonPrefixLength, commonSuffixLength int) {
 	t.Helper()
-	require.Len(t, d.GetOld(), 1)
-	require.Len(t, d.GetNew(), 1)
-	assert.Contains(t, d.GetOld()[0], oldSubstring)
-	assert.Contains(t, d.GetNew()[0], newSubstring)
-	assert.Equal(t, commonPrefixOmitted, d.GetCommonPrefixOmitted())
-	assert.Equal(t, commonSuffixOmitted, d.GetCommonSuffixOmitted())
+	assert.Equal(t, uint32(commonPrefixLength), d.GetCommonPrefixLength())
+	assert.Equal(t, uint32(commonSuffixLength), d.GetCommonSuffixLength())
+	require.Len(t, d.GetOld(), commonPrefixLength+1+commonSuffixLength)
+	require.Len(t, d.GetNew(), commonPrefixLength+1+commonSuffixLength)
+	assert.Equal(t, d.GetOld()[:commonPrefixLength], d.GetNew()[:commonPrefixLength])
+	assert.Equal(t, d.GetOld()[commonPrefixLength+1:], d.GetNew()[commonPrefixLength+1:])
+	assert.Contains(t, d.GetOld()[commonPrefixLength], oldSubstring)
+	assert.Contains(t, d.GetNew()[commonPrefixLength], newSubstring)
 }

@@ -498,28 +498,51 @@ func writeStringSetDiff(w io.Writer, d *spawn_diff.StringSetDiff) {
 	}
 }
 
-// writeListDiff writes the differing elements on a single line, with the
-// omitted common prefix and suffix shown as "...".
+// writeListDiff writes the differing elements on a single line, together with
+// the unchanged elements next to them. All other elements are shown as "...".
 func writeListDiff(w io.Writer, d *spawn_diff.ListDiff) {
 	_, _ = fmt.Fprintf(
 		w,
 		"    %s -> %s\n",
-		formatTrimmedList(d.Old, d.CommonPrefixOmitted, d.CommonSuffixOmitted),
-		formatTrimmedList(d.New, d.CommonPrefixOmitted, d.CommonSuffixOmitted),
+		formatListExcerpt(d.Old, int(d.CommonPrefixLength), int(d.CommonSuffixLength)),
+		formatListExcerpt(d.New, int(d.CommonPrefixLength), int(d.CommonSuffixLength)),
 	)
 }
 
-func formatTrimmedList(middle []string, elidedPrefix, elidedSuffix bool) string {
+// listDiffContext is the number of unchanged elements shown before and after
+// the changed elements of a list.
+const listDiffContext = 1
+
+// maxContextElementLength is the length above which an unchanged element is
+// shown as "..." even if it is next to a changed one, e.g. for the script of a
+// genrule.
+const maxContextElementLength = 100
+
+func formatListExcerpt(list []string, prefixLength, suffixLength int) string {
 	var parts []string
-	if elidedPrefix {
-		parts = append(parts, "...")
+	lastIsEllipsis := false
+	appendEllipsis := func() {
+		if !lastIsEllipsis {
+			parts = append(parts, "...")
+			lastIsEllipsis = true
+		}
 	}
-	for _, s := range middle {
-		parts = append(parts, quoteListElement(s))
+	start := max(prefixLength-listDiffContext, 0)
+	end := min(len(list)-suffixLength+listDiffContext, len(list))
+	if start > 0 {
+		appendEllipsis()
 	}
-	// Collapse "... ..." into a single "...".
-	if elidedSuffix && (len(middle) > 0 || !elidedPrefix) {
-		parts = append(parts, "...")
+	for i := start; i < end; i++ {
+		isContext := i < prefixLength || i >= len(list)-suffixLength
+		if isContext && len(list[i]) > maxContextElementLength {
+			appendEllipsis()
+		} else {
+			parts = append(parts, quoteListElement(list[i]))
+			lastIsEllipsis = false
+		}
+	}
+	if end < len(list) {
+		appendEllipsis()
 	}
 	if len(parts) == 0 {
 		return "(none)"
