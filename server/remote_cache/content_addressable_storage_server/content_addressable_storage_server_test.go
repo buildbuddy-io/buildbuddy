@@ -2320,17 +2320,25 @@ func (c *dedupeSpy) treeCacheBlob(t *testing.T, hash string) *capb.TreeCache {
 }
 
 func (c *dedupeSpy) Set(ctx context.Context, r *rspb.ResourceName, data []byte) error {
-	c.mu.Lock()
-	if r.GetCacheType() == rspb.CacheType_CAS {
+	isCAS := r.GetCacheType() == rspb.CacheType_CAS
+	if isCAS {
+		c.mu.Lock()
 		c.blobs[r.GetDigest().GetHash()] = slices.Clone(data)
-	} else {
+		c.mu.Unlock()
+	}
+	if err := c.Cache.Set(ctx, r, data); err != nil {
+		return err
+	}
+	// Record the pointer only once it is readable.
+	if !isCAS {
 		ptr := &capb.TreeCachePointer{}
 		if err := proto.Unmarshal(data, ptr); err == nil && ptr.GetTreeCacheDigest() != nil {
+			c.mu.Lock()
 			c.pointers = append(c.pointers, ptr.GetTreeCacheDigest().GetHash())
+			c.mu.Unlock()
 		}
 	}
-	c.mu.Unlock()
-	return c.Cache.Set(ctx, r, data)
+	return nil
 }
 
 // treeCaches waits for n tree cache pointers and returns the entries they refer to.
@@ -2462,20 +2470,30 @@ func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
 func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
 	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
-	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
+	te := testenv.GetTestEnv(t)
+	clock := clockwork.NewFakeClock()
+	te.SetClock(clock)
+	ctx, spy, bsClient, casClient := newTreeCacheSpyServerWithEnv(t, te)
+	const rotation = 30 * time.Minute
 
 	shared := chainOf(ctx, t, bsClient, 5)
 	rootA := uploadDirOf(ctx, t, bsClient, dirNode("a", uploadDirOf(ctx, t, bsClient, dirNode("x", shared))))
 	readTreeHashes(ctx, t, casClient, rootA)
-	readTreeHashes(ctx, t, casClient, rootA)
-	spy.treeCaches(t, 1)
 
-	// shared was walked below the written entry, so it is admitted on its
-	// first walk under a different parent.
+	// The second walk writes the top entry, so shared is walked below a write
+	// and recorded only in the filter that is current now.
+	clock.Advance(rotation + time.Minute)
+	readTreeHashes(ctx, t, casClient, rootA)
+	require.Len(t, spy.treeCaches(t, 1), 1)
+
+	// The first walk's filter is gone, leaving only the second walk's record.
+	// shared is admitted on its first walk under a different parent.
+	clock.Advance(rotation)
 	rootB := uploadDirOf(ctx, t, bsClient, dirNode("b", shared))
 	readTreeHashes(ctx, t, casClient, rootB)
 	entries := spy.treeCaches(t, 2)
-	assert.Len(t, entries, 2)
+	require.Len(t, entries, 2)
+	assert.Equal(t, readTreeHashes(ctx, t, casClient, shared), entryHashes(entries[1]))
 }
 
 func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
