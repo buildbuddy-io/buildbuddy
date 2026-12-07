@@ -65,6 +65,7 @@ var (
 	treeCacheSeed                 = flag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
 	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
 	treeCacheLegacyRewriteProb    = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
+	treeCacheAdmitOnSecondWalk    = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within about an hour), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
 	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
@@ -84,6 +85,9 @@ var treeCacheBufPool = bytebufferpool.VariableSize(maxPooledTreeCacheBufSizeByte
 type ContentAddressableStorageServer struct {
 	env   environment.Env
 	cache interfaces.Cache
+
+	// Tree cache pointers this app recently missed on.
+	walked seenFilter
 }
 
 func Register(env *real_environment.RealEnv) error {
@@ -1080,6 +1084,13 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	skipSubtreeFetch := subtreesRequested && getTreeSkipCachedSubtreeFetch.Get(ctx)
 	seed := *treeCacheSeed
 	legacyRewriteProbability := treeCacheLegacyRewriteProb.Get(ctx)
+	admitOnSecondWalk := treeCacheAdmitOnSecondWalk.Get(ctx)
+	var groupPrefix string
+	if admitOnSecondWalk {
+		if groupPrefix, err = prefix.UserPrefixFromContext(ctx); err != nil {
+			return err
+		}
+	}
 
 	var fetch func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error)
 	fetch = func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error) {
@@ -1113,7 +1124,17 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			}
 		}
 
-		writeTreeCache := *enableTreeCaching && level >= *minTreeCacheLevel && rand.Float64() <= *treeCacheWriteProbability
+		writeTreeCache := *enableTreeCaching && level >= *minTreeCacheLevel
+		if writeTreeCache {
+			if admitOnSecondWalk {
+				// Walks below a write are recorded too. contentsNeeded means an
+				// ancestor is being written, which already covers this entry.
+				walkedBefore := s.walked.checkAndAdd(time.Now(), groupPrefix+treeCachePointer.GetDigest().GetHash())
+				writeTreeCache = walkedBefore && !contentsNeeded
+			} else {
+				writeTreeCache = rand.Float64() <= *treeCacheWriteProbability
+			}
+		}
 		childContentsNeeded := contentsNeeded || writeTreeCache
 
 		start := time.Now()
