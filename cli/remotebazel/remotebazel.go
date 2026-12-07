@@ -97,6 +97,7 @@ var (
 	runFromCommit           = RemoteFlagset.String("run_from_commit", "", "A GitHub commit SHA to base the remote run off. If unset, the remote workspace will mirror your local workspace.")
 	gitFetchURL             = RemoteFlagset.String("git_fetch_url", "", "The URL the remote runner should fetch the git repo from. Defaults to the fetch URL of the git remote. Useful for non-interactive runs if there are multiple fetch URLs configured.")
 	gitFetchDepth           = RemoteFlagset.Int("git_fetch_depth", -1, "Git fetch depth. Defaults to 'smart' behavior chosen by the remote runner. Can be set to 0 to fetch the full history, or N >= 1 to fetch the last N commits.")
+	gitFetchFilters         = bbflag.New(RemoteFlagset, "git_fetch_filters", []string{}, "Git fetch filters for the remote runner's git fetch (Ex. --git_fetch_filters=blob:none). Can be specified more than once.")
 	// From a shell, pass the JSON in single quotes.
 	// Ex. --run_from_snapshot='{"snapshotId":"XXX","instanceName":""}'
 	runFromSnapshot = RemoteFlagset.String("run_from_snapshot", "", "JSON for a snapshot key that the remote runner should be resumed from. If unset, the snapshot key is determined programatically.")
@@ -1224,6 +1225,9 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 
 	if *gitFetchDepth >= 0 {
 		req.RunnerFlags = append(req.RunnerFlags, fmt.Sprintf("--git_fetch_depth=%d", *gitFetchDepth))
+	}
+	for _, filter := range *gitFetchFilters {
+		req.RunnerFlags = append(req.RunnerFlags, "--git_fetch_filters="+filter)
 	}
 
 	req.GetRepoState().Patch = append(req.GetRepoState().Patch, repoConfig.Patches...)
