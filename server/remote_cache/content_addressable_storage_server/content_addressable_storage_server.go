@@ -1599,7 +1599,9 @@ func (s *ContentAddressableStorageServer) splitBlob(ctx context.Context, req *re
 }
 
 const (
-	seenFilterBits     = 1 << 25 // 4 MiB per filter
+	// 32 MiB per filter: busy apps miss on up to ~11M directories per
+	// rotation, which keeps false positives around 0.1%.
+	seenFilterBits     = 1 << 28
 	seenFilterHashes   = 4
 	seenFilterRotation = 30 * time.Minute
 )
@@ -1609,8 +1611,9 @@ const (
 // early.
 type seenFilter struct {
 	mu        sync.Mutex
-	cur, prev *bloom.BloomFilter
+	cur, prev *bloom.BloomFilter // prev may be nil
 	rotatedAt time.Time
+	rotating  bool
 	buf       []byte
 }
 
@@ -1620,19 +1623,25 @@ func (f *seenFilter) checkAndAdd(now time.Time, group, key string) bool {
 	defer f.mu.Unlock()
 	if f.cur == nil {
 		f.cur = bloom.New(seenFilterBits, seenFilterHashes)
-		f.prev = bloom.New(seenFilterBits, seenFilterHashes)
 		f.rotatedAt = now
 	}
-	if elapsed := now.Sub(f.rotatedAt); elapsed >= seenFilterRotation {
-		f.cur, f.prev = f.prev, f.cur
-		f.cur.ClearAll()
+	if elapsed := now.Sub(f.rotatedAt); elapsed >= seenFilterRotation && !f.rotating {
+		// Allocate the new filter outside the lock: zeroing 32 MiB would
+		// stall every GetTree on this app. Other callers keep using the old
+		// filters meanwhile.
+		f.rotating = true
+		f.mu.Unlock()
+		fresh := bloom.New(seenFilterBits, seenFilterHashes)
+		f.mu.Lock()
+		f.rotating = false
+		f.cur, f.prev = fresh, f.cur
 		if elapsed >= 2*seenFilterRotation {
-			f.prev.ClearAll()
+			f.prev = nil
 		}
 		f.rotatedAt = now
 	}
 	f.buf = append(append(f.buf[:0], group...), key...)
 	// Evaluate both so the key is always added to cur.
 	inCur := f.cur.TestAndAdd(f.buf)
-	return f.prev.Test(f.buf) || inCur
+	return (f.prev != nil && f.prev.Test(f.buf)) || inCur
 }
