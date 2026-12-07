@@ -284,6 +284,14 @@ func (l *lazyCounter) GetChildCount(hash string) int64 {
 	return n
 }
 
+// precomputedCounts stands in for counts carried up from the fetch: free at
+// split time. Keyed by the sample's root.
+var precomputedCounts = map[*capb.DirectoryWithDigest]FileCountHelper{}
+
+func precomputed(rootDir *capb.DirectoryWithDigest, _ *capb.TreeCache, _ map[string]*capb.DirectoryWithDigest) FileCountHelper {
+	return precomputedCounts[rootDir]
+}
+
 func lazy(_ *capb.DirectoryWithDigest, _ *capb.TreeCache, allDigests map[string]*capb.DirectoryWithDigest) FileCountHelper {
 	return &lazyCounter{all: allDigests}
 }
@@ -358,6 +366,7 @@ var variants = []struct {
 	{"skip_if_no_node_modules", skipIfNoNodeModules},
 	{"lazy", lazy},
 	{"lazy_capped", lazyCapped},
+	{"precomputed", precomputed},
 }
 
 func splitShape(root *capb.TreeCache, children []*capb.TreeCache, err error) string {
@@ -383,6 +392,14 @@ func BenchmarkSplitTree(b *testing.B) {
 		}
 		subsets[k] = append(subsets[k], s)
 		dirs[k] += len(s.cache.GetChildren())
+		pc := &lazyCounter{all: map[string]*capb.DirectoryWithDigest{}}
+		for _, c := range s.cache.GetChildren() {
+			pc.all[c.GetResourceName().GetDigest().GetHash()] = c
+		}
+		for _, c := range s.cache.GetChildren() {
+			pc.GetChildCount(c.GetResourceName().GetDigest().GetHash())
+		}
+		precomputedCounts[s.root] = pc
 		want := splitShape(splitTree(s.root, s.cache))
 		if _, c, _ := splitTree(s.root, s.cache); len(c) > 0 {
 			splits++
