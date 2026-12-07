@@ -42,6 +42,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 
+	"github.com/bits-and-blooms/bloom/v3"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
@@ -1136,7 +1137,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			if admitOnSecondWalk {
 				// Walks below a write are recorded too. contentsNeeded means an
 				// ancestor is being written, which already covers this entry.
-				walkedBefore := s.walked.checkAndAdd(time.Now(), groupPrefix+treeCachePointer.GetDigest().GetHash())
+				walkedBefore := s.walked.checkAndAdd(s.env.GetClock().Now(), groupPrefix, treeCachePointer.GetDigest().GetHash())
 				writeTreeCache = walkedBefore && !contentsNeeded
 			} else {
 				writeTreeCache = rand.Float64() <= *treeCacheWriteProbability
@@ -1595,4 +1596,43 @@ func (s *ContentAddressableStorageServer) splitBlob(ctx context.Context, req *re
 		return nil, status.NotFoundErrorf("required chunks not found in CAS: %s", chunking.DigestsSummary(resp.GetMissingBlobDigests()))
 	}
 	return manifest.ToSplitBlobResponse(), nil
+}
+
+const (
+	seenFilterBits     = 1 << 25 // 4 MiB per filter
+	seenFilterHashes   = 4
+	seenFilterRotation = 30 * time.Minute
+)
+
+// seenFilter remembers keys added in the last one to two rotation periods,
+// using two Bloom filters. False positives only admit a tree cache write
+// early.
+type seenFilter struct {
+	mu        sync.Mutex
+	cur, prev *bloom.BloomFilter
+	rotatedAt time.Time
+	buf       []byte
+}
+
+// checkAndAdd reports whether the group's key was added before, then adds it.
+func (f *seenFilter) checkAndAdd(now time.Time, group, key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cur == nil {
+		f.cur = bloom.New(seenFilterBits, seenFilterHashes)
+		f.prev = bloom.New(seenFilterBits, seenFilterHashes)
+		f.rotatedAt = now
+	}
+	if elapsed := now.Sub(f.rotatedAt); elapsed >= seenFilterRotation {
+		f.cur, f.prev = f.prev, f.cur
+		f.cur.ClearAll()
+		if elapsed >= 2*seenFilterRotation {
+			f.prev.ClearAll()
+		}
+		f.rotatedAt = now
+	}
+	f.buf = append(append(f.buf[:0], group...), key...)
+	// Evaluate both so the key is always added to cur.
+	inCur := f.cur.TestAndAdd(f.buf)
+	return f.prev.Test(f.buf) || inCur
 }

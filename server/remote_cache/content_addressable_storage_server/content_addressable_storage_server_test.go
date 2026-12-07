@@ -41,6 +41,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/buildbuddy-io/fastcdc2020/fastcdc"
 	"github.com/google/uuid"
+	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2433,8 +2434,11 @@ func (c *dedupeSpy) treeCaches(t *testing.T, n int) []*capb.TreeCache {
 }
 
 func newTreeCacheSpyServer(t *testing.T) (context.Context, *dedupeSpy, bspb.ByteStreamClient, repb.ContentAddressableStorageClient) {
+	return newTreeCacheSpyServerWithEnv(t, testenv.GetTestEnv(t))
+}
+
+func newTreeCacheSpyServerWithEnv(t *testing.T, te *testenv.TestEnv) (context.Context, *dedupeSpy, bspb.ByteStreamClient, repb.ContentAddressableStorageClient) {
 	ctx := context.Background()
-	te := testenv.GetTestEnv(t)
 	ctx, err := prefix.AttachUserPrefixToContext(ctx, te.GetAuthenticator())
 	require.NoError(t, err)
 	mc, err := memory_cache.NewMemoryCache(1000000000)
@@ -2475,26 +2479,122 @@ func (c *dedupeSpy) pointerCount() int {
 	return len(c.pointers)
 }
 
+// chainOf uploads a chain of n nested directories and returns the outermost.
+func chainOf(ctx context.Context, t *testing.T, bsClient bspb.ByteStreamClient, n int) *repb.Digest {
+	d := uploadDirOf(ctx, t, bsClient)
+	for range n - 1 {
+		d = uploadDirOf(ctx, t, bsClient, dirNode("d", d))
+	}
+	return d
+}
+
 func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
 	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
 	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
 
 	// A chain of directories below the root, each of which could be cached.
-	chain, _ := cas.MakeTree(ctx, t, bsClient, "", 4, 1)
-	root := uploadDirOf(ctx, t, bsClient, dirNode("n", chain))
+	root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
 
 	want := readTreeHashes(ctx, t, casClient, root)
 	assert.Equal(t, 0, spy.pointerCount(), "the first walk writes nothing")
 
 	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, root))
-	spy.treeCaches(t, 1)
+	entries := spy.treeCaches(t, 1)
+	require.Len(t, entries, 1)
+	// The entry is the top directory's: everything except the root.
+	wantBelowRoot := slices.DeleteFunc(slices.Clone(want), func(h string) bool { return h == root.GetHash() })
+	assert.Equal(t, wantBelowRoot, entryHashes(entries[0]))
 
 	// The third walk reads the highest entry: only the root's children are fetched.
 	fetchesBefore := spy.getMultiCalls()
 	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, root))
 	assert.Equal(t, 1, spy.getMultiCalls()-fetchesBefore)
 	assert.Equal(t, 1, spy.pointerCount(), "only the highest directory is written")
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
+	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
+	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
+
+	root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
+	readTreeHashes(ctx, t, casClient, root)
+	assert.Equal(t, 0, spy.pointerCount())
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
+	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
+	te := testenv.GetTestEnv(t)
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1", "US2", "GR2"))
+	te.SetAuthenticator(auth)
+	_, spy, bsClient, casClient := newTreeCacheSpyServerWithEnv(t, te)
+
+	// The same tree in two groups, walked once by each.
+	for _, user := range []string{"US1", "US2"} {
+		ctx, err := auth.WithAuthenticatedUser(context.Background(), user)
+		require.NoError(t, err)
+		root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
+		readTreeHashes(ctx, t, casClient, root)
+	}
+	assert.Equal(t, 0, spy.pointerCount())
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
+	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
+	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
+
+	shared := chainOf(ctx, t, bsClient, 5)
+	rootA := uploadDirOf(ctx, t, bsClient, dirNode("a", uploadDirOf(ctx, t, bsClient, dirNode("x", shared))))
+	readTreeHashes(ctx, t, casClient, rootA)
+	readTreeHashes(ctx, t, casClient, rootA)
+	spy.treeCaches(t, 1)
+
+	// shared was walked below the written entry, so it is admitted on its
+	// first walk under a different parent.
+	rootB := uploadDirOf(ctx, t, bsClient, dirNode("b", shared))
+	readTreeHashes(ctx, t, casClient, rootB)
+	entries := spy.treeCaches(t, 2)
+	assert.Len(t, entries, 2)
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sinceWalk time.Duration
+		wantWrite bool
+	}{
+		{name: "within the first rotation", sinceWalk: 10 * time.Minute, wantWrite: true},
+		{name: "after one rotation", sinceWalk: 40 * time.Minute, wantWrite: true},
+		{name: "after two rotations", sinceWalk: 2 * time.Hour, wantWrite: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "cache.tree_cache_write_probability", 0.0)
+			flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
+			te := testenv.GetTestEnv(t)
+			clock := clockwork.NewFakeClock()
+			te.SetClock(clock)
+			ctx, spy, bsClient, casClient := newTreeCacheSpyServerWithEnv(t, te)
+
+			root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
+			readTreeHashes(ctx, t, casClient, root)
+			clock.Advance(tc.sinceWalk)
+			readTreeHashes(ctx, t, casClient, root)
+			if tc.wantWrite {
+				spy.treeCaches(t, 1)
+			}
+			assert.Equal(t, boolToInt(tc.wantWrite), spy.pointerCount())
+		})
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func uploadDirOf(ctx context.Context, t *testing.T, bsClient bspb.ByteStreamClient, nodes ...*repb.DirectoryNode) *repb.Digest {
