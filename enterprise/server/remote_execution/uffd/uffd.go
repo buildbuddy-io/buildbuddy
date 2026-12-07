@@ -31,8 +31,9 @@ import "C"
 
 const (
 	// UFFD macros - see README for more info
-	UFFDIO_COPY     = 0xc028aa03
-	UFFDIO_ZEROPAGE = 0xc020aa04
+	UFFDIO_COPY       = 0xc028aa03
+	UFFDIO_ZEROPAGE   = 0xc020aa04
+	UFFDIO_UNREGISTER = 0x8010aa01
 
 	initialDeferredPollTimeoutMs = 1
 	maxDeferredPollTimeoutMs     = 1000
@@ -123,6 +124,8 @@ type faultResolver interface {
 	// number of bytes zeroed, or a negative errno if no bytes were zeroed. The
 	// returned errno can be EAGAIN even if z.Zeropage reports partial progress.
 	zeropage(uffd uintptr, z *uffdIoZeropage) syscall.Errno
+	// unregister performs a UFFDIO_UNREGISTER ioctl.
+	unregister(uffd uintptr, r *uffdIoRange) syscall.Errno
 }
 
 // uffdFaultResolver issues ioctls against a real userfaultfd object.
@@ -135,6 +138,11 @@ func (uffdFaultResolver) copy(uffd uintptr, c *uffdioCopy) syscall.Errno {
 
 func (uffdFaultResolver) zeropage(uffd uintptr, z *uffdIoZeropage) syscall.Errno {
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uffd, UFFDIO_ZEROPAGE, uintptr(unsafe.Pointer(z)))
+	return errno
+}
+
+func (uffdFaultResolver) unregister(uffd uintptr, r *uffdIoRange) syscall.Errno {
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uffd, UFFDIO_UNREGISTER, uintptr(unsafe.Pointer(r)))
 	return errno
 }
 
@@ -157,6 +165,10 @@ type Handler struct {
 
 	numaNode *int32
 
+	// unregisterHoles makes guest memory backed by snapshot holes fault in
+	// without the handler, so it can be backed by transparent huge pages.
+	unregisterHoles bool
+
 	// faultResolver performs the userfaultfd ioctls.
 	faultResolver faultResolver
 }
@@ -167,13 +179,15 @@ const copyWindowBytes = 256 * 1024
 
 // NewHandler returns a handler for page faults on a snapshot's guest memory.
 // A non-nil numaNode places guest pages on that host NUMA node when it has free memory.
-func NewHandler(numaNode *int32) (*Handler, error) {
+// If unregisterHoles is set, memory store holes are unregistered from the UFFD.
+func NewHandler(numaNode *int32, unregisterHoles bool) (*Handler, error) {
 	if numaNode != nil && *numaNode < 0 {
 		return nil, status.InvalidArgumentError("negative NUMA node")
 	}
 	return &Handler{
 		removedAddresses: make(map[int64]struct{}),
 		numaNode:         numaNode,
+		unregisterHoles:  unregisterHoles,
 		faultResolver:    uffdFaultResolver{},
 	}, nil
 }
@@ -314,6 +328,12 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 	uffd := setup.Uffd
 	mappings := setup.Mappings
 	defer syscall.Close(int(uffd))
+
+	if h.unregisterHoles {
+		if err := h.unregisterRanges(uffd, memoryStore.HoleRanges(), mappings); err != nil {
+			return err
+		}
+	}
 
 	// Anonymous guest pages without a mapping policy use the allocating thread's policy.
 	if h.numaNode != nil {
@@ -645,6 +665,11 @@ func (h *Handler) copyDataFromMemorySnapshot(uffd uintptr, memoryStore *copy_on_
 	}
 
 	if err := h.copyRange(uffd, destAddr, hostAddr, copySize); err != nil {
+		// A fault queued before its hole was unregistered: unregistering woke
+		// the faulting thread, which refaults without the UFFD.
+		if h.unregisterHoles && errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		return err
 	}
 
@@ -793,6 +818,28 @@ func (h *Handler) Stop() error {
 	h.earlyTerminationWriter.Close()
 	h.earlyTerminationReader = nil
 	h.earlyTerminationWriter = nil
+	return nil
+}
+
+// unregisterRanges unregisters the given [start, end) store ranges from the
+// UFFD in every guest region that maps them.
+func (h *Handler) unregisterRanges(uffd uintptr, ranges [][2]int64, mappings []GuestRegionUFFDMapping) error {
+	for _, r := range ranges {
+		for _, m := range mappings {
+			start := max(uintptr(r[0]), m.Offset)
+			end := min(uintptr(r[1]), m.Offset+m.Size)
+			if start >= end {
+				continue
+			}
+			ioRange := uffdIoRange{
+				Start: uint64(m.BaseHostVirtAddr + start - m.Offset),
+				Len:   uint64(end - start),
+			}
+			if errno := h.faultResolver.unregister(uffd, &ioRange); errno != 0 {
+				return wrapErrno(errno, "UFFDIO_UNREGISTER failed")
+			}
+		}
+	}
 	return nil
 }
 

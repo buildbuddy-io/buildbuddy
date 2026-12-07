@@ -21,6 +21,10 @@ type fakeResolver struct {
 	onCopy     func(uffd uintptr, c *uffdioCopy) syscall.Errno
 }
 
+func (f *fakeResolver) unregister(uffd uintptr, r *uffdIoRange) syscall.Errno {
+	panic("unexpected UFFDIO_UNREGISTER")
+}
+
 func (f *fakeResolver) copy(uffd uintptr, c *uffdioCopy) syscall.Errno {
 	return f.onCopy(uffd, c)
 }
@@ -504,7 +508,7 @@ func copyPagesOnNUMANode(fd uintptr, node, otherNode int32) ([]int32, error) {
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, 0xc020aa00, uintptr(unsafe.Pointer(&reg))); errno != 0 { // UFFDIO_REGISTER
 		return nil, fmt.Errorf("UFFDIO_REGISTER: %w", errno)
 	}
-	h, err := NewHandler(&node)
+	h, err := NewHandler(&node, false /*=unregisterHoles*/)
 	if err != nil {
 		return nil, err
 	}
@@ -544,6 +548,49 @@ func numaNodeFreeBytes(t *testing.T, node int32) int64 {
 
 func TestNewHandler_InvalidNUMANode(t *testing.T) {
 	node := int32(-1)
-	_, err := NewHandler(&node)
+	_, err := NewHandler(&node, false /*=unregisterHoles*/)
 	require.ErrorContains(t, err, "negative NUMA node")
+}
+
+type unregisterRecorder struct {
+	fakeResolver
+	ranges []uffdIoRange
+}
+
+func (r *unregisterRecorder) unregister(uffd uintptr, ioRange *uffdIoRange) syscall.Errno {
+	r.ranges = append(r.ranges, *ioRange)
+	return 0
+}
+
+func TestUnregisterRanges_ClipsToMappings(t *testing.T) {
+	// Two regions separated by a gap in host memory, like guests with more
+	// than 3 GiB of memory around the MMIO gap.
+	mappings := []GuestRegionUFFDMapping{
+		{BaseHostVirtAddr: 0x100000, Size: 0x4000, Offset: 0},
+		{BaseHostVirtAddr: 0x900000, Size: 0x4000, Offset: 0x4000},
+	}
+	r := &unregisterRecorder{}
+	h := newTestHandler(r)
+	err := h.unregisterRanges(0 /*=uffd*/, [][2]int64{{0, 0x1000}, {0x3000, 0x6000}, {0x7000, 0x8000}}, mappings)
+	require.NoError(t, err)
+	require.Equal(t, []uffdIoRange{
+		{Start: 0x100000, Len: 0x1000},
+		{Start: 0x103000, Len: 0x1000},
+		{Start: 0x900000, Len: 0x2000},
+		{Start: 0x903000, Len: 0x1000},
+	}, r.ranges)
+}
+
+func TestHandlePageFault_IgnoresUnregisteredHole(t *testing.T) {
+	store := newTestMemoryStore(t, 4)
+	mappings := []GuestRegionUFFDMapping{{BaseHostVirtAddr: 0x100000, Size: 4 * uintptr(os.Getpagesize())}}
+	h := newTestHandler(&fakeResolver{
+		onCopy: func(uffd uintptr, c *uffdioCopy) syscall.Errno {
+			c.Copy = -int64(unix.ENOENT)
+			return unix.ENOENT
+		},
+	})
+	require.ErrorIs(t, h.handlePageFault(0 /*=uffd*/, store, mappings, 0x100000), unix.ENOENT)
+	h.unregisterHoles = true
+	require.NoError(t, h.handlePageFault(0 /*=uffd*/, store, mappings, 0x100000))
 }

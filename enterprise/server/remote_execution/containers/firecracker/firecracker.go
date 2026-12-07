@@ -691,13 +691,14 @@ func vcpuCount(milliCPU int64) int64 {
 var genericSnapshotCPUs = []int64{1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}
 
 // GenericSnapshotShape rounds size up to the smallest generic snapshot shape
-// that fits on the executor, or returns nil if none fits.
+// that fits on the executor, or returns nil if none fits. Memory is rounded to
+// 2 MiB because transparent huge pages require an even MiB guest memory size.
 func GenericSnapshotShape(size *scpb.TaskSize) *scpb.TaskSize {
 	if size == nil {
 		return nil
 	}
 	for _, cpus := range genericSnapshotCPUs {
-		memory := ((cpus*int64(tasksize.ComputeUnitsToRAMBytes) + mib - 1) / mib) * mib
+		memory := ((cpus*int64(tasksize.ComputeUnitsToRAMBytes) + 2*mib - 1) / (2 * mib)) * 2 * mib
 		if cpus*1000 > resources.GetAllocatedCPUMillis() || memory > resources.GetAllocatedRAMBytes() {
 			return nil
 		}
@@ -816,6 +817,11 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		Ipv6Enabled:       args.Props.NetworkEnableIPv6,
 		EnablePci:         *enablePCI,
 		EnableKvmClock:    execution_experiments.FirecrackerGuestKvmClock.Get(ctx),
+	}
+	// Transparent huge pages require an even MiB memory size. Recycled VMs
+	// keep the exact size so their snapshot keys don't change.
+	if !args.Props.RecycleRunner && vmConfig.MemSizeMb%2 == 1 {
+		vmConfig.MemSizeMb++
 	}
 	vmConfig.BootArgs = getBootArgs(vmConfig, false /*=genericSnapshot*/)
 	opts := ContainerOpts{
@@ -1718,10 +1724,15 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 		DisableValidation: true,
 		JailerCfg:         jailerCfg,
 		Snapshot: fcclient.SnapshotConfig{
-			EnableDiffSnapshots: true,
+			// Generic VMs are never snapshotted again, so they don't need
+			// dirty page tracking.
+			EnableDiffSnapshots: !c.genericSnapshot,
 			ResumeVM:            true,
 		},
 		ForwardSignals: make([]os.Signal, 0),
+	}
+	if c.genericSnapshot && c.vmConfig.GetMemSizeMb()%2 == 0 {
+		cfg.Snapshot.HugePages = "Transparent"
 	}
 	if c.vmConfig.GetEnablePci() {
 		cfg.FirecrackerArgs = []string{"--enable-pci"}
@@ -2342,8 +2353,12 @@ func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, scratchFS,
 			VcpuCount:       new(c.vmConfig.NumCpus),
 			MemSizeMib:      new(c.vmConfig.MemSizeMb),
 			Smt:             new(false),
-			TrackDirtyPages: new(true),
+			TrackDirtyPages: new(c.recyclingEnabled || c.genericSnapshot),
 		},
+	}
+	// Firecracker requires an even MiB memory size for transparent huge pages.
+	if !c.recyclingEnabled && !c.genericSnapshot && c.vmConfig.GetMemSizeMb()%2 == 0 {
+		cfg.MachineCfg.HugePages = "Transparent"
 	}
 	// The EROFS root's scratch disk is /dev/vdc.
 	if c.erofsRoot() {
@@ -2568,7 +2583,7 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 	if *uffdNUMABinding {
 		numaNode = c.cgroupSettings.NumaNode
 	}
-	h, err := uffd.NewHandler(numaNode)
+	h, err := uffd.NewHandler(numaNode, c.genericSnapshot /*=unregisterHoles*/)
 	if err != nil {
 		return status.WrapError(err, "create uffd handler")
 	}
