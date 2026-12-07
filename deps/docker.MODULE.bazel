@@ -3,6 +3,7 @@ container_pull = use_repo_rule("@io_bazel_rules_docker//container:pull.bzl", "co
 container_pull(
     name = "buildbuddy_go_image_base",
     digest = "sha256:09013806abdc61e1e88f9bb018a7590245e4c520c55161df494fa8088f5655ea",
+    docker_client_config = "//deps:public_image_docker_config/config.json",
     registry = "gcr.io",
     repository = "distroless/cc-debian13",
 )
@@ -11,6 +12,7 @@ container_pull(
     name = "buildbuddy_go_image_base_arm64",
     architecture = "arm64",
     digest = "sha256:132e45ca8641cb01068ea8c8ca3f7358493e9469b1650fdffcd878c6efa174fe",
+    docker_client_config = "//deps:public_image_docker_config/config.json",
     registry = "gcr.io",
     repository = "distroless/cc-debian13",
 )
@@ -18,6 +20,7 @@ container_pull(
 container_pull(
     name = "bazel_image_base",
     digest = "sha256:8bb82ccf73085b71159ce05d2cc6030cbaa927b403c04774f0b22f37ab4fd78a",
+    docker_client_config = "//deps:public_image_docker_config/config.json",
     registry = "gcr.io",
     repository = "distroless/java17-debian12",
 )
