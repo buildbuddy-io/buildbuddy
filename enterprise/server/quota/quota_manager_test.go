@@ -392,6 +392,28 @@ func TestForced(t *testing.T) {
 	require.Equal(t, int64(2), bucket.numRequests)
 }
 
+func TestNegativeQuantity(t *testing.T) {
+	flags.Set(t, "app.enable_quota_management", true)
+	env := testenv.GetTestEnv(t)
+	users := testauth.TestUsers("US001", "GR001")
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+	ctx := testauth.WithAuthenticatedUserInfo(t.Context(), users["US001"])
+	fp, err := experiments.NewFlagProvider(t.Name())
+	require.NoError(t, err)
+	env.SetExperimentFlagProvider(fp)
+	qm := &QuotaManager{env: env}
+	bucket := &testLimitingBucket{maxRequests: 1}
+	ns := &namespace{name: "test"}
+	ns.bucketsByKey.Store("GR001", bucket)
+	qm.namespaces.Store("test", ns)
+
+	err = qm.Allow(ctx, "test", -1, false /* force */)
+	require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
+	_, err = qm.RecordUsage(ctx, "test", -1, false /* force */)
+	require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
+	require.Equal(t, int64(0), bucket.numRequests)
+}
+
 func TestConcurrentBucketAccess(t *testing.T) {
 	env := testenv.GetTestEnv(t)
 	testUsers := testauth.TestUsers("US001", "GR001")
