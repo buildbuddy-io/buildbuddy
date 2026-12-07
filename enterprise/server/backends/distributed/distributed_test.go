@@ -4295,6 +4295,26 @@ func TestBackfillByReference(t *testing.T) {
 		assertBackfillCounts(t, countsBefore, "reference", rn)
 	})
 
+	t.Run("falls back to bytes when the source sends bytes", func(t *testing.T) {
+		peers, dcs, locals, _, rn := newCluster(t)
+		require.NoError(t, locals[1].Delete(ctx, rn))
+		require.NoError(t, locals[2].Delete(ctx, rn))
+		// The source's store has no blob, so it cannot mint a reference and
+		// its proxy streams bytes instead.
+		locals[0].store = &sharedBlobStore{blobs: map[string][]byte{}}
+		countsBefore := backfillCounts(t)
+
+		backfill(t, peers, dcs, rn)
+
+		for _, local := range locals[1:] {
+			byteCommits, refWrites, _ := local.counts()
+			require.Equal(t, 2, byteCommits)
+			require.Equal(t, 0, refWrites)
+		}
+		assertBackfilled(t, locals, rn)
+		assertBackfillCounts(t, countsBefore, "bytes", rn)
+	})
+
 	t.Run("falls back to bytes when the reference write fails", func(t *testing.T) {
 		peers, dcs, locals, _, rn := newCluster(t)
 		require.NoError(t, locals[1].Delete(ctx, rn))
