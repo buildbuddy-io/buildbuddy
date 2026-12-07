@@ -223,7 +223,7 @@ func TestActionCacheProxy_CompressesInlinedOutputs(t *testing.T) {
 	proxy := runACProxy(ctx, t, ta, repb.NewActionCacheClient(conn), grpc.WithStatsHandler(fromProxy))
 
 	contents := bytes.Repeat([]byte("a"), 1000)
-	d, err := digest.Compute(bytes.NewReader(contents), repb.DigestFunction_SHA256)
+	d, err := digest.Compute(bytes.NewReader(contents), repb.DigestFunction_SHA256, int64(len(contents)))
 	require.NoError(t, err)
 	rn := digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256)
 	cacheCtx, err := prefix.AttachUserPrefixToContext(ctx, ta)

@@ -391,7 +391,7 @@ func newPoolTestEnv(t *testing.T) *testenv.TestEnv {
 
 // uploadFile uploads content to the CAS and returns a file node for it.
 func uploadFile(t *testing.T, te *testenv.TestEnv, name, content string) *repb.FileNode {
-	d, err := cachetools.UploadBlob(t.Context(), te.GetByteStreamClient(), "", repb.DigestFunction_SHA256, strings.NewReader(content))
+	d, err := cachetools.UploadBlob(t.Context(), te.GetByteStreamClient(), "", repb.DigestFunction_SHA256, strings.NewReader(content), int64(len(content)))
 	require.NoError(t, err)
 	return &repb.FileNode{Name: name, Digest: d}
 }

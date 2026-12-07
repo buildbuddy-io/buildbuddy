@@ -2800,7 +2800,7 @@ func TestExecute_APIKeyCapabilities(t *testing.T) {
 
 			// Use a missing action to verify that authorized requests proceed to
 			// the normal execution path without actually scheduling anything.
-			actionDigest, err := digest.Compute(strings.NewReader("missing action"), repb.DigestFunction_SHA256)
+			actionDigest, err := digest.Compute(strings.NewReader("missing action"), repb.DigestFunction_SHA256, int64(len("missing action")))
 			require.NoError(t, err)
 			ctx := metadata.AppendToOutgoingContext(t.Context(), authutil.APIKeyHeader, "test-api-key")
 			stream, err := repb.NewExecutionClient(conn).Execute(ctx, &repb.ExecuteRequest{
@@ -2864,7 +2864,7 @@ func TestExecute_RejectAnonymousExecutionsExperiment(t *testing.T) {
 			// FAILED_PRECONDITION (missing blob) when fetching the action,
 			// which proves that the check runs before the action is fetched
 			// and only rejects anonymous users.
-			ad, err := digest.Compute(strings.NewReader("nonexistent action"), repb.DigestFunction_SHA256)
+			ad, err := digest.Compute(strings.NewReader("nonexistent action"), repb.DigestFunction_SHA256, int64(len("nonexistent action")))
 			require.NoError(t, err)
 
 			client := repb.NewExecutionClient(conn)
@@ -2926,7 +2926,7 @@ func TestExecute_RejectAnonymousExecutionsExperiment_TargetsClientIP(t *testing.
 	require.NoError(t, err)
 	env.SetExperimentFlagProvider(fp)
 
-	ad, err := digest.Compute(strings.NewReader("nonexistent action"), repb.DigestFunction_SHA256)
+	ad, err := digest.Compute(strings.NewReader("nonexistent action"), repb.DigestFunction_SHA256, int64(len("nonexistent action")))
 	require.NoError(t, err)
 	client := repb.NewExecutionClient(conn)
 

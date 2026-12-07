@@ -615,7 +615,7 @@ func (ws *Workspace) UploadOutputs(ctx context.Context, cmd *repb.Command, execu
 	var wg sync.WaitGroup
 	var stdoutErr, stderrErr, treeErr error
 	wg.Go(func() {
-		d, err := cachetools.UploadBlob(ctx, bsClient, instanceName, digestFunction, bytes.NewReader(cmdResult.Stdout))
+		d, err := cachetools.UploadBlob(ctx, bsClient, instanceName, digestFunction, bytes.NewReader(cmdResult.Stdout), int64(len(cmdResult.Stdout)))
 		if err != nil {
 			stdoutErr = status.UnavailableErrorf("upload stdout: %w", err)
 			return
@@ -623,7 +623,7 @@ func (ws *Workspace) UploadOutputs(ctx context.Context, cmd *repb.Command, execu
 		executeResponse.Result.StdoutDigest = d
 	})
 	wg.Go(func() {
-		d, err := cachetools.UploadBlob(ctx, bsClient, instanceName, digestFunction, bytes.NewReader(cmdResult.Stderr))
+		d, err := cachetools.UploadBlob(ctx, bsClient, instanceName, digestFunction, bytes.NewReader(cmdResult.Stderr), int64(len(cmdResult.Stderr)))
 		if err != nil {
 			stderrErr = status.UnavailableErrorf("upload stderr: %w", err)
 			return
@@ -666,7 +666,7 @@ func (ws *Workspace) UploadOutputs(ctx context.Context, cmd *repb.Command, execu
 	auxiliaryErrors := make([]error, len(cmdResult.AuxiliaryLogs))
 	for i, name := range slices.Sorted(maps.Keys(cmdResult.AuxiliaryLogs)) {
 		wg.Go(func() {
-			d, err := cachetools.UploadBlob(ctx, bsClient, instanceName, digestFunction, bytes.NewReader(cmdResult.AuxiliaryLogs[name]))
+			d, err := cachetools.UploadBlob(ctx, bsClient, instanceName, digestFunction, bytes.NewReader(cmdResult.AuxiliaryLogs[name]), int64(len(cmdResult.AuxiliaryLogs[name])))
 			if err != nil {
 				auxiliaryErrors[i] = fmt.Errorf("upload auxiliary log %q: %w", name, err)
 				return
