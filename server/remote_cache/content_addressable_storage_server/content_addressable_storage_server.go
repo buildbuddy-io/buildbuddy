@@ -38,10 +38,10 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/quota"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rotatingbloom"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 
-	"github.com/bits-and-blooms/bloom/v3"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
@@ -67,11 +67,7 @@ var (
 	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
 	treeCacheLegacyRewriteProb    = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
 	treeCacheAdmitOnSecondWalk    = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within about an hour), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
-	// A full filter would admit nearly every first walk, writing the most when
-	// load is highest. Rotating early instead shortens the window, so fewer
-	// writes are admitted.
-	treeCacheSeenFilterCapacity = flag.Int("cache.tree_cache_seen_filter_capacity", 15_000_000, "With cache.tree_cache_admit_on_second_walk, the number of directories after which the filter of recently walked directories rotates early. The default keeps false positives near 0.3%.")
-	treeCacheDedupeEntries      = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
+	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
 )
@@ -92,7 +88,7 @@ type ContentAddressableStorageServer struct {
 	cache interfaces.Cache
 
 	// Tree cache pointers this app recently missed on.
-	walked seenFilter
+	walked *rotatingbloom.Filter
 }
 
 func Register(env *real_environment.RealEnv) error {
@@ -124,6 +120,24 @@ func NewContentAddressableStorageServer(env environment.Env) (*ContentAddressabl
 	return &ContentAddressableStorageServer{
 		env:   env,
 		cache: cache,
+		walked: rotatingbloom.New(env.GetClock(), rotatingbloom.Options{
+			Bits:     1 << 28, // 32 MiB per filter
+			Hashes:   4,
+			Rotation: 30 * time.Minute,
+			// Keeps false positives near 0.3%. A full filter would admit
+			// nearly every first walk, writing the most when load is
+			// highest; rotating early shortens the window instead.
+			Capacity: 15_000_000,
+			OnRotate: func(full bool) {
+				reason := "time"
+				if full {
+					reason = "full"
+				}
+				metrics.TreeCacheSeenFilterRotationCount.With(prometheus.Labels{
+					metrics.TreeCacheSeenFilterRotationReason: reason,
+				}).Inc()
+			},
+		}),
 	}, nil
 }
 
@@ -1134,7 +1148,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			if admitOnSecondWalk {
 				// Walks below a write are recorded too. contentsNeeded means an
 				// ancestor is being written, which already covers this entry.
-				walkedBefore := s.walked.checkAndAdd(s.env.GetClock().Now(), groupPrefix, treeCachePointer.GetDigest().GetHash())
+				walkedBefore := s.walked.TestAndAdd(groupPrefix, treeCachePointer.GetDigest().GetHash())
 				writeTreeCache = walkedBefore && !contentsNeeded
 			} else {
 				writeTreeCache = rand.Float64() <= *treeCacheWriteProbability
@@ -1593,63 +1607,4 @@ func (s *ContentAddressableStorageServer) splitBlob(ctx context.Context, req *re
 		return nil, status.NotFoundErrorf("required chunks not found in CAS: %s", chunking.DigestsSummary(resp.GetMissingBlobDigests()))
 	}
 	return manifest.ToSplitBlobResponse(), nil
-}
-
-const (
-	seenFilterBits     = 1 << 28 // 32 MiB per filter
-	seenFilterHashes   = 4
-	seenFilterRotation = 30 * time.Minute
-)
-
-// seenFilter remembers keys added in the last one to two rotation periods,
-// using two Bloom filters. False positives only admit a tree cache write
-// early.
-type seenFilter struct {
-	mu        sync.Mutex
-	cur, prev *bloom.BloomFilter // prev may be nil
-	rotatedAt time.Time
-	added     int // keys new to cur
-	rotating  bool
-	buf       []byte
-}
-
-// checkAndAdd reports whether the group's key was added before, then adds it.
-func (f *seenFilter) checkAndAdd(now time.Time, group, key string) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.cur == nil {
-		f.cur = bloom.New(seenFilterBits, seenFilterHashes)
-		f.rotatedAt = now
-	}
-	elapsed := now.Sub(f.rotatedAt)
-	if (elapsed >= seenFilterRotation || f.added >= *treeCacheSeenFilterCapacity) && !f.rotating {
-		reason := "time"
-		if elapsed < seenFilterRotation {
-			reason = "full"
-		}
-		// Allocate the new filter outside the lock: zeroing 32 MiB would
-		// stall every GetTree on this app. Other callers keep using the old
-		// filters meanwhile.
-		f.rotating = true
-		f.mu.Unlock()
-		fresh := bloom.New(seenFilterBits, seenFilterHashes)
-		metrics.TreeCacheSeenFilterRotationCount.With(prometheus.Labels{
-			metrics.TreeCacheSeenFilterRotationReason: reason,
-		}).Inc()
-		f.mu.Lock()
-		f.rotating = false
-		f.cur, f.prev = fresh, f.cur
-		if elapsed >= 2*seenFilterRotation {
-			f.prev = nil
-		}
-		f.rotatedAt = now
-		f.added = 0
-	}
-	f.buf = append(append(f.buf[:0], group...), key...)
-	// Evaluate both so the key is always added to cur.
-	inCur := f.cur.TestAndAdd(f.buf)
-	if !inCur {
-		f.added++
-	}
-	return (f.prev != nil && f.prev.Test(f.buf)) || inCur
 }
