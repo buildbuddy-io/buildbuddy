@@ -96,3 +96,19 @@ go_test(
         "@org_golang_google_grpc//status",
     ],
 )
+
+go_test(
+    name = "splittree_bench_test",
+    srcs = ["splittree_bench_test.go"],
+    embed = [":content_addressable_storage_server"],
+    tags = ["manual"],
+    deps = [
+        "//proto:cache_go_proto",
+        "//proto:remote_execution_go_proto",
+        "//proto:resource_go_proto",
+        "//server/remote_cache/digest",
+        "//server/remote_cache/directory_size",
+        "//server/util/proto",
+        "@com_github_cockroachdb_pebble//:pebble",
+    ],
+)
