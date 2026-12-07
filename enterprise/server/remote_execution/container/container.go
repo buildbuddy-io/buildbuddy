@@ -613,7 +613,9 @@ type StatsRecorder interface {
 // Firecracker). This just exists to avoid depending on the Firecracker package
 // on non-linux/amd64 platforms.
 type VM interface {
-	// SetTaskFileSystemLayout sets the VFS layout for use inside the guest.
+	// SetTaskFileSystemLayout sets the input tree layout for the next task.
+	// This is needed for isolation types that support lazy fetching, which
+	// currently is only Firecracker.
 	SetTaskFileSystemLayout(layout *FileSystemLayout)
 
 	// SnapshotDebugString returns a string representing the cache key used for
