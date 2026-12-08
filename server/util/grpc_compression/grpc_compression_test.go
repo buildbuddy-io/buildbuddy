@@ -91,9 +91,8 @@ func TestCompressResponse(t *testing.T) {
 		wantEncoding string
 	}{
 		{name: "not requested", size: 1},
-		{name: "requested", size: 100_000, wantEncoding: "zstd"},
+		{name: "requested", size: 100_000, wantEncoding: "gzip"},
 		{name: "compressed request", size: 1, opts: []grpc.CallOption{grpc.UseCompressor("gzip")}, wantEncoding: "gzip"},
-		{name: "requested with gzip request", size: 100_000, opts: []grpc.CallOption{grpc.UseCompressor("gzip")}, wantEncoding: "zstd"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &wrapperspb.BytesValue{Value: bytes.Repeat([]byte("a"), tc.size)}

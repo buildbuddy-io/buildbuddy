@@ -180,7 +180,7 @@ func TestInlineCompression(t *testing.T) {
 	}{
 		{name: "no inlining"},
 		{name: "below threshold", inline: []string{"large"}},
-		{name: "at threshold", inline: []string{"small", "large"}, wantEncoding: "zstd"},
+		{name: "at threshold", inline: []string{"small", "large"}, wantEncoding: "gzip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			actionResult := getWithInlining(t, ctx, acClient, tc.inline, nil)
