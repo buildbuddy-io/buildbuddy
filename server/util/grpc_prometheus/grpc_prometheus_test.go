@@ -340,3 +340,49 @@ func TestClientMetrics(t *testing.T) {
 
 	require.Equal(t, map[string]float64(want), series(t, reg))
 }
+
+// benchMethods pre-populates a realistic number of methods so vec lookups see
+// production-sized maps.
+func benchMethods(sm *grpc_prometheus.ServerMetrics) []string {
+	var methods []string
+	for i := range 200 {
+		m := fmt.Sprintf("/bench.Service%d/Method", i)
+		methods = append(methods, m)
+		callUnaryServer(sm, m, nil)
+		callUnaryServer(sm, m, status.Error(codes.NotFound, ""))
+	}
+	return methods
+}
+
+func BenchmarkUnaryServer(b *testing.B) {
+	sm, _ := newServerMetrics(grpc_prometheus.WithServerHandlingTimeHistogram())
+	methods := benchMethods(sm)
+	interceptor := sm.UnaryServerInterceptor()
+	handler := func(context.Context, any) (any, error) { return nil, nil }
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			info := &grpc.UnaryServerInfo{FullMethod: methods[i%len(methods)]}
+			_, _ = interceptor(context.Background(), nil, info, handler)
+			i++
+		}
+	})
+}
+
+func BenchmarkStreamServerMsg(b *testing.B) {
+	sm, _ := newServerMetrics(grpc_prometheus.WithServerHandlingTimeHistogram())
+	benchMethods(sm)
+	info := &grpc.StreamServerInfo{FullMethod: "/bench.Service0/Stream", IsClientStream: true}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		_ = sm.StreamServerInterceptor()(nil, fakeServerStream{}, info, func(_ any, ss grpc.ServerStream) error {
+			for pb.Next() {
+				_ = ss.RecvMsg(nil)
+			}
+			return nil
+		})
+	})
+}
