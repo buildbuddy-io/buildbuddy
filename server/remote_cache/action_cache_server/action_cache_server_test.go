@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -127,6 +129,72 @@ func TestInlineSingleFile(t *testing.T) {
 			metrics.UsageTracked:        "true",
 		},
 	)))
+}
+
+// encodingRecorder records the grpc-encoding of the last response.
+type encodingRecorder struct {
+	encoding string
+}
+
+func (r *encodingRecorder) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (r *encodingRecorder) HandleRPC(_ context.Context, s stats.RPCStats) {
+	if h, ok := s.(*stats.InHeader); ok {
+		r.encoding = h.Compression
+	}
+}
+
+func (r *encodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (r *encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
+
+func TestInlineCompression(t *testing.T) {
+	ctx := context.Background()
+	te := testenv.GetTestEnv(t)
+
+	recorder := &encodingRecorder{}
+	clientConn := runACServer(ctx, t, te, grpc.WithStatsHandler(recorder))
+	acClient := repb.NewActionCacheClient(clientConn)
+	bsClient := bspb.NewByteStreamClient(clientConn)
+
+	small := []byte("hello world")
+	smallDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, small)
+	require.NoError(t, err)
+	large := bytes.Repeat([]byte("a"), 2048-len(small))
+	largeDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, large)
+	require.NoError(t, err)
+
+	update(t, ctx, acClient, []*repb.OutputFile{
+		{Path: "small", Digest: smallDigest},
+		{Path: "large", Digest: largeDigest},
+	})
+
+	for _, tc := range []struct {
+		name         string
+		inline       []string
+		wantEncoding string
+	}{
+		{name: "no inlining"},
+		{name: "below threshold", inline: []string{"large"}},
+		{name: "at threshold", inline: []string{"small", "large"}, wantEncoding: "zstd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actionResult := getWithInlining(t, ctx, acClient, tc.inline, nil)
+			require.Len(t, actionResult.OutputFiles, 2)
+			for _, f := range actionResult.OutputFiles {
+				want := []byte(nil)
+				if slices.Contains(tc.inline, f.Path) {
+					want = map[string][]byte{"small": small, "large": large}[f.Path]
+				}
+				assert.Equal(t, want, f.Contents)
+			}
+			assert.Equal(t, tc.wantEncoding, recorder.encoding)
+		})
+	}
 }
 
 func TestInlineSingleFileTooLarge(t *testing.T) {
@@ -734,7 +802,7 @@ func TestGetActionResult_EvictedStdoutOrStderr(t *testing.T) {
 	}
 }
 
-func runACServer(ctx context.Context, t *testing.T, env *testenv.TestEnv) *grpc.ClientConn {
+func runACServer(ctx context.Context, t *testing.T, env *testenv.TestEnv, opts ...grpc.DialOption) *grpc.ClientConn {
 	casServer, err := content_addressable_storage_server.NewContentAddressableStorageServer(env)
 	if err != nil {
 		t.Error(err)
@@ -754,7 +822,7 @@ func runACServer(ctx context.Context, t *testing.T, env *testenv.TestEnv) *grpc.
 	bspb.RegisterByteStreamServer(grpcServer, byteStreamServer)
 	go runFunc()
 
-	clientConn, err := testenv.LocalGRPCConn(t, ctx, lis)
+	clientConn, err := testenv.LocalGRPCConn(t, ctx, lis, opts...)
 	if err != nil {
 		t.Error(err)
 	}

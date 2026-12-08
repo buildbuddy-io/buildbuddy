@@ -14,6 +14,7 @@ go_library(
         "//server/util/clientip",
         "//server/util/expflag",
         "//server/util/grpc_forward",
+        "//server/util/grpc_zstd",
         "//server/util/log",
         "//server/util/rpcutil",
         "//server/util/status",

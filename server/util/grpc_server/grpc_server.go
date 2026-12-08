@@ -21,6 +21,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/clientip"
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_forward"
+	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_zstd"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
@@ -251,6 +252,9 @@ func CommonGRPCServerOptionsWithConfig(env environment.Env, config GRPCServerCon
 	}
 	opts := []grpc.ServerOption{
 		grpc.StatsHandler(statsHandler),
+		// Must come before ServerSizeMetricsOption, which wraps the transport
+		// stream.
+		grpc.ChainUnaryInterceptor(grpc_zstd.UnaryServerInterceptor()),
 		rpcutil.ServerSizeMetricsOption(),
 		interceptors.GetUnaryInterceptor(env, config.ExtraChainedUnaryInterceptors...),
 		interceptors.GetStreamInterceptor(env, config.ExtraChainedStreamInterceptors...),

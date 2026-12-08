@@ -23,6 +23,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
+	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_zstd"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
@@ -40,6 +41,8 @@ import (
 var (
 	checkClientActionResultDigests = flag.Bool("cache.check_client_action_result_digests", false, "If true, the server will check (and honor) the bb-specific cached_action_result_digest field on ActionCache.getActionResult requests to reduce bandwidth")
 	recordOrigin                   = flag.Bool("cache.record_action_result_origin", true, "If true, the origin of the action result will be added to it's auxiliary metadata.")
+
+	zstdMinInlinedBytes = flag.Int64("cache.zstd_min_inlined_bytes", 2048, "If positive, ActionCache.GetActionResult responses with at least this many bytes of inlined output files are zstd-compressed for clients that accept it.")
 
 	maxChunkedOutputTreeSizeBytes = expflag.Int64("cache.max_chunked_output_tree_size_bytes", 8*1024*1024, "Maximum size of a chunked output directory Tree that ActionResult validation will reassemble in memory. Larger chunked Trees are treated as cache misses.")
 )
@@ -298,6 +301,24 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 	return rsp, rsp.GetExecutionMetadata(), resultSizeBytes, nil
 }
 
+// MaybeCompressInlinedOutputs zstd-compresses the GetActionResult response if
+// it contains enough inlined output file contents to make that worthwhile.
+//
+// REAPI doesn't support compression for inlined outputs, so this uses gRPC's
+// per-message compression instead.
+func MaybeCompressInlinedOutputs(ctx context.Context, ar *repb.ActionResult) {
+	if *zstdMinInlinedBytes <= 0 {
+		return
+	}
+	inlinedBytes := int64(0)
+	for _, f := range ar.GetOutputFiles() {
+		inlinedBytes += int64(len(f.GetContents()))
+	}
+	if inlinedBytes >= *zstdMinInlinedBytes {
+		grpc_zstd.CompressResponse(ctx)
+	}
+}
+
 // Retrieve a cached execution result.
 //
 // Implementations SHOULD ensure that any blobs referenced from the
@@ -337,6 +358,7 @@ func (s *ActionCacheServer) GetActionResult(ctx context.Context, req *repb.GetAc
 	rsp, metadata, downloadSizeBytes, err := s.fetchActionResult(ctx, rn, req)
 	ht.SetExecutedActionMetadata(metadata)
 	if err == nil {
+		MaybeCompressInlinedOutputs(ctx, rsp)
 		if trackerErr := downloadTracker.CloseWithBytesTransferred(downloadSizeBytes, downloadSizeBytes, repb.Compressor_IDENTITY, "ac_server"); trackerErr != nil {
 			log.Debugf("GetActionResult: download tracker error: %s", trackerErr)
 		}
