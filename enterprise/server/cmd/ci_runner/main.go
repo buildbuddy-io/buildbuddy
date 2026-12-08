@@ -3369,7 +3369,8 @@ func (ws *workspace) runGitMaintenance(ctx context.Context, recycleMarker string
 			return nil
 		}
 	}
-	// A repack needs room to write new packs before removing the old ones.
+	// Budget for a full repack: auto-GC can write replacement packs before
+	// removing the old ones.
 	objectDir := filepath.Join(".git", "objects")
 	packDisk, err := disk.GetDirUsage(filepath.Join(objectDir, "pack"))
 	if err != nil {
