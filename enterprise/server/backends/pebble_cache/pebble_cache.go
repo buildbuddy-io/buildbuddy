@@ -21,6 +21,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/filestore"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/keys"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/transcoder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/gcsutil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/proxy_util"
@@ -156,10 +157,6 @@ const (
 	DefaultPartitionID           = "default"
 	partitionMetadataFlushPeriod = 5 * time.Second
 	metricsRefreshPeriod         = 30 * time.Second
-
-	// CompressorBufSizeBytes is the buffer size we use for each chunk when compressing data
-	// It should be relatively large to get a good compression ratio bc each chunk is compressed independently
-	CompressorBufSizeBytes = 4e6 // 4 MB
 
 	// Default values for Options
 	DefaultBlockCacheSizeBytes    = int64(1000 * megabyte)
@@ -304,6 +301,7 @@ type PebbleCache struct {
 
 	fileStorer filestore.Store
 	bufferPool *bytebufferpool.VariableSizePool
+	transcoder *transcoder.Transcoder
 
 	// Presence cache struct is always created, even if disabled so it can
 	// be adjusted via experiment. The cache methods are no-op when the cache
@@ -787,7 +785,8 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 		edits:                       make(chan *sizeUpdate, 1000),
 		accesses:                    make(chan *accessTimeUpdate, *opts.AtimeBufferSize),
 		evictors:                    make([]*partitionEvictor, len(opts.Partitions)),
-		bufferPool:                  bytebufferpool.VariableSize(CompressorBufSizeBytes),
+		bufferPool:                  bytebufferpool.VariableSize(transcoder.CompressorBufSizeBytes),
+		transcoder:                  transcoder.New(env),
 		minBytesAutoZstdCompression: *opts.MinBytesAutoZstdCompression,
 		metricsCollector:            mc,
 		blockCache:                  pebbleOptions.Cache,
@@ -3862,73 +3861,9 @@ func (p *PebbleCache) checkFileMetadata(md *sgpb.FileMetadata) error {
 // compressor; uncompressedOffset/uncompressedLimit are interpreted in
 // uncompressed bytes.
 func (p *PebbleCache) readerForMetadata(ctx context.Context, r *rspb.ResourceName, fileMetadata *sgpb.FileMetadata, uncompressedOffset, uncompressedLimit int64) (io.ReadCloser, error) {
-	requestedCompression := r.GetCompressor()
-	cachedCompression := fileMetadata.GetFileRecord().GetCompressor()
-	if requestedCompression == cachedCompression &&
-		requestedCompression != repb.Compressor_IDENTITY &&
-		(uncompressedOffset != 0 || uncompressedLimit != 0) {
-		return nil, status.FailedPreconditionError("passthrough compression does not support offset/limit")
-	}
-
-	shouldDecrypt := fileMetadata.GetEncryptionMetadata() != nil
-
-	// If the data is stored uncompressed/unencrypted, we can use the offset/limit directly
-	// otherwise we need to decompress/decrypt first.
-	offset := int64(0)
-	limit := int64(0)
-	rawStorage := cachedCompression == repb.Compressor_IDENTITY && !shouldDecrypt
-	if rawStorage {
-		offset = uncompressedOffset
-		limit = uncompressedLimit
-	}
-
-	shouldDecompress := cachedCompression == repb.Compressor_ZSTD && requestedCompression == repb.Compressor_IDENTITY
-
-	reader, err := p.fileStorer.NewReader(ctx, p.blobDirectory, fileMetadata.GetStorageMetadata(), offset, limit)
-	if err != nil {
-		return nil, err
-	}
-
-	if !rawStorage {
-		if shouldDecrypt {
-			d, err := p.env.GetCrypter().NewDecryptor(ctx, fileMetadata.GetFileRecord().GetDigest(), reader, fileMetadata.GetEncryptionMetadata())
-			if err != nil {
-				_ = reader.Close()
-				return nil, status.UnavailableErrorf("decryptor not available: %s", err)
-			}
-			reader = d
-		}
-		if shouldDecompress {
-			dr, err := compression.NewZstdDecompressingReader(reader)
-			if err != nil {
-				_ = reader.Close()
-				return nil, err
-			}
-			reader = dr
-		}
-		if uncompressedOffset != 0 {
-			if _, err := io.CopyN(io.Discard, reader, uncompressedOffset); err != nil {
-				_ = reader.Close()
-				return nil, err
-			}
-		}
-		if uncompressedLimit != 0 {
-			reader = ioutil.LimitReadCloser(reader, uncompressedLimit)
-		}
-	}
-
-	if requestedCompression == repb.Compressor_ZSTD && cachedCompression == repb.Compressor_IDENTITY {
-		bufSize := digest.SafeBufferSize(r, CompressorBufSizeBytes)
-
-		zr, err := compression.NewZstdCompressingReader(reader, p.bufferPool, int64(bufSize))
-		if err != nil {
-			_ = reader.Close()
-			return nil, err
-		}
-		return zr, nil
-	}
-
-	return reader, nil
+	return p.transcoder.NewReader(ctx, r, fileMetadata, uncompressedOffset, uncompressedLimit, func(offset, limit int64) (io.ReadCloser, error) {
+		return p.fileStorer.NewReader(ctx, p.blobDirectory, fileMetadata.GetStorageMetadata(), offset, limit)
+	})
 }
 
 func (p *PebbleCache) Start() error {
