@@ -664,6 +664,21 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 		executionProto.CreatedAtUsec = executionProto.GetQueuedTimestampUsec()
 	}
 
+	if isTeedTaskID(executionID) {
+		if olapDB, scheduler := s.env.GetOLAPDBHandle(), s.env.GetSchedulerService(); olapDB != nil && scheduler != nil {
+			if sharedGroupID := scheduler.GetSharedExecutorPoolGroupID(); sharedGroupID != "" {
+				teedExecution := executionProto.CloneVT()
+				teedExecution.GroupId = sharedGroupID
+				teedExecution.UserId = ""
+				teedExecution.InvocationUuid = strings.ReplaceAll(bazel_request.GetRequestMetadata(ctx).GetToolInvocationId(), "-", "")
+				if err := olapDB.FlushExecutionStats(ctx, nil, []*repb.StoredExecution{teedExecution}); err != nil {
+					log.CtxErrorf(ctx, "failed to flush teed execution %q to clickhouse: %s", executionID, err)
+				}
+			}
+		}
+		return executionProto, nil
+	}
+
 	links, err = s.executionCollector.GetExecutionInvocationLinks(ctx, executionID)
 	if err != nil {
 		return nil, status.InternalErrorf("failed to get invocations for execution %q: %s", executionID, err)
@@ -701,12 +716,27 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 	return executionProto, nil
 }
 
+func isTeedInstanceName(instanceName string) bool {
+	return *teeInstanceNamePrefix != "" && strings.HasPrefix(instanceName, *teeInstanceNamePrefix)
+}
+
+func isTeedTaskID(taskID string) bool {
+	if *teeInstanceNamePrefix == "" {
+		return false
+	}
+	rn, err := digest.ParseUploadResourceName(taskID)
+	if err != nil {
+		return false
+	}
+	return isTeedInstanceName(rn.GetInstanceName())
+}
+
 func (s *ExecutionServer) flushAndRecordUsage(ctx context.Context, taskID string, cmd *repb.Command) {
 	execution, err := s.flushExecutionToOLAP(ctx, taskID)
 	if err != nil {
 		log.CtxErrorf(ctx, "failed to flush execution %q to clickhouse: %s", taskID, err)
 	}
-	if execution != nil {
+	if execution != nil && !isTeedTaskID(taskID) {
 		// TODO(vanja) should this be done when the executor got a cache hit?
 		if err := s.updateUsageAndQuotaFromStoredExecution(ctx, execution, cmd); err != nil {
 			log.CtxWarningf(ctx, "Failed to update usage for execution %q: %s", taskID, err)
@@ -821,7 +851,7 @@ func (s *ExecutionServer) teeExecution(ctx context.Context, originalExecutionID 
 		md.Append(platform.OverrideHeader, "pool="+teePool)
 		ctx = metadata.NewIncomingContext(ctx, md)
 
-		r := digest.NewCASResourceName(req.GetActionDigest(), req.GetInstanceName(), req.GetDigestFunction())
+		r := digest.NewCASResourceName(teeReq.GetActionDigest(), teeReq.GetInstanceName(), teeReq.GetDigestFunction())
 		newExecutionID := r.NewUploadString()
 
 		if _, err := s.dispatch(ctx, teeReq, action, newExecutionID, &dispatchOpts{teedRequest: true}); err != nil {
@@ -1704,7 +1734,9 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			if err != nil {
 				log.CtxWarningf(ctx, "Failed to parse PostCompletionStats: %s", err)
 			} else if ok {
-				s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
+				if !isTeedTaskID(op.GetName()) {
+					s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
+				}
 				if flushExecutionsOnEOF {
 					if err := s.updateExecutionPostCompletion(ctx, taskID, stats); err != nil {
 						log.CtxErrorf(ctx, "PublishOperation: error updating PostCompletionStats: %s", err)
@@ -1931,7 +1963,7 @@ func (s *ExecutionServer) markTaskComplete(ctx context.Context, actionResourceNa
 	}
 
 	// Skip sizer and usage updates for teed work.
-	if *teeInstanceNamePrefix != "" && strings.HasPrefix(actionResourceName.GetInstanceName(), *teeInstanceNamePrefix) {
+	if isTeedInstanceName(actionResourceName.GetInstanceName()) {
 		return nil
 	}
 

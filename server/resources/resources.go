@@ -31,6 +31,7 @@ var (
 	customResources   = flag.Slice("executor.custom_resources", []CustomResource{}, "Optional allocatable custom resources. This works similarly to bazel's local_extra_resources flag. Request these resources in exec_properties using the 'resources:<name>': '<value>' syntax. Resource names are case-insensitive.")
 	memoryBytes       = flag.Int64("executor.memory_bytes", 0, "Optional maximum memory to allocate to execution tasks (approximate). Cannot set both this option and the SYS_MEMORY_BYTES env var.")
 	mmapMemoryBytes   = flag.Int64("executor.mmap_memory_bytes", 10e9, "Maximum memory to be allocated towards mmapped files for Firecracker copy-on-write functionality. This is subtraced from the configured memory_bytes. Has no effect if firecracker is disabled or snapshot sharing is disabled.")
+	uffdMmapLRUBytes  = flag.Int64("executor.uffd_mmap_lru_bytes", 0, "Memory for Firecracker memory snapshot chunks kept mapped between UFFD page faults, across all VMs. This is subtracted from the configured memory_bytes. Zero unmaps chunks after every fault. Has no effect if firecracker is disabled or snapshot sharing is disabled.")
 	milliCPU          = flag.Int64("executor.millicpu", 0, "Optional maximum CPU milliseconds to allocate to execution tasks (approximate). Cannot set both this option and the SYS_CPU env var.")
 	gpuMemoryBytes    = flag.Int64("executor.gpu_memory_bytes", 0, "Optional total GPU memory in bytes across all GPUs available to execution tasks. If unset, this is read from the SYS_GPU_MEMORY_BYTES env var, or else detected from the GPUs on the executor. Cannot set both this option and the SYS_GPU_MEMORY_BYTES env var. Requires executor.gpu_memory_tracking_enabled.")
 	diskBytes         = flag.Int64("executor.disk_bytes", 0, "Optional maximum disk bytes to allocate to execution task workspaces (approximate). If unset, this is derived from the capacity of the filesystem holding the build root, scaled by executor.disk_capacity_ratio.")
@@ -62,6 +63,7 @@ const (
 var (
 	allocatedRAMBytes       int64
 	allocatedMmapRAMBytes   int64
+	allocatedUFFDMmapBytes  int64
 	allocatedCPUMillis      int64
 	allocatedGPUMemoryBytes int64
 	allocatedDiskBytes      int64
@@ -177,6 +179,7 @@ func Configure(mmapLRUEnabled bool) error {
 		}
 	}
 
+	allocatedUFFDMmapBytes = 0
 	if mmapLRUEnabled {
 		// Check for too little or too much mmap memory.
 		if *mmapMemoryBytes < 64*1024*1024 || *mmapMemoryBytes > allocatedRAMBytes {
@@ -184,6 +187,11 @@ func Configure(mmapLRUEnabled bool) error {
 		}
 		allocatedMmapRAMBytes = *mmapMemoryBytes
 		allocatedRAMBytes -= allocatedMmapRAMBytes
+		if *uffdMmapLRUBytes < 0 || *uffdMmapLRUBytes > allocatedRAMBytes {
+			return status.InvalidArgumentErrorf("invalid uffd_mmap_lru_bytes %d (must be >= 0 and <= %d bytes remaining after mmap_memory_bytes)", *uffdMmapLRUBytes, allocatedRAMBytes)
+		}
+		allocatedUFFDMmapBytes = *uffdMmapLRUBytes
+		allocatedRAMBytes -= allocatedUFFDMmapBytes
 	}
 
 	// Note: disk capacity is configured separately via ConfigureDiskCapacity,
@@ -300,6 +308,12 @@ func GetAllocatedRAMBytes() int64 {
 
 func GetAllocatedMmapRAMBytes() int64 {
 	return allocatedMmapRAMBytes
+}
+
+// GetAllocatedUFFDMmapRAMBytes returns the memory reserved for memory snapshot
+// chunks kept mapped between UFFD page faults.
+func GetAllocatedUFFDMmapRAMBytes() int64 {
+	return allocatedUFFDMmapBytes
 }
 
 func GetAllocatedCPUMillis() int64 {

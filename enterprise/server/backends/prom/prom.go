@@ -3,6 +3,7 @@ package prom
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
+	"github.com/buildbuddy-io/buildbuddy/server/util/retry"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/go-redis/redis/v8"
 	"github.com/prometheus/client_golang/api"
@@ -145,6 +147,13 @@ const (
 	countSuffix  = "_count"
 	bucketSuffix = "_bucket"
 )
+
+var queryRetryOptions = retry.Options{
+	InitialBackoff: 250 * time.Millisecond,
+	MaxBackoff:     time.Second,
+	Multiplier:     2,
+	MaxRetries:     3,
+}
 
 type promQuerier struct {
 	api    promapi.API
@@ -385,7 +394,17 @@ func (q *promQuerier) query(ctx context.Context, metricName string, sumByFields 
 	} else {
 		query = fmt.Sprintf("sum(%s{group_id='%s'})", metricName, groupID)
 	}
-	result, warnings, err := q.api.Query(ctx, query, now)
+	opts := queryRetryOptions
+	opts.Name = fmt.Sprintf("prometheus query (groupID=%s, metric=%s)", groupID, metricName)
+	var warnings promapi.Warnings
+	result, err := retry.Do(ctx, &opts, func(ctx context.Context) (model.Value, error) {
+		res, w, err := q.api.Query(ctx, query, now)
+		if err != nil && !isTooManyRequests(err) {
+			return nil, retry.NonRetryableError(err)
+		}
+		warnings = w
+		return res, err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -397,6 +416,15 @@ func (q *promQuerier) query(ctx context.Context, metricName string, sumByFields 
 		return nil, status.InternalErrorf("failed to query Prometheus: unexpected type %T", result)
 	}
 	return resultVector, nil
+}
+
+// isTooManyRequests reports whether err is an HTTP 429 from the query API.
+// The client keeps the status code only in Msg, so match on that.
+func isTooManyRequests(err error) bool {
+	var apiErr *promapi.Error
+	return errors.As(err, &apiErr) &&
+		apiErr.Type == promapi.ErrClient &&
+		apiErr.Msg == fmt.Sprintf("client error: %d", http.StatusTooManyRequests)
 }
 
 // skippedSeriesKey identifies histogram series left out of an export.

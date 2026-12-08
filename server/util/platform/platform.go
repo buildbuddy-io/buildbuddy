@@ -117,7 +117,7 @@ const (
 	persistentWorkerProtocolPropertyName     = "persistentWorkerProtocol"
 	WorkflowIDPropertyName                   = "workflow-id"
 	WorkloadIsolationPropertyName            = "workload-isolation-type"
-	VFSPrefetchModePropertyName              = "vfs-prefetch-mode"
+	InputPrefetchModePropertyName            = "input-prefetch-mode"
 	initDockerdPropertyName                  = "init-dockerd"
 	enableDockerdTCPPropertyName             = "enable-dockerd-tcp"
 	enableVFSPropertyName                    = "enable-vfs"
@@ -211,8 +211,8 @@ const (
 )
 
 const (
-	VFSPrefetchModeAll  = "all"
-	VFSPrefetchModeNone = "none"
+	InputPrefetchModeAll  = "all"
+	InputPrefetchModeNone = "none"
 )
 
 // KnownContainerTypes are all the types that are currently supported, or were
@@ -310,9 +310,9 @@ type Properties struct {
 	// they can be retried automatically by the client.
 	TransientErrorExitCodes []int
 
-	EnableVFS       bool
-	VFSPrefetchMode string
-	IncludeSecrets  bool
+	EnableVFS         bool
+	InputPrefetchMode string
+	IncludeSecrets    bool
 	// EnvSecrets is a list of specific secret names to inject as env vars.
 	// Takes precedence over IncludeSecrets for targeted injection.
 	EnvSecrets []string
@@ -486,11 +486,11 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 	isolationType := stringProp(m, WorkloadIsolationPropertyName, "")
 
 	vfsEnabled := boolProp(m, enableVFSPropertyName, false)
-	vfsPrefetchMode := stringProp(m, VFSPrefetchModePropertyName, VFSPrefetchModeAll)
-	switch vfsPrefetchMode {
-	case VFSPrefetchModeAll, VFSPrefetchModeNone:
+	inputPrefetchMode := stringProp(m, InputPrefetchModePropertyName, InputPrefetchModeAll)
+	switch inputPrefetchMode {
+	case InputPrefetchModeAll, InputPrefetchModeNone:
 	default:
-		return nil, status.InvalidArgumentErrorf("%s is not a valid value for the %q platform property", vfsPrefetchMode, VFSPrefetchModePropertyName)
+		return nil, status.InvalidArgumentErrorf("%s is not a valid value for the %q platform property", inputPrefetchMode, InputPrefetchModePropertyName)
 	}
 	envOverrides := stringListProp(m, EnvOverridesPropertyName)
 	for _, prop := range stringListProp(m, EnvOverridesBase64PropertyName) {
@@ -622,7 +622,7 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 		TerminationGracePeriod:    terminationGracePeriod,
 		RunnerRecyclingMaxWait:    runnerRecyclingMaxWait,
 		EnableVFS:                 vfsEnabled,
-		VFSPrefetchMode:           vfsPrefetchMode,
+		InputPrefetchMode:         inputPrefetchMode,
 		IncludeSecrets:            boolProp(m, IncludeSecretsPropertyName, false),
 		EnvSecrets:                stringListProp(m, EnvSecretsPropertyName),
 		PreserveWorkspace:         boolProp(m, PreserveWorkspacePropertyName, false),

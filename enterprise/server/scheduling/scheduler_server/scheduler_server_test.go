@@ -32,6 +32,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testcache"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testleak"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
@@ -44,6 +45,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/buildbuddy-io/buildbuddy/server/util/upgrade"
 	"github.com/go-redis/redis/v8"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/jonboulle/clockwork"
@@ -1226,6 +1228,51 @@ func TestExecutorReEnqueue_ReservationCarriesTaskOwnerJWT(t *testing.T) {
 	require.Equal(t, "group1", reservationGroupID(t, nextReservation(t, executor, taskID)))
 }
 
+func TestScheduleTask_SignReservationJWTsWithES256(t *testing.T) {
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			flags.Set(t, "remote_execution.sign_reservation_jwts_with_es256", enabled)
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			callerJWT := ctx.Value(authutil.ContextTokenStringKey).(string)
+			executor := newFakeExecutor(authenticatedContext(t, env, "user2"), t, env.GetSchedulerClient())
+			executor.Register()
+
+			taskID1 := scheduleTask(ctx, t, env, map[string]string{})
+			reservation1 := nextReservation(t, executor, taskID1)
+			taskID2 := scheduleTask(ctx, t, env, map[string]string{})
+			reservation2 := nextReservation(t, executor, taskID2)
+			lease := executor.Claim(taskID1)
+			require.NoError(t, lease.ReEnqueue())
+			reEnqueued := nextReservation(t, executor, taskID1)
+
+			// Reservations for the same caller should carry the same JWT, as
+			// they do with HS256, so that caches keyed by JWT keep working.
+			// That includes re-enqueued ones, which are built from the JWT
+			// stored with the task.
+			reservationJWT := reservation1.GetJwt()
+			require.Equal(t, reservationJWT, reservation2.GetJwt())
+			require.Equal(t, reservationJWT, reEnqueued.GetJwt())
+			if !enabled {
+				require.Equal(t, callerJWT, reservationJWT)
+				return
+			}
+			reservationClaims := &claims.Claims{}
+			parser := &jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}}
+			_, err := parser.ParseWithClaims(reservationJWT, reservationClaims, func(*jwt.Token) (any, error) {
+				return jwt.ParseECPublicKeyFromPEM([]byte(keyPair.PublicKeyPEM))
+			})
+			require.NoError(t, err)
+			callerClaims := &claims.Claims{}
+			_, _, err = new(jwt.Parser).ParseUnverified(callerJWT, callerClaims)
+			require.NoError(t, err)
+			require.Equal(t, callerClaims, reservationClaims)
+		})
+	}
+}
+
 func TestExecutorShutdown_ReturnedReservationDoesNotAllowConcurrentClaim(t *testing.T) {
 	// Set up 3 executors: holder (holds a valid task lease), thief (tries to
 	// steal the lease), and shuttingdown (shuts down and leaves the pool)
@@ -1661,16 +1708,14 @@ func scheduleTaskForGroup(ctx context.Context, t *testing.T, env environment.Env
 	return req.GetTaskId()
 }
 
-// configureLeaseTaskGroupCheck configures the task access check enforcement
-// experiment for the given env: enforcement is on or off by default, with a
-// targeting rule that turns it off for the excluded task owner groups.
-func configureLeaseTaskGroupCheck(t *testing.T, env *testenv.TestEnv, enforce bool, excludedGroupIDs []string) {
+// configureLeaseTaskGroupCheck installs an experiment that can exempt task owner groups.
+func configureLeaseTaskGroupCheck(t *testing.T, enforce bool, excludedGroupIDs []string) {
 	defaultVariant := "off"
 	if enforce {
 		defaultVariant = "on"
 	}
 	fp := newTestFlagProvider(t, map[string]memprovider.InMemoryFlag{
-		checkTaskAccessExperiment: {
+		taskAccessCheck.Name(): {
 			State:          memprovider.Enabled,
 			DefaultVariant: defaultVariant,
 			Variants:       map[string]any{"on": true, "off": false},
@@ -1682,7 +1727,8 @@ func configureLeaseTaskGroupCheck(t *testing.T, env *testenv.TestEnv, enforce bo
 			}),
 		},
 	})
-	env.SetExperimentFlagProvider(fp)
+	expflag.SetFlagProvider(fp)
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
 }
 
 func TestLeaseTask_GroupCheck(t *testing.T) {
@@ -1693,7 +1739,8 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// Experiment config, or nil if the experiment is not configured.
-		experiment *experiment
+		experiment     *experiment
+		disableViaFlag bool
 		// User the executor authenticates as, or "" for an unauthenticated
 		// executor.
 		executorUser string
@@ -1709,16 +1756,24 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 			name:         "not configured: caller is a different group",
 			executorUser: "user2",
 			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
 			name:         "not configured: caller is unauthenticated",
 			executorUser: "",
 			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
 			name:         "not configured: anonymous task is not checked",
 			executorUser: "user2",
 			taskGroupID:  interfaces.AuthAnonymousUser,
+		},
+		{
+			name:           "disabled via server flag without flagd",
+			disableViaFlag: true,
+			executorUser:   "user2",
+			taskGroupID:    "group1",
 		},
 		{
 			name:         "not enforced: caller is a different group",
@@ -1767,10 +1822,13 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
-			if test.experiment != nil {
-				configureLeaseTaskGroupCheck(t, env, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			if test.disableViaFlag {
+				flags.Set(t, "remote_execution.task_access_check", false)
 			}
+			if test.experiment != nil {
+				configureLeaseTaskGroupCheck(t, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			}
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 			executorCtx := context.Background()
 			if test.executorUser != "" {
 				executorCtx = authenticatedContext(t, env, test.executorUser)
@@ -1808,7 +1866,8 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// Experiment config, or nil if the experiment is not configured.
-		experiment *experiment
+		experiment     *experiment
+		disableViaFlag bool
 		// User the re-enqueue request authenticates as, or "" for an
 		// unauthenticated request.
 		callerUser   string
@@ -1816,14 +1875,22 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 		wantRejected bool
 	}{
 		{
-			name:        "not configured: caller is a different group",
-			callerUser:  "user2",
-			taskGroupID: "group1",
+			name:         "not configured: caller is a different group",
+			callerUser:   "user2",
+			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
-			name:        "not configured: caller is unauthenticated",
-			callerUser:  "",
-			taskGroupID: "group1",
+			name:         "not configured: caller is unauthenticated",
+			callerUser:   "",
+			taskGroupID:  "group1",
+			wantRejected: true,
+		},
+		{
+			name:           "disabled via server flag without flagd",
+			disableViaFlag: true,
+			callerUser:     "user2",
+			taskGroupID:    "group1",
 		},
 		{
 			name:        "enforced: caller matches task owner",
@@ -1859,10 +1926,13 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
-			if test.experiment != nil {
-				configureLeaseTaskGroupCheck(t, env, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			if test.disableViaFlag {
+				flags.Set(t, "remote_execution.task_access_check", false)
 			}
+			if test.experiment != nil {
+				configureLeaseTaskGroupCheck(t, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			}
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 			callerCtx := context.Background()
 			if test.callerUser != "" {
 				callerCtx = authenticatedContext(t, env, test.callerUser)

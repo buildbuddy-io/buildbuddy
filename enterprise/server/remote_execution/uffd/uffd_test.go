@@ -1,10 +1,16 @@
 package uffd
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/stretchr/testify/require"
@@ -14,6 +20,10 @@ import (
 type fakeResolver struct {
 	onZeropage func(uffd uintptr, z *uffdIoZeropage) syscall.Errno
 	onCopy     func(uffd uintptr, c *uffdioCopy) syscall.Errno
+}
+
+func (f *fakeResolver) unregister(uffd uintptr, r *uffdIoRange) syscall.Errno {
+	panic("unexpected UFFDIO_UNREGISTER")
 }
 
 func (f *fakeResolver) copy(uffd uintptr, c *uffdioCopy) syscall.Errno {
@@ -27,7 +37,6 @@ func (f *fakeResolver) zeropage(uffd uintptr, z *uffdIoZeropage) syscall.Errno {
 func newTestHandler(r faultResolver) *Handler {
 	return &Handler{
 		removedAddresses: make(map[int64]struct{}),
-		copyWindowBytes:  defaultCopyWindowBytes,
 		faultResolver:    r,
 	}
 }
@@ -419,13 +428,236 @@ func TestZero_RejectsInvalidProgress(t *testing.T) {
 	require.Contains(t, h.removedAddresses, int64(faultingAddress))
 }
 
-func TestNewHandler_InvalidCopyWindowUsesDefault(t *testing.T) {
-	for _, size := range []int64{0, 1000, 3 * 4096} {
-		h, err := NewHandler(size)
-		require.NoError(t, err)
-		require.Equal(t, int64(defaultCopyWindowBytes), h.copyWindowBytes)
+func TestNUMABinding(t *testing.T) {
+	// This test requires userfaultfd and memory-policy syscalls, which remote
+	// test sandboxes may disallow. Run the test binary directly on a NUMA host.
+	var allowed [16]uint64
+	_, _, errno := unix.Syscall6(unix.SYS_GET_MEMPOLICY, 0, uintptr(unsafe.Pointer(&allowed[0])), 1024, 0, unix.MPOL_F_MEMS_ALLOWED, 0)
+	if errno == unix.EPERM || errno == unix.ENOSYS {
+		t.Skipf("memory policy unavailable: %s", errno)
 	}
-	h, err := NewHandler(4 << 20)
+	require.Zero(t, errno)
+	var nodes []int32
+	for n := range int32(1024) {
+		if allowed[n/64]&(uint64(1)<<(n%64)) != 0 {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) < 2 {
+		t.Skipf("need at least 2 allowed NUMA nodes, have %d", len(nodes))
+	}
+	for nodeIndex, node := range nodes {
+		t.Run(fmt.Sprintf("node%d", node), func(t *testing.T) {
+			// MPOL_PREFERRED falls back to other nodes when this one is short on memory.
+			if free := numaNodeFreeBytes(t, node); free < 256<<20 {
+				t.Skipf("node %d has only %d bytes free", node, free)
+			}
+			fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC, 0, 0)
+			if errno == unix.EPERM || errno == unix.ENOSYS {
+				t.Skipf("userfaultfd unavailable: %s", errno)
+			}
+			require.Zero(t, errno)
+			defer unix.Close(int(fd))
+
+			type result struct {
+				placements []int32
+				err        error
+			}
+			done := make(chan result, 1)
+			go func() {
+				placements, err := copyPagesOnNUMANode(fd, node, nodes[(nodeIndex+1)%len(nodes)])
+				done <- result{placements, err}
+			}()
+			res := <-done
+			require.NoError(t, res.err)
+			for i, actual := range res.placements {
+				require.Equal(t, node, actual, "destination page %d", i)
+			}
+		})
+	}
+}
+
+// copyPagesOnNUMANode must run on its own goroutine because it leaves a memory
+// policy on its locked OS thread. It returns the node of each destination page.
+func copyPagesOnNUMANode(fd uintptr, node, otherNode int32) ([]int32, error) {
+	// Start with a different policy so this checks that the preference is applied.
+	if err := preferNUMANode(otherNode); err != nil {
+		return nil, err
+	}
+	if err := preferNUMANode(node); err != nil {
+		return nil, err
+	}
+	api := struct{ API, Features, Ioctls uint64 }{API: 0xAA}
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, 0xc018aa3f, uintptr(unsafe.Pointer(&api))); errno != 0 { // UFFDIO_API
+		return nil, fmt.Errorf("UFFDIO_API: %w", errno)
+	}
+	src, err := unix.Mmap(-1, 0, 32*os.Getpagesize(), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Munmap(src)
+	for i := range src {
+		src[i] = 42
+	}
+	dst, err := unix.Mmap(-1, 0, len(src), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Munmap(dst)
+	addr := uintptr(unsafe.Pointer(&dst[0]))
+	reg := struct{ Start, Len, Mode, Ioctls uint64 }{Start: uint64(addr), Len: uint64(len(dst)), Mode: 1}
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, 0xc020aa00, uintptr(unsafe.Pointer(&reg))); errno != 0 { // UFFDIO_REGISTER
+		return nil, fmt.Errorf("UFFDIO_REGISTER: %w", errno)
+	}
+	h, err := NewHandler(&node, false /*=transparentHugePages*/)
+	if err != nil {
+		return nil, err
+	}
+	copied, err := h.resolvePageFault(fd, uint64(addr), uint64(uintptr(unsafe.Pointer(&src[0]))), uint64(len(src)))
+	if err != nil {
+		return nil, err
+	}
+	if copied != int64(len(src)) || !bytes.Equal(src, dst) {
+		return nil, fmt.Errorf("copied %d of %d bytes or contents differ", copied, len(src))
+	}
+	var placements []int32
+	for offset := 0; offset < len(dst); offset += os.Getpagesize() {
+		var actual int32
+		if _, _, errno := unix.Syscall6(unix.SYS_GET_MEMPOLICY, uintptr(unsafe.Pointer(&actual)), 0, 0, addr+uintptr(offset), unix.MPOL_F_NODE|unix.MPOL_F_ADDR, 0); errno != 0 {
+			return nil, fmt.Errorf("get_mempolicy: %w", errno)
+		}
+		placements = append(placements, actual)
+	}
+	return placements, nil
+}
+
+func numaNodeFreeBytes(t *testing.T, node int32) int64 {
+	b, err := os.ReadFile(fmt.Sprintf("/sys/devices/system/node/node%d/meminfo", node))
 	require.NoError(t, err)
-	require.Equal(t, int64(4<<20), h.copyWindowBytes)
+	for line := range strings.SplitSeq(string(b), "\n") {
+		fields := strings.Fields(line)
+		// Lines look like "Node 0 MemFree:  123456 kB".
+		if len(fields) == 5 && fields[2] == "MemFree:" {
+			kb, err := strconv.ParseInt(fields[3], 10, 64)
+			require.NoError(t, err)
+			return kb << 10
+		}
+	}
+	require.FailNow(t, "MemFree not found", "node %d", node)
+	return 0
+}
+
+func TestNewHandler_InvalidNUMANode(t *testing.T) {
+	node := int32(-1)
+	_, err := NewHandler(&node, false /*=transparentHugePages*/)
+	require.ErrorContains(t, err, "negative NUMA node")
+}
+
+type unregisterRecorder struct {
+	fakeResolver
+	ranges []uffdIoRange
+}
+
+func (r *unregisterRecorder) unregister(uffd uintptr, ioRange *uffdIoRange) syscall.Errno {
+	r.ranges = append(r.ranges, *ioRange)
+	return 0
+}
+
+func TestUnregisterRanges_ClipsToMappings(t *testing.T) {
+	// Two regions separated by a gap in host memory, like guests with more
+	// than 3 GiB of memory around the MMIO gap.
+	mappings := []GuestRegionUFFDMapping{
+		{BaseHostVirtAddr: 0x100000, Size: 0x4000, Offset: 0},
+		{BaseHostVirtAddr: 0x900000, Size: 0x4000, Offset: 0x4000},
+	}
+	r := &unregisterRecorder{}
+	h := newTestHandler(r)
+	err := h.unregisterRanges(0 /*=uffd*/, [][2]int64{{0, 0x1000}, {0x3000, 0x6000}, {0x7000, 0x8000}}, mappings)
+	require.NoError(t, err)
+	require.Equal(t, []uffdIoRange{
+		{Start: 0x100000, Len: 0x1000},
+		{Start: 0x103000, Len: 0x1000},
+		{Start: 0x900000, Len: 0x2000},
+		{Start: 0x903000, Len: 0x1000},
+	}, r.ranges)
+}
+
+func TestSeedNonHolePMDs(t *testing.T) {
+	const pmd = 2 << 20
+	pageSize := int64(os.Getpagesize())
+	chunkSize := 1000 * pageSize // Not 2 MiB aligned, like snapshot chunks.
+	store, err := copy_on_write.NewCOWStore(t.Context(), nil, "test", nil, copy_on_write.COWOptions{
+		ChunkSizeBytes:   chunkSize,
+		TotalSizeBytes:   4 * chunkSize,
+		DataDir:          t.TempDir(),
+		MaxMmappedChunks: 8,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	// Chunk 0 is a hole.
+	for i := int64(1); i < 4; i++ {
+		_, err := store.WriteAt([]byte{1}, i*chunkSize)
+		require.NoError(t, err)
+	}
+	// Two regions around a gap, with the second starting mid-chunk.
+	regionA, regionB := uintptr(0x40000000), uintptr(0x100000000)
+	mappings := []GuestRegionUFFDMapping{
+		{BaseHostVirtAddr: regionA, Size: 3 * pmd, Offset: 0},
+		{BaseHostVirtAddr: regionB, Size: uintptr(4*chunkSize) - 3*pmd, Offset: 3 * pmd},
+	}
+	var got [][2]uintptr
+	h := newTestHandler(&fakeResolver{
+		onCopy: func(uffd uintptr, c *uffdioCopy) syscall.Errno {
+			require.Equal(t, uint64(pageSize), c.Len)
+			got = append(got, [2]uintptr{uintptr(c.Dst), uintptr(c.Src)})
+			c.Copy = int64(c.Len)
+			return 0
+		},
+	})
+	require.NoError(t, h.seedNonHolePMDs(0 /*=uffd*/, store, mappings))
+
+	src := func(storeOffset int64) uintptr {
+		start := store.ChunkStartOffset(storeOffset)
+		addr, _, release, err := store.AcquireUFFDChunk(uintptr(start))
+		require.NoError(t, err)
+		release()
+		return addr + uintptr(storeOffset-start)
+	}
+	require.Equal(t, [][2]uintptr{
+		// Region A's first PMD is all hole; its second straddles chunk 1.
+		{regionA + uintptr(chunkSize), src(chunkSize)},
+		{regionA + 2*pmd, src(2 * pmd)},
+		{regionB, src(3 * pmd)},
+		// Chunk 2 starts in region B's already seeded first PMD.
+		{regionB + pmd, src(4 * pmd)},
+		{regionB + 2*pmd, src(5 * pmd)},
+		// Chunk 3 starts in region B's already seeded third PMD.
+		{regionB + 3*pmd, src(6 * pmd)},
+		{regionB + 4*pmd, src(7 * pmd)},
+	}, got)
+}
+
+func TestWaitReady(t *testing.T) {
+	t.Run("ready", func(t *testing.T) {
+		h := &Handler{readyChan: make(chan struct{}), handleDoneChan: make(chan struct{})}
+		close(h.readyChan)
+		require.NoError(t, h.WaitReady(t.Context()))
+	})
+	t.Run("handler error", func(t *testing.T) {
+		wantErr := errors.New("boom")
+		h := &Handler{readyChan: make(chan struct{}), handleDoneChan: make(chan struct{}), handleErr: wantErr}
+		close(h.handleDoneChan)
+		require.ErrorIs(t, h.WaitReady(t.Context()), wantErr)
+	})
+	t.Run("handler stopped", func(t *testing.T) {
+		h := &Handler{readyChan: make(chan struct{}), handleDoneChan: make(chan struct{})}
+		close(h.handleDoneChan)
+		require.ErrorContains(t, h.WaitReady(t.Context()), "stopped before becoming ready")
+	})
+	t.Run("context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		h := &Handler{readyChan: make(chan struct{}), handleDoneChan: make(chan struct{})}
+		require.ErrorIs(t, h.WaitReady(ctx), context.Canceled)
+	})
 }

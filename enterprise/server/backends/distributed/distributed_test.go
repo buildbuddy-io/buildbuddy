@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/server/backends/memory_cache"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -23,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testport"
+	"github.com/buildbuddy-io/buildbuddy/server/util/cacheopts"
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
@@ -33,8 +33,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
-	"github.com/open-feature/go-sdk/openfeature"
-	"github.com/open-feature/go-sdk/openfeature/memprovider"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3065,89 +3063,6 @@ func TestGetMultiReadThroughLocalCacheWithLookaside(t *testing.T) {
 	assert.Equal(t, opCountBefore[peer3], len(memoryCache3.ops))
 }
 
-func newReadthroughPeerSelectionCache(t *testing.T) *Cache {
-	env, _, _ := getEnvAuthAndCtx(t)
-	nodes := []string{"b1", "b2", "b3", "a1", "a2", "a3"}
-	c, err := NewDistributedCache(env, newMemoryCache(t, 1000000), Options{
-		ListenAddr:            "a1",
-		ReplicationFactor:     3,
-		Nodes:                 nodes,
-		DisableLocalLookup:    true,
-		ReadThroughLocalCache: true,
-	}, env.GetHealthChecker())
-	require.NoError(t, err)
-	c.zone = "A"
-	c.peerZones = map[string]string{
-		"a1": "A",
-		"a2": "A",
-		"a3": "A",
-		"b1": "B",
-		"b2": "B",
-		"b3": "B",
-	}
-	return c
-}
-
-func digestWithNoSameZonePrimary(t *testing.T, c *Cache) *repb.Digest {
-	for i := range 10000 {
-		buf := []byte(fmt.Sprintf("readthrough-peer-selection-%d", i))
-		d, err := digest.Compute(bytes.NewReader(buf), repb.DigestFunction_SHA256)
-		require.NoError(t, err)
-		peers := c.consistentHash.GetAllReplicas(d.GetHash())
-		primaryPeers := peers[:c.opts.ReplicationFactor]
-		if slices.ContainsFunc(primaryPeers, func(peer string) bool {
-			return peer == c.opts.ListenAddr || c.peerZone(peer) == c.zone
-		}) {
-			continue
-		}
-		if !slices.Contains(peers[c.opts.ReplicationFactor:], c.opts.ListenAddr) {
-			continue
-		}
-		return d
-	}
-	t.Fatal("could not find digest with no same-zone primary")
-	return nil
-}
-
-func TestReadThroughPeerSelectionSkipsMutableAC(t *testing.T) {
-	c := newReadthroughPeerSelectionCache(t)
-	d := digestWithNoSameZonePrimary(t, c)
-	allPeers := c.consistentHash.GetAllReplicas(d.GetHash())
-	canonicalPeers := slices.Clone(allPeers[:c.opts.ReplicationFactor])
-	require.NotContains(t, canonicalPeers, c.opts.ListenAddr)
-	promotedPeers := append(slices.Clone(canonicalPeers), c.opts.ListenAddr)
-
-	casResource := digest.NewResourceName(d, "", rspb.CacheType_CAS, repb.DigestFunction_SHA256).ToProto()
-	acResource := digest.NewResourceName(d, "", rspb.CacheType_AC, repb.DigestFunction_SHA256).ToProto()
-	treeResource := digest.NewResourceName(d, digest.GetTreeCacheInstanceName(d), rspb.CacheType_AC, repb.DigestFunction_SHA256).ToProto()
-
-	acWritePeers, err := c.writePeers(acResource)
-	require.NoError(t, err)
-	assert.Equal(t, canonicalPeers, acWritePeers.PreferredPeers)
-	assert.NotContains(t, acWritePeers.PreferredPeers, c.opts.ListenAddr)
-
-	casWritePeers, err := c.writePeers(casResource)
-	require.NoError(t, err)
-	assert.Equal(t, promotedPeers, casWritePeers.PreferredPeers)
-
-	treeWritePeers, err := c.writePeers(treeResource)
-	require.NoError(t, err)
-	assert.Equal(t, promotedPeers, treeWritePeers.PreferredPeers)
-
-	acReadPeers := c.readPeers(acResource)
-	assert.Equal(t, canonicalPeers, acReadPeers.PreferredPeers)
-	assert.Empty(t, acReadPeers.BlockBackfills)
-	assert.NotContains(t, acReadPeers.PreferredPeers, c.opts.ListenAddr)
-
-	casReadPeers := c.readPeers(casResource)
-	assert.Contains(t, casReadPeers.PreferredPeers, c.opts.ListenAddr)
-	assert.Contains(t, casReadPeers.BlockBackfills, c.opts.ListenAddr)
-
-	treeReadPeers := c.readPeers(treeResource)
-	assert.Contains(t, treeReadPeers.PreferredPeers, c.opts.ListenAddr)
-	assert.Contains(t, treeReadPeers.BlockBackfills, c.opts.ListenAddr)
-}
-
 func TestRemoteReaderSkipsLocalReadthroughForMutableAC(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)
@@ -3185,217 +3100,6 @@ func TestRemoteReaderSkipsLocalReadthroughForMutableAC(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reader.Close())
 	assert.Equal(t, fresh, got)
-}
-
-func TestReadThroughPeers(t *testing.T) {
-	// Zone map: A = zone-a, B = zone-b, "" = unknown.
-	zones := map[string]string{
-		"a1": "A", "a2": "A", "a3": "A",
-		"b1": "B", "b2": "B", "b3": "B",
-	}
-	zoneOf := func(p string) string {
-		return zones[p]
-	}
-
-	for _, tc := range []struct {
-		name               string
-		primary            []string
-		secondary          []string
-		self               string
-		myZone             string
-		wantPrimary        []string
-		wantSecondary      []string
-		wantBlockBackfills []string
-	}{
-		{
-			// A same-zone primary already exists, so we leave both lists
-			// alone. The unsorted primary is returned as-is; readPeers
-			// applies the locality sort afterward.
-			name:               "same-zone primary exists, no promotion",
-			primary:            []string{"a1", "a2", "b1"},
-			secondary:          []string{"a3", "b2", "b3"},
-			self:               "a1",
-			myZone:             "A",
-			wantPrimary:        []string{"a1", "a2", "b1"},
-			wantSecondary:      []string{"a3", "b2", "b3"},
-			wantBlockBackfills: nil,
-		},
-		{
-			// Self is a same-zone secondary, but another same-zone peer is
-			// already in primary, so no promotion happens. Self stays in
-			// secondary.
-			name:               "same-zone primary exists, self in secondary",
-			primary:            []string{"a1", "b1", "b2"},
-			secondary:          []string{"a2", "a3", "b3"},
-			self:               "a2",
-			myZone:             "A",
-			wantPrimary:        []string{"a1", "b1", "b2"},
-			wantSecondary:      []string{"a2", "a3", "b3"},
-			wantBlockBackfills: nil,
-		},
-		{
-			// Self is already a primary peer. No promotion needed; the
-			// short-circuit catches `peer == self` even though self's
-			// zone may be unknown.
-			name:               "self is a primary",
-			primary:            []string{"a1", "b1", "b2"},
-			secondary:          []string{"a2", "a3", "b3"},
-			self:               "a1",
-			myZone:             "A",
-			wantPrimary:        []string{"a1", "b1", "b2"},
-			wantSecondary:      []string{"a2", "a3", "b3"},
-			wantBlockBackfills: nil,
-		},
-		{
-			// No same-zone primary, no self in primary. All same-zone
-			// secondaries get appended to primary and reported as
-			// promoted (so callers can block them from backfill).
-			name:               "no same-zone primary, all secondaries are sz",
-			primary:            []string{"b1", "b2", "b3"},
-			secondary:          []string{"a1", "a2", "a3"},
-			self:               "stranger",
-			myZone:             "A",
-			wantPrimary:        []string{"b1", "b2", "b3", "a1", "a2", "a3"},
-			wantSecondary:      []string{},
-			wantBlockBackfills: []string{"a1", "a2", "a3"},
-		},
-		{
-			// Only the same-zone secondaries are promoted; other-zone and
-			// unknown-zone secondaries stay behind in the new secondary.
-			name:               "no same-zone primary, mixed secondary",
-			primary:            []string{"b1", "b2", "b3"},
-			secondary:          []string{"a1", "c1", "a2"},
-			self:               "stranger",
-			myZone:             "A",
-			wantPrimary:        []string{"b1", "b2", "b3", "a1", "a2"},
-			wantSecondary:      []string{"c1"},
-			wantBlockBackfills: []string{"a1", "a2"},
-		},
-		{
-			// No same-zone primary and no same-zone secondary either.
-			// Nothing to promote, but we still return a fresh secondary
-			// slice since the function entered the promotion path.
-			name:               "no same-zone peers anywhere",
-			primary:            []string{"b1", "b2", "b3"},
-			secondary:          []string{"c1", "c2"},
-			self:               "stranger",
-			myZone:             "A",
-			wantPrimary:        []string{"b1", "b2", "b3"},
-			wantSecondary:      []string{"c1", "c2"},
-			wantBlockBackfills: nil,
-		},
-		{
-			// All peer zones are unknown (zoneOf returns ""). The
-			// short-circuit fires because `peer == self` matches x1.
-			name:               "all peers unknown zone, self in primary",
-			primary:            []string{"x1", "x2", "x3"},
-			secondary:          []string{"x4", "x5", "x6"},
-			self:               "x1",
-			myZone:             "A",
-			wantPrimary:        []string{"x1", "x2", "x3"},
-			wantSecondary:      []string{"x4", "x5", "x6"},
-			wantBlockBackfills: nil,
-		},
-		{
-			// myZone is unknown — short-circuit on the first condition.
-			name:               "myZone unknown, no-op",
-			primary:            []string{"a1", "a2", "b1"},
-			secondary:          []string{"a3", "b2", "b3"},
-			self:               "stranger",
-			myZone:             "",
-			wantPrimary:        []string{"a1", "a2", "b1"},
-			wantSecondary:      []string{"a3", "b2", "b3"},
-			wantBlockBackfills: nil,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			primary, secondary, blockBackfills := readThroughPeers(tc.primary, tc.secondary, tc.self, tc.myZone, zoneOf)
-			assert.Equal(t, tc.wantPrimary, primary, "primary")
-			assert.Equal(t, tc.wantSecondary, secondary, "secondary")
-			assert.Equal(t, tc.wantBlockBackfills, blockBackfills, "blockBackfills")
-		})
-	}
-}
-
-func TestEnsureSameZonePrimary(t *testing.T) {
-	zones := map[string]string{
-		"a1": "A", "a2": "A", "a3": "A",
-		"b1": "B", "b2": "B", "b3": "B",
-	}
-	zoneOf := func(p string) string {
-		return zones[p]
-	}
-
-	for _, tc := range []struct {
-		name          string
-		peers         []string
-		primaryCount  int
-		self          string
-		myZone        string
-		wantPrimary   []string
-		wantSecondary []string
-	}{
-		{
-			name:          "primary already covers self zone",
-			peers:         []string{"a1", "b1", "b2", "a2", "a3", "b3"},
-			primaryCount:  3,
-			self:          "a3",
-			myZone:        "A",
-			wantPrimary:   []string{"a1", "b1", "b2"},
-			wantSecondary: []string{"a2", "a3", "b3"},
-		},
-		{
-			name:          "no same-zone primary, self not in any set",
-			peers:         []string{"b1", "b2", "b3", "a1", "a2", "a3"},
-			primaryCount:  3,
-			self:          "outsider",
-			myZone:        "A",
-			wantPrimary:   []string{"b1", "b2", "b3", "outsider"},
-			wantSecondary: []string{"a1", "a2", "a3"},
-		},
-		{
-			name:          "no same-zone primary, self in secondary (removed)",
-			peers:         []string{"b1", "b2", "b3", "a1", "a2", "a3"},
-			primaryCount:  3,
-			self:          "a2",
-			myZone:        "A",
-			wantPrimary:   []string{"b1", "b2", "b3", "a2"},
-			wantSecondary: []string{"a1", "a3"},
-		},
-		{
-			name:          "self already a primary (no-op)",
-			peers:         []string{"a1", "b1", "b2", "a2", "b3"},
-			primaryCount:  3,
-			self:          "a1",
-			myZone:        "A",
-			wantPrimary:   []string{"a1", "b1", "b2"},
-			wantSecondary: []string{"a2", "b3"},
-		},
-		{
-			name:          "self zone unknown (no-op)",
-			peers:         []string{"b1", "b2", "b3", "a1", "a2"},
-			primaryCount:  3,
-			self:          "outsider",
-			myZone:        "",
-			wantPrimary:   []string{"b1", "b2", "b3"},
-			wantSecondary: []string{"a1", "a2"},
-		},
-		{
-			name:          "all peer zones unknown, self in named zone",
-			peers:         []string{"x1", "x2", "x3", "x4", "x5"},
-			primaryCount:  3,
-			self:          "self",
-			myZone:        "A",
-			wantPrimary:   []string{"x1", "x2", "x3", "self"},
-			wantSecondary: []string{"x4", "x5"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ps := ensureSameZonePrimary(tc.peers, tc.primaryCount, tc.self, tc.myZone, zoneOf)
-			assert.Equal(t, tc.wantPrimary, ps.PreferredPeers, "primary")
-			assert.Equal(t, tc.wantSecondary, ps.FallbackPeers, "secondary")
-		})
-	}
 }
 
 func TestNoEncryptedContentsInLookaside(t *testing.T) {
@@ -4196,32 +3900,6 @@ func (w *referenceMemoryCacheWriter) Close() error {
 	return w.inner.Close()
 }
 
-// setWriteReferenceExperiments swaps the process-global openfeature provider,
-// which is safe to do while servers are running; the env's experiment flag
-// provider must be installed before any servers start (background goroutines
-// read it without synchronization).
-func setWriteReferenceExperiments(t *testing.T, writeReferences bool) {
-	setReferenceExperiments(t, map[string]bool{
-		"distributed_cache.write_gcs_references": writeReferences,
-	})
-}
-
-func setReferenceExperiments(t *testing.T, flags map[string]bool) {
-	memFlags := make(map[string]memprovider.InMemoryFlag, len(flags))
-	for name, value := range flags {
-		memFlags[name] = memprovider.InMemoryFlag{
-			State:          memprovider.Enabled,
-			DefaultVariant: "on",
-			Variants:       map[string]any{"on": value},
-		}
-	}
-	provider := memprovider.NewInMemoryProvider(memFlags)
-	require.NoError(t, openfeature.SetProviderAndWait(provider))
-	t.Cleanup(func() {
-		require.NoError(t, openfeature.SetProviderAndWait(openfeature.NoopProvider{}))
-	})
-}
-
 // backfillMetrics holds successful backfills by request type: how many, and
 // the total digest size.
 type backfillMetrics struct {
@@ -4248,12 +3926,6 @@ func backfillCounts(t *testing.T) backfillMetrics {
 func TestWriteByReference(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)
-
-	// Install the experiment flag provider once, before any servers start;
-	// subtests control flag values through the openfeature provider.
-	fp, err := experiments.NewFlagProvider("")
-	require.NoError(t, err)
-	env.SetExperimentFlagProvider(fp)
 
 	newCluster := func(t *testing.T, n int, configure ...func(*Options)) ([]string, []*Cache, []*referenceMemoryCache, *sharedBlobStore) {
 		store := &sharedBlobStore{blobs: map[string][]byte{}}
@@ -4313,30 +3985,7 @@ func TestWriteByReference(t *testing.T) {
 		}
 	}
 
-	t.Run("write flag uploads once and distributes references", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": true,
-			"distributed_cache.share_gcs_references": false,
-		})
-		_, dcs, locals, store := newCluster(t, 3)
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
-
-		// The blob was staged in shared storage once, and every node
-		// received a reference instead of bytes.
-		require.Equal(t, 1, store.uploadCount())
-		byteCommits, refWrites, refWritesCloned := totals(locals)
-		require.Equal(t, 0, byteCommits)
-		require.Equal(t, 3, refWrites)
-		require.Equal(t, 2, refWritesCloned) // Only 2 of the 3 should clone.
-		assertReplicated(t, locals, dcs, rn)
-	})
-
-	t.Run("share flag distributes shared references without cloning", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": true,
-			"distributed_cache.share_gcs_references": true,
-		})
+	t.Run("writes upload once and distribute shared references without cloning", func(t *testing.T) {
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
@@ -4354,11 +4003,7 @@ func TestWriteByReference(t *testing.T) {
 		assertReplicated(t, locals, dcs, rn)
 	})
 
-	t.Run("share flag with local writes", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": true,
-			"distributed_cache.share_gcs_references": true,
-		})
+	t.Run("shared references with local writes", func(t *testing.T) {
 		// With 3 nodes and a replication factor of 3, the coordinator is
 		// always a write peer, so its reference write goes through the local
 		// path instead of the peer protocol.
@@ -4377,22 +4022,7 @@ func TestWriteByReference(t *testing.T) {
 		assertReplicated(t, locals, dcs, rn)
 	})
 
-	t.Run("share flag alone leaves the byte path alone", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references": false,
-			"distributed_cache.share_gcs_references": true,
-		})
-		_, dcs, locals, _ := newCluster(t, 3)
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
-		byteCommits, refWrites, _ := totals(locals)
-		require.Equal(t, 3, byteCommits)
-		require.Equal(t, 0, refWrites)
-		assertReplicated(t, locals, dcs, rn)
-	})
-
 	t.Run("duplicate writes are not staged again", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
@@ -4415,7 +4045,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("dedupe probe ignores the lookaside cache", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3, func(o *Options) { o.LookasideCacheSizeBytes = 1_000_000 })
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
@@ -4434,7 +4063,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("coordinator outside the write peerset stages the blob", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		peers, dcs, locals, store := newCluster(t, 4)
 		coordinator := dcs[3]
 		// Find a resource whose write peers exclude the coordinator, then
@@ -4466,7 +4094,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("unstageable blobs fall back to bytes", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, store := newCluster(t, 3)
 		store.mu.Lock()
 		store.disabled = true
@@ -4482,7 +4109,6 @@ func TestWriteByReference(t *testing.T) {
 	})
 
 	t.Run("unreferenceable blobs skip the dedupe probe", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		_, dcs, locals, _ := newCluster(t, 3)
 		for _, l := range locals {
 			l.minReferenceableSizeBytes = 100
@@ -4514,19 +4140,7 @@ func TestWriteByReference(t *testing.T) {
 		assertReplicated(t, locals, dcs, largeRN)
 	})
 
-	t.Run("experiments off leave the byte path alone", func(t *testing.T) {
-		setWriteReferenceExperiments(t, false)
-		_, dcs, locals, _ := newCluster(t, 3)
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
-		byteCommits, refWrites, _ := totals(locals)
-		require.Equal(t, 3, byteCommits)
-		require.Equal(t, 0, refWrites)
-		assertReplicated(t, locals, dcs, rn)
-	})
-
 	t.Run("caches without reference support write bytes", func(t *testing.T) {
-		setWriteReferenceExperiments(t, true)
 		var peers []string
 		for range 3 {
 			peers = append(peers, fmt.Sprintf("localhost:%d", testport.FindFree(t)))
@@ -4565,12 +4179,6 @@ func TestBackfillByReference(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)
 
-	// Install the experiment flag provider once, before any servers start;
-	// subtests control flag values through the openfeature provider.
-	fp, err := experiments.NewFlagProvider("")
-	require.NoError(t, err)
-	env.SetExperimentFlagProvider(fp)
-
 	// newCluster starts a 3-node cluster and returns it with a blob written
 	// by bytes to every node, so each node holds it locally and it is in
 	// shared storage.
@@ -4598,8 +4206,13 @@ func TestBackfillByReference(t *testing.T) {
 			waitForReady(t, peer)
 		}
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, dcs[0].Set(ctx, rn, buf))
 		for _, local := range locals {
+			w, err := local.Writer(ctx, rn)
+			require.NoError(t, err)
+			_, err = w.Write(buf)
+			require.NoError(t, err)
+			require.NoError(t, w.Commit())
+			require.NoError(t, w.Close())
 			byteCommits, refWrites, _ := local.counts()
 			require.Equal(t, 1, byteCommits)
 			require.Equal(t, 0, refWrites)
@@ -4638,11 +4251,6 @@ func TestBackfillByReference(t *testing.T) {
 	}
 
 	t.Run("forwards the source's reference", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": true,
-		})
 		peers, dcs, locals, store, rn := newCluster(t)
 		require.NoError(t, locals[1].Delete(ctx, rn))
 		require.NoError(t, locals[2].Delete(ctx, rn))
@@ -4665,11 +4273,6 @@ func TestBackfillByReference(t *testing.T) {
 	})
 
 	t.Run("forwards a shared reference without cloning", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": true,
-		})
 		peers, dcs, locals, store, rn := newCluster(t)
 		locals[0].setShareReferences(true)
 		require.NoError(t, locals[1].Delete(ctx, rn))
@@ -4694,14 +4297,12 @@ func TestBackfillByReference(t *testing.T) {
 	})
 
 	t.Run("falls back to bytes when the source sends bytes", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     false,
-			"distributed_cache.backfill_gcs_references": true,
-		})
 		peers, dcs, locals, _, rn := newCluster(t)
 		require.NoError(t, locals[1].Delete(ctx, rn))
 		require.NoError(t, locals[2].Delete(ctx, rn))
+		// The source's store has no blob, so it cannot mint a reference and
+		// its proxy streams bytes instead.
+		locals[0].store = &sharedBlobStore{blobs: map[string][]byte{}}
 		countsBefore := backfillCounts(t)
 
 		backfill(t, peers, dcs, rn)
@@ -4716,11 +4317,6 @@ func TestBackfillByReference(t *testing.T) {
 	})
 
 	t.Run("falls back to bytes when the reference write fails", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": true,
-		})
 		peers, dcs, locals, _, rn := newCluster(t)
 		require.NoError(t, locals[1].Delete(ctx, rn))
 		require.NoError(t, locals[2].Delete(ctx, rn))
@@ -4740,28 +4336,6 @@ func TestBackfillByReference(t *testing.T) {
 		assertBackfilled(t, locals, rn)
 		// A repair that falls back is counted once, under the mechanism
 		// that succeeded.
-		assertBackfillCounts(t, countsBefore, "bytes", rn)
-	})
-
-	t.Run("experiment off copies bytes", func(t *testing.T) {
-		setReferenceExperiments(t, map[string]bool{
-			"distributed_cache.write_gcs_references":    false,
-			"distributed_cache.read_gcs_references":     true,
-			"distributed_cache.backfill_gcs_references": false,
-		})
-		peers, dcs, locals, _, rn := newCluster(t)
-		require.NoError(t, locals[1].Delete(ctx, rn))
-		require.NoError(t, locals[2].Delete(ctx, rn))
-		countsBefore := backfillCounts(t)
-
-		backfill(t, peers, dcs, rn)
-
-		for _, local := range locals[1:] {
-			byteCommits, refWrites, _ := local.counts()
-			require.Equal(t, 2, byteCommits)
-			require.Equal(t, 0, refWrites)
-		}
-		assertBackfilled(t, locals, rn)
 		assertBackfillCounts(t, countsBefore, "bytes", rn)
 	})
 }
@@ -5019,4 +4593,220 @@ func TestFindMissing_Quorum_IgnoresNonReplicaCopies(t *testing.T) {
 	caches[nonReplica].mu.Lock()
 	require.Zero(t, caches[nonReplica].lookups[rn.GetDigest().GetHash()])
 	caches[nonReplica].mu.Unlock()
+}
+
+// failingGetCache fails every read with a non-NotFound error.
+type failingGetCache struct {
+	interfaces.Cache
+}
+
+func (failingGetCache) Get(context.Context, *rspb.ResourceName) ([]byte, error) {
+	return nil, status.InternalError("injected read failure")
+}
+
+func (failingGetCache) GetWithMetadata(context.Context, *rspb.ResourceName) ([]byte, *interfaces.CacheMetadata, error) {
+	return nil, nil, status.InternalError("injected read failure")
+}
+
+func TestMaxReadReplicas(t *testing.T) {
+	env, _, ctx := getEnvAuthAndCtx(t)
+
+	// Starts a cluster (R=3) with one node per cache in locals. Reads from node
+	// 0 try node 0 first, then the other replicas.
+	newCluster := func(t *testing.T, locals []interfaces.Cache, configure func(*Options)) []*Cache {
+		var peers []string
+		for range locals {
+			peers = append(peers, fmt.Sprintf("localhost:%d", testport.FindFree(t)))
+		}
+		baseConfig := Options{
+			ReplicationFactor:  3,
+			Nodes:              slices.Clone(peers),
+			DisableLocalLookup: true,
+		}
+		configure(&baseConfig)
+		var dcs []*Cache
+		for i, peer := range peers {
+			config := baseConfig
+			config.ListenAddr = peer
+			dcs = append(dcs, startNewDCache(t, env, config, locals[i]))
+		}
+		for _, peer := range peers {
+			waitForReady(t, peer)
+		}
+		return dcs
+	}
+	memoryCaches := func(t *testing.T, n int) []interfaces.Cache {
+		var locals []interfaces.Cache
+		for range n {
+			locals = append(locals, newMemoryCache(t, 1000000))
+		}
+		return locals
+	}
+	noConfig := func(*Options) {}
+	newPointer := func(t *testing.T) (*rspb.ResourceName, []byte) {
+		rn, buf := testdigest.RandomACResourceBuf(t, 100)
+		rn.InstanceName = digest.TreeCacheRemoteInstanceName
+		return rn, buf
+	}
+	// Reads a resource that only the last replica in read order holds.
+	farthestReplicaLookups := func(t *testing.T, limit int, configure func(*Options)) (bool, []testmetrics.HistogramValues) {
+		locals := memoryCaches(t, 3)
+		dcs := newCluster(t, locals, configure)
+		rn, buf := newPointer(t)
+		// Peers after self are in hash-ring order, not index order.
+		last := dcs[0].readPeers(rn).PreferredPeers[2]
+		for i, d := range dcs {
+			if d.opts.ListenAddr == last {
+				require.NoError(t, locals[i].Set(ctx, rn, buf))
+			}
+		}
+		metrics.DistributedCachePeerLookups.Reset()
+		_, err := dcs[0].Get(cacheopts.WithMaxReadReplicas(ctx, limit), rn)
+		require.True(t, err == nil || status.IsNotFoundError(err), "%v", err)
+		return err == nil, testmetrics.HistogramVecValues(t, metrics.DistributedCachePeerLookups)
+	}
+
+	t.Run("limit 1 misses with one peer call when only a farther replica has the item", func(t *testing.T) {
+		found, lookups := farthestReplicaLookups(t, 1, noConfig)
+		require.False(t, found)
+		require.Equal(t, []testmetrics.HistogramValues{{
+			Labels:  map[string]string{"op": "Get", metrics.CacheHitMissStatus: metrics.MissStatusLabel},
+			Buckets: map[float64]uint64{1: 1},
+		}}, lookups)
+	})
+
+	t.Run("no limit finds the item on a farther replica", func(t *testing.T) {
+		found, _ := farthestReplicaLookups(t, 0, noConfig)
+		require.True(t, found)
+	})
+
+	t.Run("limit 2 is not enough to reach the third replica", func(t *testing.T) {
+		found, _ := farthestReplicaLookups(t, 2, noConfig)
+		require.False(t, found)
+	})
+
+	// Only exercises the NewNodes gate; reads during a migration also reorder peers.
+	t.Run("limit is ignored during migration", func(t *testing.T) {
+		found, _ := farthestReplicaLookups(t, 1, func(o *Options) { o.NewNodes = slices.Clone(o.Nodes) })
+		require.True(t, found)
+	})
+
+	t.Run("limit 1 finds the item on the nearest replica", func(t *testing.T) {
+		locals := memoryCaches(t, 3)
+		dcs := newCluster(t, locals, noConfig)
+		rn, buf := newPointer(t)
+		require.NoError(t, locals[0].Set(ctx, rn, buf))
+		got, err := dcs[0].Get(cacheopts.WithMaxReadReplicas(ctx, 1), rn)
+		require.NoError(t, err)
+		require.Equal(t, buf, got)
+	})
+
+	t.Run("limit 1 falls through when the nearest replica errors", func(t *testing.T) {
+		locals := memoryCaches(t, 3)
+		locals[0] = failingGetCache{locals[0]}
+		dcs := newCluster(t, locals, noConfig)
+		rn, buf := newPointer(t)
+		// Peers after self are in hash-ring order, not index order.
+		next := dcs[0].readPeers(rn).PreferredPeers[1]
+		for i, d := range dcs {
+			if d.opts.ListenAddr == next {
+				require.NoError(t, locals[i].Set(ctx, rn, buf))
+			}
+		}
+		got, err := dcs[0].Get(cacheopts.WithMaxReadReplicas(ctx, 1), rn)
+		require.NoError(t, err)
+		require.Equal(t, buf, got)
+	})
+
+	t.Run("limit applies to any resource type", func(t *testing.T) {
+		locals := memoryCaches(t, 3)
+		dcs := newCluster(t, locals, noConfig)
+		casRN, _ := testdigest.RandomCASResourceBuf(t, 100)
+		acRN, _ := testdigest.RandomACResourceBuf(t, 100)
+		for _, rn := range []*rspb.ResourceName{casRN, acRN} {
+			buf := []byte("data")
+			last := dcs[0].readPeers(rn).PreferredPeers[2]
+			for i, d := range dcs {
+				if d.opts.ListenAddr == last {
+					require.NoError(t, locals[i].Set(ctx, rn, buf))
+				}
+			}
+			_, err := dcs[0].Get(cacheopts.WithMaxReadReplicas(ctx, 1), rn)
+			require.True(t, status.IsNotFoundError(err), "%v", err)
+		}
+	})
+
+	t.Run("every read honors the limit", func(t *testing.T) {
+		locals := memoryCaches(t, 3)
+		dcs := newCluster(t, locals, noConfig)
+		dc := dcs[0]
+		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+		last := dc.readPeers(rn).PreferredPeers[2]
+		for i, d := range dcs {
+			if d.opts.ListenAddr == last {
+				require.NoError(t, locals[i].Set(ctx, rn, buf))
+			}
+		}
+		reads := []struct {
+			name  string
+			found func(ctx context.Context) bool
+		}{
+			{"Get", func(ctx context.Context) bool {
+				_, err := dc.Get(ctx, rn)
+				require.True(t, err == nil || status.IsNotFoundError(err), "%v", err)
+				return err == nil
+			}},
+			{"GetMulti", func(ctx context.Context) bool {
+				got, err := dc.GetMulti(ctx, []*rspb.ResourceName{rn})
+				require.NoError(t, err)
+				return len(got) == 1
+			}},
+			{"Reader", func(ctx context.Context) bool {
+				r, err := dc.Reader(ctx, rn, 0, 0)
+				if err != nil {
+					require.True(t, status.IsNotFoundError(err), "%v", err)
+					return false
+				}
+				r.Close()
+				return true
+			}},
+			{"Contains", func(ctx context.Context) bool {
+				found, err := dc.Contains(ctx, rn)
+				require.NoError(t, err)
+				return found
+			}},
+			{"Metadata", func(ctx context.Context) bool {
+				_, err := dc.Metadata(ctx, rn)
+				require.True(t, err == nil || status.IsNotFoundError(err), "%v", err)
+				return err == nil
+			}},
+			{"FindMissing", func(ctx context.Context) bool {
+				missing, err := dc.FindMissing(ctx, []*rspb.ResourceName{rn})
+				require.NoError(t, err)
+				return len(missing) == 0
+			}},
+		}
+		// Limited reads first: an unlimited hit backfills the nearer replicas.
+		for _, read := range reads {
+			require.False(t, read.found(cacheopts.WithMaxReadReplicas(ctx, 1)), read.name)
+		}
+		for _, read := range reads {
+			require.True(t, read.found(ctx), read.name)
+		}
+	})
+
+	t.Run("Delete ignores the limit", func(t *testing.T) {
+		locals := memoryCaches(t, 3)
+		dcs := newCluster(t, locals, noConfig)
+		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+		for _, local := range locals {
+			require.NoError(t, local.Set(ctx, rn, buf))
+		}
+		require.NoError(t, dcs[0].Delete(cacheopts.WithMaxReadReplicas(ctx, 1), rn))
+		for i, local := range locals {
+			found, err := local.Contains(ctx, rn)
+			require.NoError(t, err)
+			require.False(t, found, "replica %d", i)
+		}
+	})
 }

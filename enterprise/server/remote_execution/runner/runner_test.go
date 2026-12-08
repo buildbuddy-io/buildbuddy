@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/bare"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor/oomkiller"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
@@ -44,6 +46,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	expb "github.com/buildbuddy-io/buildbuddy/proto/experiments"
+	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rnpb "github.com/buildbuddy-io/buildbuddy/proto/runner"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
@@ -87,6 +90,7 @@ type fakeContainer struct {
 	CreateError                error
 	PauseError                 error
 	UnpauseError               error
+	RemoveFunc                 func(context.Context)
 	RemoveError                error
 	Removed                    chan struct{}
 	Result                     *interfaces.CommandResult
@@ -150,6 +154,9 @@ func (c *fakeContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
 }
 
 func (c *fakeContainer) Remove(ctx context.Context) error {
+	if c.RemoveFunc != nil {
+		c.RemoveFunc(ctx)
+	}
 	close(c.Removed)
 	return c.RemoveError
 }
@@ -733,7 +740,7 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 	}
 	props := &platform.Properties{
 		EnableVFS:             true,
-		VFSPrefetchMode:       platform.VFSPrefetchModeAll,
+		InputPrefetchMode:     platform.InputPrefetchModeAll,
 		WorkloadIsolationType: string(platform.FirecrackerContainerType),
 	}
 	r, err := p.newRunner(t.Context(), &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, newTask())
@@ -743,7 +750,146 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 	})
 
 	require.False(t, r.Workspace.Opts.UseVFS)
-	require.Equal(t, workspace.VFSPrefetchModeAll, r.Workspace.Opts.VFSPrefetchMode)
+	require.Equal(t, workspace.InputPrefetchModeAll, r.Workspace.Opts.InputPrefetchMode)
+}
+
+func TestLazyInputsEnabledForAction(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		experimentOn bool
+		props        *platform.Properties
+		arguments    []string
+		want         bool
+	}{
+		{
+			name:         "FirecrackerTask_Enabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType)},
+			arguments:    []string{"/bin/true"},
+			want:         true,
+		},
+		{
+			name:         "ExperimentOff_Disabled",
+			experimentOn: false,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType)},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+		{
+			name:         "NonFirecrackerTask_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.OCIContainerType)},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+		{
+			name:         "PreserveWorkspace_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType), PreserveWorkspace: true},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+		{
+			name:         "CIRunnerTask_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType)},
+			arguments:    []string{"./" + platform.CIRunnerExecutableBaseName},
+			want:         false,
+		},
+		{
+			name:         "PersistentWorker_Disabled",
+			experimentOn: true,
+			props:        &platform.Properties{WorkloadIsolationType: string(platform.FirecrackerContainerType), PersistentWorkerKey: "worker"},
+			arguments:    []string{"/bin/true"},
+			want:         false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.firecracker_vext4_lazy_inputs_enabled", tc.experimentOn)
+			task := &repb.ExecutionTask{Command: &repb.Command{Arguments: tc.arguments}}
+
+			got := lazyInputsEnabledForAction(t.Context(), tc.props, task)
+
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// fakeVM is a bare container that records the file system layout that the
+// runner gives it, as a Firecracker container does.
+type fakeVM struct {
+	container.CommandContainer
+	fsLayout *container.FileSystemLayout
+}
+
+func (c *fakeVM) SetTaskFileSystemLayout(layout *container.FileSystemLayout) {
+	c.fsLayout = layout
+}
+
+func (c *fakeVM) SnapshotDebugString(ctx context.Context) string {
+	return ""
+}
+
+func (c *fakeVM) VMConfig() *fcpb.VMConfiguration {
+	return &fcpb.VMConfiguration{}
+}
+
+func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) {
+	flags.Set(t, "executor.firecracker_vext4_lazy_inputs_enabled", true)
+	env := newTestEnv(t)
+	_, runServer, lis := testenv.RegisterLocalGRPCServer(t, env)
+	testcache.Setup(t, env, lis)
+	go runServer()
+	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1e9, false)
+	require.NoError(t, err)
+	fc.WaitForDirectoryScanToComplete()
+	env.SetFileCache(fc)
+	ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+	vm := &fakeVM{CommandContainer: bare.NewBareCommandContainer(&bare.Opts{})}
+	p := &pool{
+		env:       env,
+		buildRoot: testfs.MakeTempDir(t),
+		overrideProvider: providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+			return vm, nil
+		}),
+	}
+	inputDir := testfs.MakeTempDir(t)
+	testfs.WriteFile(t, inputDir, "input.txt", "input")
+	inputRootDigest, _, err := cachetools.UploadDirectoryToCAS(ctx, env, "", repb.DigestFunction_SHA256, inputDir)
+	require.NoError(t, err)
+	task := newTask()
+	task.ExecutionTask.Action = &repb.Action{InputRootDigest: inputRootDigest}
+	// The task asks for VFS, which lazy inputs replace.
+	props := &platform.Properties{
+		EnableVFS:             true,
+		InputPrefetchMode:     platform.InputPrefetchModeAll,
+		WorkloadIsolationType: string(platform.FirecrackerContainerType),
+	}
+	r, err := p.newRunner(ctx, &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, task)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := r.Remove(context.Background())
+		require.NoError(t, err)
+	})
+	err = r.PrepareForTask(ctx)
+	require.NoError(t, err)
+
+	err = r.DownloadInputs(ctx)
+
+	require.NoError(t, err)
+	require.False(t, props.EnableVFS)
+	require.NotNil(t, vm.fsLayout)
+	inputs := vm.fsLayout.Inputs.GetRoot().GetFiles()
+	require.Len(t, inputs, 1)
+	require.Equal(t, "input.txt", inputs[0].GetName())
+	// The workspace prefetches the input into the file cache, and doesn't
+	// write it to the workspace directory.
+	_, err = r.Workspace.TaskFinished()
+	require.NoError(t, err)
+	cached := fc.ContainsFile(ctx, inputs[0])
+	require.True(t, cached)
+	_, err = os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 // Returns containers that only consume disk resources when paused (like firecracker).
@@ -1741,4 +1887,141 @@ func TestRun_ContainerPanic_PropagatesOriginalPanic(t *testing.T) {
 	}()
 
 	require.Equal(t, "test-container-panic", recovered)
+}
+
+func TestFirecrackerDeferredCleanup(t *testing.T) {
+	for name, result := range map[string]*interfaces.CommandResult{
+		"ok":     {Stdout: []byte("output")},
+		"error":  commandutil.ErrorResult(status.UnavailableError("run failed")),
+		"cancel": commandutil.ErrorResult(context.Canceled),
+		"exit":   {ExitCode: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			flags.Set(t, "executor.enable_firecracker", true)
+			env := newTestEnv(t)
+			cfg := noLimitsCfg()
+			ctr := NewFakeContainer()
+			ctr.Isolation = "firecracker"
+			ctr.Result = result
+			started := make(chan error, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			ctr.RemoveFunc = func(ctx context.Context) { started <- ctx.Err(); <-release }
+			cfg.ContainerProvider = providerFunc(func(context.Context, *container.Init) (container.CommandContainer, error) { return ctr, nil })
+			pool := newRunnerPool(t, env, cfg)
+			ctx, cancel := context.WithCancel(withAuthenticatedUser(t, t.Context(), env, "US1"))
+			defer cancel()
+			task := newTask()
+			task.ExecutionTask.Command.Platform.Properties = []*repb.Platform_Property{
+				{Name: "workload-isolation-type", Value: "firecracker"},
+				{Name: recycleRunnerPropertyName, Value: "false"},
+			}
+			r, err := pool.Get(ctx, task)
+			require.NoError(t, err)
+			require.Same(t, result, r.Run(ctx, &repb.IOStats{}))
+			select {
+			case <-started:
+				t.Fatal("cleanup started before finalization")
+			default:
+			}
+			cancel()
+			done := make(chan struct{})
+			go func() { pool.TryRecycle(ctx, r, false); close(done) }()
+			select {
+			case err := <-started:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("cleanup did not start")
+			}
+			select {
+			case <-done:
+				t.Fatal("finalization returned before VM cleanup")
+			default:
+			}
+			unblock()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("finalization did not finish")
+			}
+			pool.Wait()
+			require.Zero(t, pool.RunnerCount())
+		})
+	}
+}
+
+func TestRunnerCleanupLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name, isolation   string
+		recycle, workflow bool
+	}{
+		{name: "bare one-shot", isolation: "none"},
+		{name: "firecracker one-shot", isolation: "firecracker"},
+		{name: "firecracker workflow one-shot", isolation: "firecracker", workflow: true},
+		{name: "bare recycled", isolation: "none", recycle: true},
+		{name: "firecracker recycled", isolation: "firecracker", recycle: true},
+		{name: "workflow recycled", isolation: "firecracker", recycle: true, workflow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.enable_firecracker", tc.isolation == "firecracker")
+			flags.Set(t, "executor.enable_remote_snapshot_sharing", false)
+			env := newTestEnv(t)
+			cfg := noLimitsCfg()
+			ctr := NewFakeContainer()
+			ctr.Isolation = tc.isolation
+			ctr.Result = &interfaces.CommandResult{Stdout: []byte("Run")}
+			ctr.ExecFunc = func(context.Context) *interfaces.CommandResult {
+				return &interfaces.CommandResult{Stdout: []byte("Exec")}
+			}
+			cfg.ContainerProvider = providerFunc(func(context.Context, *container.Init) (container.CommandContainer, error) { return ctr, nil })
+			pool := newRunnerPool(t, env, cfg)
+			ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+			task := newTask()
+			task.ExecutionTask.Command.Platform.Properties = []*repb.Platform_Property{
+				{Name: "workload-isolation-type", Value: tc.isolation},
+				{Name: recycleRunnerPropertyName, Value: fmt.Sprint(tc.recycle)},
+			}
+			if tc.workflow {
+				task.ExecutionTask.Command.Platform.Properties = append(task.ExecutionTask.Command.Platform.Properties, &repb.Platform_Property{Name: "workflow-id", Value: "WF1"})
+			}
+			r, err := pool.Get(ctx, task)
+			require.NoError(t, err)
+			res := r.Run(ctx, &repb.IOStats{})
+			require.NoError(t, res.Error)
+			want := "Exec"
+			if !tc.recycle {
+				want = "Run"
+			}
+			require.Equal(t, want, string(res.Stdout))
+			require.False(t, ctr.Paused)
+			select {
+			case <-ctr.Removed:
+				t.Fatal("removed before finalization")
+			default:
+			}
+			pool.TryRecycle(ctx, r, true)
+			require.Equal(t, tc.recycle, ctr.Paused)
+			// Recycled firecracker runners are snapshotted and removed, but
+			// recycled bare runners stay paused in the pool, so pool.Wait()
+			// would block on them.
+			if tc.recycle && tc.isolation != "firecracker" {
+				require.Equal(t, 1, pool.PausedRunnerCount())
+				reused, err := pool.Get(ctx, task)
+				require.NoError(t, err)
+				require.Same(t, r, reused)
+				require.NoError(t, reused.PrepareForTask(ctx))
+				require.NoError(t, reused.Run(ctx, &repb.IOStats{}).Error)
+				require.False(t, ctr.Paused)
+			} else {
+				pool.Wait()
+				require.Zero(t, pool.RunnerCount())
+				select {
+				case <-ctr.Removed:
+				default:
+					t.Fatal("container not removed")
+				}
+			}
+		})
+	}
 }

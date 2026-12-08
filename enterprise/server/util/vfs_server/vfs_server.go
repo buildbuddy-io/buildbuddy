@@ -384,11 +384,9 @@ type Server struct {
 	nodes              map[uint64]*fsNode
 	internalTaskCtx    context.Context
 	root               *fsNode
-	inputFetcher       container.InputFetcher
-	retryInputFetcher  *casFetcher
+	inputFiles         *InputFileOpener
 	remoteInstanceName string
 	fileHandles        map[uint64]*fileHandle
-	taskError          error
 
 	// total number of CAS files in the tree.
 	casFileCount int64
@@ -428,8 +426,12 @@ func (p *Server) Path() string {
 // or nil if no download failed after retries. Prepare clears this error.
 func (p *Server) TaskError() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.taskError
+	inputFiles := p.inputFiles
+	p.mu.Unlock()
+	if inputFiles == nil {
+		return nil
+	}
+	return inputFiles.TaskError()
 }
 
 func (p *Server) generateScratchPath() (string, error) {
@@ -711,14 +713,10 @@ func (p *Server) ComputeStats() *repb.VfsStats {
 		}
 	}
 	walkNode(p.root)
-	inputFetcher := p.inputFetcher
-	retryInputFetcher := p.retryInputFetcher
+	inputFiles := p.inputFiles
 	p.mu.Unlock()
-	if statsProvider, ok := inputFetcher.(interface{ UpdateIOStats(*repb.VfsStats) }); ok {
-		statsProvider.UpdateIOStats(stats)
-	}
-	if _, ok := inputFetcher.(*casFetcher); !ok && retryInputFetcher != nil {
-		retryInputFetcher.UpdateIOStats(stats)
+	if inputFiles != nil {
+		inputFiles.UpdateIOStats(stats)
 	}
 
 	return stats
@@ -742,14 +740,8 @@ func (p *Server) Prepare(ctx context.Context, layout *container.FileSystemLayout
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	retryInputFetcher := newCASFetcher(p.env, layout.RemoteInstanceName, layout.DigestFunction)
-	if inputFetcher == nil {
-		inputFetcher = retryInputFetcher
-	}
-	p.inputFetcher = inputFetcher
-	p.retryInputFetcher = retryInputFetcher
+	p.inputFiles = NewInputFileOpener(p.env, layout.RemoteInstanceName, layout.DigestFunction, inputFetcher)
 	p.internalTaskCtx = ctx
-	p.taskError = nil
 	return invalidatedInodes, nil
 }
 
@@ -1156,31 +1148,116 @@ func (cf *casFetcher) UpdateIOStats(stats *repb.VfsStats) {
 	stats.FileDownloadDurationUsec += cf.downloadDuration.Microseconds()
 }
 
-func (p *Server) openCASFile(ctx context.Context, node *fsNode) (*os.File, error) {
-	p.mu.Lock()
-	inputFetcher := p.inputFetcher
-	retryInputFetcher := p.retryInputFetcher
-	p.mu.Unlock()
-	if inputFetcher == nil || retryInputFetcher == nil {
-		return nil, status.FailedPreconditionError("no input fetcher is configured")
+// InputFileOpener opens the input files of a task from the file cache, and
+// downloads each file first if the file cache doesn't have it yet. Workspaces
+// that don't download every input before the task starts use it to serve the
+// files that the task reads.
+type InputFileOpener struct {
+	env environment.Env
+	// inputFetcher downloads the inputs in the background if the workspace
+	// prefetches them. Otherwise it's the same as retryInputFetcher.
+	inputFetcher      container.InputFetcher
+	retryInputFetcher *casFetcher
+
+	mu        sync.Mutex
+	taskError error
+}
+
+// NewInputFileOpener returns an InputFileOpener for the inputs of a task.
+// inputFetcher is the fetcher that downloads the inputs in the background, or
+// nil if the workspace doesn't prefetch them.
+func NewInputFileOpener(env environment.Env, remoteInstanceName string, digestFunction repb.DigestFunction_Value, inputFetcher container.InputFetcher) *InputFileOpener {
+	retryInputFetcher := newCASFetcher(env, remoteInstanceName, digestFunction)
+	if inputFetcher == nil {
+		inputFetcher = retryInputFetcher
 	}
-	if err := inputFetcher.Fetch(ctx, node.fileNode); err != nil {
+	return &InputFileOpener{
+		env:               env,
+		inputFetcher:      inputFetcher,
+		retryInputFetcher: retryInputFetcher,
+	}
+}
+
+// Open opens the input file node, and downloads it first if the file cache
+// doesn't have it.
+func (o *InputFileOpener) Open(ctx context.Context, node *repb.FileNode) (*os.File, error) {
+	if err := o.inputFetcher.Fetch(ctx, node); err != nil {
 		// The CAS downloader already handles retryable failures.
-		if inputFetcher == retryInputFetcher {
+		if o.inputFetcher == o.retryInputFetcher {
 			return nil, err
 		}
 	} else {
-		f, err := p.env.GetFileCache().Open(ctx, node.fileNode)
+		f, err := o.env.GetFileCache().Open(ctx, node)
 		if err == nil {
 			return f, nil
 		}
 	}
 	// A failed prefetcher cannot restart its downloads. Fetch directly from
 	// CAS if prefetch failed or the file was evicted before it could be opened.
-	if err := retryInputFetcher.Fetch(ctx, node.fileNode); err != nil {
+	if err := o.retryInputFetcher.Fetch(ctx, node); err != nil {
 		return nil, err
 	}
-	return p.env.GetFileCache().Open(ctx, node.fileNode)
+	return o.env.GetFileCache().Open(ctx, node)
+}
+
+// OpenForTask is like Open, but for reads that the task makes. node is at
+// path in the input tree. If the download fails, OpenForTask also keeps the
+// error for TaskError, because the task only sees an I/O error and may still
+// succeed with a wrong result.
+func (o *InputFileOpener) OpenForTask(ctx context.Context, path string, node *repb.FileNode) (*os.File, error) {
+	f, err := o.Open(ctx, node)
+	if err == nil {
+		return f, nil
+	}
+	if s := gstatus.FromContextError(err); s.Code() != codes.Unknown {
+		err = s.Err()
+	}
+	err = status.WrapErrorf(gstatus.Convert(err).Err(), "download input %q", path)
+	o.mu.Lock()
+	if o.taskError == nil {
+		o.taskError = err
+	}
+	o.mu.Unlock()
+	// TODO: Cancel action execution here to avoid work whose result will
+	// be discarded because of this error. Keep the original download error
+	// as the action failure so cancellation does not hide its cause.
+	log.CtxWarningf(ctx, "Could not fetch input %q from CAS: %s", path, err)
+	return nil, err
+}
+
+// TaskError returns the first download error from OpenForTask, or nil if no
+// download failed after retries.
+func (o *InputFileOpener) TaskError() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.taskError
+}
+
+// UpdateIOStats adds the downloads made for the task to stats.
+func (o *InputFileOpener) UpdateIOStats(stats *repb.VfsStats) {
+	if statsProvider, ok := o.inputFetcher.(interface{ UpdateIOStats(*repb.VfsStats) }); ok {
+		statsProvider.UpdateIOStats(stats)
+	}
+	if o.inputFetcher != o.retryInputFetcher {
+		o.retryInputFetcher.UpdateIOStats(stats)
+	}
+}
+
+func (p *Server) inputFileOpener() (*InputFileOpener, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inputFiles == nil {
+		return nil, status.FailedPreconditionError("no input fetcher is configured")
+	}
+	return p.inputFiles, nil
+}
+
+func (p *Server) openCASFile(ctx context.Context, node *fsNode) (*os.File, error) {
+	inputFiles, err := p.inputFileOpener()
+	if err != nil {
+		return nil, err
+	}
+	return inputFiles.Open(ctx, node.fileNode)
 }
 
 func (p *Server) lookupPath(path string) (*fsNode, error) {
@@ -1415,24 +1492,14 @@ func (p *Server) Open(ctx context.Context, request *vfspb.OpenRequest) (*vfspb.O
 		}
 		openedFile = f
 	} else if node.fileNode != nil {
-		f, err := p.openCASFile(p.taskCtx(), node)
+		inputFiles, err := p.inputFileOpener()
 		if err != nil {
-			// FUSE can only return an errno to the process. Record the gRPC
-			// error here so that we can later return it, taking precedence
-			// over any result that might be returned by command execution.
-			if s := gstatus.FromContextError(err); s.Code() != codes.Unknown {
-				err = s.Err()
-			}
-			err = status.WrapErrorf(gstatus.Convert(err).Err(), "download VFS input %q", node.Path())
-			p.mu.Lock()
-			if p.taskError == nil {
-				p.taskError = err
-			}
-			p.mu.Unlock()
-			// TODO: Cancel action execution here to avoid work whose result will
-			// be discarded because of this error. Keep the original download error
-			// as the action failure so cancellation does not hide its cause.
-			log.CtxWarningf(p.taskCtx(), "Open %q could not fetch file from CAS: %s", node.Path(), err)
+			return nil, err
+		}
+		// FUSE can only return an errno to the process, so OpenForTask keeps
+		// the download error for TaskError.
+		f, err := inputFiles.OpenForTask(p.taskCtx(), node.Path(), node.fileNode)
+		if err != nil {
 			return nil, err
 		}
 		openedFile = f

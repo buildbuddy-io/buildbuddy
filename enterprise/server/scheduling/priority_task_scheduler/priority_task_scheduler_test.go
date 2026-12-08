@@ -9,18 +9,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/buildbuddy-io/buildbuddy/server/util/usageutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -117,6 +120,89 @@ func TestPropagateExecutionTaskValuesToContext_UsageClientLabel(t *testing.T) {
 			require.Equal(t, []string{test.expectedClient}, md.Get(usageutil.ClientHeaderName))
 		})
 	}
+}
+
+func makeJWT(t *testing.T, groupID string) string {
+	tokenString, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &claims.Claims{GroupID: groupID}).SignedString([]byte("test-key"))
+	require.NoError(t, err)
+	return tokenString
+}
+
+// jwtAuthenticatorFunc adapts a function to interfaces.JWTAuthenticator.
+type jwtAuthenticatorFunc func(ctx context.Context, tokenString string) (context.Context, error)
+
+func (f jwtAuthenticatorFunc) AuthContextFromJWT(ctx context.Context, tokenString string) (context.Context, error) {
+	return f(ctx, tokenString)
+}
+
+func TestPriorityTaskScheduler_LeasesTaskAsReservationJWTOwner(t *testing.T) {
+	// Mark the contexts that the JWT authenticator returns.
+	type verifiedKey struct{}
+	env := testenv.GetTestEnv(t)
+	env.SetJWTAuthenticator(jwtAuthenticatorFunc(func(ctx context.Context, tokenString string) (context.Context, error) {
+		ctx = context.WithValue(ctx, verifiedKey{}, true)
+		return auth.ContextWithTrustedJWT(ctx, tokenString), nil
+	}))
+	env.SetRemoteExecutionClient(&FakeExecutionClient{})
+	executor := NewFakeExecutor()
+	leaser := NewFakeTaskLeaser()
+	scheduler, err := NewPriorityTaskScheduler(env, executor, &FakeRunnerPool{}, leaser, &Options{})
+	require.NoError(t, err)
+	scheduler.Start()
+	ctx := context.Background()
+	t.Cleanup(func() {
+		assert.NoError(t, scheduler.Shutdown(ctx))
+	})
+
+	reservation := &scpb.EnqueueTaskReservationRequest{TaskId: fakeTaskID("task1"), Jwt: makeJWT(t, "GR1")}
+	_, err = scheduler.EnqueueTaskReservation(ctx, reservation)
+	require.NoError(t, err)
+
+	// The task should be leased, and so run, with the context that the JWT
+	// authenticator authenticated as the reservation JWT's owner.
+	lease := <-leaser.GrantedLeases
+	verified, _ := lease.Context().Value(verifiedKey{}).(bool)
+	require.True(t, verified)
+	user, err := auth.UserFromTrustedJWT(lease.Context())
+	require.NoError(t, err)
+	groupID := user.GetGroupID()
+	require.Equal(t, "GR1", groupID)
+
+	execution := <-executor.StartedExecutions
+	execution.Complete()
+	_, err = lease.WaitClosed()
+	require.NoError(t, err)
+}
+
+func TestPriorityTaskScheduler_RetriesTaskWithRejectedJWT(t *testing.T) {
+	env := testenv.GetTestEnv(t)
+	env.SetJWTAuthenticator(jwtAuthenticatorFunc(func(ctx context.Context, tokenString string) (context.Context, error) {
+		return nil, status.UnauthenticatedError("rejected")
+	}))
+	env.SetRemoteExecutionClient(&FakeExecutionClient{})
+	executor := NewFakeExecutor()
+	leaser := NewFakeTaskLeaser()
+	scheduler, err := NewPriorityTaskScheduler(env, executor, &FakeRunnerPool{}, leaser, &Options{})
+	require.NoError(t, err)
+	scheduler.Start()
+	ctx := context.Background()
+	t.Cleanup(func() {
+		assert.NoError(t, scheduler.Shutdown(ctx))
+	})
+
+	reservation := &scpb.EnqueueTaskReservationRequest{TaskId: fakeTaskID("task1"), Jwt: makeJWT(t, "GR1")}
+	_, err = scheduler.EnqueueTaskReservation(ctx, reservation)
+	require.NoError(t, err)
+
+	// The lease should be closed with a retryable error, so that the scheduler
+	// reports the error to the client once the task is out of attempts.
+	lease := <-leaser.GrantedLeases
+	retry, err := lease.WaitClosed()
+	isUnauthenticated := status.IsUnauthenticatedError(err)
+	require.True(t, isUnauthenticated, "expected Unauthenticated error, got %v", err)
+	require.True(t, retry)
+	// The task should not have been executed.
+	require.Empty(t, executor.StartedExecutions)
 }
 
 func newTaskReservationRequest(taskID, taskGroupID string, priority int32) *scpb.EnqueueTaskReservationRequest {

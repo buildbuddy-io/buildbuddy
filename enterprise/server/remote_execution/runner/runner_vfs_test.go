@@ -54,7 +54,7 @@ func TestRunnerVFSDownloadError(t *testing.T) {
 				Platform: &repb.Platform{Properties: []*repb.Platform_Property{
 					{Name: "recycle-runner", Value: "true"},
 					{Name: "enable-vfs", Value: "true"},
-					{Name: "vfs-prefetch-mode", Value: "none"},
+					{Name: "input-prefetch-mode", Value: "none"},
 				}},
 			}}}
 			runner, err := pool.Get(ctx, task)

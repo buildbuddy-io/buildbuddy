@@ -529,11 +529,9 @@ type CommandContainer interface {
 	// before outputs are uploaded.
 	ExecutionWritesHostWorkspace() bool
 
-	// Run the given command within the container and remove the container after
-	// it is done executing.
-	//
-	// It is approximately the same as calling PullImageIfNecessary, Create,
-	// Exec, then Remove.
+	// Run the given command within the container. It is approximately the same
+	// as calling PullImageIfNecessary, Create, then Exec. Some implementations
+	// also remove the container, but callers must still call Remove.
 	Run(ctx context.Context, command *repb.Command, workingDir string, creds oci.Credentials) *interfaces.CommandResult
 
 	// IsImageCached returns whether the configured image is cached locally.
@@ -615,7 +613,9 @@ type StatsRecorder interface {
 // Firecracker). This just exists to avoid depending on the Firecracker package
 // on non-linux/amd64 platforms.
 type VM interface {
-	// SetTaskFileSystemLayout sets the VFS layout for use inside the guest.
+	// SetTaskFileSystemLayout sets the input tree layout for the next task.
+	// This is needed for isolation types that support lazy fetching, which
+	// currently is only Firecracker.
 	SetTaskFileSystemLayout(layout *FileSystemLayout)
 
 	// SnapshotDebugString returns a string representing the cache key used for

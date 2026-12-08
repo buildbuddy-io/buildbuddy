@@ -101,7 +101,7 @@ func LookupUser(etcPasswdPath string, user *NameOrID) (*UserRecord, error) {
 			return record, nil
 		}
 	}
-	if s.Err() != nil {
+	if err := s.Err(); err != nil {
 		return nil, fmt.Errorf("read /etc/passwd: %w", err)
 	}
 	return nil, ErrUserNotFound

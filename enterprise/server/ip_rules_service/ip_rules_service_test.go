@@ -347,7 +347,7 @@ func TestGetIPRules_TwoClientsPermitted_AllowedAndRejected(t *testing.T) {
 
 	for _, client := range []string{"foo", "bar"} {
 		t.Run(client, func(t *testing.T) {
-			ctx := contextWithClientIdentity(t, authCtx, env.GetClientIdentityService(), client)
+			ctx := contextWithClientIdentity(t, context.Background(), env.GetClientIdentityService(), client)
 			rsp, err := svc.GetIPRules(ctx, &irpb.GetRulesRequest{
 				RequestContext: &ctxpb.RequestContext{GroupId: groupID},
 			})
@@ -357,7 +357,7 @@ func TestGetIPRules_TwoClientsPermitted_AllowedAndRejected(t *testing.T) {
 		})
 	}
 
-	ctx := contextWithClientIdentity(t, authCtx, env.GetClientIdentityService(), "qux")
+	ctx := contextWithClientIdentity(t, context.Background(), env.GetClientIdentityService(), "qux")
 	_, err = svc.GetIPRules(ctx, &irpb.GetRulesRequest{
 		RequestContext: &ctxpb.RequestContext{GroupId: groupID},
 	})

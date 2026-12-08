@@ -49,6 +49,15 @@ const (
 	// Cache name: Custom name to describe the cache, like "pebble-cache".
 	CacheNameLabel = "cache_name"
 
+	// Hand of the pebble block cache's CLOCK-Pro replacement policy: `cold`,
+	// `hot`, or `test`.
+	BlockCacheClockHandLabel = "hand"
+
+	// Page type in the pebble block cache's CLOCK-Pro replacement policy:
+	// `hot`, `cold`, or `test` (non-resident "ghost" entries that remember
+	// recently evicted blocks).
+	BlockCachePageTypeLabel = "page_type"
+
 	// FindMissing purpose: which internal code path originated a FindMissing
 	// lookup (see repb.FindMissingBlobsRequest.Purpose), e.g. "ATIME_UPDATE".
 	PurposeLabel = "purpose"
@@ -294,6 +303,10 @@ const (
 
 	// The TreeCache set status: success/deadline_exceeded/other_error
 	TreeCacheSetStatus = "status"
+
+	// What GetTree did with the contents of a TreeCache hit:
+	// skipped/read_no_metadata/read
+	TreeCacheContentsStatus = "status"
 
 	// The TreeCache split lookup status: hit/miss/failure
 	TreeCacheSplitLookupStatus = "status"
@@ -1317,6 +1330,22 @@ var (
 		TreeCacheLookupLevel,
 	})
 
+	TreeCacheHitContentsCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "tree_cache_hit_contents_count",
+		Help:      "Total number of TreeCache hits, by whether their contents were read.",
+	}, []string{
+		TreeCacheContentsStatus,
+	})
+
+	TreeCacheLegacyHitCount = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "tree_cache_legacy_hit_count",
+		Help:      "Total number of TreeCache hits on entries whose pointer is a legacy ActionResult.",
+	})
+
 	TreeCacheSplitLookupCount = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: bbNamespace,
 		Subsystem: "remote_cache",
@@ -2077,6 +2106,23 @@ var (
 		Help:      "Time taken to dial the VM guest execution server after it has been started or resumed, in **microseconds**.",
 	}, []string{
 		CreatedFromSnapshot,
+	})
+
+	FirecrackerGenericVMPoolTakes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "firecracker",
+		Name:      "generic_vm_pool_takes",
+		Help:      "Number of tasks that looked for a pooled generic VM, by whether they adopted one (`hit`) or not (`miss`).",
+	}, []string{
+		CacheHitMissStatus,
+	})
+
+	FirecrackerGenericVMPoolRestoreDurationUsec = promauto.NewHistogram(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "firecracker",
+		Name:      "generic_vm_pool_restore_duration_usec",
+		Buckets:   durationUsecBuckets(1*time.Millisecond, 1*time.Minute, 2),
+		Help:      "Time from requesting a pooled generic VM until it is ready, including waiting for a restore slot, in **microseconds**.",
 	})
 
 	FirecrackerErrorCount = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -3620,15 +3666,6 @@ var (
 		RaftTxnRecordProcessStatus,
 	})
 
-	RaftEvictionSamplesChanSize = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: bbNamespace,
-		Subsystem: "raft",
-		Name:      "eviction_samples_chan_size",
-		Help:      "Num of items in eviction samples chan",
-	}, []string{
-		PartitionID,
-	})
-
 	RaftEvictionGCSChanSize = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: bbNamespace,
 		Subsystem: "raft",
@@ -3670,6 +3707,34 @@ var (
 		Subsystem: "raft",
 		Name:      "atime_index_size_bytes",
 		Help:      "Estimated disk usage of the partition's atime index on this node.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexSeekDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_seek_duration_usec",
+		Buckets:   durationUsecBuckets(10*time.Microsecond, 10*time.Second, 2),
+		Help:      "How long eviction takes to seek to the first entry of the partition's atime index, in **microseconds**. It grows when deleted entries are not compacted away fast enough.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexOrphansDeleted = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_orphans_deleted",
+		Help:      "Atime-index entries that eviction deleted because they had no record.",
+	}, []string{
+		PartitionID,
+	})
+
+	RaftAtimeIndexEntriesWithoutRange = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "atime_index_entries_without_range",
+		Help:      "Atime-index entries that eviction skipped because this node has no replica of the record's range. An entry is counted each time eviction sees it. Should stay at zero.",
 	}, []string{
 		PartitionID,
 	})
@@ -4152,6 +4217,63 @@ var (
 	}, []string{
 		CacheNameLabel,
 		CacheHitMissStatus,
+	})
+
+	PebbleCachePebbleBlockCacheClockStepsCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_steps_count",
+		Help:      "Entries passed by each hand of the block cache's CLOCK-Pro replacement policy. The hands move while holding a shard's write lock.",
+	}, []string{
+		CacheNameLabel,
+		BlockCacheClockHandLabel,
+	})
+
+	PebbleCachePebbleBlockCacheClockColdEvictionsCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_cold_evictions_count",
+		Help:      "Blocks evicted from the block cache by its CLOCK-Pro cold hand. Cold-hand steps per cold eviction is about 1 normally; much higher means evictions walk long runs of hot and test entries while holding a shard's write lock, and block cache lookups on that shard wait.",
+	}, []string{
+		CacheNameLabel,
+	})
+
+	// #### Examples
+	//
+	// ```promql
+	// # Entries the cold hand passes per eviction
+	// sum by (pod_name) (rate(buildbuddy_remote_cache_pebble_cache_pebble_block_cache_clock_steps_count{hand="cold"}[5m]))
+	//   /
+	// sum by (pod_name) (rate(buildbuddy_remote_cache_pebble_cache_pebble_block_cache_clock_cold_evictions_count[5m]))
+	// ```
+
+	PebbleCachePebbleBlockCacheClockSizeBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_size_bytes",
+		Help:      "Bytes in the block cache by CLOCK-Pro page type. Test pages hold no data: their bytes are the sizes of the evicted blocks they remember.",
+	}, []string{
+		CacheNameLabel,
+		BlockCachePageTypeLabel,
+	})
+
+	PebbleCachePebbleBlockCacheClockEntries = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_entries",
+		Help:      "Entries in the block cache by CLOCK-Pro page type.",
+	}, []string{
+		CacheNameLabel,
+		BlockCachePageTypeLabel,
+	})
+
+	PebbleCachePebbleBlockCacheClockColdTargetBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_pebble_block_cache_clock_cold_target_bytes",
+		Help:      "The block cache's adaptive CLOCK-Pro cold target: how many bytes it aims to keep in cold pages. It grows when evicted blocks are requested again while still remembered as test pages, and shrinks as test pages expire.",
+	}, []string{
+		CacheNameLabel,
 	})
 
 	PebbleCachePebbleTableCacheRequestsCount = promauto.NewCounterVec(prometheus.CounterOpts{

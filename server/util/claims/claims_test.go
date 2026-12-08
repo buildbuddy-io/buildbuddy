@@ -426,6 +426,85 @@ func TestAssembleJWT_ES256_NoPrivateKey(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestES256Resigner(t *testing.T) {
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
+	original := &claims.Claims{UserID: "US1", GroupID: "GR1"}
+	hs256JWT, err := claims.AssembleJWT(original, jwt.SigningMethodHS256)
+	require.NoError(t, err)
+	r, err := claims.NewES256Resigner()
+	require.NoError(t, err)
+
+	es256JWT, err := r.Resign(t.Context(), hs256JWT)
+
+	require.NoError(t, err)
+	parsed := &claims.Claims{}
+	parser := &jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}}
+	_, err = parser.ParseWithClaims(es256JWT, parsed, func(*jwt.Token) (any, error) {
+		return jwt.ParseECPublicKeyFromPEM([]byte(keyPair.PublicKeyPEM))
+	})
+	require.NoError(t, err)
+	require.Equal(t, original.ExpiresAt, parsed.ExpiresAt)
+	requireClaimsEqual(t, original, parsed)
+
+	// ES256 signatures are randomized, so this checks that the copy is cached.
+	again, err := r.Resign(t.Context(), hs256JWT)
+	require.NoError(t, err)
+	require.Equal(t, es256JWT, again)
+}
+
+func TestES256Resigner_Errors(t *testing.T) {
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	for _, test := range []struct {
+		name          string
+		es256Key      string
+		hs256Key      string
+		expiresAt     time.Time
+		wantErrStatus func(error) bool
+	}{
+		{
+			name:      "JWT signed with another key",
+			es256Key:  keyPair.PrivateKeyPEM,
+			hs256Key:  "other-key",
+			expiresAt: time.Now().Add(time.Hour),
+		},
+		{
+			name:      "expired JWT",
+			es256Key:  keyPair.PrivateKeyPEM,
+			expiresAt: time.Now().Add(-time.Hour),
+		},
+		{
+			name:          "no ES256 private key",
+			expiresAt:     time.Now().Add(time.Hour),
+			wantErrStatus: status.IsUnimplementedError,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			flags.Set(t, "auth.jwt_es256_private_key", test.es256Key)
+			require.NoError(t, claims.Init())
+			c := &claims.Claims{UserID: "US1", ExpiresAt: test.expiresAt.Unix()}
+			var tokenString string
+			var err error
+			if test.hs256Key != "" {
+				tokenString, err = jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString([]byte(test.hs256Key))
+			} else {
+				tokenString, err = claims.AssembleJWT(c, jwt.SigningMethodHS256)
+			}
+			require.NoError(t, err)
+			r, err := claims.NewES256Resigner()
+			require.NoError(t, err)
+
+			_, err = r.Resign(t.Context(), tokenString)
+
+			require.Error(t, err)
+			if test.wantErrStatus != nil {
+				require.True(t, test.wantErrStatus(err), "unexpected error: %v", err)
+			}
+		})
+	}
+}
+
 func TestAssembleJWT_UnsupportedSigningMethod(t *testing.T) {
 	c := &claims.Claims{UserID: "US123"}
 	_, err := claims.AssembleJWT(c, jwt.SigningMethodRS256)

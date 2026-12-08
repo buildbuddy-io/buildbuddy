@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -30,8 +31,9 @@ import "C"
 
 const (
 	// UFFD macros - see README for more info
-	UFFDIO_COPY     = 0xc028aa03
-	UFFDIO_ZEROPAGE = 0xc020aa04
+	UFFDIO_COPY       = 0xc028aa03
+	UFFDIO_ZEROPAGE   = 0xc020aa04
+	UFFDIO_UNREGISTER = 0x8010aa01
 
 	initialDeferredPollTimeoutMs = 1
 	maxDeferredPollTimeoutMs     = 1000
@@ -122,6 +124,8 @@ type faultResolver interface {
 	// number of bytes zeroed, or a negative errno if no bytes were zeroed. The
 	// returned errno can be EAGAIN even if z.Zeropage reports partial progress.
 	zeropage(uffd uintptr, z *uffdIoZeropage) syscall.Errno
+	// unregister performs a UFFDIO_UNREGISTER ioctl.
+	unregister(uffd uintptr, r *uffdIoRange) syscall.Errno
 }
 
 // uffdFaultResolver issues ioctls against a real userfaultfd object.
@@ -137,10 +141,16 @@ func (uffdFaultResolver) zeropage(uffd uintptr, z *uffdIoZeropage) syscall.Errno
 	return errno
 }
 
+func (uffdFaultResolver) unregister(uffd uintptr, r *uffdIoRange) syscall.Errno {
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uffd, UFFDIO_UNREGISTER, uintptr(unsafe.Pointer(r)))
+	return errno
+}
+
 // When loading a firecracker memory snapshot, this userfaultfd handler can be used to handle page faults for the VM.
 // This handler uses a copy_on_write.COWStore to manage the snapshot - allowing it to be served remotely, compressed, etc.
 type Handler struct {
 	lis            net.Listener
+	readyChan      chan struct{}
 	stoppedChan    chan struct{}
 	handleDoneChan chan struct{}
 	handleErr      error
@@ -154,26 +164,32 @@ type Handler struct {
 	// If these pages page fault again, they should be handled with UFFDIO_ZEROPAGE.
 	removedAddresses map[int64]struct{}
 
-	// Most memory copied into the guest per page fault.
-	copyWindowBytes int64
+	numaNode *int32
+
+	// transparentHugePages unregisters snapshot holes so they fault directly as
+	// THP and seeds one page per non-hole 2 MiB PMD so write faults don't
+	// allocate and discard a zeroed huge page.
+	transparentHugePages bool
 
 	// faultResolver performs the userfaultfd ioctls.
 	faultResolver faultResolver
 }
 
-const defaultCopyWindowBytes = 256 * 1024
+// copyWindowBytes is the most memory copied into the guest per page fault. It
+// must be a power of two of at least the page size.
+const copyWindowBytes = 256 * 1024
 
-// NewHandler returns a handler that copies at most copyWindowBytes, a power of
-// two of at least the page size, into the guest per page fault.
-func NewHandler(copyWindowBytes int64) (*Handler, error) {
-	if copyWindowBytes < int64(os.Getpagesize()) || copyWindowBytes&(copyWindowBytes-1) != 0 {
-		alert.UnexpectedEvent("invalid_uffd_copy_window", "UFFD fault copy window %d is not a power of two of at least the page size; using %d", copyWindowBytes, defaultCopyWindowBytes)
-		copyWindowBytes = defaultCopyWindowBytes
+// NewHandler returns a handler for page faults on a snapshot's guest memory.
+// A non-nil numaNode places guest pages on that host NUMA node when it has free memory.
+func NewHandler(numaNode *int32, transparentHugePages bool) (*Handler, error) {
+	if numaNode != nil && *numaNode < 0 {
+		return nil, status.InvalidArgumentError("negative NUMA node")
 	}
 	return &Handler{
-		removedAddresses: make(map[int64]struct{}),
-		copyWindowBytes:  copyWindowBytes,
-		faultResolver:    uffdFaultResolver{},
+		removedAddresses:     make(map[int64]struct{}),
+		numaNode:             numaNode,
+		transparentHugePages: transparentHugePages,
+		faultResolver:        uffdFaultResolver{},
 	}, nil
 }
 
@@ -193,6 +209,8 @@ func (h *Handler) Start(ctx context.Context, socketPath string, memoryStore *cop
 		return status.WrapError(err, "set socket permissions")
 	}
 
+	// Closed once initial setup finishes and the handler is ready to serve faults.
+	h.readyChan = make(chan struct{})
 	// receiveSetupMsg() will terminate early if Stop() is called before
 	// receiving the UFFD. This may happen if firecracker crashes due to failing
 	// to initialize the UFFD object.
@@ -289,6 +307,21 @@ func (h *Handler) receiveSetupMsg(ctx context.Context) (*setupMessage, error) {
 	}, nil
 }
 
+// preferNUMANode must run on a dedicated goroutine. Leaving its OS thread
+// locked makes Go destroy the thread on exit rather than reuse its memory policy.
+func preferNUMANode(node int32) error {
+	runtime.LockOSThread()
+	mask := make([]uint64, int(node)/64+1)
+	mask[int(node)/64] = 1 << (uint(node) % 64)
+	// The kernel reads one bit fewer than maxnode, so add one as libnuma does.
+	_, _, errno := unix.Syscall6(unix.SYS_SET_MEMPOLICY, unix.MPOL_PREFERRED, uintptr(unsafe.Pointer(&mask[0])), uintptr(len(mask)*64+1), 0, 0, 0)
+	runtime.KeepAlive(mask)
+	if errno != 0 {
+		return status.WrapError(errno, "prefer NUMA node for UFFD allocations")
+	}
+	return nil
+}
+
 func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStore) (err error) {
 	// Get uffd sent from firecracker
 	setup, err := h.receiveSetupMsg(ctx)
@@ -298,6 +331,22 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 	uffd := setup.Uffd
 	mappings := setup.Mappings
 	defer syscall.Close(int(uffd))
+
+	// Anonymous guest pages without a mapping policy use the allocating thread's policy.
+	if h.numaNode != nil {
+		if err := preferNUMANode(*h.numaNode); err != nil {
+			alert.CtxUnexpectedEvent(ctx, "uffd_numa_placement_failed", "Continuing without NUMA placement: %s", err)
+		}
+	}
+	if h.transparentHugePages {
+		if err := h.unregisterRanges(uffd, memoryStore.HoleRanges(), mappings); err != nil {
+			return status.WrapError(err, "unregister UFFD hole ranges")
+		}
+		if err := h.seedNonHolePMDs(uffd, memoryStore, mappings); err != nil {
+			return status.WrapError(err, "seed guest memory PMDs")
+		}
+	}
+	close(h.readyChan)
 
 	pollFDs := []unix.PollFd{
 		{Fd: int32(uffd), Events: C.POLLIN},
@@ -573,35 +622,33 @@ func (h *Handler) copyDataFromMemorySnapshot(uffd uintptr, memoryStore *copy_on_
 	// Find the memory data in the store that should be used to handle the page fault
 	faultStoreOffset := guestMemoryAddrToStoreOffset(faultingAddress, *mapping)
 	chunkStartOffset := memoryStore.ChunkStartOffset(int64(faultStoreOffset))
+	partiallyMapped := *snaputil.EnableBalloon && memoryStore.PartiallyMapped(chunkStartOffset)
+	chunkAddr, chunkSize, release, err := memoryStore.AcquireUFFDChunk(faultStoreOffset)
+	if err != nil {
+		return status.WrapError(err, "acquire backing chunk")
+	}
+	defer release()
 
 	var hostAddr, destAddr uintptr
 	var copySize int64
-	var err error
-	if *snaputil.EnableBalloon && memoryStore.PartiallyMapped(chunkStartOffset) {
+	if partiallyMapped {
 		// If the chunk is partially mapped (i.e. contains some removed
 		// pages), only page fault in 1 page at a time
 		// because holes and data must be handled differently and chunk-level
 		// operations don't provide enough granularity.
-		hostAddr, err = memoryStore.GetPageAddress(faultStoreOffset, false)
-		if err != nil {
-			return status.WrapError(err, "get backing page address")
-		}
+		hostAddr = chunkAddr + memoryStore.GetRelativeOffsetFromChunkStart(faultStoreOffset)
 		destAddr = faultingAddress
 		copySize = int64(os.Getpagesize())
 	} else {
 		// To reduce the number of UFFD round trips, copy the aligned window of
 		// the chunk around the faulting address. Copying whole chunks makes
 		// each first touch slow.
-		var chunkAddr uintptr
-		chunkAddr, copySize, err = memoryStore.GetChunkStartAddressAndSize(faultStoreOffset, false /*=write*/)
-		if err != nil {
-			return status.WrapError(err, "get backing page address")
-		}
+		copySize = chunkSize
 		relOffset := memoryStore.GetRelativeOffsetFromChunkStart(faultStoreOffset)
-		windowOffset := relOffset &^ uintptr(h.copyWindowBytes-1)
+		windowOffset := relOffset &^ uintptr(copyWindowBytes-1)
 		hostAddr = chunkAddr + windowOffset
 		destAddr = faultingAddress - relOffset + windowOffset
-		copySize = min(copySize-int64(windowOffset), h.copyWindowBytes)
+		copySize = min(copySize-int64(windowOffset), copyWindowBytes)
 	}
 
 	// Check that the request is within the valid guest memory range.
@@ -623,16 +670,7 @@ func (h *Handler) copyDataFromMemorySnapshot(uffd uintptr, memoryStore *copy_on_
 		copySize -= invalidBytesAtChunkEnd
 	}
 
-	if err := h.copyRange(uffd, destAddr, hostAddr, copySize); err != nil {
-		return err
-	}
-
-	// After memory has been copied to the VM, unmap the chunk to save memory
-	// usage on the executor
-	if err := memoryStore.UnmapChunk(chunkStartOffset); err != nil {
-		return err
-	}
-	return nil
+	return h.copyRange(uffd, destAddr, hostAddr, copySize)
 }
 
 // copyRange resolves page faults by copying memory from the host into the guest.
@@ -749,6 +787,22 @@ func validateRemoveEvent(remove *Remove, pageSize int) bool {
 	return pageAligned
 }
 
+// WaitReady waits until UFFD setup (including hole unregistration and PMD
+// seeding) completes before fault serving starts.
+func (h *Handler) WaitReady(ctx context.Context) error {
+	select {
+	case <-h.readyChan:
+		return nil
+	case <-h.handleDoneChan:
+		if h.handleErr != nil {
+			return h.handleErr
+		}
+		return status.InternalError("uffd handler stopped before becoming ready")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Wait waits for the UFFD handler to terminate. It returns an error only if
 // the handler terminated because it failed to handle a page fault request.
 func (h *Handler) Wait() error {
@@ -777,6 +831,74 @@ func (h *Handler) Stop() error {
 	h.earlyTerminationWriter.Close()
 	h.earlyTerminationReader = nil
 	h.earlyTerminationWriter = nil
+	return nil
+}
+
+// unregisterRanges unregisters the given [start, end) store ranges from the
+// UFFD in every guest region that maps them.
+func (h *Handler) unregisterRanges(uffd uintptr, ranges [][2]int64, mappings []GuestRegionUFFDMapping) error {
+	for _, r := range ranges {
+		for _, m := range mappings {
+			start := max(uintptr(r[0]), m.Offset)
+			end := min(uintptr(r[1]), m.Offset+m.Size)
+			if start >= end {
+				continue
+			}
+			ioRange := uffdIoRange{
+				Start: uint64(m.BaseHostVirtAddr + start - m.Offset),
+				Len:   uint64(end - start),
+			}
+			if errno := h.faultResolver.unregister(uffd, &ioRange); errno != 0 {
+				return wrapErrno(errno, "UFFDIO_UNREGISTER failed")
+			}
+		}
+	}
+	return nil
+}
+
+// seedNonHolePMDs copies the first data page of each 2 MiB guest region that
+// has snapshot data. Store chunks aren't 2 MiB aligned, so a region that
+// straddles a hole is seeded from its data side.
+func (h *Handler) seedNonHolePMDs(uffd uintptr, memoryStore *copy_on_write.COWStore, mappings []GuestRegionUFFDMapping) error {
+	const pmdSize = 2 << 20
+	pageSize := int64(os.Getpagesize())
+	seededPMDs := make(map[uintptr]struct{})
+	type page struct{ guestAddr, relOffset uintptr }
+	var pages []page
+	for _, chunk := range memoryStore.SortedChunks() {
+		size, err := chunk.SizeBytes()
+		if err != nil {
+			return err
+		}
+		chunkStart := uintptr(chunk.Offset)
+		chunkEnd := chunkStart + uintptr(size)
+		pages = pages[:0]
+		for _, m := range mappings {
+			for off, end := max(chunkStart, m.Offset), min(chunkEnd, m.Offset+m.Size); off < end; {
+				guestAddr := m.BaseHostVirtAddr + off - m.Offset
+				pmdAddr := guestAddr &^ (pmdSize - 1)
+				if _, ok := seededPMDs[pmdAddr]; !ok {
+					seededPMDs[pmdAddr] = struct{}{}
+					pages = append(pages, page{guestAddr, off - chunkStart})
+				}
+				off += pmdAddr + pmdSize - guestAddr
+			}
+		}
+		if len(pages) == 0 {
+			continue
+		}
+		chunkAddr, _, release, err := memoryStore.AcquireUFFDChunk(chunkStart)
+		if err != nil {
+			return status.WrapError(err, "acquire backing chunk")
+		}
+		for _, p := range pages {
+			if err := h.copyRange(uffd, p.guestAddr, chunkAddr+p.relOffset, pageSize); err != nil {
+				release()
+				return err
+			}
+		}
+		release()
+	}
 	return nil
 }
 

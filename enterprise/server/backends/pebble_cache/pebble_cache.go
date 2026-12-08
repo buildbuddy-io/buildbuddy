@@ -67,6 +67,7 @@ var (
 	nameFlag                   = flag.String("cache.pebble.name", DefaultName, "The name used in reporting cache metrics and status.")
 	rootDirectoryFlag          = flag.String("cache.pebble.root_directory", "", "The root directory to store the database in.")
 	blockCacheSizeBytesFlag    = flag.Int64("cache.pebble.block_cache_size_bytes", DefaultBlockCacheSizeBytes, "How much ram to give the block cache")
+	blockCacheShardsFlag       = flag.Int("cache.pebble.block_cache_shards", 0, "Number of block cache shards, each with its own lock. 0 uses pebble's default of 4 * GOMAXPROCS at startup.")
 	maxInlineFileSizeBytesFlag = flag.Int64("cache.pebble.max_inline_file_size_bytes", DefaultMaxInlineFileSizeBytes, "Files smaller than this may be inlined directly into pebble")
 	minGCSFileSizeBytesFlag    = flag.Int64("cache.pebble.min_gcs_file_size_bytes", math.MaxInt64, "Files larger than this may be stored in gcs (0 is disabled).")
 	partitionsFlag             = flag.Slice("cache.pebble.partitions", []disk.Partition{}, "")
@@ -200,6 +201,7 @@ type Options struct {
 
 	MaxSizeBytes           int64
 	BlockCacheSizeBytes    int64
+	BlockCacheShards       int // 0 = pebble's default
 	MaxInlineFileSizeBytes int64
 
 	AtimeUpdateThreshold     *time.Duration
@@ -313,6 +315,9 @@ type PebbleCache struct {
 	oldMetrics       pebble.Metrics
 	metricsCollector *pebble.MetricsCollector
 
+	blockCache         *pebble.Cache
+	oldClockProMetrics pebble.ClockProStats
+
 	minGCSFileSizeBytes     int64
 	gcsTTLDays              int64
 	gcsAtimeUpdateThreshold time.Duration
@@ -395,6 +400,7 @@ func Register(env *real_environment.RealEnv) error {
 		Partitions:                  *partitionsFlag,
 		PartitionMappings:           *partitionMappingsFlag,
 		BlockCacheSizeBytes:         *blockCacheSizeBytesFlag,
+		BlockCacheShards:            *blockCacheShardsFlag,
 		MaxSizeBytes:                cache_config.MaxSizeBytes(),
 		MaxInlineFileSizeBytes:      *maxInlineFileSizeBytesFlag,
 		MinBytesAutoZstdCompression: minBytesAutoZstdCompression,
@@ -685,7 +691,12 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 	mc := &pebble.MetricsCollector{}
 	pebbleOptions := defaultPebbleOptions(mc, opts)
 	if opts.BlockCacheSizeBytes > 0 {
-		c := pebble.NewCache(opts.BlockCacheSizeBytes)
+		var c *pebble.Cache
+		if opts.BlockCacheShards > 0 {
+			c = pebble.NewCacheWithShards(opts.BlockCacheSizeBytes, opts.BlockCacheShards)
+		} else {
+			c = pebble.NewCache(opts.BlockCacheSizeBytes)
+		}
 		defer c.Unref()
 		pebbleOptions.Cache = c
 	}
@@ -779,6 +790,7 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 		bufferPool:                  bytebufferpool.VariableSize(CompressorBufSizeBytes),
 		minBytesAutoZstdCompression: *opts.MinBytesAutoZstdCompression,
 		metricsCollector:            mc,
+		blockCache:                  pebbleOptions.Cache,
 		includeMetadataSize:         opts.IncludeMetadataSize,
 		minGCSFileSizeBytes:         *opts.MinGCSFileSizeBytes,
 		gcsTTLDays:                  *opts.GCSTTLDays,
@@ -2647,11 +2659,8 @@ func (p *PebbleCache) deleteFileAndMetadata(ctx context.Context, key filestore.P
 		// Already deleted; see comment above.
 		break
 	case storageMetadata.GetGcsMetadata() != nil:
-		if !storageMetadata.GetGcsMetadata().GetShared() {
-			if err := p.fileStorer.DeleteStoredBlob(ctx, storageMetadata.GetGcsMetadata()); err != nil {
-				return err
-			}
-		}
+		// Let the GCS backstop deletion rule remove data from GCS.
+		break
 	default:
 		return status.FailedPreconditionErrorf("Unknown storage metadata type: %+v", storageMetadata)
 	}
@@ -3681,11 +3690,8 @@ func (e *partitionEvictor) deleteFile(rawKey []byte, key filestore.PebbleKey, gr
 	case storageMetadata.GetInlineMetadata() != nil:
 		break
 	case storageMetadata.GetGcsMetadata() != nil:
-		if !storageMetadata.GetGcsMetadata().GetShared() {
-			if err := e.fileStorer.DeleteStoredBlob(context.TODO(), storageMetadata.GetGcsMetadata()); err != nil {
-				return err
-			}
-		}
+		// Let the GCS backstop deletion rule remove data from GCS.
+		break
 	default:
 		return status.FailedPreconditionErrorf("Unknown storage metadata type: %+v", storageMetadata)
 	}
@@ -3738,6 +3744,10 @@ func (p *PebbleCache) updatePebbleMetrics() error {
 
 	p.metricsCollector.UpdateMetrics(m, om, p.name)
 	p.oldMetrics = *m
+
+	s := p.blockCache.ClockProStats()
+	pebble.UpdateBlockCacheMetrics(p.name, s, p.oldClockProMetrics)
+	p.oldClockProMetrics = s
 
 	return nil
 }

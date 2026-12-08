@@ -29,7 +29,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/persistentworker"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_util"
@@ -216,6 +215,9 @@ type taskRunner struct {
 	Container *container.TracedCommandContainer
 	// Workspace holds the data which is used by this runner.
 	Workspace *workspace.Workspace
+	// lazyInputs is whether the container fetches each input file when the
+	// task first reads it. The workspace directory has no input files then.
+	lazyInputs bool
 
 	// task is the current task assigned to the runner.
 	task *repb.ExecutionTask
@@ -339,8 +341,14 @@ func (r *taskRunner) DownloadInputs(ctx context.Context) error {
 		OutputPaths:        r.task.GetCommand().GetOutputPaths(),
 	}
 
-	if err := r.prepareVFS(ctx, layout); err != nil {
-		return err
+	if r.PlatformProperties.EnableVFS || r.lazyInputs {
+		// Unlike other "container" implementations, for Firecracker VFS is
+		// mounted inside the guest VM so we need to pass the layout information
+		// to the implementation. Firecracker also serves lazy inputs from the
+		// layout.
+		if vm, ok := r.Container.Delegate.(container.VM); ok {
+			vm.SetTaskFileSystemLayout(layout)
+		}
 	}
 	err = r.Workspace.DownloadInputs(ctx, layout)
 	if err != nil {
@@ -1333,7 +1341,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 		key.OciSeccompDisableNewUserns = execution_experiments.SeccompDisableNewUserNS.Get(ctx)
 	}
 
-	// If snapshot sharing is enabled, a firecracker VM can be cloned from the
+	// A firecracker VM can be cloned from a snapshot in the
 	// cache and does not rely on previous state set on the runner, so we can
 	// circumvent the runner pool. In fact we *should* circumvent the runner pool
 	// and create a new runner with data from the incoming task, which can be used
@@ -1341,8 +1349,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 	// (Ex. If runner A was created for branch `feature_one` and an incoming
 	// workload is for branch `feature_two`, we should create a new runner intended
 	// for `feature_two`, rather than reuse the runner for branch `feature_one`, which would be more stale
-	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType &&
-		snaputil.IsChunkedSnapshotSharingEnabled()
+	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType
 	if props.RecycleRunner && !snapshotEnabledRunner {
 		r := p.take(ctx, key)
 		if r != nil {
@@ -1388,23 +1395,28 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	if err != nil {
 		return nil, err
 	}
+	lazyInputs := lazyInputsEnabledForAction(ctx, props, st.GetExecutionTask())
+	if lazyInputs {
+		// Lazy inputs requires VEXT4. Ensure VFS is disabled
+		props.EnableVFS = false
+	}
 	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
-	var vfsPrefetchMode workspace.VFSPrefetchMode
-	if props.EnableVFS {
-		vfsPrefetchMode = workspace.VFSPrefetchMode(props.VFSPrefetchMode)
+	var inputPrefetchMode workspace.InputPrefetchMode
+	if props.EnableVFS || lazyInputs {
+		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
 	}
 	wsOpts := &workspace.Opts{
-		Preserve:        props.PreserveWorkspace,
-		CleanInputs:     props.CleanWorkspaceInputs,
-		CaseInsensitive: p.caseInsensitiveFS,
-		UseOverlayfs:    useOverlayfs,
-		UseVFS:          useHostVFS,
-		VFSPrefetchMode: vfsPrefetchMode,
+		Preserve:          props.PreserveWorkspace,
+		CleanInputs:       props.CleanWorkspaceInputs,
+		CaseInsensitive:   p.caseInsensitiveFS,
+		UseOverlayfs:      useOverlayfs,
+		UseVFS:            useHostVFS,
+		InputPrefetchMode: inputPrefetchMode,
 	}
 	// We only pool workspaces if all of these are true:
 	//  - The executor.workspace_pool.enabled experiment is on for the task.
 	//  - It's a "normal," ephemeral action workspace (non-FUSE, non-overlayfs,
-	//    non-recycled, not preserved).
+	//    non-recycled, not preserved, with its inputs on the host).
 	//  - It's a hardlinked workspace, not copy-on-write, with a file cache.
 	//    When the workspace returns to the pool, we only detect inputs that
 	//    the task added, removed or replaced, not inputs that it wrote to in
@@ -1421,7 +1433,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	//    the same rule as for runner recycling, since on a shared executor,
 	//    unrelated users can send anonymous tasks under one group.
 	if p.workspacePool != nil && execution_experiments.WorkspacePoolEnabled.Get(ctx) &&
-		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS &&
+		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS && !lazyInputs &&
 		!filecache.ClonesInputs(ctx) && p.env.GetFileCache() != nil &&
 		slices.Contains(workspacePoolIsolationTypes, platform.ContainerType(props.WorkloadIsolationType)) &&
 		(key.GetGroupId() != "" || container.AnonymousRecyclingEnabled()) {
@@ -1452,6 +1464,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 		PlatformProperties: props,
 		Container:          ctr,
 		Workspace:          ws,
+		lazyInputs:         lazyInputs,
 	}
 
 	p.mu.Lock()
@@ -1499,6 +1512,29 @@ func (p *pool) newContainer(ctx context.Context, props *platform.Properties, tas
 		return nil, err
 	}
 	return container.NewTracedCommandContainer(c), nil
+}
+
+func lazyInputsEnabledForAction(ctx context.Context, props *platform.Properties, task *repb.ExecutionTask) bool {
+	if props.WorkloadIsolationType != string(platform.FirecrackerContainerType) {
+		return false
+	}
+	if !execution_experiments.FirecrackerVEXT4LazyInputsEnabled.Get(ctx) {
+		return false
+	}
+	// TODO: support lazy inputs when preserve-workspace=true
+	if props.PreserveWorkspace {
+		return false
+	}
+	// TODO: eagerly fetch flag files, and enable for persistent workers
+	if _, ok := persistentworker.Key(props, task.GetCommand().GetArguments()); ok {
+		return false
+	}
+	// TODO: simplify how the CI runner is provisioned so that we can remove
+	// special cases like this.
+	if platform.IsCIRunner(task.GetCommand(), platform.GetProto(task.GetAction(), task.GetCommand())) {
+		return false
+	}
+	return true
 }
 
 func isOverlayfsEnabledForAction(ctx context.Context, props *platform.Properties) (bool, error) {
@@ -1693,9 +1729,11 @@ func (p *pool) remove(r *taskRunner) {
 
 func (p *pool) finalize(ctx context.Context, r *taskRunner) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.remove(r)
-	r.RemoveInBackground(ctx)
+	p.mu.Unlock()
+	if err := r.RemoveWithTimeout(ctx); err != nil {
+		log.CtxErrorf(ctx, "Failed to remove runner %s: %s", r, err)
+	}
 }
 
 // TryRecycle either adds r back to the pool if appropriate, or removes it,
@@ -1749,8 +1787,7 @@ func (p *pool) TryRecycle(ctx context.Context, r interfaces.Runner, finishedClea
 	// Don't add snapshot enabled runners back to the pool because we don't need
 	// the pool logic for them. Just save the snapshot with `Container.Pause`,
 	// which also removes the container.
-	snapshotEnabledRunner := platform.ContainerType(cr.PlatformProperties.WorkloadIsolationType) == platform.FirecrackerContainerType &&
-		snaputil.IsChunkedSnapshotSharingEnabled()
+	snapshotEnabledRunner := platform.ContainerType(cr.PlatformProperties.WorkloadIsolationType) == platform.FirecrackerContainerType
 	if snapshotEnabledRunner {
 		if err := cr.Container.Pause(ctx); err != nil {
 			// TODO(vanja) maybe recycled should be set to true here?

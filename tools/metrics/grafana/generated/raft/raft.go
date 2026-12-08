@@ -566,14 +566,25 @@ func evictionRow() *dashboard.RowBuilder {
 				ShowLegend(false)).
 			WithTarget(q("sum(increase(buildbuddy_raft_eviction_errors{region=\"${region}\", namespace=\"${namespace}\"}[${window}]))", "__auto").
 				RefId("A"))).
-		WithPanel(ts("Eviction sample queue length", dash.UnitShort).
-			WithTarget(q("sum by (partition_id) (avg_over_time(buildbuddy_raft_eviction_samples_chan_size{region=\"${region}\", job=\"metadata-server\"}[${window}]))", "__auto").
+		WithPanel(ts("Atime index built", "").
+			Description("0 while any node is still building the partition's index").
+			WithTarget(q("min by (partition_id) (buildbuddy_raft_atime_index_built{region=\"${region}\", namespace=\"${namespace}\"})", "{{partition_id}}").
 				RefId("A"))).
-		WithPanel(ts("Eviction resample latency", dash.UnitMicroseconds).
-			WithTarget(q("histogram_quantile(${quantile}, sum(rate(buildbuddy_remote_cache_pebble_cache_eviction_resample_latency_usec_bucket{region=\"${region}\", cache_name=\"raft\", namespace=\"${namespace}\"}[${window}])) by (le, partition_id))", "__auto").
+		WithPanel(ts("Atime index missing entries repaired", "").
+			Description("Should stay at zero once the index is built").
+			WithTarget(q("sum by (partition_id) (increase(buildbuddy_raft_atime_index_missing_entries_repaired{region=\"${region}\", namespace=\"${namespace}\"}[${window}]))", "{{partition_id}}").
 				RefId("A"))).
-		WithPanel(ts("Eviction evict latency", dash.UnitMicroseconds).
-			WithTarget(q("histogram_quantile(${quantile}, sum(rate(buildbuddy_remote_cache_pebble_cache_eviction_evict_latency_usec_bucket{region=\"${region}\", cache_name=\"raft\", namespace=\"${namespace}\"}[${window}])) by (le, partition_id))", "__auto").
+		WithPanel(ts("Atime index size", dash.UnitBytes).
+			WithTarget(q("sum by (partition_id) (buildbuddy_raft_atime_index_size_bytes{region=\"${region}\", namespace=\"${namespace}\"})", "{{partition_id}}").
+				RefId("A"))).
+		WithPanel(ts("Atime index seek duration", dash.UnitMicroseconds).
+			WithTarget(q("histogram_quantile(${quantile}, sum(rate(buildbuddy_raft_atime_index_seek_duration_usec_bucket{region=\"${region}\", namespace=\"${namespace}\"}[${window}])) by (le, partition_id))", "__auto").
+				RefId("A"))).
+		WithPanel(ts("Atime index orphans deleted", "").
+			WithTarget(q("sum by (partition_id) (rate(buildbuddy_raft_atime_index_orphans_deleted{region=\"${region}\", namespace=\"${namespace}\"}[${window}]))", "{{partition_id}}").
+				RefId("A"))).
+		WithPanel(ts("Atime index entries without a range", "").
+			WithTarget(q("sum by (partition_id) (increase(buildbuddy_raft_atime_index_entries_without_range{region=\"${region}\", namespace=\"${namespace}\"}[${window}]))", "{{partition_id}}").
 				RefId("A"))).
 		WithPanel(ts("Disk Cache Avg Last Evicted Age ", dash.UnitSeconds).
 			Description("Avg age of last item evicted").

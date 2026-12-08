@@ -64,6 +64,7 @@ go_deps.module_override(
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_jailer.patch",
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_cgroup.patch",
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_extra_args.patch",
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_huge_pages.patch",
     ],
     path = "github.com/firecracker-microvm/firecracker-go-sdk",
 )
@@ -85,6 +86,14 @@ go_deps.module_override(
     patch_strip = 1,
     patches = ["@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_mattn_go_sqlite3.patch"],
     path = "github.com/mattn/go-sqlite3",
+)
+go_deps.module_override(
+    patch_strip = 1,
+    patches = [
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_block_cache_shards.patch",
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_clockpro_stats.patch",
+    ],
+    path = "github.com/cockroachdb/pebble",
 )
 go_deps.module_override(
     patch_strip = 1,

@@ -27,7 +27,6 @@ import (
 
 func setupEnv(t *testing.T) *testenv.TestEnv {
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 
 	env := testenv.GetTestEnv(t)
 	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 100_000, false)

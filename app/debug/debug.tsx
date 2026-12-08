@@ -3,8 +3,6 @@ import React from "react";
 import Button from "../components/button/button";
 import UserPreferences from "../preferences/preferences";
 
-console.log("TIP: run toggleDebugMenu() to show quick preference toggles.");
-
 const DEBUG_MENU_ENABLED_LOCALSTORAGE_KEY = "show-debug-menu";
 const ENABLED_CHANGE_EVENT_NAME = "buildbuddy-debug-menu-preference-changed";
 
@@ -27,6 +25,7 @@ export default class DebugMenu extends React.Component<DebugMenuProps, State> {
   };
 
   componentDidMount() {
+    console.log("TIP: run toggleDebugMenu() to show quick preference toggles.");
     window.addEventListener("storage", this.handleStorage);
     window.addEventListener(ENABLED_CHANGE_EVENT_NAME, this.handleDebugPanelPreferenceChanged);
   }

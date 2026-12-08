@@ -167,10 +167,6 @@ func (l *FileCacheLoader) currentSnapshotVersion(ctx context.Context, key *fcpb.
 }
 
 func gitRefs(task *repb.ExecutionTask) (branchRef string, fallbackRefs []string) {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return "", nil
-	}
-
 	// NOTE: keep these names in sync with workflow service
 	branchRef = getEnv(task, "GIT_BRANCH")
 	baseBranch := getEnv(task, "GIT_BASE_BRANCH")
@@ -399,9 +395,8 @@ type CacheSnapshotOptions struct {
 	InitrdImagePath     string
 	MemSnapshotPath     string
 
-	// TODO: remove these in favor of a single rootfs.
+	// TODO: remove this in favor of a single rootfs.
 	ContainerFSPath string
-	ScratchFSPath   string
 
 	// Labeled map of chunked artifacts backed by copy_on_write.COWStore storage.
 	ChunkedFiles map[string]*copy_on_write.COWStore
@@ -444,7 +439,6 @@ func enumerateFiles(snapOpts *CacheSnapshotOptions) []string {
 		snapOpts.InitrdImagePath,
 		snapOpts.MemSnapshotPath,
 		snapOpts.ContainerFSPath,
-		snapOpts.ScratchFSPath,
 	} {
 		if p != "" {
 			out = append(out, p)
@@ -519,25 +513,21 @@ func (l *FileCacheLoader) getSnapshot(ctx context.Context, key *fcpb.SnapshotKey
 	// will point to a more updated snapshot than the remote manifest.
 	// Note that if platform.SnapshotReadPolicy=newest, the master snapshot is
 	// never cached locally.
-	if *snaputil.EnableLocalSnapshotSharing {
-		supportsRemoteFallback := opts.SupportsRemoteChunks && *snaputil.EnableRemoteSnapshotSharing
-		manifest, err := l.GetLocalManifest(ctx, key, supportsRemoteFallback)
-		if err == nil {
-			if l.ValidateSnapshot(ctx, manifest, key, opts, false /*isRemote*/, isFallback) {
-				log.CtxInfof(ctx, "Using local manifest for key %s", key)
-				return manifest, snaputil.ChunkSourceLocalFilecache, nil
-			}
-		} else {
-			log.CtxInfof(ctx, "Failed to get local manifest for key %s: %s", key, err)
-			if !opts.SupportsRemoteManifest || !*snaputil.EnableRemoteSnapshotSharing {
-				return nil, snaputil.ChunkSourceUnmapped, err
-			}
+	supportsRemoteFallback := opts.SupportsRemoteChunks && *snaputil.EnableRemoteSnapshotSharing
+	manifest, err := l.GetLocalManifest(ctx, key, supportsRemoteFallback)
+	if err == nil {
+		if l.ValidateSnapshot(ctx, manifest, key, opts, false /*isRemote*/, isFallback) {
+			log.CtxInfof(ctx, "Using local manifest for key %s", key)
+			return manifest, snaputil.ChunkSourceLocalFilecache, nil
 		}
-		// If local snapshot is not valid or couldn't be found, fallback to
-		// fetching a remote snapshot.
-	} else if !opts.SupportsRemoteManifest {
-		return nil, snaputil.ChunkSourceUnmapped, status.InternalErrorf("invalid state: EnableLocalSnapshotSharing=false and SupportsRemoteManifest=false")
+	} else {
+		log.CtxInfof(ctx, "Failed to get local manifest for key %s: %s", key, err)
+		if !opts.SupportsRemoteManifest || !*snaputil.EnableRemoteSnapshotSharing {
+			return nil, snaputil.ChunkSourceUnmapped, err
+		}
 	}
+	// If local snapshot is not valid or couldn't be found, fallback to
+	// fetching a remote snapshot.
 
 	if opts.ReadPolicy == platform.ReadLocalSnapshotOnly {
 		return nil, snaputil.ChunkSourceUnmapped, status.NotFoundErrorf("local manifest not found")
@@ -908,30 +898,9 @@ func (l *FileCacheLoader) CacheSnapshot(ctx context.Context, key *fcpb.SnapshotK
 			ctx := egCtx
 			// This should be the name of the file - i.e. "initrd.cpio", "vmstate.snap", "vmlinux"
 			fileType := filepath.Base(filePath)
-			var d *repb.Digest
-			if snaputil.IsChunkedSnapshotSharingEnabled() {
-				var err error
-				d, err = fileDigest(filePath)
-				if err != nil {
-					return err
-				}
-			} else {
-				// If snapshot sharing is disabled, don't compute the digest for the
-				// file because it is costly. Because the runner ID is in the key
-				// when snapshot sharing is disabled,  we don't need to worry about
-				// multiple runners trying to access the same key simultaneously
-				gid, err := getCacheNamespace(ctx, l.env)
-				if err != nil {
-					return err
-				}
-				info, err := os.Stat(filePath)
-				if err != nil {
-					return err
-				}
-				d = &repb.Digest{
-					Hash:      hashStrings(gid, key.InstanceName, key.PlatformHash, key.ConfigurationHash, key.RunnerId, fileType),
-					SizeBytes: info.Size(),
-				}
+			d, err := fileDigest(filePath)
+			if err != nil {
+				return err
 			}
 			out.Digest = d
 			if _, err := snaputil.Cache(ctx, l.env.GetFileCache(), l.env.GetByteStreamClient(), opts.CacheSnapshotRemotely, opts.CacheSnapshotLocally, d, key.InstanceName, filePath, fileType, opts.GroupID); err != nil {

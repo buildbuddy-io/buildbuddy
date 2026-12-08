@@ -118,6 +118,7 @@ apt.install(
         # executor packages
         "tini",
         "coreutils",
+        "bash",
         "grep",
         "tar",
         "dash",
@@ -136,7 +137,7 @@ apt.install(
     ],
 )
 
-DOCKER_VERSION = "5:29.10.0-1~debian.13~trixie"
+DOCKER_VERSION = "5:29.10.1-1~debian.13~trixie"
 
 CONTAINERD_DEB_VERSION = "2.4.2-4~debian.13~trixie"
 

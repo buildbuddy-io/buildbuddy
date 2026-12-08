@@ -473,7 +473,9 @@ func (sm *Replica) installPreparedTransaction(txid []byte, txn pebble.Batch, loc
 	sm.acquireLocks(txn, txid)
 
 	if lockMappedRange {
-		sm.mappedRangeLockingTXID = txid
+		// Copy: txid may alias a pebble iterator's key buffer, which is reused
+		// after the iterator moves.
+		sm.mappedRangeLockingTXID = bytes.Clone(txid)
 	}
 
 	sm.prepared[string(txid)] = txn
@@ -713,6 +715,7 @@ func (sm *Replica) clearInMemoryReplicaState() {
 	}
 	sm.prepared = make(map[string]pebble.Batch)
 	sm.lockedKeys = make(map[string][]byte)
+	sm.mappedRangeLockingTXID = nil
 	sm.lastAppliedIndex = 0
 }
 
@@ -2177,11 +2180,35 @@ func readDataFromReader(r *bufio.Reader) (io.Reader, int64, error) {
 	return io.LimitReader(r, count), count, nil
 }
 
-func (sm *Replica) saveRangeData(w io.Writer, snap *pebble.Snapshot) error {
-	sm.rangeMu.RLock()
-	rd := sm.rangeDescriptor
-	sm.rangeMu.RUnlock()
+// rangeDescriptorFromSnapshot reads the range descriptor stored in snap. It
+// returns nil if the descriptor is not set.
+func (sm *Replica) rangeDescriptorFromSnapshot(snap *pebble.Snapshot) (*rfpb.RangeDescriptor, error) {
+	buf, closer, err := snap.Get(sm.replicaLocalKey(constants.LocalRangeKey))
+	if err == pebble.ErrNotFound {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+	if len(buf) == 0 {
+		return nil, nil
+	}
+	rd := &rfpb.RangeDescriptor{}
+	if err := proto.Unmarshal(buf, rd); err != nil {
+		return nil, status.InternalErrorf("[%s] failed to unmarshal range descriptor from snapshot: %s", sm.name(), err)
+	}
+	return rd, nil
+}
 
+// saveRangeData writes the data in the range descriptor stored in snap. It
+// doesn't use the in-memory descriptor, which can change after snap is taken
+// because SaveSnapshot runs concurrently with Update.
+func (sm *Replica) saveRangeData(w io.Writer, snap *pebble.Snapshot) error {
+	rd, err := sm.rangeDescriptorFromSnapshot(snap)
+	if err != nil {
+		return err
+	}
 	if rd == nil {
 		sm.log.Warningf("No range descriptor set; not snapshotting range data")
 		return nil

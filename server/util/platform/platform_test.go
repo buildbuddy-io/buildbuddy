@@ -82,7 +82,7 @@ func TestParse_Arch(t *testing.T) {
 	assert.Equal(t, "amd64", platformProps.Arch)
 }
 
-func TestParse_VFSPrefetchMode(t *testing.T) {
+func TestParse_InputPrefetchMode(t *testing.T) {
 	for _, testCase := range []struct {
 		name          string
 		value         string
@@ -91,7 +91,7 @@ func TestParse_VFSPrefetchMode(t *testing.T) {
 	}{
 		{
 			name:          "default",
-			expectedValue: VFSPrefetchModeAll,
+			expectedValue: InputPrefetchModeAll,
 		},
 		{
 			name:      "prefetch",
@@ -100,13 +100,13 @@ func TestParse_VFSPrefetchMode(t *testing.T) {
 		},
 		{
 			name:          "all",
-			value:         VFSPrefetchModeAll,
-			expectedValue: VFSPrefetchModeAll,
+			value:         InputPrefetchModeAll,
+			expectedValue: InputPrefetchModeAll,
 		},
 		{
 			name:          "none",
-			value:         VFSPrefetchModeNone,
-			expectedValue: VFSPrefetchModeNone,
+			value:         InputPrefetchModeNone,
+			expectedValue: InputPrefetchModeNone,
 		},
 		{
 			name:      "invalid",
@@ -118,7 +118,7 @@ func TestParse_VFSPrefetchMode(t *testing.T) {
 			platformProto := &repb.Platform{}
 			if testCase.value != "" {
 				platformProto.Properties = append(platformProto.Properties, &repb.Platform_Property{
-					Name:  VFSPrefetchModePropertyName,
+					Name:  InputPrefetchModePropertyName,
 					Value: testCase.value,
 				})
 			}
@@ -128,7 +128,7 @@ func TestParse_VFSPrefetchMode(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, testCase.expectedValue, properties.VFSPrefetchMode)
+			require.Equal(t, testCase.expectedValue, properties.InputPrefetchMode)
 		})
 	}
 }

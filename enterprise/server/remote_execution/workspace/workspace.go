@@ -141,11 +141,11 @@ type dirFingerprint struct {
 	gid        uint32
 }
 
-type VFSPrefetchMode string
+type InputPrefetchMode string
 
 const (
-	VFSPrefetchModeAll  VFSPrefetchMode = platform.VFSPrefetchModeAll
-	VFSPrefetchModeNone VFSPrefetchMode = platform.VFSPrefetchModeNone
+	InputPrefetchModeAll  InputPrefetchMode = platform.InputPrefetchModeAll
+	InputPrefetchModeNone InputPrefetchMode = platform.InputPrefetchModeNone
 )
 
 type Opts struct {
@@ -162,8 +162,8 @@ type Opts struct {
 	// UseVFS specifies whether the workspace should use a FUSE virtual file
 	// system to serve CAS artifacts and scratch files.
 	UseVFS bool
-	// VFSPrefetchMode controls whether VFS inputs are prefetched.
-	VFSPrefetchMode VFSPrefetchMode
+	// InputPrefetchMode controls whether VFS inputs are prefetched.
+	InputPrefetchMode InputPrefetchMode
 	// Pool, if set, lets this workspace start from the directory of a
 	// finished task with a similar input tree, and lets ReturnToPool keep this
 	// workspace's directory for later tasks. Workspaces are only reused within
@@ -173,8 +173,8 @@ type Opts struct {
 
 // New creates a new workspace directly under the given parent directory.
 func New(env environment.Env, parentDir string, opts *Opts) (*Workspace, error) {
-	if opts.VFSPrefetchMode != "" && opts.VFSPrefetchMode != VFSPrefetchModeAll && opts.VFSPrefetchMode != VFSPrefetchModeNone {
-		return nil, status.InvalidArgumentErrorf("invalid VFS prefetch mode %q", opts.VFSPrefetchMode)
+	if opts.InputPrefetchMode != "" && opts.InputPrefetchMode != InputPrefetchModeAll && opts.InputPrefetchMode != InputPrefetchModeNone {
+		return nil, status.InvalidArgumentErrorf("invalid input prefetch mode %q", opts.InputPrefetchMode)
 	}
 	dirPerms := fs.FileMode(0777)
 	var rootDir string
@@ -384,9 +384,9 @@ func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileS
 		}
 	}
 
-	vfsPrefetchMode := ws.Opts.VFSPrefetchMode
-	usesVFS := ws.vfs != nil || vfsPrefetchMode != ""
-	if vfsPrefetchMode == VFSPrefetchModeNone {
+	inputPrefetchMode := ws.Opts.InputPrefetchMode
+	usesVFS := ws.vfs != nil || inputPrefetchMode != ""
+	if inputPrefetchMode == InputPrefetchModeNone {
 		layout.InputFetcher = nil
 		ws.treeFetcher = nil
 		if ws.vfs != nil {
@@ -785,7 +785,7 @@ func (ws *Workspace) TaskFinished() (*dirtools.TransferInfo, error) {
 	tf := ws.treeFetcher
 	ws.mu.Unlock()
 	if tf == nil {
-		if ws.Opts.VFSPrefetchMode == VFSPrefetchModeNone {
+		if ws.Opts.InputPrefetchMode == InputPrefetchModeNone {
 			return &dirtools.TransferInfo{}, nil
 		}
 		return nil, status.FailedPreconditionError("tree fetcher not set")

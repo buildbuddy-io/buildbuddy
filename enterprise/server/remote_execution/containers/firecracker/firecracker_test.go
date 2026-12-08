@@ -83,6 +83,7 @@ import (
 	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
+	dto "github.com/prometheus/client_model/go"
 )
 
 const (
@@ -120,7 +121,9 @@ var (
 	testBazelBuild = flag.Bool("test_bazel_build", false, "Whether to test a bazel build.")
 	filecacheDir   = flag.String("persistent_filecache_dir", "", "Filecache directory to be used across test runs.")
 
-	skipDockerTests = flag.Bool("skip_docker_tests", false, "Whether to skip docker-in-firecracker tests")
+	genericPoolBenchmarkConcurrency = flag.Int("generic_pool_benchmark_concurrency", 4, "Concurrent actions in BenchmarkFirecrackerGenericSnapshotPool.")
+	genericPoolBenchmarkSize        = flag.Int("generic_pool_benchmark_size", 2, "Maximum idle plus restoring VMs in the benchmark pool.")
+	skipDockerTests                 = flag.Bool("skip_docker_tests", false, "Whether to skip docker-in-firecracker tests")
 )
 
 var (
@@ -465,13 +468,60 @@ func TestFirecrackerRunSimple(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
 
 	assertCommandResult(t, expectedResult, res)
+}
+
+func TestFirecrackerVMLogs(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	cfg := getExecutorConfig(t)
+	for _, uploadOnSuccess := range []bool{true, false} {
+		t.Run(fmt.Sprintf("upload_on_success=%t", uploadOnSuccess), func(t *testing.T) {
+			flags.Set(t, "executor.firecracker_upload_vm_logs_on_success", uploadOnSuccess)
+			for _, tc := range []struct {
+				name      string
+				args      []string
+				exitCode  int
+				wantError bool
+			}{
+				{name: "success", args: []string{"sh", "-c", "echo stdout; echo stderr >&2"}},
+				{name: "nonzero exit", args: []string{"sh", "-c", "exit 7"}, exitCode: 7},
+				{name: "execution error", args: []string{"/nonexistent-command"}, wantError: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					workDir := testfs.MakeTempDir(t)
+					c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, firecracker.ContainerOpts{
+						ContainerImage: busyboxImage, ExecutorConfig: cfg,
+						VMConfiguration: &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 256, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_OFF},
+					})
+					require.NoError(t, err)
+					result := c.Run(ctx, &repb.Command{Arguments: tc.args}, workDir, oci.Credentials{})
+					require.NoError(t, c.Remove(context.Background()))
+					if tc.wantError {
+						require.Error(t, result.Error)
+					} else {
+						require.NoError(t, result.Error)
+						require.Equal(t, tc.exitCode, result.ExitCode)
+					}
+					if uploadOnSuccess || tc.wantError || tc.exitCode != 0 {
+						assert.NotEmpty(t, result.AuxiliaryLogs["vm_log_tail.txt"])
+					} else {
+						assert.NotContains(t, result.AuxiliaryLogs, "vm_log_tail.txt")
+					}
+					if tc.name == "success" {
+						assert.Equal(t, "stdout\n", string(result.Stdout))
+						assert.Equal(t, "stderr\n", string(result.Stderr))
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestFirecrackerRunVFS(t *testing.T) {
@@ -514,6 +564,7 @@ func TestFirecrackerRunVFS(t *testing.T) {
 	})
 
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	require.Equal(t, 0, res.ExitCode)
 	require.Equal(t, inputContents, res.Stdout)
@@ -560,6 +611,108 @@ func TestFirecrackerRunVFSDownloadError(t *testing.T) {
 	})
 
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
+	require.True(t, status.IsFailedPreconditionError(res.Error), "%v", res.Error)
+	require.Equal(t, commandutil.NoExitCode, res.ExitCode)
+	require.Contains(t, string(res.Stderr), "Input/output error")
+}
+
+func TestFirecrackerRun_LazyInputs_ServesInputsAndCopiesOutputs(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, inputResource, inputContents)
+	require.NoError(t, err)
+	cmd := &repb.Command{
+		Arguments:   []string{"sh", "-c", "cat input.txt; printf result > out/result.txt; printf ignored > ignored.txt"},
+		OutputFiles: []string{"out/result.txt"},
+	}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	// There's no prefetcher, so the container downloads the input when the
+	// guest reads it.
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+		OutputFiles: cmd.GetOutputFiles(),
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, res.Error)
+	require.Equal(t, 0, res.ExitCode)
+	require.Equal(t, inputContents, res.Stdout)
+	require.Equal(t, "result", testfs.ReadFileAsString(t, workDir, "out/result.txt"))
+	// The input never reaches the workspace directory, and only the declared
+	// outputs are copied back to it.
+	_, err = os.Stat(filepath.Join(workDir, "input.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(filepath.Join(workDir, "ignored.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	// The input isn't in the cache, and the command ignores the read error and
+	// exits successfully. The result must still have the download error.
+	inputResource, _ := testdigest.RandomCASResourceBuf(t, 32)
+	cmd := &repb.Command{Arguments: []string{"sh", "-c", "cat input.txt || true"}}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
 	require.True(t, status.IsFailedPreconditionError(res.Error), "%v", res.Error)
 	require.Equal(t, commandutil.NoExitCode, res.ExitCode)
 	require.Contains(t, string(res.Stderr), "Input/output error")
@@ -686,6 +839,7 @@ func TestFirecrackerRunWithColdImageCache(t *testing.T) {
 	// Run the full lifecycle, which must pull and convert the image before the VM
 	// can start.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	assertCommandResult(t, expectedResult, res)
 
@@ -1509,24 +1663,32 @@ func TestFirecracker_LocalSnapshotSharing_DontResave_RemoteChunkFallback(t *test
 }
 
 func TestFirecracker_SnapshotSave_ACWriteCapability(t *testing.T) {
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
 	for _, tc := range []struct {
-		name         string
-		capabilities []cappb.Capability
-		anonymous    bool
-		malformedJWT bool
-		skipRemote   bool
-		wantRemote   bool
+		name                   string
+		capabilities           []cappb.Capability
+		anonymous              bool
+		malformedJWT           bool
+		skipRemote             bool
+		requireACWriteForLocal bool
+		wantLocal              bool
+		wantRemote             bool
 	}{
-		{name: "CAS-only key", capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}, wantRemote: false},
-		{name: "Read only key", capabilities: []cappb.Capability{}, wantRemote: false},
-		{name: "AC write key", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, wantRemote: true},
-		{name: "quota still applies", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, skipRemote: true},
-		{name: "anonymous", anonymous: true, wantRemote: false},
-		{name: "malformed JWT", malformedJWT: true, wantRemote: false},
+		{name: "CAS-only key", capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}, wantLocal: true},
+		{name: "Read only key", wantLocal: true},
+		{name: "AC write key", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, wantLocal: true, wantRemote: true},
+		{name: "quota still applies", capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, skipRemote: true, wantLocal: true},
+		{name: "anonymous", anonymous: true, wantLocal: true},
+		{name: "malformed JWT", malformedJWT: true, wantLocal: true},
+		{name: "local check with CAS-only key", requireACWriteForLocal: true, capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}},
+		{name: "local check with AC write key", requireACWriteForLocal: true, capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE}, wantLocal: true, wantRemote: true},
+		{name: "local check with anonymous caller", requireACWriteForLocal: true, anonymous: true},
+		{name: "local check with malformed JWT", requireACWriteForLocal: true, malformedJWT: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.requireACWriteForLocal {
+				flags.Set(t, "executor.firecracker_require_ac_write_for_local_snapshots", true)
+			}
 			ctx := context.Background()
 			env := getTestEnv(ctx, t, envOpts{})
 			workDir := testfs.MakeTempDir(t)
@@ -1577,9 +1739,7 @@ func TestFirecracker_SnapshotSave_ACWriteCapability(t *testing.T) {
 			require.NoError(t, c.Pause(saveCtx))
 			stats := c.PostCompletionStats().GetFirecrackerPostExecStats()
 			assert.Equal(t, tc.wantRemote, stats.GetSnapshotSavedRemotely())
-			// Only remote snapshot saves require AC write; local saves are
-			// left as requested by the user.
-			assert.True(t, stats.GetSnapshotSavedLocally())
+			assert.Equal(t, tc.wantLocal, stats.GetSnapshotSavedLocally())
 		})
 	}
 }
@@ -2104,11 +2264,6 @@ func TestFirecracker_SnapshotSharing_UniversalFallback(t *testing.T) {
 }
 
 func TestFirecracker_SnapshotSharing_UniversalFallback_SavePolicy(t *testing.T) {
-	// Disable local snapshot sharing with filecache to simplify the setup.
-	// We're testing remote cache behavior, so there's no need to also write snapshots to the local filecache,
-	// especially because we'd need to clear it to guarantee we're hitting the remote cache.
-	flags.Set(t, "executor.enable_local_snapshot_sharing", false)
-
 	for _, tc := range []struct {
 		name                    string
 		expireUniversalSnapshot bool
@@ -2165,6 +2320,11 @@ func TestFirecracker_SnapshotSharing_UniversalFallback_SavePolicy(t *testing.T) 
 
 			rootDir := testfs.MakeTempDir(t)
 			run := func(name, branch, expectedLogs string) {
+				// We're testing remote cache behavior, so start each run with an
+				// empty filecache. Otherwise the run could resume from a snapshot
+				// that an earlier run saved locally.
+				env.SetFileCache(newTestFileCache(ctx, t, testfs.MakeTempDir(t), fileCacheSize))
+
 				workDir := testfs.MakeDirAll(t, rootDir, name)
 				opts := firecracker.ContainerOpts{
 					ContainerImage:         busyboxImage,
@@ -2827,9 +2987,6 @@ func TestFirecrackerSnapshotVersioning(t *testing.T) {
 }
 
 func TestFirecracker_RemoteSnapshotSharing_CacheProxy(t *testing.T) {
-	// Disable local snapshot sharing with filecache to simplify the setup.
-	flags.Set(t, "executor.enable_local_snapshot_sharing", false)
-
 	// Enable cache proxy cluster-local snapshot storage
 	flags.Set(t, "executor.store_snapshots_in_local_cluster_only", true)
 
@@ -2896,6 +3053,12 @@ func TestFirecracker_RemoteSnapshotSharing_CacheProxy(t *testing.T) {
 	// other shapsnot artifacts should only be cached in the proxy.
 	remoteCacheStats := env.GetCache().(*disk_cache.DiskCache).Statusz(ctx)
 	require.Contains(t, remoteCacheStats, "Items: 1")
+
+	// Clear the local filecache to force the snapshot to be fetched from the
+	// proxy.
+	filecacheRoot2 := testfs.MakeDirAll(t, cfg.JailerRoot, "filecache2")
+	fc2 := newTestFileCache(ctx, t, filecacheRoot2, fileCacheSize)
+	env.SetFileCache(fc2)
 
 	// Make sure we can start from a snapshot fetched from the proxy
 	err = vm.Unpause(ctx)
@@ -3136,8 +3299,8 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatalf("error: %s", res.Error)
 	}
@@ -3157,48 +3320,26 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 	if workspaceFSU == nil {
 		assert.Fail(t, "/workspace disk usage was not reported")
 	} else {
-		expectedWorkspaceDev := "/dev/vdc"
-		if snaputil.IsChunkedSnapshotSharingEnabled() {
-			expectedWorkspaceDev = "/dev/vdb"
-		}
-
 		assert.Equal(t, "ext4", workspaceFSU.GetFstype())
-		assert.True(t, workspaceFSU.GetSource() == expectedWorkspaceDev,
-			"unexpected workspace mount source %s", workspaceFSU.GetSource(),
-		)
+		assert.Equal(t, "/dev/vdb", workspaceFSU.GetSource(), "workspace mount source")
 		assert.InDelta(
 			t, workspaceFSU.GetUsedBytes(),
 			// Expected size is twice the input size, since we duplicate the inputs.
 			2*workspaceDirSize,
 			10_000_000,
 			"used workspace disk size")
-		expectedTotalSize := ext4.MinDiskImageSizeBytes + workspaceDirSize + workspaceDiskSlackSpaceBytes
-		// 5% of blocks are reserved.
-		expectedTotalSize = int64(float64(expectedTotalSize) * 0.95)
-		assert.InDelta(
-			t, expectedTotalSize, workspaceFSU.GetTotalBytes(),
-			40_000_000,
-			"total workspace disk size (expected %d)", expectedTotalSize)
+		// With VEXT4, the disk has room for the workspace plus the slack
+		// space, plus up to 16 MiB that the kernel reserves. The size is then
+		// rounded up to a whole number of block groups (128 MiB each).
+		minTotalSize := workspaceDirSize + workspaceDiskSlackSpaceBytes
+		assert.GreaterOrEqual(t, workspaceFSU.GetTotalBytes(), minTotalSize, "total workspace disk size")
+		assert.Less(t, workspaceFSU.GetTotalBytes(), minTotalSize+160_000_000, "total workspace disk size")
 	}
 	if rootFSU == nil {
 		assert.Fail(t, "root (/) disk usage was not reported")
-	} else if snaputil.IsChunkedSnapshotSharingEnabled() {
+	} else {
 		assert.Equal(t, "ext4", rootFSU.GetFstype())
 		assert.Equal(t, "/dev/vda", rootFSU.GetSource())
-	} else {
-		assert.Equal(t, "overlay", rootFSU.GetFstype())
-		assert.Equal(t, "overlayfs:/scratch/bbvmroot", rootFSU.GetSource())
-		const approxInitialScratchDiskSizeBytes = 38e6
-		assert.InDelta(
-			t, approxInitialScratchDiskSizeBytes+scratchTestFileSizeBytes,
-			rootFSU.GetUsedBytes(),
-			20_000_000,
-			"used scratch disk size")
-		assert.InDelta(
-			t, 1_000_000*opts.VMConfiguration.ScratchDiskSizeMb+ext4.MinDiskImageSizeBytes+approxInitialScratchDiskSizeBytes,
-			rootFSU.GetTotalBytes(),
-			20_000_000,
-			"total scratch disk size")
 	}
 
 	assertCommandResult(t, expectedResult, res)
@@ -3331,8 +3472,8 @@ func TestFirecrackerRunWithNetwork(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Run will handle the full lifecycle: no need to call Remove() here.
 			res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			if res.Error != nil {
 				t.Fatal(res.Error)
 			}
@@ -3382,8 +3523,8 @@ func TestFirecrackerRunWithoutNetwork(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Run will handle the full lifecycle: no need to call Remove() here.
 			res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			if res.Error != nil {
 				t.Fatal(res.Error)
 			}
@@ -3439,6 +3580,7 @@ func TestFirecrackerLoopback(t *testing.T) {
 			require.NoError(t, err)
 
 			res := c.Run(ctx, &repb.Command{Arguments: []string{"sh", "-c", script}}, workDir, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			require.NoError(t, res.Error)
 			assert.Equal(t, 0, res.ExitCode, "stdout: %s\nstderr: %s", res.Stdout, res.Stderr)
 		})
@@ -3472,6 +3614,7 @@ func TestFirecrackerResolvConf(t *testing.T) {
 	require.NoError(t, err)
 
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 
 	assert.Equal(t, 0, res.ExitCode)
@@ -3582,6 +3725,7 @@ func TestFirecrackerRunWithNetworkPooling(t *testing.T) {
 		c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 		require.NoError(t, err)
 		res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+		require.NoError(t, c.Remove(context.Background()))
 		require.NoError(t, err)
 		assert.Equal(t, 0, res.ExitCode)
 		assert.Contains(t, string(res.Stdout), "64 bytes from "+googleDNS)
@@ -3627,6 +3771,7 @@ func TestFirecrackerRunWithNetworkPooling_MixedNetworkModes(t *testing.T) {
 		cmd := &repb.Command{Arguments: []string{"sh", "-c", "true"}}
 		c := newContainer(fcpb.NetworkMode_NETWORK_MODE_LOCAL)
 		res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+		require.NoError(t, c.Remove(context.Background()))
 		require.NoError(t, res.Error)
 		require.Equal(t, 0, res.ExitCode)
 	}
@@ -3639,6 +3784,7 @@ func TestFirecrackerRunWithNetworkPooling_MixedNetworkModes(t *testing.T) {
 		cmd := &repb.Command{Arguments: []string{"ping", "-c1", "-W2", googleDNS}}
 		c := newContainer(fcpb.NetworkMode_NETWORK_MODE_EXTERNAL)
 		res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+		require.NoError(t, c.Remove(context.Background()))
 		require.NoError(t, res.Error)
 		assert.Equal(t, 0, res.ExitCode)
 		assert.Contains(t, string(res.Stdout), "64 bytes from "+googleDNS)
@@ -3712,8 +3858,8 @@ func TestFirecrackerRun_ReapOrphanedZombieProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -3783,6 +3929,7 @@ func TestFirecrackerNonRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -3830,6 +3977,7 @@ func TestFirecrackerRunAsNonExistentUser(t *testing.T) {
 	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 	require.NoError(t, err)
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	require.Empty(t, string(res.Stderr))
 	require.Equal(t, 0, res.ExitCode)
@@ -3859,8 +4007,8 @@ func TestFirecrackerRunNOPWithZeroDisk(t *testing.T) {
 	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 	require.NoError(t, err)
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	assert.Equal(t, 0, res.ExitCode)
 	assert.Equal(t, "", string(res.Stderr))
@@ -3935,6 +4083,7 @@ func TestFirecrackerRunWithIPv6Enabled(t *testing.T) {
 	require.NoError(t, err)
 
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 	assert.Equal(t, 0, res.ExitCode)
 	assert.Equal(t, "", string(res.Stderr))
@@ -3982,22 +4131,18 @@ func testFirecrackerRunWithDockerOverUDS(t *testing.T, opts firecracker.Containe
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
 
 	assert.Equal(t, 0, res.ExitCode)
 	stdout := string(res.Stdout)
-	if snaputil.IsChunkedSnapshotSharingEnabled() {
-		// Docker may report the native overlay-backed fast path as either the
-		// legacy graphdriver name ("overlay2") or the newer containerd
-		// snapshotter name ("overlayfs"), depending on daemon configuration.
-		assert.Regexp(t, `^Hello\nworld\n Storage Driver: (overlay2|overlayfs)\n$`, stdout, "stdout should contain docker output with a native overlay storage driver")
-	} else {
-		assert.Equal(t, "Hello\nworld\n Storage Driver: vfs\n", stdout, "stdout should contain docker output")
-	}
+	// Docker may report the native overlay-backed fast path as either the
+	// legacy graphdriver name ("overlay2") or the newer containerd
+	// snapshotter name ("overlayfs"), depending on daemon configuration.
+	assert.Regexp(t, `^Hello\nworld\n Storage Driver: (overlay2|overlayfs)\n$`, stdout, "stdout should contain docker output with a native overlay storage driver")
 	assert.Equal(t, "", string(res.Stderr), "stderr should be empty")
 }
 
@@ -4076,8 +4221,8 @@ func TestFirecrackerRunWithDockerOverTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	if res.Error != nil {
 		t.Fatal(res.Error)
 	}
@@ -4121,8 +4266,8 @@ func TestFirecrackerRunWithDockerOverTCPDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	assert.NotEqual(t, 0, res.ExitCode)
 }
 
@@ -4230,6 +4375,7 @@ func TestFirecrackerRunWithDockerMirror(t *testing.T) {
 			}
 
 			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+			require.NoError(t, c.Remove(context.Background()))
 			require.NoError(t, res.Error)
 
 			assert.Equal(t, 0, res.ExitCode)
@@ -4270,6 +4416,7 @@ func TestFirecrackerRun_InputSymlinkOutOfWorkspace(t *testing.T) {
 	cmd := &repb.Command{Arguments: []string{"sh", "-c", "rm link && mkdir link && echo output > link/output.txt"}}
 
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 
 	assert.Error(t, res.Error)
 	outsideEntries, err := os.ReadDir(outsideDir)
@@ -4648,6 +4795,7 @@ func TestFirecrackerRun_Timeout_DebugOutputIsAvailable(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 
 	require.True(
 		t, status.IsDeadlineExceededError(res.Error),
@@ -4758,6 +4906,7 @@ func TestFirecrackerLargeResult(t *testing.T) {
 	const stdoutSize = 10_000_000
 	cmd := &repb.Command{Arguments: []string{"sh", "-c", fmt.Sprintf(`yes | head -c %d`, stdoutSize)}}
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 
 	require.NoError(t, res.Error)
 	assert.Equal(t, string(res.Stderr), "")
@@ -4902,6 +5051,7 @@ func TestFirecrackerExecScriptLoadedFromDisk(t *testing.T) {
 	require.NoError(t, err)
 
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 }
 
@@ -5337,8 +5487,8 @@ func TestBazelBuild(t *testing.T) {
 	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
 	require.NoError(t, err)
 
-	// Run will handle the full lifecycle: no need to call Remove() here.
 	res := c.Run(ctx, cmd, opts.ActionWorkingDirectory, oci.Credentials{})
+	require.NoError(t, c.Remove(context.Background()))
 	require.NoError(t, res.Error)
 }
 
@@ -5401,7 +5551,6 @@ func TestFirecrackerGenericSnapshot(t *testing.T) {
 
 func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoot bool) {
 	ctx := context.Background()
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.firecracker_generic_erofs_root", erofsRoot)
 	format := diskimage.Ext4
 	if erofsRoot {
@@ -5418,11 +5567,11 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	genericSnapshotCtx := snaploader.WithGenericSnapshotNamespace(context.Background(), env)
 	vmConfig := func(cpus int64, mode fcpb.NetworkMode) *fcpb.VMConfiguration {
 		return &fcpb.VMConfiguration{
-			NumCpus: cpus, MemSizeMb: (cpus*2_500_000_000 + mib - 1) / mib,
+			NumCpus: cpus, MemSizeMb: (cpus*2_500_000_000 + 2*mib - 1) / (2 * mib) * 2,
 			ScratchDiskSizeMb: 100, NetworkMode: mode,
 		}
 	}
-	for _, cpus := range []int64{1, 2} {
+	for _, cpus := range []int64{1, 2, 4} {
 		err := firecracker.BuildGenericSnapshot(ctx, env, experiments, firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig(cpus, fcpb.NetworkMode_NETWORK_MODE_LOCAL)})
 		require.NoError(t, err)
 	}
@@ -5584,6 +5733,98 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		require.NoError(t, result.Error)
 		require.Equal(t, 0, result.ExitCode)
 	})
+	t.Run("transparent huge pages", func(t *testing.T) {
+		thp, err := os.ReadFile("/sys/kernel/mm/transparent_hugepage/enabled")
+		require.NoError(t, err)
+		if strings.Contains(string(thp), "[never]") {
+			t.Skip("transparent huge pages are disabled on this host")
+		}
+		for _, enabled := range []bool{false, true} {
+			flags.Set(t, "executor.firecracker_transparent_huge_pages", enabled)
+			// 4 CPUs puts guest memory in two regions, around the MMIO gap.
+			c := newContainer(t, ctx, busyboxImage, "", 4, off)
+			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
+			pid := firecrackerPID(t)
+			before := anonHugePagesKB(t, pid)
+			result := c.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-ec", "dd if=/dev/zero of=/dev/null bs=512M count=1; grep -c '^processor' /proc/cpuinfo"}}, nil)
+			require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
+			require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
+			assert.Equal(t, "4\n", string(result.Stdout))
+			if enabled {
+				assert.Greater(t, anonHugePagesKB(t, pid), before)
+			} else {
+				assert.Equal(t, before, anonHugePagesKB(t, pid))
+			}
+			require.NoError(t, c.Remove(ctx))
+		}
+	})
+	t.Run("pooled", func(t *testing.T) {
+		flags.Set(t, "executor.firecracker_generic_vm_pool_max_size", 1)
+		// The executor starts the pool without task credentials.
+		restores := func() uint64 {
+			m := &dto.Metric{}
+			require.NoError(t, metrics.FirecrackerGenericVMPoolRestoreDurationUsec.Write(m))
+			return m.GetHistogram().GetSampleCount()
+		}
+		restoresBefore := restores()
+		poolOpts := firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig(1, off)}
+		t.Cleanup(firecracker.StartGenericVMPool(context.Background(), env, experiments, poolOpts))
+		hits := func() float64 {
+			return testmetrics.CounterValueForLabels(t, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: metrics.HitStatusLabel})
+		}
+		t.Run("lease", func(t *testing.T) {
+			require.Eventually(t, func() bool { return restores() > restoresBefore }, 30*time.Second, 10*time.Millisecond)
+			leaser := env.GetCPULeaser().(*cpuset.CPULeaser)
+			require.Eventually(t, func() bool { return len(leaser.TestOnlyGetOpenLeases()) == 0 }, 30*time.Second, 10*time.Millisecond, "idle VM must not hold a lease")
+			hitsBefore := hits()
+			c := newContainer(t, ctx, busyboxImage, "", 1, off)
+			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
+			require.Equal(t, hitsBefore+1, hits())
+			require.NotEmpty(t, leaser.TestOnlyGetOpenLeases(), "adoption must lease CPUs")
+			require.NoError(t, c.Remove(ctx))
+			// Refilling the pool may hold a lease until its restore finishes.
+			require.Eventually(t, func() bool { return len(leaser.TestOnlyGetOpenLeases()) == 0 }, 30*time.Second, 10*time.Millisecond, "removal must release the adopted lease")
+		})
+		for _, tc := range []struct {
+			name, check string
+			mode        fcpb.NetworkMode
+			drain       bool
+		}{
+			{name: "external", mode: fcpb.NetworkMode_NETWORK_MODE_EXTERNAL, check: "ping -c1 -W5 8.8.8.8"},
+			{name: "off", mode: off, check: "! ping -c1 -W1 8.8.8.8"},
+			{name: "drained", mode: off, drain: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.drain {
+					// A rebuild restarts the pool, which drains the existing one.
+					firecracker.StartGenericVMPool(context.Background(), env, experiments, poolOpts)
+				}
+				createCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				hitsBefore := hits()
+				var c *firecracker.FirecrackerContainer
+				for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
+					c = newContainer(t, createCtx, busyboxImage, "", 1, tc.mode)
+					snapshotID := c.SnapshotID()
+					require.NoError(t, c.Create(createCtx, testfs.MakeTempDir(t)))
+					if c.SnapshotID() != snapshotID {
+						break
+					}
+					require.Less(t, time.Since(start), 30*time.Second, "no task adopted a pooled VM")
+				}
+				require.Equal(t, hitsBefore+1, hits())
+				// Task cancellation must not cancel the VM's lazy image reads.
+				cancel()
+				command := `test -e /etc/hostname; test "$(grep -c '^processor' /proc/cpuinfo)" -eq 1; test "$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max)" = 1073741824`
+				if tc.check != "" {
+					command += "; " + tc.check
+				}
+				result := c.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-ec", command}}, nil)
+				require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
+				require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
+			})
+		}
+	})
 	// Without a usable snapshot, generic VMs boot from scratch.
 	runFromScratch := func(t *testing.T, cpus int64) {
 		c := newContainer(t, ctx, busyboxImage, "", cpus, off)
@@ -5612,15 +5853,48 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	})
 }
 
+// firecrackerPID returns the PID of the only firecracker process started by
+// this test process.
+func firecrackerPID(t *testing.T) int {
+	entries, err := os.ReadDir("/proc")
+	require.NoError(t, err)
+	var pids []int
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		// The stat fields after comm start with the state and the parent PID.
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil || !bytes.HasPrefix(stat, fmt.Appendf(nil, "%d (firecracker) ", pid)) {
+			continue
+		}
+		if fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:])); len(fields) > 1 && fields[0] != "Z" && fields[1] == strconv.Itoa(os.Getpid()) {
+			pids = append(pids, pid)
+		}
+	}
+	require.Len(t, pids, 1)
+	return pids[0]
+}
+
+func anonHugePagesKB(t *testing.T, pid int) int64 {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+	require.NoError(t, err)
+	m := regexp.MustCompile(`(?m)^AnonHugePages:\s+(\d+) kB$`).FindSubmatch(b)
+	require.NotNil(t, m)
+	kb, err := strconv.ParseInt(string(m[1]), 10, 64)
+	require.NoError(t, err)
+	return kb
+}
+
 func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 	ctx := context.Background()
-	flags.Set(b, "executor.enable_local_snapshot_sharing", true)
 	env := getTestEnv(ctx, b, envOpts{})
 	env.SetAuthenticator(testauth.NewTestAuthenticator(b, testauth.TestUsers("US1", "GR1")))
 	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
 	require.NoError(b, err)
 	cfg := getExecutorConfig(b)
-	vmConfig := &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2385, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL}
+	vmConfig := &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2386, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL}
 	require.NoError(b, firecracker.BuildGenericSnapshot(ctx, env, nil /*=experiments*/, firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig}))
 	for _, tc := range []struct {
 		name    string
@@ -5630,8 +5904,13 @@ func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 		// Allocates and fills 1GiB, which touches that much guest memory.
 		{"touch_1GiB", []string{"dd", "if=/dev/zero", "of=/dev/null", "bs=1G", "count=1"}},
 	} {
-		for _, generic := range []bool{false, true} {
-			b.Run(fmt.Sprintf("command=%s/generic=%t", tc.name, generic), func(b *testing.B) {
+		for _, v := range []struct{ generic, pool bool }{{false, false}, {true, false}, {true, true}} {
+			generic := v.generic
+			b.Run(fmt.Sprintf("command=%s/generic=%t/pool=%t", tc.name, v.generic, v.pool), func(b *testing.B) {
+				if v.pool {
+					flags.Set(b, "executor.firecracker_generic_vm_pool_max_size", 2)
+					b.Cleanup(firecracker.StartGenericVMPool(ctx, env, nil /*=experiments*/, firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig}))
+				}
 				var createTime, execTime time.Duration
 				run := func() {
 					b.StopTimer()
@@ -5670,6 +5949,105 @@ func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 			})
 		}
 	}
+}
+
+// Includes VM creation, execution, and teardown. Setup and cache warmup are untimed.
+func BenchmarkFirecrackerGenericSnapshotPool(b *testing.B) {
+	require.NoError(b, log.Configure())
+	require.Positive(b, *genericPoolBenchmarkConcurrency)
+	require.Positive(b, *genericPoolBenchmarkSize)
+	flags.Set(b, "executor.firecracker_generic_vm_pool_max_size", *genericPoolBenchmarkSize)
+	ctx := context.Background()
+	env := getTestEnv(ctx, b, envOpts{})
+	auth := testauth.NewTestAuthenticator(b, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(b, err)
+	cfg := getExecutorConfig(b)
+	opts := firecracker.ContainerOpts{
+		ExecutorConfig: cfg, GenericSnapshot: true,
+		VMConfiguration: &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2386, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL},
+	}
+	require.NoError(b, firecracker.BuildGenericSnapshot(ctx, env, nil, opts))
+	command := &repb.Command{Arguments: []string{"/bin/true"}}
+	task := &repb.ExecutionTask{Command: command}
+	root := testfs.MakeTempDir(b)
+	run := func() (bool, error) {
+		dir, err := os.MkdirTemp(root, "action-")
+		if err != nil {
+			return false, err
+		}
+		defer os.RemoveAll(dir)
+		taskOpts := opts
+		taskOpts.ContainerImage = busyboxImage
+		c, err := firecracker.NewContainer(ctx, env, task, taskOpts)
+		if err != nil {
+			return false, err
+		}
+		defer c.Remove(context.Background())
+		id := c.SnapshotID()
+		result := c.Run(ctx, command, dir, oci.Credentials{})
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.ExitCode != 0 {
+			return false, fmt.Errorf("command exited %d: %s", result.ExitCode, result.Stderr)
+		}
+		return id != c.SnapshotID(), nil
+	}
+	_, err = run() // Cache the image before starting the pool.
+	require.NoError(b, err)
+	stopPool := firecracker.StartGenericVMPool(context.Background(), env, nil, opts)
+	defer stopPool()
+	// Ensure at least one ready VM has actually been adopted before measuring.
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		hit, err := run()
+		require.NoError(b, err)
+		if hit {
+			break
+		}
+		require.Less(b, time.Since(start), 30*time.Second, "pool did not become ready")
+	}
+	counter := func(status string) float64 {
+		return testmetrics.CounterValueForLabels(b, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: status})
+	}
+	hits, misses := counter(metrics.HitStatusLabel), counter(metrics.MissStatusLabel)
+	latencies := make([]time.Duration, b.N)
+	var next atomic.Int64
+	var eg errgroup.Group
+	b.ResetTimer()
+	start := time.Now()
+	for range min(*genericPoolBenchmarkConcurrency, b.N) {
+		eg.Go(func() error {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= b.N {
+					return nil
+				}
+				start := time.Now()
+				if _, err := run(); err != nil {
+					return err
+				}
+				latencies[i] = time.Since(start)
+			}
+		})
+	}
+	err = eg.Wait()
+	elapsed := time.Since(start)
+	b.StopTimer()
+	require.NoError(b, err)
+	var total time.Duration
+	for _, d := range latencies {
+		total += d
+	}
+	slices.Sort(latencies)
+	b.ReportMetric(float64(b.N)/elapsed.Seconds(), "actions/s")
+	b.ReportMetric(float64(total.Microseconds())/float64(b.N)/1000, "mean-ms")
+	b.ReportMetric(float64(latencies[(b.N*95+99)/100-1].Microseconds())/1000, "p95-ms")
+	b.ReportMetric(float64(latencies[(b.N*99+99)/100-1].Microseconds())/1000, "p99-ms")
+	b.ReportMetric(float64(latencies[b.N-1].Microseconds())/1000, "max-ms")
+	b.ReportMetric(counter("hit")-hits, "pool-hits")
+	b.ReportMetric(counter("miss")-misses, "pool-misses")
 }
 
 // Runs commands that leave dirty data in and outside the workspace, which the
@@ -5721,14 +6099,14 @@ func setExecutorSize(t *testing.T, milliCPU, memoryBytes int64) {
 
 func TestGenericSnapshotShape(t *testing.T) {
 	require.Nil(t, firecracker.GenericSnapshotShape(nil))
-	// The shape's memory is 2.5GB per CPU, rounded up to a whole MiB.
-	wantMemoryMiB := map[int64]int64{1: 2385, 2: 4769, 3: 7153, 8: 19074, 10: 23842, 16: 38147}
+	// The shape's memory is 2.5GB per CPU, rounded up to a multiple of 2 MiB.
+	wantMemoryMiB := map[int64]int64{1: 2386, 2: 4770, 3: 7154, 8: 19074, 10: 23842, 16: 38148}
 	for _, tc := range []struct{ executorCPU, executorMemory, cpu, memory, wantCPU int64 }{
 		{64000, 64e9, 250, 200_000_000, 1}, {64000, 64e9, 1000, 2_500_000_000, 1},
-		{64000, 64e9, 1001, 200_000_000, 2}, {64000, 64e9, 1000, 2385*mib + 1, 2},
+		{64000, 64e9, 1001, 200_000_000, 2}, {64000, 64e9, 1000, 2386*mib + 1, 2},
 		{64000, 64e9, 8001, 200_000_000, 10}, {64000, 64e9, 1000, 19074*mib + 1, 10},
 		{64000, 64e9, 14001, 200_000_000, 16}, {64000, 64e9, 16000, 40_000_000_000, 16},
-		{64000, 64e9, 16001, 200_000_000, 0}, {64000, 64e9, 1000, 38147*mib + 1, 0},
+		{64000, 64e9, 16001, 200_000_000, 0}, {64000, 64e9, 1000, 38148*mib + 1, 0},
 		// Shapes larger than the executor aren't used.
 		{8000, 64e9, 7001, 200_000_000, 8}, {8000, 64e9, 8001, 200_000_000, 0},
 		{64000, 10e9, 2001, 200_000_000, 3}, {64000, 10e9, 3001, 200_000_000, 0},
@@ -5752,7 +6130,6 @@ func TestGenericSnapshotShape(t *testing.T) {
 
 func TestFirecrackerGenericSnapshotRebuild(t *testing.T) {
 	ctx := context.Background()
-	flags.Set(t, "executor.enable_local_snapshot_sharing", true)
 	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
 	// Only build the 1 CPU shape.
 	setExecutorSize(t, 1000, 64e9)
@@ -5824,4 +6201,162 @@ func TestFirecrackerGenericSnapshotRebuild(t *testing.T) {
 		_, err = loader.GetSnapshot(genericSnapshotCtx, c.SnapshotKeySet(), &snaploader.GetSnapshotOptions{ReadPolicy: platform.ReadLocalSnapshotOnly})
 		return err == nil
 	}, time.Minute, 100*time.Millisecond)
+}
+
+func TestFirecrackerExec_CommandChangesInputs_CopiesOutputsAndLeavesInputsUnchanged(t *testing.T) {
+	// The Go extractor reads the VEXT4 store directly instead of going through VBD.
+	for _, useGoExtractor := range []bool{false, true} {
+		t.Run(fmt.Sprintf("go_extractor=%t", useGoExtractor), func(t *testing.T) {
+			flags.Set(t, "executor.use_go_ext4_extractor", useGoExtractor)
+			ctx := context.Background()
+			env := getTestEnv(ctx, t, envOpts{})
+			env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
+			workDir := testfs.MakeDirAll(t, testfs.MakeTempDir(t), "work")
+			// large takes several blocks and ends in the middle of a block.
+			large := strings.Repeat("0123456789abcdef", 3*4096/16) + "partial block"
+			unchanged := strings.Repeat("unchanged\n", 1000)
+			testfs.WriteAllFileContents(t, workDir, map[string]string{
+				"in/large":     large,
+				"in/unchanged": unchanged,
+				"in/small":     "hello\n",
+				"in/empty":     "",
+			})
+			// Input files are hard links to files in the file cache, so the same file
+			// can be in the workspace at several paths.
+			err := os.Link(filepath.Join(workDir, "in/large"), filepath.Join(workDir, "in/large-link"))
+			require.NoError(t, err)
+			err = os.Symlink("small", filepath.Join(workDir, "in/symlink"))
+			require.NoError(t, err)
+			// The command reads the inputs and then changes them. It overwrites bytes
+			// in the middle of a block, replaces a file and removes a file. Only the
+			// guest should see these changes.
+			cmd := &repb.Command{
+				Arguments: []string{"sh", "-ec", `
+					cat in/small
+					readlink in/symlink
+					stat -c %s in/empty
+					printf XY | dd of=in/large bs=1 seek=4100 conv=notrunc 2>/dev/null
+					printf new > in/small
+					rm in/empty
+					mkdir -p out/dir
+					cat in/large > out/dir/large
+					cat in/large-link > out/dir/large-link
+					ln in/unchanged out/dir/unchanged-link
+				`},
+				OutputDirectories: []string{"out"},
+			}
+			cfg := getExecutorConfig(t)
+			opts := firecracker.ContainerOpts{
+				ContainerImage:         busyboxImage,
+				ActionWorkingDirectory: workDir,
+				VMConfiguration: &fcpb.VMConfiguration{
+					NumCpus:            1,
+					MemSizeMb:          minMemSizeMB,
+					NetworkMode:        fcpb.NetworkMode_NETWORK_MODE_OFF,
+					ScratchDiskSizeMb:  100,
+					GuestKernelVersion: cfg.DefaultGuestKernelVersion,
+					FirecrackerVersion: cfg.FirecrackerVersion,
+					GuestApiVersion:    cfg.GuestAPIVersion,
+				},
+				ExecutorConfig: cfg,
+			}
+			c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				err := c.Remove(ctx)
+				require.NoError(t, err)
+			})
+			err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+			require.NoError(t, err)
+			err = c.Create(ctx, workDir)
+			require.NoError(t, err)
+
+			res := c.Exec(ctx, cmd, nil /*=stdio*/)
+			require.NoError(t, res.Error)
+
+			require.Equal(t, "", string(res.Stderr))
+			require.Equal(t, 0, res.ExitCode)
+			require.Equal(t, "hello\nsmall\n0\n", string(res.Stdout))
+			wantLarge := large[:4100] + "XY" + large[4102:]
+			gotLarge := testfs.ReadFileAsString(t, workDir, "out/dir/large")
+			require.Equal(t, wantLarge, gotLarge)
+			// Both paths are the same inode in the image, so the write to in/large
+			// also shows at in/large-link.
+			gotLargeLink := testfs.ReadFileAsString(t, workDir, "out/dir/large-link")
+			require.Equal(t, wantLarge, gotLargeLink)
+			// The hard link doesn't add any data blocks to the image, so the file
+			// data is still virtual when we copy the outputs. We only get the right
+			// contents if we read the image through VBD or the VEXT4 store.
+			gotUnchangedLink := testfs.ReadFileAsString(t, workDir, "out/dir/unchanged-link")
+			require.Equal(t, unchanged, gotUnchangedLink)
+			hostLarge := testfs.ReadFileAsString(t, workDir, "in/large")
+			require.Equal(t, large, hostLarge)
+			hostSmall := testfs.ReadFileAsString(t, workDir, "in/small")
+			require.Equal(t, "hello\n", hostSmall)
+			hostEmptyExists := testfs.Exists(t, workDir, "in/empty")
+			require.True(t, hostEmptyExists)
+
+		})
+	}
+}
+
+func TestFirecrackerExec_VMRecycled_GuestSeesNewWorkspace(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
+	workDir := testfs.MakeDirAll(t, testfs.MakeTempDir(t), "work")
+	testfs.WriteFile(t, workDir, "input", "first\n")
+	// The command checks for the output before it writes the output. In a
+	// second run, the output only exists at that point if the guest still has
+	// the first workspace.
+	cmd := &repb.Command{
+		Arguments: []string{"sh", "-ec", "cat input; if [ -e output ]; then echo stale output; fi; touch output"},
+		Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+			{Name: "recycle-runner", Value: "true"},
+			{Name: platform.SnapshotSavePolicyPropertyName, Value: platform.AlwaysSaveSnapshot},
+		}},
+		OutputFiles: []string{"output"},
+	}
+	cfg := getExecutorConfig(t)
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:            1,
+			MemSizeMb:          minMemSizeMB,
+			NetworkMode:        fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb:  100,
+			GuestKernelVersion: cfg.DefaultGuestKernelVersion,
+			FirecrackerVersion: cfg.FirecrackerVersion,
+			GuestApiVersion:    cfg.GuestAPIVersion,
+		},
+		ExecutorConfig: cfg,
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := c.Remove(ctx)
+		require.NoError(t, err)
+	})
+	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+	require.NoError(t, err)
+	err = c.Create(ctx, workDir)
+	require.NoError(t, err)
+	res := c.Exec(ctx, cmd, nil /*=stdio*/)
+	require.NoError(t, res.Error)
+	require.Equal(t, "first\n", string(res.Stdout))
+	err = c.Pause(ctx)
+	require.NoError(t, err)
+	// Change the workspace for the next task, as the runner does while the VM
+	// is paused.
+	testfs.WriteFile(t, workDir, "input", "second\n")
+	err = os.Remove(filepath.Join(workDir, "output"))
+	require.NoError(t, err)
+	err = c.Unpause(ctx)
+	require.NoError(t, err)
+
+	res = c.Exec(ctx, cmd, nil /*=stdio*/)
+	require.NoError(t, res.Error)
+
+	require.Equal(t, "second\n", string(res.Stdout))
 }
