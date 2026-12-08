@@ -18,7 +18,7 @@ import (
 //
 //	PT<partition>/<group ID>/<digest>/<digest function>/<cas|ac>/<instance hash>/<encryption key ID>/v1
 //
-// It is not a PebbleKeyVersion, and its version is not part of that sequence:
+// It is not a PebbleKey, and its version is not part of that sequence:
 // a PebbleKey cannot be converted to it or from it.
 //
 // The group ID comes first, for CAS as well as AC, so that a group's keys are
@@ -35,8 +35,8 @@ type RaftKeyFields struct {
 	PartitionID string
 	GroupID     string
 	CacheType   rspb.CacheType
-	// Hash is in hex.
-	Hash               string
+	// DigestHash is the raw bytes hash (not hex). It is a sub-slice of the parsed key.
+	DigestHash         []byte
 	DigestFunction     repb.DigestFunction_Value
 	RemoteInstanceHash string
 	EncryptionKeyID    string
@@ -128,7 +128,7 @@ func ParseRaftKey(key []byte) (RaftKeyFields, error) {
 		PartitionID:        string(partID),
 		GroupID:            remapFixedToANONGroupID(trimFixedWidthGroupID(string(head[1]))),
 		CacheType:          cacheType,
-		Hash:               hex.EncodeToString(rawHash),
+		DigestHash:         rawHash,
 		DigestFunction:     digestFunction,
 		RemoteInstanceHash: string(tail[2]),
 		EncryptionKeyID:    string(tail[3]),

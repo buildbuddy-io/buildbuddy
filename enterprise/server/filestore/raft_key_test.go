@@ -167,7 +167,7 @@ func TestRaftKeyRoundTrip(t *testing.T) {
 				PartitionID:        "foo",
 				GroupID:            tc.groupID,
 				CacheType:          tc.cacheType,
-				Hash:               tc.hash,
+				DigestHash:         []byte(rawHash(t, tc.hash)),
 				DigestFunction:     tc.digestFunction,
 				RemoteInstanceHash: tc.wantInstanceHash,
 				EncryptionKeyID:    tc.encryptionKeyID,
