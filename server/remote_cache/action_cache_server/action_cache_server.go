@@ -42,9 +42,6 @@ var (
 	checkClientActionResultDigests = flag.Bool("cache.check_client_action_result_digests", false, "If true, the server will check (and honor) the bb-specific cached_action_result_digest field on ActionCache.getActionResult requests to reduce bandwidth")
 	recordOrigin                   = flag.Bool("cache.record_action_result_origin", true, "If true, the origin of the action result will be added to it's auxiliary metadata.")
 
-	// The default matches that of --cache.pebble.min_bytes_auto_zstd_compression.
-	compressMinInlinedBytes = flag.Int64("cache.compress_min_inlined_bytes", 100, "If positive, ActionCache.GetActionResult responses with at least this many bytes of inlined output files are gzip-compressed for clients that accept it.")
-
 	maxChunkedOutputTreeSizeBytes = expflag.Int64("cache.max_chunked_output_tree_size_bytes", 8*1024*1024, "Maximum size of a chunked output directory Tree that ActionResult validation will reassemble in memory. Larger chunked Trees are treated as cache misses.")
 )
 
@@ -302,20 +299,22 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 	return rsp, rsp.GetExecutionMetadata(), resultSizeBytes, nil
 }
 
+// minInlinedBytesToCompress is the default value of
+// --cache.pebble.min_bytes_auto_zstd_compression. gzip starts to pay off at a
+// similar size as zstd.
+const minInlinedBytesToCompress = 100
+
 // MaybeCompressInlinedOutputs gzip-compresses the GetActionResult response if
 // it contains enough inlined output file contents to make that worthwhile.
 //
 // REAPI doesn't support compression for inlined outputs, so this uses gRPC's
 // per-message compression instead.
 func MaybeCompressInlinedOutputs(ctx context.Context, ar *repb.ActionResult) {
-	if *compressMinInlinedBytes <= 0 {
-		return
-	}
 	inlinedBytes := int64(0)
 	for _, f := range ar.GetOutputFiles() {
 		inlinedBytes += int64(len(f.GetContents()))
 	}
-	if inlinedBytes >= *compressMinInlinedBytes {
+	if inlinedBytes >= minInlinedBytesToCompress {
 		grpc_compression.CompressResponse(ctx)
 	}
 }
