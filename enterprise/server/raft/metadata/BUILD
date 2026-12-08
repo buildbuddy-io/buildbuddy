@@ -47,7 +47,7 @@ go_test(
     name = "metadata_test",
     srcs = [
         "metadata_benchmark_test.go",
-        "metadata_gcs_atime_test.go",
+        "metadata_internal_test.go",
         "metadata_test.go",
     ],
     embed = [":metadata"],
