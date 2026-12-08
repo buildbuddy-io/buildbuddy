@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -879,4 +880,36 @@ func TestCredentialHelper_EmbedRepoTokenInRemoteURLFallback(t *testing.T) {
 	remoteURL, err := exec.CommandContext(t.Context(), "git", "remote", "get-url", gitRemoteName(c.remoteURL)).Output()
 	require.NoError(t, err)
 	require.Contains(t, string(remoteURL), c.remote.AccessToken())
+}
+
+func TestLineTimestamper(t *testing.T) {
+	var buf bytes.Buffer
+	lt := &lineTimestamper{w: &buf}
+	for _, write := range []string{
+		"first line\r\nsecond ",
+		"line\r\n",
+		"\x1b[31mred\x1b[0m\r\n\r\nlast",
+	} {
+		n, err := lt.Write([]byte(write))
+		require.NoError(t, err)
+		require.Equal(t, len(write), n)
+	}
+	got := regexp.MustCompile("\x1b_bk;t=[0-9]+\x07").ReplaceAllString(buf.String(), "<T>")
+	assert.Equal(t, "<T>first line\r\n<T>second line\r\n<T>\x1b[31mred\x1b[0m\r\n<T>\r\n<T>last", got)
+}
+
+func TestInvocationLogTimestamps(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			if enabled {
+				t.Setenv(logTimestampsEnvVarName, "1")
+			}
+			invLog := newInvocationLog(nil)
+			invLog.Printf("hello")
+			assert.Equal(t, enabled, strings.Contains(invLog.String(), "\x1b_bk;t="))
+			assert.Contains(t, invLog.String(), "hello\n")
+			// The runner's own timestamps are dropped to avoid duplicates.
+			assert.Equal(t, enabled, timestampPrefix() == "")
+		})
+	}
 }
