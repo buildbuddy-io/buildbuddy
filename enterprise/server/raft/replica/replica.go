@@ -303,12 +303,19 @@ func (sm *Replica) rangeCheckedSet(wb pebble.Batch, key, val []byte) error {
 		return fatal(wb.Set(key, val, nil /*ignored write options*/))
 	}
 
-	sm.rangeMu.RLock()
-	containsKey := sm.mappedRange != nil && sm.mappedRange.Contains(key)
-	sm.rangeMu.RUnlock()
+	if err := sm.checkKeyInRange(key); err != nil {
+		return err
+	}
+	return fatal(wb.Set(key, val, nil /*ignored write options*/))
+}
 
-	if containsKey {
-		return fatal(wb.Set(key, val, nil /*ignored write options*/))
+// checkKeyInRange returns an OutOfRange error if the replica's range doesn't
+// contain key, which must not be a local key.
+func (sm *Replica) checkKeyInRange(key []byte) error {
+	sm.rangeMu.RLock()
+	defer sm.rangeMu.RUnlock()
+	if sm.mappedRange != nil && sm.mappedRange.Contains(key) {
+		return nil
 	}
 	return status.OutOfRangeErrorf("%s: [%s] range %s does not contain key %q", constants.RangeNotCurrentMsg, sm.name(), sm.mappedRange, string(key))
 }
@@ -1319,6 +1326,9 @@ func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.Delet
 	// Check that key is a valid PebbleKey.
 	var pk filestore.PebbleKey
 	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+		return nil, err
+	}
+	if err := sm.checkKeyInRange(req.GetKey()); err != nil {
 		return nil, err
 	}
 	iter, err := wb.NewIter(nil /*default iter options*/)

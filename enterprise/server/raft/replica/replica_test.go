@@ -1887,6 +1887,30 @@ func TestReplicaFileWriteDelete(t *testing.T) {
 	}
 }
 
+func TestDeleteOutOfRange(t *testing.T) {
+	repl, em := openTestReplica(t)
+	records, recordKeys := testRecords(t, 1)
+	fr, key := records[0], recordKeys[0]
+	applyRequests(t, em, repl, setRequest(fr, key, 1 /*=atimeUsec*/))
+
+	// Update the range to end right before the key.
+	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+		Start:      keys.Key{constants.UnsplittableMaxByte},
+		End:        key,
+		RangeId:    1,
+		Generation: 2,
+	})
+
+	rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{Key: key}))})
+	require.NoError(t, err)
+	_, err = rbuilder.NewBatchResponse(rsp[0].Result.Data).DeleteResponse(0)
+	require.True(t, status.IsOutOfRangeError(err), "got %v", err)
+
+	// The record is still there.
+	_, err = directRead(t, repl, key)
+	require.NoError(t, err)
+}
+
 func TestFileWriteAndFind(t *testing.T) {
 	repl := testutil.NewTestingReplica(t, 1, 1)
 	require.NotNil(t, repl)
