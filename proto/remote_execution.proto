@@ -2979,9 +2979,9 @@ message VfsStats {
 
 // TreeMask selects a subset of files in a directory tree.
 message TreeMask {
-  // The paths of files *excluded* from the tree.
-  // The remaining paths are selected.
-  repeated string excluded_paths = 1;
+  // The paths of files *included* in the tree.
+  // The remaining paths are excluded.
+  repeated string included_paths = 1;
 }
 
 // Compute usage sampled throughout a task's execution.

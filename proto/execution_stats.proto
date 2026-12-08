@@ -228,8 +228,8 @@ message PostCompletionStats {
   // latency to task completion.
   int64 buildroot_disk_usage_bytes = 3;
 
-  // The digest of the TreeMask representing unused input paths.
-  build.bazel.remote.execution.v2.Digest unused_inputs_digest = 4;
+  // The digest of the TreeMask representing used input paths.
+  build.bazel.remote.execution.v2.Digest used_inputs_digest = 4;
 }
 
 message FirecrackerPostExecStats {
