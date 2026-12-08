@@ -918,8 +918,9 @@ func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWor
 
 	// After the invocation is complete, ensure that the bazel lock is not
 	// still held. If it is, avoid recycling.
-	if err := ws.checkBazelWorkspaceLock(ctx); err != nil {
-		log.Printf("WARNING: command 'bazel --noblock_for_lock info workspace' failed: %s", err)
+	lockErr := ws.checkBazelWorkspaceLock(ctx)
+	if lockErr != nil {
+		log.Printf("WARNING: command 'bazel --noblock_for_lock info workspace' failed: %s", lockErr)
 		log.Printf("WARNING: bazel workspace lock check failed. Runner will not be recycled")
 		marker := filepath.Join(taskWorkspaceDir, ".BUILDBUDDY_DO_NOT_RECYCLE")
 		if err := os.WriteFile(marker, nil, 0644); err != nil {
@@ -928,7 +929,7 @@ func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWor
 	}
 
 	// Try Git cleanup, then print diagnostics if disk usage is still high.
-	if err := ws.reclaimDiskSpace(ctx); err != nil {
+	if err := ws.reclaimDiskSpace(ctx, lockErr == nil); err != nil {
 		log.Printf("WARNING: failed to reclaim disk space: %s", err)
 	}
 }
@@ -3243,10 +3244,11 @@ func cacheStartupOptions(bazelCmd []string, rootDir string) error {
 }
 
 // Attempts to free up disk space.
-func (ws *workspace) reclaimDiskSpace(ctx context.Context) error {
-	// We should be in the git repo root at this point - run git gc.
-	if err := ws.runGitMaintenance(ctx); err != nil {
-		ws.log.Printf("WARNING: git maintenance failed: %s", err)
+func (ws *workspace) reclaimDiskSpace(ctx context.Context, recycle bool) error {
+	if recycle {
+		if err := ws.runGitMaintenance(ctx); err != nil {
+			ws.log.Printf("WARNING: git maintenance failed: %s", err)
+		}
 	}
 
 	// TODO: attempt to clean up old bazel cache objects?
@@ -3291,7 +3293,7 @@ func (ws *workspace) checkBazelWorkspaceLock(ctx context.Context) error {
 	var buf bytes.Buffer
 	lastUsedStartupOptions, err := ws.getLastUsedStartupOptions()
 	if err != nil {
-		backendLog.Errorf("Failed to get last used startup options when checking bazel lock: %s", err)
+		return fmt.Errorf("read Bazel startup options: %w", err)
 	}
 	// 'bazel --noblock_for_lock info workspace' should either succeed quickly
 	// if the workspace lock is not held, or fail quickly if it is held.

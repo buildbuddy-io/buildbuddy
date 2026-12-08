@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -169,9 +170,12 @@ func (r *stallingReadCloser) Read(p []byte) (int, error) {
 	return 0, r.ctx.Err()
 }
 
-func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
+func newGitMaintenanceTestWorkspace(t *testing.T) (*workspace, string) {
+	t.Helper()
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("HOME", t.TempDir()) // Older Git does not honor GIT_CONFIG_GLOBAL.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	rootDir := t.TempDir()
 	repoDir := filepath.Join(rootDir, repoDirName)
 	require.NoError(t, os.Mkdir(repoDir, 0755))
@@ -179,23 +183,69 @@ func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
 	testgit.Init(t, repoDir)
 	t.Chdir(repoDir)
 
-	// Two reachable packs exceed the test's threshold, but checkout config
-	// disables automatic GC. The cleanup command should override it.
+	// Two reachable packs exceed the test's auto-GC pack-count threshold.
 	testshell.Run(t, repoDir, "git config gc.auto 0 && git config gc.autoPackLimit 1 && git repack -d")
 	testgit.CommitFiles(t, repoDir, map[string]string{"README.md": "second"})
-	testshell.Run(t, repoDir, "git repack -d && git gc --auto && git config gc.autoDetach true")
-	packPattern := filepath.Join(repoDir, ".git", "objects", "pack", "*.pack")
-	packs, err := filepath.Glob(packPattern)
-	require.NoError(t, err)
-	require.Len(t, packs, 2)
+	testshell.Run(t, repoDir, "git repack -d && git config gc.autoDetach false")
+	requireGitPackCount(t, repoDir, 2)
 
 	invocationLog := newInvocationLog(nil)
 	invocationLog.writer = io.Discard
-	ws := &workspace{rootDir: rootDir, log: &buildEventReporter{log: invocationLog}}
-	require.NoError(t, ws.runGitMaintenance(t.Context()))
-	packs, err = filepath.Glob(packPattern)
+	return &workspace{rootDir: rootDir, log: &buildEventReporter{log: invocationLog}}, repoDir
+}
+
+func requireGitPackCount(t *testing.T, repoDir string, want int) {
+	t.Helper()
+	packs, err := filepath.Glob(filepath.Join(repoDir, ".git", "objects", "pack", "*.pack"))
 	require.NoError(t, err)
-	require.Len(t, packs, 1)
+	require.Len(t, packs, want)
+}
+
+func TestPrepareRunnerForNextInvocationSkipsGitGCWhenBazelIsBusy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Bazel lock probe fixture uses an executable shell script")
+	}
+	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	testshell.Run(t, repoDir, "git config --unset gc.auto")
+	flags.Set(t, "serialized_action", base64.StdEncoding.EncodeToString([]byte("name: test")))
+	flags.Set(t, "skip_auto_checkout", false)
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "MODULE.bazel"), nil, 0644))
+	require.NoError(t, os.Mkdir(filepath.Join(ws.rootDir, outputBaseDirName), 0755))
+	bazelPath := filepath.Join(ws.rootDir, "bazel")
+	flags.Set(t, "bazel_command", bazelPath)
+	probe := "#!/bin/sh\n[ \"$*\" = '--noblock_for_lock info workspace' ] || exit 99\n"
+	require.NoError(t, os.WriteFile(bazelPath, []byte(probe+"echo 'workspace lock held' >&2\nexit 1\n"), 0755))
+	var output bytes.Buffer
+	ws.log.log.writer = &output
+	marker := filepath.Join(ws.rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE")
+
+	ws.prepareRunnerForNextInvocation(t.Context(), ws.rootDir)
+	require.Contains(t, output.String(), "workspace lock held")
+	require.FileExists(t, marker)
+	requireGitPackCount(t, repoDir, 2)
+
+	require.NoError(t, os.Remove(marker))
+	require.NoError(t, os.WriteFile(bazelPath, []byte(probe+"exit 0\n"), 0755))
+	startupOptions := filepath.Join(ws.rootDir, lastStartupOptionsFile)
+	require.NoError(t, os.WriteFile(startupOptions, []byte("[\"--bazelrc\""), 0644))
+	ws.prepareRunnerForNextInvocation(t.Context(), ws.rootDir)
+	require.Contains(t, output.String(), "read Bazel startup options")
+	require.FileExists(t, marker)
+	requireGitPackCount(t, repoDir, 2)
+
+	require.NoError(t, os.Remove(marker))
+	require.NoError(t, os.Remove(startupOptions))
+	ws.prepareRunnerForNextInvocation(t.Context(), ws.rootDir)
+	requireGitPackCount(t, repoDir, 1)
+}
+
+func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
+	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	testshell.Run(t, repoDir, "git gc --auto && git config gc.autoDetach true")
+	requireGitPackCount(t, repoDir, 2)
+
+	require.NoError(t, ws.runGitMaintenance(t.Context()))
+	requireGitPackCount(t, repoDir, 1)
 	require.Equal(t, "0", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.auto")))
 	require.Equal(t, "true", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.autoDetach")))
 }
