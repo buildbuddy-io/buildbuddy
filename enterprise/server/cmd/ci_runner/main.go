@@ -3336,8 +3336,8 @@ func (ws *workspace) runGitMaintenance(ctx context.Context) error {
 		ws.log.Println("Skipping git maintenance: not in the runner checkout")
 		return nil
 	}
-	// GC can write refs and reflogs as well as packs. Ask Git where all
-	// those files live rather than assuming a private object store is enough.
+	// Check the Git metadata directories as well as the pack directory:
+	// GC can write refs and reflogs even when the object store is private.
 	gitOutput, err := exec.CommandContext(ctx, "git", "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "objects/pack").Output()
 	if err != nil {
 		return fmt.Errorf("get git maintenance directories: %w", err)
