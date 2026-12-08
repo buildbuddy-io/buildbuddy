@@ -563,14 +563,6 @@ func (c *Proxy) Heartbeat(ctx context.Context, req *dcpb.HeartbeatRequest) (*dcp
 	return &dcpb.HeartbeatResponse{}, nil
 }
 
-func (c *Proxy) RemoteContains(ctx context.Context, peer string, r *rspb.ResourceName) (bool, error) {
-	missing, err := c.RemoteFindMissing(findmissing.ContextWithPurpose(ctx, repb.FindMissingBlobsRequest_CONTAINS), peer, []*rspb.ResourceName{r})
-	if err != nil {
-		return false, err
-	}
-	return len(missing) == 0, nil
-}
-
 func (c *Proxy) RemoteMetadata(ctx context.Context, peer string, r *rspb.ResourceName) (*interfaces.CacheMetadata, error) {
 	req := &dcpb.MetadataRequest{
 		Resource: r,
