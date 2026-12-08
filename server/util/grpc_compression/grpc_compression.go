@@ -26,7 +26,7 @@ func UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 }
 
 // CompressResponse compresses the response of the unary RPC that ctx belongs
-// to with gzip if the client accepts it.
+// to with zstd or gzip if the client accepts one of them.
 //
 // grpc-go otherwise only compresses responses if the request was compressed.
 func CompressResponse(ctx context.Context) {
@@ -34,8 +34,23 @@ func CompressResponse(ctx context.Context) {
 	if stream, ok := ctx.Value(streamKey{}).(grpc.ServerTransportStream); ok {
 		ctx = grpc.NewContextWithServerTransportStream(ctx, stream)
 	}
-	if accepted, err := grpc.ClientSupportedCompressors(ctx); err != nil || !slices.Contains(accepted, gzip.Name) {
+	accepted, err := grpc.ClientSupportedCompressors(ctx)
+	if err != nil {
 		return
 	}
-	_ = grpc.SetSendCompressor(ctx, gzip.Name)
+	if name := selectCompressor(accepted); name != "" {
+		_ = grpc.SetSendCompressor(ctx, name)
+	}
+}
+
+// selectCompressor returns the preferred compressor among those accepted by
+// the client or the empty string if there is none.
+func selectCompressor(accepted []string) string {
+	// zstd is several times cheaper than gzip at a similar ratio.
+	for _, name := range []string{zstdName, gzip.Name} {
+		if slices.Contains(accepted, name) {
+			return name
+		}
+	}
+	return ""
 }

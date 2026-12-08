@@ -42,7 +42,7 @@ var (
 	checkClientActionResultDigests = flag.Bool("cache.check_client_action_result_digests", false, "If true, the server will check (and honor) the bb-specific cached_action_result_digest field on ActionCache.getActionResult requests to reduce bandwidth")
 	recordOrigin                   = flag.Bool("cache.record_action_result_origin", true, "If true, the origin of the action result will be added to it's auxiliary metadata.")
 
-	compressMinInlinedBytes = flag.Int64("cache.compress_min_inlined_bytes", 2048, "If positive, ActionCache.GetActionResult responses with at least this many bytes of inlined output files are gzip-compressed for clients that accept it.")
+	compressMinInlinedBytes = flag.Int64("cache.compress_min_inlined_bytes", 2048, "If positive, ActionCache.GetActionResult responses with at least this many bytes of inlined output files are compressed for clients that accept zstd or gzip.")
 
 	maxChunkedOutputTreeSizeBytes = expflag.Int64("cache.max_chunked_output_tree_size_bytes", 8*1024*1024, "Maximum size of a chunked output directory Tree that ActionResult validation will reassemble in memory. Larger chunked Trees are treated as cache misses.")
 )
@@ -301,7 +301,7 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 	return rsp, rsp.GetExecutionMetadata(), resultSizeBytes, nil
 }
 
-// MaybeCompressInlinedOutputs gzip-compresses the GetActionResult response if
+// MaybeCompressInlinedOutputs compresses the GetActionResult response if
 // it contains enough inlined output file contents to make that worthwhile.
 //
 // REAPI doesn't support compression for inlined outputs, so this uses gRPC's
