@@ -38,7 +38,7 @@ type Filter struct {
 	mu        sync.Mutex
 	cur, prev *bloom.BloomFilter // prev may be nil
 	rotatedAt time.Time
-	added     int // keys new to cur
+	addCount     int // keys new to cur
 	rotating  bool
 }
 
@@ -57,10 +57,10 @@ func (f *Filter) TestAndAdd(key []byte) bool {
 		f.rotatedAt = now
 	}
 	elapsed := now.Sub(f.rotatedAt)
-	if (elapsed >= f.opts.Rotation || f.added >= f.opts.Capacity) && !f.rotating {
-		// Allocate the new filter outside the lock: zeroing a large filter
-		// would stall every caller. Other callers keep using the old filters
-		// meanwhile.
+
+	// Rotating the filter involves a potentially large allocation, so we do it outside the lock.
+	// Other callers will see stale results for the duration of the rotation.
+	if (elapsed >= f.opts.Rotation || f.addCount >= f.opts.Capacity) && !f.rotating {
 		f.rotating = true
 		f.mu.Unlock()
 		fresh := bloom.New(f.opts.Bits, f.opts.Hashes)
@@ -74,12 +74,12 @@ func (f *Filter) TestAndAdd(key []byte) bool {
 			f.prev = nil
 		}
 		f.rotatedAt = now
-		f.added = 0
+		f.addCount = 0
 	}
 	// Evaluate both so the key is always added to cur.
 	inCur := f.cur.TestAndAdd(key)
 	if !inCur {
-		f.added++
+		f.addCount++
 	}
 	return (f.prev != nil && f.prev.Test(key)) || inCur
 }

@@ -1150,13 +1150,11 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		writeTreeCache := *enableTreeCaching && level >= *minTreeCacheLevel
 		if writeTreeCache {
 			if admitOnSecondWalk {
-				// Walks below a write are recorded too. contentsNeeded means an
-				// ancestor is being written, which already covers this entry.
-				// Keyed like the pointer's cache entry: per group, and the
-				// pointer hash determines the rest.
 				var keyBuf [128]byte
 				key := append(append(keyBuf[:0], groupPrefix...), treeCachePointer.GetDigest().GetHash()...)
 				walkedBefore := s.walked.TestAndAdd(key)
+				// If contentsNeeded is true, it means an ancestor is being written.
+				// We don't cache children in the same request as an ancestor.
 				writeTreeCache = walkedBefore && !contentsNeeded
 			} else {
 				writeTreeCache = rand.Float64() <= *treeCacheWriteProbability
