@@ -22,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgrpc"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
@@ -36,7 +37,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/stats"
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -130,31 +130,10 @@ func TestInlineSingleFile(t *testing.T) {
 	)))
 }
 
-// encodingRecorder records the grpc-encoding of the last response.
-type encodingRecorder struct {
-	encoding string
-}
-
-func (r *encodingRecorder) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
-	return ctx
-}
-
-func (r *encodingRecorder) HandleRPC(_ context.Context, s stats.RPCStats) {
-	if h, ok := s.(*stats.InHeader); ok {
-		r.encoding = h.Compression
-	}
-}
-
-func (r *encodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
-	return ctx
-}
-
-func (r *encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
-
 func TestInlineCompression(t *testing.T) {
 	ctx := context.Background()
 	te := testenv.GetTestEnv(t)
-	recorder := &encodingRecorder{}
+	recorder := &testgrpc.EncodingRecorder{}
 	clientConn := runACServer(ctx, t, te, grpc.WithStatsHandler(recorder))
 	acClient := repb.NewActionCacheClient(clientConn)
 	bsClient := bspb.NewByteStreamClient(clientConn)
@@ -168,13 +147,13 @@ func TestInlineCompression(t *testing.T) {
 	update(t, ctx, acClient, outputs)
 
 	getWithInlining(t, ctx, acClient, nil, nil)
-	assert.Equal(t, "", recorder.encoding)
+	assert.Equal(t, "", recorder.Encoding)
 
 	getWithInlining(t, ctx, acClient, []string{"99"}, nil)
-	assert.Equal(t, "", recorder.encoding)
+	assert.Equal(t, "", recorder.Encoding)
 
 	getWithInlining(t, ctx, acClient, []string{"100"}, nil)
-	assert.Equal(t, "gzip", recorder.encoding)
+	assert.Equal(t, "zstd", recorder.Encoding)
 }
 
 func TestInlineSingleFileTooLarge(t *testing.T) {

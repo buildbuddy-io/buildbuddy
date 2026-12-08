@@ -299,11 +299,11 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 	return rsp, rsp.GetExecutionMetadata(), resultSizeBytes, nil
 }
 
-// Below this size, gzip's fixed overhead tends to make the compressed contents
-// larger than the original.
+// Below this size, the fixed overhead of compression tends to make the
+// compressed contents larger than the original.
 const minInlinedBytesToCompress = 100
 
-// MaybeCompressInlinedOutputs gzip-compresses the GetActionResult response if
+// MaybeCompressInlinedOutputs compresses the GetActionResult response if
 // it contains enough inlined output file contents to make that worthwhile.
 //
 // REAPI doesn't support compression for inlined outputs, so this uses gRPC's
