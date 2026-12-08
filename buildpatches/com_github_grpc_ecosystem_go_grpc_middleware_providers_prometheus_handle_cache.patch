@@ -1,0 +1,297 @@
+diff --git a/client_metrics.go b/client_metrics.go
+--- a/client_metrics.go
++++ b/client_metrics.go
+@@ -23,6 +23,20 @@
+ 	clientStreamRecvHistogram *prometheus.HistogramVec
+ 	// clientStreamSendHistogram can be nil
+ 	clientStreamSendHistogram *prometheus.HistogramVec
++
++	methods methodCache
++}
++
++func (m *ClientMetrics) methodMetrics(key methodKey) *methodMetrics {
++	return m.methods.get(metricVecs{
++		started:          m.clientStartedCounter,
++		handled:          m.clientHandledCounter,
++		msgReceived:      m.clientStreamMsgReceived,
++		msgSent:          m.clientStreamMsgSent,
++		handledHistogram: m.clientHandledHistogram,
++		recvHistogram:    m.clientStreamRecvHistogram,
++		sendHistogram:    m.clientStreamSendHistogram,
++	}, key)
+ }
+ 
+ // NewClientMetrics returns a new ClientMetrics object.
+diff --git a/reporter.go b/reporter.go
+--- a/reporter.go
++++ b/reporter.go
+@@ -5,63 +5,54 @@
+ 
+ import (
+ 	"context"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors"
+ 	"github.com/prometheus/client_golang/prometheus"
++	"google.golang.org/grpc/status"
+ )
+ 
+ type reporter struct {
+-	clientMetrics   *ClientMetrics
+-	serverMetrics   *ServerMetrics
+-	typ             interceptors.GRPCType
+-	service, method string
+-	kind            Kind
+-	exemplar        prometheus.Labels
++	clientMetrics *ClientMetrics
++	serverMetrics *ServerMetrics
++	metrics       *methodMetrics
++	kind          Kind
++	exemplar      prometheus.Labels
+ }
+ 
+ func (r *reporter) PostCall(err error, rpcDuration time.Duration) {
+ 	// get status code from error
+-	status := FromError(err)
+-	code := status.Code()
++	st := FromError(err)
+ 
+ 	// perform handling of metrics from code
+ 	switch r.kind {
+ 	case KindServer:
+-		r.incrementWithExemplar(r.serverMetrics.serverHandledCounter, string(r.typ), r.service, r.method, code.String())
++		r.incrementWithExemplar(r.metrics.handledCounter(st))
+ 		if r.serverMetrics.serverHandledHistogram != nil {
+-			r.observeWithExemplar(r.serverMetrics.serverHandledHistogram, rpcDuration.Seconds(), string(r.typ), r.service, r.method)
++			r.observeWithExemplar(r.metrics.handledObserver(), rpcDuration.Seconds())
+ 		}
+ 
+ 	case KindClient:
+-		r.incrementWithExemplar(r.clientMetrics.clientHandledCounter, string(r.typ), r.service, r.method, code.String())
++		r.incrementWithExemplar(r.metrics.handledCounter(st))
+ 		if r.clientMetrics.clientHandledHistogram != nil {
+-			r.observeWithExemplar(r.clientMetrics.clientHandledHistogram, rpcDuration.Seconds(), string(r.typ), r.service, r.method)
++			r.observeWithExemplar(r.metrics.handledObserver(), rpcDuration.Seconds())
+ 		}
+ 	}
+ }
+ 
+ func (r *reporter) PostMsgSend(_ any, _ error, sendDuration time.Duration) {
+-	switch r.kind {
+-	case KindServer:
+-		r.incrementWithExemplar(r.serverMetrics.serverStreamMsgSent, string(r.typ), r.service, r.method)
+-	case KindClient:
+-		r.incrementWithExemplar(r.clientMetrics.clientStreamMsgSent, string(r.typ), r.service, r.method)
+-		if r.clientMetrics.clientStreamSendHistogram != nil {
+-			r.observeWithExemplar(r.clientMetrics.clientStreamSendHistogram, sendDuration.Seconds(), string(r.typ), r.service, r.method)
+-		}
++	r.incrementWithExemplar(r.metrics.msgSentCounter())
++	if r.kind == KindClient && r.clientMetrics.clientStreamSendHistogram != nil {
++		r.observeWithExemplar(r.metrics.sendObserver(), sendDuration.Seconds())
+ 	}
+ }
+ 
+ func (r *reporter) PostMsgReceive(_ any, _ error, recvDuration time.Duration) {
+-	switch r.kind {
+-	case KindServer:
+-		r.incrementWithExemplar(r.serverMetrics.serverStreamMsgReceived, string(r.typ), r.service, r.method)
+-	case KindClient:
+-		r.incrementWithExemplar(r.clientMetrics.clientStreamMsgReceived, string(r.typ), r.service, r.method)
+-		if r.clientMetrics.clientStreamRecvHistogram != nil {
+-			r.observeWithExemplar(r.clientMetrics.clientStreamRecvHistogram, recvDuration.Seconds(), string(r.typ), r.service, r.method)
+-		}
++	r.incrementWithExemplar(r.metrics.msgReceivedCounter())
++	if r.kind == KindClient && r.clientMetrics.clientStreamRecvHistogram != nil {
++		r.observeWithExemplar(r.metrics.recvObserver(), recvDuration.Seconds())
+ 	}
+ }
+ 
+@@ -86,28 +77,151 @@
+ 	r := &reporter{
+ 		clientMetrics: cm,
+ 		serverMetrics: sm,
+-		typ:           meta.Typ,
+-		service:       meta.Service,
+-		method:        meta.Method,
+ 		kind:          kind,
+ 	}
+-	if c.exemplarFn != nil {
+-		r.exemplar = c.exemplarFn(ctx)
+-	}
+-
++	key := methodKey{typ: meta.Typ, service: meta.Service, method: meta.Method}
+ 	switch kind {
+ 	case KindClient:
+-		r.incrementWithExemplar(r.clientMetrics.clientStartedCounter, string(r.typ), r.service, r.method)
++		r.metrics = cm.methodMetrics(key)
+ 	case KindServer:
+-		r.incrementWithExemplar(r.serverMetrics.serverStartedCounter, string(r.typ), r.service, r.method)
++		r.metrics = sm.methodMetrics(key)
++	}
++	if c.exemplarFn != nil {
++		r.exemplar = c.exemplarFn(ctx)
+ 	}
++	r.incrementWithExemplar(r.metrics.started)
+ 	return r, ctx
+ }
+ 
+-func (r *reporter) incrementWithExemplar(c *prometheus.CounterVec, lvals ...string) {
+-	c.WithLabelValues(lvals...).(prometheus.ExemplarAdder).AddWithExemplar(1, r.exemplar)
++func (r *reporter) incrementWithExemplar(c prometheus.Counter) {
++	c.(prometheus.ExemplarAdder).AddWithExemplar(1, r.exemplar)
+ }
+ 
+-func (r *reporter) observeWithExemplar(h *prometheus.HistogramVec, value float64, lvals ...string) {
+-	h.WithLabelValues(lvals...).(prometheus.ExemplarObserver).ObserveWithExemplar(value, r.exemplar)
++func (r *reporter) observeWithExemplar(o prometheus.Observer, value float64) {
++	o.(prometheus.ExemplarObserver).ObserveWithExemplar(value, r.exemplar)
++}
++
++// Metric handles are cached per method to avoid a label hash and vec lookup on
++// every report. This is safe because the vecs are private and never Reset or
++// have series deleted.
++
++const numCodes = 17 // codes.OK through codes.Unauthenticated.
++
++type methodKey struct {
++	typ             interceptors.GRPCType
++	service, method string
++}
++
++// lazy resolves a handle on first use so that no series exist beyond those the
++// uncached implementation would create.
++type lazy[T any] struct{ p atomic.Pointer[T] }
++
++func (l *lazy[T]) get(resolve func() T) T {
++	if v := l.p.Load(); v != nil {
++		return *v
++	}
++	v := resolve()
++	l.p.Store(&v)
++	return v
++}
++
++type metricVecs struct {
++	started, handled, msgReceived, msgSent         *prometheus.CounterVec
++	handledHistogram, recvHistogram, sendHistogram *prometheus.HistogramVec
++}
++
++type methodMetrics struct {
++	vecs            metricVecs
++	typ             string
++	service, method string
++
++	started prometheus.Counter
++	msgRecv lazy[prometheus.Counter]
++	msgSent lazy[prometheus.Counter]
++	handled [numCodes]lazy[prometheus.Counter]
++
++	handledHistogram lazy[prometheus.Observer]
++	recvHistogram    lazy[prometheus.Observer]
++	sendHistogram    lazy[prometheus.Observer]
++}
++
++func (m *methodMetrics) handledCounter(s *status.Status) prometheus.Counter {
++	code := s.Code()
++	if uint32(code) >= numCodes {
++		return m.vecs.handled.WithLabelValues(m.typ, m.service, m.method, code.String())
++	}
++	return m.handled[code].get(func() prometheus.Counter {
++		return m.vecs.handled.WithLabelValues(m.typ, m.service, m.method, code.String())
++	})
++}
++
++func (m *methodMetrics) msgReceivedCounter() prometheus.Counter {
++	return m.msgRecv.get(func() prometheus.Counter {
++		return m.vecs.msgReceived.WithLabelValues(m.typ, m.service, m.method)
++	})
++}
++
++func (m *methodMetrics) msgSentCounter() prometheus.Counter {
++	return m.msgSent.get(func() prometheus.Counter {
++		return m.vecs.msgSent.WithLabelValues(m.typ, m.service, m.method)
++	})
++}
++
++func (m *methodMetrics) handledObserver() prometheus.Observer {
++	return m.handledHistogram.get(func() prometheus.Observer {
++		return m.vecs.handledHistogram.WithLabelValues(m.typ, m.service, m.method)
++	})
++}
++
++func (m *methodMetrics) recvObserver() prometheus.Observer {
++	return m.recvHistogram.get(func() prometheus.Observer {
++		return m.vecs.recvHistogram.WithLabelValues(m.typ, m.service, m.method)
++	})
++}
++
++func (m *methodMetrics) sendObserver() prometheus.Observer {
++	return m.sendHistogram.get(func() prometheus.Observer {
++		return m.vecs.sendHistogram.WithLabelValues(m.typ, m.service, m.method)
++	})
++}
++
++// methodCache is a copy-on-write map: reads are lock-free and allocation-free,
++// and writes happen once per method.
++type methodCache struct {
++	mu sync.Mutex
++	m  atomic.Pointer[map[methodKey]*methodMetrics]
++}
++
++func (c *methodCache) get(vecs metricVecs, key methodKey) *methodMetrics {
++	if m := c.m.Load(); m != nil {
++		if mm, ok := (*m)[key]; ok {
++			return mm
++		}
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	old := c.m.Load()
++	if old != nil {
++		if mm, ok := (*old)[key]; ok {
++			return mm
++		}
++	}
++	typ := string(key.typ)
++	mm := &methodMetrics{
++		vecs:    vecs,
++		typ:     typ,
++		service: key.service,
++		method:  key.method,
++		started: vecs.started.WithLabelValues(typ, key.service, key.method),
++	}
++	next := make(map[methodKey]*methodMetrics, 1)
++	if old != nil {
++		next = make(map[methodKey]*methodMetrics, len(*old)+1)
++		for k, v := range *old {
++			next[k] = v
++		}
++	}
++	next[key] = mm
++	c.m.Store(&next)
++	return mm
+ }
+diff --git a/server_metrics.go b/server_metrics.go
+--- a/server_metrics.go
++++ b/server_metrics.go
+@@ -19,6 +19,18 @@
+ 	serverStreamMsgSent     *prometheus.CounterVec
+ 	// serverHandledHistogram can be nil.
+ 	serverHandledHistogram *prometheus.HistogramVec
++
++	methods methodCache
++}
++
++func (m *ServerMetrics) methodMetrics(key methodKey) *methodMetrics {
++	return m.methods.get(metricVecs{
++		started:          m.serverStartedCounter,
++		handled:          m.serverHandledCounter,
++		msgReceived:      m.serverStreamMsgReceived,
++		msgSent:          m.serverStreamMsgSent,
++		handledHistogram: m.serverHandledHistogram,
++	}, key)
+ }
+ 
+ // NewServerMetrics returns a new ServerMetrics object that has server interceptor methods.

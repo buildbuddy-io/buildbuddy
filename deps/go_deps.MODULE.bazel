@@ -97,6 +97,11 @@ go_deps.module_override(
 )
 go_deps.module_override(
     patch_strip = 1,
+    patches = ["@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_grpc_ecosystem_go_grpc_middleware_providers_prometheus_handle_cache.patch"],
+    path = "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus",
+)
+go_deps.module_override(
+    patch_strip = 1,
     path = "google.golang.org/grpc",
 )
 go_deps.module_override(
