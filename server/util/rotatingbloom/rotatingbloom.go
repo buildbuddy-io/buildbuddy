@@ -40,16 +40,15 @@ type Filter struct {
 	rotatedAt time.Time
 	added     int // keys new to cur
 	rotating  bool
-	buf       []byte
 }
 
 func New(clock clockwork.Clock, opts Options) *Filter {
 	return &Filter{opts: opts, clock: clock}
 }
 
-// TestAndAdd reports whether prefix+key was added recently, then adds it.
+// TestAndAdd reports whether key was added recently, then adds it.
 // False positives are possible, false negatives are not.
-func (f *Filter) TestAndAdd(prefix, key string) bool {
+func (f *Filter) TestAndAdd(key []byte) bool {
 	now := f.clock.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -77,11 +76,10 @@ func (f *Filter) TestAndAdd(prefix, key string) bool {
 		f.rotatedAt = now
 		f.added = 0
 	}
-	f.buf = append(append(f.buf[:0], prefix...), key...)
 	// Evaluate both so the key is always added to cur.
-	inCur := f.cur.TestAndAdd(f.buf)
+	inCur := f.cur.TestAndAdd(key)
 	if !inCur {
 		f.added++
 	}
-	return (f.prev != nil && f.prev.Test(f.buf)) || inCur
+	return (f.prev != nil && f.prev.Test(key)) || inCur
 }

@@ -126,10 +126,7 @@ func NewContentAddressableStorageServer(env environment.Env) (*ContentAddressabl
 			Bits:     1 << 28, // 32 MiB per filter
 			Hashes:   4,
 			Rotation: 30 * time.Minute,
-			// Keeps false positives near 0.3%. A full filter would admit
-			// nearly every first walk, writing the most when load is
-			// highest; rotating early shortens the window instead.
-			Capacity: 15_000_000,
+			Capacity: 15_000_000, // Keeps false positives capped near 0.3%.
 			OnRotate: func(full bool) {
 				reason := "time"
 				if full {
@@ -1155,7 +1152,11 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			if admitOnSecondWalk {
 				// Walks below a write are recorded too. contentsNeeded means an
 				// ancestor is being written, which already covers this entry.
-				walkedBefore := s.walked.TestAndAdd(groupPrefix, treeCachePointer.GetDigest().GetHash())
+				// Keyed like the pointer's cache entry: per group, and the
+				// pointer hash determines the rest.
+				var keyBuf [128]byte
+				key := append(append(keyBuf[:0], groupPrefix...), treeCachePointer.GetDigest().GetHash()...)
+				walkedBefore := s.walked.TestAndAdd(key)
 				writeTreeCache = walkedBefore && !contentsNeeded
 			} else {
 				writeTreeCache = rand.Float64() <= *treeCacheWriteProbability
