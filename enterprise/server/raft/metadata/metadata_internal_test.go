@@ -258,7 +258,7 @@ func TestWritesSetBatchHeader(t *testing.T) {
 	quit := make(chan struct{})
 	done := make(chan error, 1)
 	go func() { done <- server.processAccessTimeUpdates(ctx, quit, 1 /*=atimeWriteBatchSize*/) }()
-	key, err := server.fileMetadataKey(fr)
+	key, err := filestore.RaftKey(fr)
 	require.NoError(t, err)
 	server.sendAccessTimeUpdate(atimeUpdateData{key: key})
 	server.TestingFlushAtimeUpdates()

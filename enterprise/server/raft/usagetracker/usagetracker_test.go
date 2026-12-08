@@ -224,16 +224,15 @@ func newAtimeIndexTestPU(t *testing.T) (*partitionUsage, pebble.IPebbleDB) {
 // writeRecord writes a file record and returns the key of its index entry.
 func writeRecord(t *testing.T, db pebble.IPebbleDB, atimeUsec int64, withEntry bool) []byte {
 	rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-	pk, err := filestore.New().PebbleKey(&sgpb.FileRecord{
+	fileKey, err := filestore.RaftKey(&sgpb.FileRecord{
 		Isolation: &sgpb.Isolation{
 			CacheType:   rspb.CacheType_CAS,
 			PartitionId: testPartition,
+			GroupId:     "GR123",
 		},
 		Digest:         rn.GetDigest(),
 		DigestFunction: rn.GetDigestFunction(),
 	})
-	require.NoError(t, err)
-	fileKey, err := pk.Bytes(filestore.Version5)
 	require.NoError(t, err)
 
 	val, err := (&sgpb.FileMetadata{LastAccessUsec: atimeUsec}).MarshalVT()

@@ -511,10 +511,7 @@ func (tr *TestingReplica) DB() pebble.IPebbleDB {
 // MetadataKey generates a pebble key for a FileRecord, matching the
 // key format used by the metadata server.
 func MetadataKey(t testing.TB, fr *sgpb.FileRecord) []byte {
-	fs := filestore.New()
-	pebbleKey, err := fs.PebbleKey(fr)
-	require.NoError(t, err)
-	keyBytes, err := pebbleKey.Bytes(filestore.Version5)
+	keyBytes, err := filestore.RaftKey(fr)
 	require.NoError(t, err)
 	return keyBytes
 }
@@ -528,6 +525,7 @@ func WriteRecord(ctx context.Context, t testing.TB, ts *TestingStore, groupID st
 		Isolation: &sgpb.Isolation{
 			CacheType:   r.GetCacheType(),
 			PartitionId: groupID,
+			GroupId:     "GR123",
 		},
 		Digest:         r.GetDigest(),
 		DigestFunction: r.GetDigestFunction(),
