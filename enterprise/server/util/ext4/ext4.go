@@ -63,7 +63,7 @@ const (
 var (
 	reproducibleImages = flag.Bool("executor.reproducible_ext4_images", false, "If true, fix the filesystem UUID and directory hash seed of ext4 images created from directories, skip copying extended attributes, and clamp all timestamps newer than 2026-01-01 to that date, so that a freshly extracted directory tree produces a byte-identical image on every run. Files newer than that date lose their mtime, which breaks pre-warmed Bazel install bases. Requires e2fsprogs 1.47.2 or later.", flag.Internal)
 	debugfsJailEnabled = flag.Bool("executor.debugfs_jail_enabled", true, "If true, run debugfs in a separate mount namespace where only the output directory is writable when unpacking ext4 images. Requires CAP_SYS_ADMIN.", flag.Internal)
-	useGoExt4Extractor = flag.Bool("executor.use_go_ext4_extractor", true,"If true, unpack ext4 images in-process in Go instead of running debugfs (does not verify metadata_csum checksums).", flag.Internal)
+	useGoExt4Extractor = flag.Bool("executor.use_go_ext4_extractor", true, "If true, unpack ext4 images in-process in Go instead of running debugfs (does not verify metadata_csum checksums).", flag.Internal)
 )
 
 // EnsureDependencies verifies that all external binaries required for ext4
