@@ -2889,7 +2889,7 @@ message OriginMetadata {
   string invocation_id = 1;
 }
 
-// Next tag: 13
+// Next tag: 14
 message ExecutionTask {
   ExecuteRequest execute_request = 1;
   Action action = 4;
@@ -2908,6 +2908,10 @@ message ExecutionTask {
   // these instead of evaluating experiments itself, so that both sides see the
   // same values. See server/util/expflag.
   repeated experiments.EvaluatedFlag experiment_flags = 12;
+
+  // The digest of the TreeMask representing input paths used by a previous
+  // execution of this action.
+  Digest used_inputs_digest = 13;
 }
 
 // ScheduledTask encapsulates a task based on a client's ExecuteRequest as well
