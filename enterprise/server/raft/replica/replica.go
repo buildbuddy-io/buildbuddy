@@ -303,12 +303,19 @@ func (sm *Replica) rangeCheckedSet(wb pebble.Batch, key, val []byte) error {
 		return fatal(wb.Set(key, val, nil /*ignored write options*/))
 	}
 
-	sm.rangeMu.RLock()
-	containsKey := sm.mappedRange != nil && sm.mappedRange.Contains(key)
-	sm.rangeMu.RUnlock()
+	if err := sm.checkKeyInRange(key); err != nil {
+		return err
+	}
+	return fatal(wb.Set(key, val, nil /*ignored write options*/))
+}
 
-	if containsKey {
-		return fatal(wb.Set(key, val, nil /*ignored write options*/))
+// checkKeyInRange returns an OutOfRange error if the replica's range doesn't
+// contain key, which must not be a local key.
+func (sm *Replica) checkKeyInRange(key []byte) error {
+	sm.rangeMu.RLock()
+	defer sm.rangeMu.RUnlock()
+	if sm.mappedRange != nil && sm.mappedRange.Contains(key) {
+		return nil
 	}
 	return status.OutOfRangeErrorf("%s: [%s] range %s does not contain key %q", constants.RangeNotCurrentMsg, sm.name(), sm.mappedRange, string(key))
 }
@@ -473,7 +480,9 @@ func (sm *Replica) installPreparedTransaction(txid []byte, txn pebble.Batch, loc
 	sm.acquireLocks(txn, txid)
 
 	if lockMappedRange {
-		sm.mappedRangeLockingTXID = txid
+		// Copy: txid may alias a pebble iterator's key buffer, which is reused
+		// after the iterator moves.
+		sm.mappedRangeLockingTXID = bytes.Clone(txid)
 	}
 
 	sm.prepared[string(txid)] = txn
@@ -713,6 +722,7 @@ func (sm *Replica) clearInMemoryReplicaState() {
 	}
 	sm.prepared = make(map[string]pebble.Batch)
 	sm.lockedKeys = make(map[string][]byte)
+	sm.mappedRangeLockingTXID = nil
 	sm.lastAppliedIndex = 0
 }
 
@@ -1313,6 +1323,9 @@ func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse
 func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.DeleteResponse, error) {
 	// Check that key is a valid raft key.
 	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
+		return nil, err
+	}
+	if err := sm.checkKeyInRange(req.GetKey()); err != nil {
 		return nil, err
 	}
 	iter, err := wb.NewIter(nil /*default iter options*/)

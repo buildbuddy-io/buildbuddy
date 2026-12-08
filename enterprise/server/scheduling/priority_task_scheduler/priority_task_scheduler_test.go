@@ -15,6 +15,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
+	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -1574,4 +1575,32 @@ func TestStopCancelsDelayedEnqueue(t *testing.T) {
 	// delayed enqueue's goroutine is still running.
 	require.NoError(t, scheduler.Stop())
 	require.Empty(t, scheduler.GetQueuedTaskReservations())
+}
+
+type capturingExecutionClient struct {
+	FakeExecutionClient
+	lastPublishMD metadata.MD
+}
+
+func (c *capturingExecutionClient) PublishOperation(ctx context.Context, opts ...grpc.CallOption) (repb.Execution_PublishOperationClient, error) {
+	c.lastPublishMD, _ = metadata.FromOutgoingContext(ctx)
+	return c.FakeExecutionClient.PublishOperation(ctx, opts...)
+}
+
+func TestPublishOperationForwardsExecutorAPIKey(t *testing.T) {
+	flags.Set(t, "executor.api_key", "test-executor-api-key")
+
+	env := testenv.GetTestEnv(t)
+	fakeExecClient := &capturingExecutionClient{}
+	env.SetRemoteExecutionClient(fakeExecClient)
+
+	scheduler, err := NewPriorityTaskScheduler(env, NewFakeExecutor(), &FakeRunnerPool{}, NewFakeTaskLeaser(), &Options{})
+	require.NoError(t, err)
+
+	pub, err := scheduler.publishOperation(context.Background(), fakeTaskID("task-1"))
+	require.NoError(t, err)
+	_, err = pub.CloseAndRecv()
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"test-executor-api-key"}, fakeExecClient.lastPublishMD.Get(authutil.ExecutorAPIKeyHeader))
 }

@@ -25,10 +25,6 @@ func (r *taskRunner) startVFS() error {
 	return nil
 }
 
-func (r *taskRunner) prepareVFS(ctx context.Context, layout *container.FileSystemLayout) error {
-	return nil
-}
-
 func (r *taskRunner) removeVFS() error {
 	return nil
 }

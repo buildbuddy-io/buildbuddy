@@ -57,6 +57,11 @@ type QuotaManager struct {
 // only if allowed. Pass quantity 0 for a read-only check. If force is true,
 // quota is applied even if quota management is globally disabled.
 func (qm *QuotaManager) Allow(ctx context.Context, namespace string, quantity int64, force bool) error {
+	// Check this here rather than in applyQuota, since errors from applyQuota
+	// are ignored below.
+	if quantity < 0 {
+		return status.InvalidArgumentErrorf("quota quantity must not be negative (got %d)", quantity)
+	}
 	allow, err := qm.applyQuota(ctx, namespace, quantity, false /* recordUsageOverages */, force)
 	if err != nil {
 		log.CtxWarningf(ctx, "Failed to check quota for %q: %s", namespace, err)
@@ -73,6 +78,9 @@ func (qm *QuotaManager) Allow(ctx context.Context, namespace string, quantity in
 // if the usage went over quota. If force is true, usage is recorded even if
 // quota management is globally disabled.
 func (qm *QuotaManager) RecordUsage(ctx context.Context, namespace string, quantity int64, force bool) (bool, error) {
+	if quantity < 0 {
+		return false, status.InvalidArgumentErrorf("quota quantity must not be negative (got %d)", quantity)
+	}
 	// Account for partial work even when the client canceled the request.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()

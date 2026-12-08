@@ -283,6 +283,10 @@ export default class InvocationModel {
     return this.invocation.createdWithCapabilities?.includes(capability.Capability.CACHE_WRITE) ?? false;
   }
 
+  hasRBECacheWriteCapability(): boolean {
+    return this.invocation.createdWithCapabilities?.includes(capability.Capability.RBE_CACHE_WRITE) ?? false;
+  }
+
   hasCASWriteCapability(): boolean {
     return (
       this.invocation.createdWithCapabilities?.includes(capability.Capability.CAS_WRITE) ||

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,12 +19,14 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/rbuilder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/replica"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/testutil"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
+	"github.com/hashicorp/serf/serf"
 	"github.com/jonboulle/clockwork"
 	"github.com/lni/dragonboat/v4"
 	"github.com/stretchr/testify/require"
@@ -76,6 +79,66 @@ func addNode(t *testing.T, ts *testutil.TestingStore, ctx context.Context, range
 		return ts.NodeHost().SyncRequestAddReplica(ctx, rangeID, replicaID, nhid, ccid)
 	})
 	require.NoError(t, err)
+}
+
+// metaRangeQueryOnlyGossip wraps a gossip service so the store can only learn
+// the meta range from a gossip query: it drops meta range user events, counts
+// meta range queries, and shortens their timeout.
+type metaRangeQueryOnlyGossip struct {
+	interfaces.GossipService
+	queryTimeout time.Duration
+	queries      atomic.Int32
+}
+
+func (g *metaRangeQueryOnlyGossip) AddListener(l interfaces.GossipListener) {
+	g.GossipService.AddListener(&dropMetaRangeEvents{l})
+}
+
+func (g *metaRangeQueryOnlyGossip) Query(name string, payload []byte, params *serf.QueryParam) (*serf.QueryResponse, error) {
+	if name == constants.MetaRangeTag {
+		g.queries.Add(1)
+		params = &serf.QueryParam{Timeout: g.queryTimeout}
+	}
+	return g.GossipService.Query(name, payload, params)
+}
+
+type dropMetaRangeEvents struct {
+	interfaces.GossipListener
+}
+
+func (l *dropMetaRangeEvents) OnEvent(eventType serf.EventType, event serf.Event) {
+	if userEvent, ok := event.(serf.UserEvent); ok && userEvent.Name == constants.MetaRangeTag {
+		return
+	}
+	l.GossipListener.OnEvent(eventType, event)
+}
+
+func TestQueryForMetarange_RetriesAfterQueryTimeout(t *testing.T) {
+	sf := testutil.NewStoreFactory(t)
+	g := &metaRangeQueryOnlyGossip{queryTimeout: 500 * time.Millisecond}
+	s1 := sf.NewStore(t, testutil.StoreOptions{
+		WrapGossip: func(gs interfaces.GossipService) interfaces.GossipService {
+			g.GossipService = gs
+			return g
+		},
+	})
+
+	// s1 is the only gossip member and has no meta range, so its first query
+	// times out with no responders. A second query means it retried.
+	require.Eventually(t, func() bool {
+		return g.queries.Load() >= 2
+	}, 10*time.Second, 50*time.Millisecond)
+	require.Nil(t, s1.Sender().GetMetaRangeDescriptor())
+
+	// Start the meta range on s2 only. s1 drops the meta range user event,
+	// so it can only learn the meta range from a retried query.
+	s2 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	sf.InitializeShardsForMetaRange(t, ctx, s2)
+
+	require.Eventually(t, func() bool {
+		return s1.Sender().GetMetaRangeDescriptor() != nil
+	}, 30*time.Second, 100*time.Millisecond)
 }
 
 func TestConfiguredClusters(t *testing.T) {

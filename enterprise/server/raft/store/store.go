@@ -610,22 +610,67 @@ func (s *Store) setMetaRangeBuf(buf []byte) {
 	s.sender.UpdateRange(new)
 }
 
+// queryForMetarange queries gossip for the meta range descriptor and retries
+// with backoff until the meta range is set, either by a query response, a
+// gossip user event, or a local meta range replica.
 func (s *Store) queryForMetarange(ctx context.Context) {
 	start := time.Now()
-	stream, err := s.gossipManager.Query(constants.MetaRangeTag, nil, nil)
-	if err != nil {
-		s.log.Errorf("Error querying for metarange: %s", err)
-	}
-	for {
-		select {
-		case p := <-stream.ResponseCh():
-			s.setMetaRangeBuf(p.Payload)
-			stream.Close()
+	r := retry.New(ctx, &retry.Options{
+		InitialBackoff: 100 * time.Millisecond,
+		MaxBackoff:     5 * time.Second,
+		Multiplier:     2,
+		MaxRetries:     math.MaxInt,
+	})
+	for r.Next() {
+		if len(s.getMetaRangeBuf()) > 0 {
 			s.log.Infof("Discovered metarange in %s", time.Since(start))
 			return
-		case <-ctx.Done():
-			stream.Close()
+		}
+		found, err := s.queryForMetarangeOnce(ctx)
+		if ctx.Err() != nil {
 			return
+		}
+		if err != nil {
+			s.log.Warningf("Error querying for metarange: %s", err)
+			continue
+		}
+		if found {
+			s.log.Infof("Discovered metarange in %s", time.Since(start))
+			return
+		}
+		if n := r.AttemptNumber(); n%10 == 0 {
+			s.log.Infof("Still waiting for metarange after %d queries (%s)", n, time.Since(start))
+		} else {
+			s.log.Debugf("No metarange in gossip query response; retrying")
+		}
+	}
+}
+
+// queryForMetarangeOnce sends one gossip query for the meta range and
+// returns true if a response set the meta range before the query timed out.
+func (s *Store) queryForMetarangeOnce(ctx context.Context) (bool, error) {
+	stream, err := s.gossipManager.Query(constants.MetaRangeTag, nil, nil)
+	if err != nil {
+		return false, err
+	}
+	defer stream.Close()
+	for {
+		select {
+		case p, ok := <-stream.ResponseCh():
+			if !ok {
+				// The query timed out.
+				return false, nil
+			}
+			if len(p.Payload) == 0 {
+				continue
+			}
+			// setMetaRangeBuf ignores payloads that fail to unmarshal.
+			s.setMetaRangeBuf(p.Payload)
+			if len(s.getMetaRangeBuf()) > 0 {
+				return true, nil
+			}
+		case <-ctx.Done():
+			return false, ctx.Err()
 		}
 	}
 }

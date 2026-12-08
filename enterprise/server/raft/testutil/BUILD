@@ -24,6 +24,7 @@ go_library(
         "//proto:raft_go_proto",
         "//proto:storage_go_proto",
         "//server/gossip",
+        "//server/interfaces",
         "//server/testutil/mockgcs",
         "//server/testutil/testdigest",
         "//server/testutil/testenv",

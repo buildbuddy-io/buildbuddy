@@ -440,6 +440,32 @@ func TestCOW_Resize(t *testing.T) {
 	}
 }
 
+func TestCOW_HoleRanges(t *testing.T) {
+	const chunkSize = 2 * 4096
+	ctx := context.Background()
+	env := testenv.GetTestEnv(t)
+	src := filepath.Join(testfs.MakeTempDir(t), "sparse.bin")
+	f, err := os.Create(src)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(6*chunkSize))
+	require.NoError(t, f.Close())
+	cow, err := copy_on_write.ConvertFileToCOW(ctx, env, src, chunkSize, testfs.MakeTempDir(t), "", false, snaputil.ConvertToCOWConcurrency)
+	require.NoError(t, err)
+	t.Cleanup(func() { cow.Close() })
+	require.Equal(t, [][2]int64{{0, 6 * chunkSize}}, cow.HoleRanges())
+
+	_, err = cow.WriteAt([]byte{1}, chunkSize+5)
+	require.NoError(t, err)
+	_, err = cow.WriteAt([]byte{1}, 4*chunkSize)
+	require.NoError(t, err)
+	require.Equal(t, [][2]int64{{0, chunkSize}, {2 * chunkSize, 4 * chunkSize}, {5 * chunkSize, 6 * chunkSize}}, cow.HoleRanges())
+
+	// Growing the store extends the trailing hole to the new size.
+	_, err = cow.Resize(7*chunkSize + 100)
+	require.NoError(t, err)
+	require.Equal(t, [][2]int64{{0, chunkSize}, {2 * chunkSize, 4 * chunkSize}, {5 * chunkSize, 7*chunkSize + 100}}, cow.HoleRanges())
+}
+
 func TestCOW_MmapLRUDoesNotDeadlock(t *testing.T) {
 	// Set a relatively small LRU size limit to increase LRU contention.
 	flags.Set(t, "executor.mmap_memory_bytes", 64*1024*1024)

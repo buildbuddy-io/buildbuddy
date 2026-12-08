@@ -497,7 +497,7 @@ func (rc *Server) processAccessTimeUpdates(ctx context.Context, quitChan chan st
 		// re-executed on current state rather than replaying the original
 		// response, but the state-machine effect is monotonic/no-op on replay.
 		_, err := rc.sender().RunMultiKey(ctx, keys, func(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, keys []*atimeKeyMeta) (*rfpb.SyncProposeResponse, error) {
-			batch := rbuilder.NewBatchBuilder()
+			batch := rbuilder.NewBatchBuilder().SetHeader(h)
 			for _, k := range keys {
 				batch.Add(&rfpb.UpdateAtimeRequest{
 					Key:                k.Key,
@@ -774,7 +774,7 @@ func (rc *Server) Set(ctx context.Context, req *mdpb.SetRequest) (*mdpb.SetRespo
 
 	// Shard the query by key and query shards in parallel.
 	_, err = rc.sender().RunMultiKey(ctx, keys, func(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, keys []*setKeyMeta) (struct{}, error) {
-		batch := rbuilder.NewBatchBuilder()
+		batch := rbuilder.NewBatchBuilder().SetHeader(h)
 		for _, k := range keys {
 			fm := k.Meta.GetFileMetadata()
 			fm.LastAccessUsec = rc.clock.Now().UnixMicro()
@@ -832,7 +832,7 @@ func (rc *Server) Delete(ctx context.Context, req *mdpb.DeleteRequest) (*mdpb.De
 	// Delete is safe to send through RunMultiKey: once the key is gone,
 	// duplicate retries still return success.
 	_, err = rc.sender().RunMultiKey(ctx, keys, func(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, keys []*deleteKeyMeta) (struct{}, error) {
-		batch := rbuilder.NewBatchBuilder()
+		batch := rbuilder.NewBatchBuilder().SetHeader(h)
 		for _, k := range keys {
 			batch.Add(&rfpb.DeleteRequest{
 				Key:        k.Key,

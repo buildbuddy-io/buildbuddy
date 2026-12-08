@@ -617,6 +617,172 @@ func TestFirecrackerRunVFSDownloadError(t *testing.T) {
 	require.Contains(t, string(res.Stderr), "Input/output error")
 }
 
+func TestFirecrackerRun_LazyInputs_ServesInputsAndCopiesOutputs(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, inputResource, inputContents)
+	require.NoError(t, err)
+	cmd := &repb.Command{
+		Arguments:   []string{"sh", "-c", "cat input.txt; printf result > out/result.txt; printf ignored > ignored.txt"},
+		OutputFiles: []string{"out/result.txt"},
+	}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	// There's no prefetcher, so the container downloads the input when the
+	// guest reads it.
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+		OutputFiles: cmd.GetOutputFiles(),
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, res.Error)
+	require.Equal(t, 0, res.ExitCode)
+	require.Equal(t, inputContents, res.Stdout)
+	require.Equal(t, "result", testfs.ReadFileAsString(t, workDir, "out/result.txt"))
+	// The input never reaches the workspace directory, and only the declared
+	// outputs are copied back to it.
+	_, err = os.Stat(filepath.Join(workDir, "input.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(filepath.Join(workDir, "ignored.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	// The input isn't in the cache, and the command ignores the read error and
+	// exits successfully. The result must still have the download error.
+	inputResource, _ := testdigest.RandomCASResourceBuf(t, 32)
+	cmd := &repb.Command{Arguments: []string{"sh", "-c", "cat input.txt || true"}}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.True(t, status.IsFailedPreconditionError(res.Error), "%v", res.Error)
+	require.Equal(t, commandutil.NoExitCode, res.ExitCode)
+	require.Contains(t, string(res.Stderr), "Input/output error")
+}
+
+func TestFirecrackerExec_LazyInputsExecCanceled_CopiesUnreadInputDeclaredAsOutput(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	// input.txt is an input and also an output. The command never reads it,
+	// so the container only fetches it when it copies the outputs, which is
+	// after the test cancels the exec context.
+	inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, inputResource, inputContents)
+	require.NoError(t, err)
+	cmd := &repb.Command{
+		Arguments:   []string{"sh", "-c", "echo started >&2; sleep infinity"},
+		OutputFiles: []string{"input.txt"},
+	}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+		OutputFiles: cmd.GetOutputFiles(),
+	})
+	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+	require.NoError(t, err)
+	err = c.Create(ctx, opts.ActionWorkingDirectory)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := c.Remove(context.Background())
+		require.NoError(t, err)
+	})
+	// Cancel the exec context once the command is running, as is the case
+	// when a task times out.
+	stderrReader, stderrWriter := io.Pipe()
+	execCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		_, _ = io.ReadFull(stderrReader, make([]byte, len("started\n")))
+	}()
+
+	res := c.Exec(execCtx, cmd, &interfaces.Stdio{Stderr: stderrWriter})
+
+	require.True(t, status.IsCanceledError(res.Error), "expected Canceled, but got: %s", res.Error)
+	copiedInput := testfs.ReadFileAsString(t, workDir, "input.txt")
+	require.Equal(t, string(inputContents), copiedInput)
+}
+
 func TestFirecrackerLifecycle(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})
@@ -5466,11 +5632,11 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	genericSnapshotCtx := snaploader.WithGenericSnapshotNamespace(context.Background(), env)
 	vmConfig := func(cpus int64, mode fcpb.NetworkMode) *fcpb.VMConfiguration {
 		return &fcpb.VMConfiguration{
-			NumCpus: cpus, MemSizeMb: (cpus*2_500_000_000 + mib - 1) / mib,
+			NumCpus: cpus, MemSizeMb: (cpus*2_500_000_000 + 2*mib - 1) / (2 * mib) * 2,
 			ScratchDiskSizeMb: 100, NetworkMode: mode,
 		}
 	}
-	for _, cpus := range []int64{1, 2} {
+	for _, cpus := range []int64{1, 2, 4} {
 		err := firecracker.BuildGenericSnapshot(ctx, env, experiments, firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig(cpus, fcpb.NetworkMode_NETWORK_MODE_LOCAL)})
 		require.NoError(t, err)
 	}
@@ -5632,6 +5798,31 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		require.NoError(t, result.Error)
 		require.Equal(t, 0, result.ExitCode)
 	})
+	t.Run("transparent huge pages", func(t *testing.T) {
+		thp, err := os.ReadFile("/sys/kernel/mm/transparent_hugepage/enabled")
+		require.NoError(t, err)
+		if strings.Contains(string(thp), "[never]") {
+			t.Skip("transparent huge pages are disabled on this host")
+		}
+		for _, enabled := range []bool{false, true} {
+			flags.Set(t, "executor.firecracker_transparent_huge_pages", enabled)
+			// 4 CPUs puts guest memory in two regions, around the MMIO gap.
+			c := newContainer(t, ctx, busyboxImage, "", 4, off)
+			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
+			pid := firecrackerPID(t)
+			before := anonHugePagesKB(t, pid)
+			result := c.Exec(ctx, &repb.Command{Arguments: []string{"sh", "-ec", "dd if=/dev/zero of=/dev/null bs=512M count=1; grep -c '^processor' /proc/cpuinfo"}}, nil)
+			require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
+			require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
+			assert.Equal(t, "4\n", string(result.Stdout))
+			if enabled {
+				assert.Greater(t, anonHugePagesKB(t, pid), before)
+			} else {
+				assert.Equal(t, before, anonHugePagesKB(t, pid))
+			}
+			require.NoError(t, c.Remove(ctx))
+		}
+	})
 	t.Run("pooled", func(t *testing.T) {
 		flags.Set(t, "executor.firecracker_generic_vm_pool_max_size", 1)
 		// The executor starts the pool without task credentials.
@@ -5727,6 +5918,40 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	})
 }
 
+// firecrackerPID returns the PID of the only firecracker process started by
+// this test process.
+func firecrackerPID(t *testing.T) int {
+	entries, err := os.ReadDir("/proc")
+	require.NoError(t, err)
+	var pids []int
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		// The stat fields after comm start with the state and the parent PID.
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil || !bytes.HasPrefix(stat, fmt.Appendf(nil, "%d (firecracker) ", pid)) {
+			continue
+		}
+		if fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:])); len(fields) > 1 && fields[0] != "Z" && fields[1] == strconv.Itoa(os.Getpid()) {
+			pids = append(pids, pid)
+		}
+	}
+	require.Len(t, pids, 1)
+	return pids[0]
+}
+
+func anonHugePagesKB(t *testing.T, pid int) int64 {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+	require.NoError(t, err)
+	m := regexp.MustCompile(`(?m)^AnonHugePages:\s+(\d+) kB$`).FindSubmatch(b)
+	require.NotNil(t, m)
+	kb, err := strconv.ParseInt(string(m[1]), 10, 64)
+	require.NoError(t, err)
+	return kb
+}
+
 func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, b, envOpts{})
@@ -5734,7 +5959,7 @@ func BenchmarkFirecrackerGenericSnapshot(b *testing.B) {
 	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
 	require.NoError(b, err)
 	cfg := getExecutorConfig(b)
-	vmConfig := &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2385, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL}
+	vmConfig := &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2386, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL}
 	require.NoError(b, firecracker.BuildGenericSnapshot(ctx, env, nil /*=experiments*/, firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig}))
 	for _, tc := range []struct {
 		name    string
@@ -5806,7 +6031,7 @@ func BenchmarkFirecrackerGenericSnapshotPool(b *testing.B) {
 	cfg := getExecutorConfig(b)
 	opts := firecracker.ContainerOpts{
 		ExecutorConfig: cfg, GenericSnapshot: true,
-		VMConfiguration: &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2385, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL},
+		VMConfiguration: &fcpb.VMConfiguration{NumCpus: 1, MemSizeMb: 2386, ScratchDiskSizeMb: 100, NetworkMode: fcpb.NetworkMode_NETWORK_MODE_LOCAL},
 	}
 	require.NoError(b, firecracker.BuildGenericSnapshot(ctx, env, nil, opts))
 	command := &repb.Command{Arguments: []string{"/bin/true"}}
@@ -5939,14 +6164,14 @@ func setExecutorSize(t *testing.T, milliCPU, memoryBytes int64) {
 
 func TestGenericSnapshotShape(t *testing.T) {
 	require.Nil(t, firecracker.GenericSnapshotShape(nil))
-	// The shape's memory is 2.5GB per CPU, rounded up to a whole MiB.
-	wantMemoryMiB := map[int64]int64{1: 2385, 2: 4769, 3: 7153, 8: 19074, 10: 23842, 16: 38147}
+	// The shape's memory is 2.5GB per CPU, rounded up to a multiple of 2 MiB.
+	wantMemoryMiB := map[int64]int64{1: 2386, 2: 4770, 3: 7154, 8: 19074, 10: 23842, 16: 38148}
 	for _, tc := range []struct{ executorCPU, executorMemory, cpu, memory, wantCPU int64 }{
 		{64000, 64e9, 250, 200_000_000, 1}, {64000, 64e9, 1000, 2_500_000_000, 1},
-		{64000, 64e9, 1001, 200_000_000, 2}, {64000, 64e9, 1000, 2385*mib + 1, 2},
+		{64000, 64e9, 1001, 200_000_000, 2}, {64000, 64e9, 1000, 2386*mib + 1, 2},
 		{64000, 64e9, 8001, 200_000_000, 10}, {64000, 64e9, 1000, 19074*mib + 1, 10},
 		{64000, 64e9, 14001, 200_000_000, 16}, {64000, 64e9, 16000, 40_000_000_000, 16},
-		{64000, 64e9, 16001, 200_000_000, 0}, {64000, 64e9, 1000, 38147*mib + 1, 0},
+		{64000, 64e9, 16001, 200_000_000, 0}, {64000, 64e9, 1000, 38148*mib + 1, 0},
 		// Shapes larger than the executor aren't used.
 		{8000, 64e9, 7001, 200_000_000, 8}, {8000, 64e9, 8001, 200_000_000, 0},
 		{64000, 10e9, 2001, 200_000_000, 3}, {64000, 10e9, 3001, 200_000_000, 0},
@@ -6044,93 +6269,100 @@ func TestFirecrackerGenericSnapshotRebuild(t *testing.T) {
 }
 
 func TestFirecrackerExec_CommandChangesInputs_CopiesOutputsAndLeavesInputsUnchanged(t *testing.T) {
-	ctx := context.Background()
-	env := getTestEnv(ctx, t, envOpts{})
-	env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
-	workDir := testfs.MakeDirAll(t, testfs.MakeTempDir(t), "work")
-	// large takes several blocks and ends in the middle of a block.
-	large := strings.Repeat("0123456789abcdef", 3*4096/16) + "partial block"
-	unchanged := strings.Repeat("unchanged\n", 1000)
-	testfs.WriteAllFileContents(t, workDir, map[string]string{
-		"in/large":     large,
-		"in/unchanged": unchanged,
-		"in/small":     "hello\n",
-		"in/empty":     "",
-	})
-	// Input files are hard links to files in the file cache, so the same file
-	// can be in the workspace at several paths.
-	err := os.Link(filepath.Join(workDir, "in/large"), filepath.Join(workDir, "in/large-link"))
-	require.NoError(t, err)
-	err = os.Symlink("small", filepath.Join(workDir, "in/symlink"))
-	require.NoError(t, err)
-	// The command reads the inputs and then changes them. It overwrites bytes
-	// in the middle of a block, replaces a file and removes a file. Only the
-	// guest should see these changes.
-	cmd := &repb.Command{
-		Arguments: []string{"sh", "-ec", `
-			cat in/small
-			readlink in/symlink
-			stat -c %s in/empty
-			printf XY | dd of=in/large bs=1 seek=4100 conv=notrunc 2>/dev/null
-			printf new > in/small
-			rm in/empty
-			mkdir -p out/dir
-			cat in/large > out/dir/large
-			cat in/large-link > out/dir/large-link
-			ln in/unchanged out/dir/unchanged-link
-		`},
-		OutputDirectories: []string{"out"},
-	}
-	cfg := getExecutorConfig(t)
-	opts := firecracker.ContainerOpts{
-		ContainerImage:         busyboxImage,
-		ActionWorkingDirectory: workDir,
-		VMConfiguration: &fcpb.VMConfiguration{
-			NumCpus:            1,
-			MemSizeMb:          minMemSizeMB,
-			NetworkMode:        fcpb.NetworkMode_NETWORK_MODE_OFF,
-			ScratchDiskSizeMb:  100,
-			GuestKernelVersion: cfg.DefaultGuestKernelVersion,
-			FirecrackerVersion: cfg.FirecrackerVersion,
-			GuestApiVersion:    cfg.GuestAPIVersion,
-		},
-		ExecutorConfig: cfg,
-	}
-	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		err := c.Remove(ctx)
-		require.NoError(t, err)
-	})
-	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
-	require.NoError(t, err)
-	err = c.Create(ctx, workDir)
-	require.NoError(t, err)
+	// The Go extractor reads the VEXT4 store directly instead of going through VBD.
+	for _, useGoExtractor := range []bool{false, true} {
+		t.Run(fmt.Sprintf("go_extractor=%t", useGoExtractor), func(t *testing.T) {
+			flags.Set(t, "executor.use_go_ext4_extractor", useGoExtractor)
+			ctx := context.Background()
+			env := getTestEnv(ctx, t, envOpts{})
+			env.SetAuthenticator(testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1")))
+			workDir := testfs.MakeDirAll(t, testfs.MakeTempDir(t), "work")
+			// large takes several blocks and ends in the middle of a block.
+			large := strings.Repeat("0123456789abcdef", 3*4096/16) + "partial block"
+			unchanged := strings.Repeat("unchanged\n", 1000)
+			testfs.WriteAllFileContents(t, workDir, map[string]string{
+				"in/large":     large,
+				"in/unchanged": unchanged,
+				"in/small":     "hello\n",
+				"in/empty":     "",
+			})
+			// Input files are hard links to files in the file cache, so the same file
+			// can be in the workspace at several paths.
+			err := os.Link(filepath.Join(workDir, "in/large"), filepath.Join(workDir, "in/large-link"))
+			require.NoError(t, err)
+			err = os.Symlink("small", filepath.Join(workDir, "in/symlink"))
+			require.NoError(t, err)
+			// The command reads the inputs and then changes them. It overwrites bytes
+			// in the middle of a block, replaces a file and removes a file. Only the
+			// guest should see these changes.
+			cmd := &repb.Command{
+				Arguments: []string{"sh", "-ec", `
+					cat in/small
+					readlink in/symlink
+					stat -c %s in/empty
+					printf XY | dd of=in/large bs=1 seek=4100 conv=notrunc 2>/dev/null
+					printf new > in/small
+					rm in/empty
+					mkdir -p out/dir
+					cat in/large > out/dir/large
+					cat in/large-link > out/dir/large-link
+					ln in/unchanged out/dir/unchanged-link
+				`},
+				OutputDirectories: []string{"out"},
+			}
+			cfg := getExecutorConfig(t)
+			opts := firecracker.ContainerOpts{
+				ContainerImage:         busyboxImage,
+				ActionWorkingDirectory: workDir,
+				VMConfiguration: &fcpb.VMConfiguration{
+					NumCpus:            1,
+					MemSizeMb:          minMemSizeMB,
+					NetworkMode:        fcpb.NetworkMode_NETWORK_MODE_OFF,
+					ScratchDiskSizeMb:  100,
+					GuestKernelVersion: cfg.DefaultGuestKernelVersion,
+					FirecrackerVersion: cfg.FirecrackerVersion,
+					GuestApiVersion:    cfg.GuestAPIVersion,
+				},
+				ExecutorConfig: cfg,
+			}
+			c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				err := c.Remove(ctx)
+				require.NoError(t, err)
+			})
+			err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+			require.NoError(t, err)
+			err = c.Create(ctx, workDir)
+			require.NoError(t, err)
 
-	res := c.Exec(ctx, cmd, nil /*=stdio*/)
-	require.NoError(t, res.Error)
+			res := c.Exec(ctx, cmd, nil /*=stdio*/)
+			require.NoError(t, res.Error)
 
-	require.Equal(t, "", string(res.Stderr))
-	require.Equal(t, 0, res.ExitCode)
-	require.Equal(t, "hello\nsmall\n0\n", string(res.Stdout))
-	wantLarge := large[:4100] + "XY" + large[4102:]
-	gotLarge := testfs.ReadFileAsString(t, workDir, "out/dir/large")
-	require.Equal(t, wantLarge, gotLarge)
-	// Both paths are the same inode in the image, so the write to in/large
-	// also shows at in/large-link.
-	gotLargeLink := testfs.ReadFileAsString(t, workDir, "out/dir/large-link")
-	require.Equal(t, wantLarge, gotLargeLink)
-	// The hard link doesn't add any data blocks to the image, so the file
-	// data is still virtual when we copy the outputs. We only get the right
-	// contents if we read the image through VBD.
-	gotUnchangedLink := testfs.ReadFileAsString(t, workDir, "out/dir/unchanged-link")
-	require.Equal(t, unchanged, gotUnchangedLink)
-	hostLarge := testfs.ReadFileAsString(t, workDir, "in/large")
-	require.Equal(t, large, hostLarge)
-	hostSmall := testfs.ReadFileAsString(t, workDir, "in/small")
-	require.Equal(t, "hello\n", hostSmall)
-	hostEmptyExists := testfs.Exists(t, workDir, "in/empty")
-	require.True(t, hostEmptyExists)
+			require.Equal(t, "", string(res.Stderr))
+			require.Equal(t, 0, res.ExitCode)
+			require.Equal(t, "hello\nsmall\n0\n", string(res.Stdout))
+			wantLarge := large[:4100] + "XY" + large[4102:]
+			gotLarge := testfs.ReadFileAsString(t, workDir, "out/dir/large")
+			require.Equal(t, wantLarge, gotLarge)
+			// Both paths are the same inode in the image, so the write to in/large
+			// also shows at in/large-link.
+			gotLargeLink := testfs.ReadFileAsString(t, workDir, "out/dir/large-link")
+			require.Equal(t, wantLarge, gotLargeLink)
+			// The hard link doesn't add any data blocks to the image, so the file
+			// data is still virtual when we copy the outputs. We only get the right
+			// contents if we read the image through VBD or the VEXT4 store.
+			gotUnchangedLink := testfs.ReadFileAsString(t, workDir, "out/dir/unchanged-link")
+			require.Equal(t, unchanged, gotUnchangedLink)
+			hostLarge := testfs.ReadFileAsString(t, workDir, "in/large")
+			require.Equal(t, large, hostLarge)
+			hostSmall := testfs.ReadFileAsString(t, workDir, "in/small")
+			require.Equal(t, "hello\n", hostSmall)
+			hostEmptyExists := testfs.Exists(t, workDir, "in/empty")
+			require.True(t, hostEmptyExists)
+
+		})
+	}
 }
 
 func TestFirecrackerExec_VMRecycled_GuestSeesNewWorkspace(t *testing.T) {

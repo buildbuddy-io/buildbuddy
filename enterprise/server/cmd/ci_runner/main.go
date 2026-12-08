@@ -927,8 +927,7 @@ func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWor
 		}
 	}
 
-	// After the invocation is complete, attempt to reclaim disk space if
-	// we're low on disk.
+	// Try Git cleanup, then print diagnostics if disk usage is still high.
 	if err := ws.reclaimDiskSpace(ctx); err != nil {
 		log.Printf("WARNING: failed to reclaim disk space: %s", err)
 	}
@@ -3325,7 +3324,9 @@ func (ws *workspace) runGitMaintenance(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get disk usage: %s", err)
 	}
-	if _, err := git(ctx, ws.log, "gc", "--auto"); err != nil {
+	// 6700 is Git's built-in loose-object threshold for gc.auto. A value of
+	// 0 disables the pack-count trigger too, so override it only for cleanup.
+	if _, err := git(ctx, ws.log, "-c", "gc.auto=6700", "-c", "gc.autoDetach=false", "gc", "--auto"); err != nil {
 		return fmt.Errorf("git gc: %w", err)
 	}
 	postCleanupUsage, err := diskUsage()

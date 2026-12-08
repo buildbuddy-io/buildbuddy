@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"os"
 	"path"
+	"slices"
 	"testing"
 	"time"
 
@@ -352,6 +354,80 @@ func TestExecPropertiesChange(t *testing.T) {
 	}, d.GetExecProperties().GetNewChanged())
 }
 
+func TestScrubbedInputs(t *testing.T) {
+	spawnDiffs := diffLogs(t, "scrubbed_inputs", "8.1.0")
+	// //pkg:ignores_input isn't reported since its changed input is omitted from its action digest and its output
+	// didn't change.
+	require.Len(t, spawnDiffs, 1)
+
+	// //pkg:uses_input was executed again and its output changed, which is explained by the change to its scrubbed
+	// input rather than by the spawn being non-hermetic.
+	sd := spawnDiffs[0]
+	assert.Equal(t, "//pkg:uses_input", sd.TargetLabel)
+	assert.Equal(t, "Genrule", sd.Mnemonic)
+	assert.False(t, sd.GetModified().GetExpected())
+	require.Len(t, sd.GetModified().GetDiffs(), 1)
+	fileDiffs := sd.GetModified().GetDiffs()[0].GetInputContents().GetFileDiffs()
+	require.Len(t, fileDiffs, 1)
+	assert.Equal(t, "pkg/used.txt", fileDiffs[0].GetLogicalPath())
+}
+
+func TestActionDigest(t *testing.T) {
+	spawnDiffs := diffLogs(t, "action_digest", "8.1.0")
+	diffs := make(map[string]*spawn_diff.SpawnDiff)
+	for _, sd := range spawnDiffs {
+		diffs[sd.TargetLabel+" "+sd.Mnemonic] = sd
+	}
+	// //pkg:scrubbed isn't reported since its args only changed in a way that doesn't affect its action digest.
+	// //pkg:downstream has the same action digest since //pkg:salted produced the same output.
+	require.ElementsMatch(t, []string{
+		"//pkg:salted Genrule",
+		"//pkg:remotable Genrule",
+		"//pkg:cacheable Genrule",
+		"//pkg:timeout_test TestRunner",
+	}, slices.Collect(maps.Keys(diffs)))
+
+	{
+		sd := diffs["//pkg:salted Genrule"]
+		assert.Regexp(t, "^bazel-out/[^/]+/bin/pkg/salted.out$", sd.PrimaryOutput)
+		assert.Empty(t, sd.GetModified().GetTransitivelyInvalidated())
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		d := sd.GetModified().GetDiffs()[0].GetActionDigest()
+		require.NotNil(t, d)
+		assert.NotEmpty(t, d.GetOld().GetHash())
+		assert.NotEmpty(t, d.GetNew().GetHash())
+		assert.NotEqual(t, d.GetOld().GetHash(), d.GetNew().GetHash())
+	}
+	{
+		// The timeout is part of the action digest and thus reported rather than an unexplained digest change. The
+		// TEST_TIMEOUT env var of both the test and the XML generation spawn is implied by it.
+		sd := diffs["//pkg:timeout_test TestRunner"]
+		assert.Equal(t, map[string]uint32{"TestRunner (XML generation)": 1}, sd.GetModified().GetTransitivelyInvalidated())
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		timeout := sd.GetModified().GetDiffs()[0].GetTimeout()
+		require.NotNil(t, timeout)
+		assert.Equal(t, time.Minute, timeout.GetOld().AsDuration())
+		assert.Equal(t, 2*time.Minute, timeout.GetNew().AsDuration())
+	}
+	{
+		sd := diffs["//pkg:remotable Genrule"]
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		d := sd.GetModified().GetDiffs()[0].GetRemotable()
+		require.NotNil(t, d)
+		assert.True(t, d.GetOld())
+		assert.False(t, d.GetNew())
+	}
+	{
+		// The spawn also stopped being remote cacheable, which isn't reported separately since it's implied.
+		sd := diffs["//pkg:cacheable Genrule"]
+		require.Len(t, sd.GetModified().GetDiffs(), 1)
+		d := sd.GetModified().GetDiffs()[0].GetCacheable()
+		require.NotNil(t, d)
+		assert.True(t, d.GetOld())
+		assert.False(t, d.GetNew())
+	}
+}
+
 func TestTransitiveInvalidation(t *testing.T) {
 	spawnDiffs := diffLogs(t, "transitive_invalidation", "8.0.0")
 	require.Len(t, spawnDiffs, 2)
@@ -574,7 +650,7 @@ func TestTreeArtifactPaths(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assert.NotEqual(t, d.GetArgs().GetOld(), d.GetArgs().GetNew())
+	assertArgsDiff(t, d.GetArgs(), "file1.txt", "file3.txt", 2, 2)
 }
 
 func TestTreeArtifactContents(t *testing.T) {
@@ -589,7 +665,7 @@ func TestTreeArtifactContents(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assert.NotEqual(t, d.GetArgs().GetOld(), d.GetArgs().GetNew())
+	assertArgsDiff(t, d.GetArgs(), "\nold\n", "\nnew\n", 2, 2)
 }
 
 func TestToolRunfilesPaths(t *testing.T) {
@@ -641,7 +717,7 @@ func TestToolRunfilesContentsTransitive(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assert.NotEqual(t, d.GetArgs().GetOld(), d.GetArgs().GetNew())
+	assertArgsDiff(t, d.GetArgs(), `echo "Tool"`, `echo "Different Tool"`, 2, 0)
 }
 
 func TestToolRunfilesSetStructure(t *testing.T) {
@@ -714,7 +790,7 @@ func TestToolRunfilesSymlinksContentsTransitive(t *testing.T) {
 	require.Len(t, sd.GetModified().GetDiffs(), 1)
 	d := sd.GetModified().Diffs[0]
 	require.IsType(t, &spawn_diff.Diff_Args{}, d.Diff)
-	assert.NotEqual(t, d.GetArgs().GetOld(), d.GetArgs().GetNew())
+	assertArgsDiff(t, d.GetArgs(), `echo 'Generated' `, `echo 'Generated (but different)' `, 2, 0)
 }
 
 func TestToolRunfilesSymlinksSetStructure(t *testing.T) {
@@ -937,4 +1013,18 @@ func digest(content string) *spawn.Digest {
 		SizeBytes:        int64(len(content)),
 		HashFunctionName: "SHA-256",
 	}
+}
+
+// assertArgsDiff asserts that exactly one argument differs, that it contains the given substrings and the lengths of
+// the common prefix and suffix.
+func assertArgsDiff(t *testing.T, d *spawn_diff.ListDiff, oldSubstring, newSubstring string, commonPrefixLength, commonSuffixLength int) {
+	t.Helper()
+	assert.Equal(t, uint32(commonPrefixLength), d.GetCommonPrefixLength())
+	assert.Equal(t, uint32(commonSuffixLength), d.GetCommonSuffixLength())
+	require.Len(t, d.GetOld(), commonPrefixLength+1+commonSuffixLength)
+	require.Len(t, d.GetNew(), commonPrefixLength+1+commonSuffixLength)
+	assert.Equal(t, d.GetOld()[:commonPrefixLength], d.GetNew()[:commonPrefixLength])
+	assert.Equal(t, d.GetOld()[commonPrefixLength+1:], d.GetNew()[commonPrefixLength+1:])
+	assert.Contains(t, d.GetOld()[commonPrefixLength], oldSubstring)
+	assert.Contains(t, d.GetNew()[commonPrefixLength], newSubstring)
 }

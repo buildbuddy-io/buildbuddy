@@ -169,6 +169,37 @@ func (r *stallingReadCloser) Read(p []byte) (int, error) {
 	return 0, r.ctx.Err()
 }
 
+func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	rootDir := t.TempDir()
+	repoDir := filepath.Join(rootDir, repoDirName)
+	require.NoError(t, os.Mkdir(repoDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("first"), 0644))
+	testgit.Init(t, repoDir)
+	t.Chdir(repoDir)
+
+	// Two reachable packs exceed the test's threshold, but checkout config
+	// disables automatic GC. The cleanup command should override it.
+	testshell.Run(t, repoDir, "git config gc.auto 0 && git config gc.autoPackLimit 1 && git repack -d")
+	testgit.CommitFiles(t, repoDir, map[string]string{"README.md": "second"})
+	testshell.Run(t, repoDir, "git repack -d && git gc --auto && git config gc.autoDetach true")
+	packPattern := filepath.Join(repoDir, ".git", "objects", "pack", "*.pack")
+	packs, err := filepath.Glob(packPattern)
+	require.NoError(t, err)
+	require.Len(t, packs, 2)
+
+	invocationLog := newInvocationLog(nil)
+	invocationLog.writer = io.Discard
+	ws := &workspace{rootDir: rootDir, log: &buildEventReporter{log: invocationLog}}
+	require.NoError(t, ws.runGitMaintenance(t.Context()))
+	packs, err = filepath.Glob(packPattern)
+	require.NoError(t, err)
+	require.Len(t, packs, 1)
+	require.Equal(t, "0", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.auto")))
+	require.Equal(t, "true", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.autoDetach")))
+}
+
 func TestGitFetchRetriesSlowTransfer(t *testing.T) {
 	flags.Set(t, "git_fetch_low_speed_retries", 1)
 	flags.Set(t, "git_fetch_low_speed_limit", 1)

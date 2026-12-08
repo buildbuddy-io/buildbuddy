@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -686,6 +687,9 @@ func (q *PriorityTaskScheduler) publishOperation(ctx context.Context, executionI
 	if *region != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, "x-buildbuddy-executor-region", *region)
 	}
+	if apiKey := executor_auth.APIKey(); apiKey != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, authutil.ExecutorAPIKeyHeader, apiKey)
+	}
 	return operation.Publish(ctx, q.env.GetRemoteExecutionClient(), executionID)
 }
 
@@ -699,6 +703,9 @@ func (q *PriorityTaskScheduler) runTask(ctx context.Context, st *repb.ScheduledT
 	ctx = q.propagateExecutionTaskValuesToContext(ctx, execTask)
 	if u, err := auth.UserFromTrustedJWT(ctx); err == nil {
 		ctx = log.EnrichContext(ctx, "group_id", u.GetGroupID())
+		if u.GetUserID() != "" {
+			ctx = log.EnrichContext(ctx, "user_id", u.GetUserID())
+		}
 	}
 	clientStream, err := q.publishOperation(ctx, execTask.GetExecutionId())
 	if err != nil {

@@ -664,6 +664,21 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 		executionProto.CreatedAtUsec = executionProto.GetQueuedTimestampUsec()
 	}
 
+	if isTeedTaskID(executionID) {
+		if olapDB, scheduler := s.env.GetOLAPDBHandle(), s.env.GetSchedulerService(); olapDB != nil && scheduler != nil {
+			if sharedGroupID := scheduler.GetSharedExecutorPoolGroupID(); sharedGroupID != "" {
+				teedExecution := executionProto.CloneVT()
+				teedExecution.GroupId = sharedGroupID
+				teedExecution.UserId = ""
+				teedExecution.InvocationUuid = strings.ReplaceAll(bazel_request.GetRequestMetadata(ctx).GetToolInvocationId(), "-", "")
+				if err := olapDB.FlushExecutionStats(ctx, nil, []*repb.StoredExecution{teedExecution}); err != nil {
+					log.CtxErrorf(ctx, "failed to flush teed execution %q to clickhouse: %s", executionID, err)
+				}
+			}
+		}
+		return executionProto, nil
+	}
+
 	links, err = s.executionCollector.GetExecutionInvocationLinks(ctx, executionID)
 	if err != nil {
 		return nil, status.InternalErrorf("failed to get invocations for execution %q: %s", executionID, err)
@@ -701,12 +716,27 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 	return executionProto, nil
 }
 
+func isTeedInstanceName(instanceName string) bool {
+	return *teeInstanceNamePrefix != "" && strings.HasPrefix(instanceName, *teeInstanceNamePrefix)
+}
+
+func isTeedTaskID(taskID string) bool {
+	if *teeInstanceNamePrefix == "" {
+		return false
+	}
+	rn, err := digest.ParseUploadResourceName(taskID)
+	if err != nil {
+		return false
+	}
+	return isTeedInstanceName(rn.GetInstanceName())
+}
+
 func (s *ExecutionServer) flushAndRecordUsage(ctx context.Context, taskID string, cmd *repb.Command) {
 	execution, err := s.flushExecutionToOLAP(ctx, taskID)
 	if err != nil {
 		log.CtxErrorf(ctx, "failed to flush execution %q to clickhouse: %s", taskID, err)
 	}
-	if execution != nil {
+	if execution != nil && !isTeedTaskID(taskID) {
 		// TODO(vanja) should this be done when the executor got a cache hit?
 		if err := s.updateUsageAndQuotaFromStoredExecution(ctx, execution, cmd); err != nil {
 			log.CtxWarningf(ctx, "Failed to update usage for execution %q: %s", taskID, err)
@@ -821,7 +851,7 @@ func (s *ExecutionServer) teeExecution(ctx context.Context, originalExecutionID 
 		md.Append(platform.OverrideHeader, "pool="+teePool)
 		ctx = metadata.NewIncomingContext(ctx, md)
 
-		r := digest.NewCASResourceName(req.GetActionDigest(), req.GetInstanceName(), req.GetDigestFunction())
+		r := digest.NewCASResourceName(teeReq.GetActionDigest(), teeReq.GetInstanceName(), teeReq.GetDigestFunction())
 		newExecutionID := r.NewUploadString()
 
 		if _, err := s.dispatch(ctx, teeReq, action, newExecutionID, &dispatchOpts{teedRequest: true}); err != nil {
@@ -928,6 +958,11 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	overrides, err := platform.RemoteHeaderOverrides(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
+		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+			return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
+		}
 	}
 	executionTask.PlatformOverrides = &repb.Platform{
 		Properties: overrides,
@@ -1682,6 +1717,9 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			if err := s.env.GetSchedulerService().AuthorizeTaskWrites(ctx, op.GetName()); err != nil {
 				return err
 			}
+			if s.shouldGrantRBECacheWrite(ctx) {
+				ctx = claims.WithCapability(ctx, capability.Capability_CACHE_WRITE)
+			}
 			authorized = true
 			authorizedName = op.GetName()
 		} else if op.GetName() != authorizedName {
@@ -1696,7 +1734,9 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			if err != nil {
 				log.CtxWarningf(ctx, "Failed to parse PostCompletionStats: %s", err)
 			} else if ok {
-				s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
+				if !isTeedTaskID(op.GetName()) {
+					s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
+				}
 				if flushExecutionsOnEOF {
 					if err := s.updateExecutionPostCompletion(ctx, taskID, stats); err != nil {
 						log.CtxErrorf(ctx, "PublishOperation: error updating PostCompletionStats: %s", err)
@@ -1840,6 +1880,34 @@ func recordResponseMetrics(rsp *repb.ExecuteResponse, auxMD *espb.ExecutionAuxil
 	}
 }
 
+// shouldGrantRBECacheWrite reports whether the task's API key relies on
+// RBE_CACHE_WRITE and the PublishOperation caller presents a valid
+// REGISTER_EXECUTOR API key for the task's group or the shared executor pool.
+func (s *ExecutionServer) shouldGrantRBECacheWrite(ctx context.Context) bool {
+	c, err := claims.ClaimsFromContext(ctx)
+	if err != nil || c.HasCapability(capability.Capability_CACHE_WRITE) || !c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+		return false
+	}
+	vals := metadata.ValueFromIncomingContext(ctx, authutil.ExecutorAPIKeyHeader)
+	auth := s.env.GetAuthenticator()
+	if auth == nil || len(vals) != 1 || vals[0] == "" {
+		return false
+	}
+	execUser, err := auth.AuthenticatedUser(auth.AuthContextFromAPIKey(ctx, vals[0]))
+	if err != nil || !execUser.HasCapability(capability.Capability_REGISTER_EXECUTOR) {
+		return false
+	}
+	execGroup := execUser.GetGroupID()
+	if execGroup == "" {
+		return false
+	}
+	if execGroup == c.GetGroupID() {
+		return true
+	}
+	ss := s.env.GetSchedulerService()
+	return ss != nil && execGroup == ss.GetSharedExecutorPoolGroupID()
+}
+
 // cacheExecuteResponse caches the ExecuteResponse so that the client can see
 // the exact response that was originally returned to Bazel.
 func (s *ExecutionServer) cacheExecuteResponse(ctx context.Context, taskID string, response *repb.ExecuteResponse) error {
@@ -1895,7 +1963,7 @@ func (s *ExecutionServer) markTaskComplete(ctx context.Context, actionResourceNa
 	}
 
 	// Skip sizer and usage updates for teed work.
-	if *teeInstanceNamePrefix != "" && strings.HasPrefix(actionResourceName.GetInstanceName(), *teeInstanceNamePrefix) {
+	if isTeedInstanceName(actionResourceName.GetInstanceName()) {
 		return nil
 	}
 

@@ -404,3 +404,49 @@ func TestRunMultiKeyReturnsPartialResultsOnError(t *testing.T) {
 	require.True(t, status.IsInternalError(err), "expected Internal error, got: %s", err)
 	require.Equal(t, []string{"ok"}, rsps)
 }
+
+// If a range changes after the store accepts a batch, the replica rejects the
+// batch because of its header, and RunMultiKey retries.
+func TestRunMultiKeyRetriesOnStaleBatchHeader(t *testing.T) {
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+	stores := []*testutil.TestingStore{s1}
+	sf.StartShard(t, ctx, s1)
+	testutil.WaitForRangeLease(t, ctx, stores, 1)
+	testutil.WaitForRangeLease(t, ctx, stores, 2)
+
+	key := keys.MakeKey(constants.SystemPrefix, []byte("stale-header"))
+	rejected := false
+	rsps, err := s1.Sender().RunMultiKey(ctx, []*sender.KeyMeta[struct{}]{{Key: key}}, func(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, _ []*sender.KeyMeta[struct{}]) (uint64, error) {
+		// Use an old generation on the batch only. The store accepts the
+		// request, and the replica rejects the batch, as if the range changed
+		// in between.
+		batchHeader := h.CloneVT()
+		if !rejected {
+			batchHeader.Generation--
+		}
+		batch, err := rbuilder.NewBatchBuilder().SetHeader(batchHeader).Add(&rfpb.IncrementRequest{Key: key, Delta: 1}).ToProto()
+		if err != nil {
+			return 0, err
+		}
+		rsp, err := c.SyncPropose(ctx, &rfpb.SyncProposeRequest{Header: h, Batch: batch})
+		if err != nil {
+			if strings.Contains(err.Error(), constants.RangeNotCurrentMsg) {
+				rejected = true
+			}
+			return 0, err
+		}
+		incRsp, err := rbuilder.NewBatchResponseFromProto(rsp.GetBatch()).IncrementResponse(0)
+		return incRsp.GetValue(), err
+	})
+	require.NoError(t, err)
+	require.True(t, rejected)
+	// The rejected attempt didn't increment the value.
+	require.Equal(t, []uint64{1}, rsps)
+}

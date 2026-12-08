@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/bazelbuild/rules_go/go/runfiles"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -286,12 +288,17 @@ func main() {
 		}
 	}
 	for _, tc := range []struct {
-		name          string
-		baseline      string
-		baselineArgs  []string
-		changes       string
-		changedArgs   []string
-		bazelVersions []string
+		name         string
+		baseline     string
+		baselineArgs []string
+		changes      string
+		changedArgs  []string
+		// Whether to share a disk cache between the two builds, which results in action digests being logged.
+		diskCache bool
+		// Whether to give each build its own empty disk cache instead, so that all spawns are executed in both builds
+		// while their action digests are still logged.
+		separateDiskCaches bool
+		bazelVersions      []string
 	}{
 		{
 			name:     "java_noop_impl_change",
@@ -385,6 +392,148 @@ genrule(
 			baselineArgs:  []string{"--remote_default_exec_properties=old_and_new=old"},
 			changedArgs:   []string{"--remote_default_exec_properties=old_and_new=new"},
 			bazelVersions: []string{"8.1.0"},
+		},
+		{
+			// The salt changes the action digest of //pkg:salted without changing anything else in the log, whereas the
+			// arg replacement keeps the action digest of //pkg:scrubbed the same despite a change in its arguments.
+			name: "action_digest",
+			baseline: `
+-- MODULE.bazel --
+-- pkg/BUILD --
+genrule(
+    name = "salted",
+    outs = ["salted.out"],
+    cmd = "echo salted > $@",
+)
+genrule(
+    name = "downstream",
+    srcs = [":salted"],
+    outs = ["downstream.out"],
+    cmd = "cat $< > $@",
+)
+genrule(
+    name = "scrubbed",
+    outs = ["scrubbed.out"],
+    cmd = "echo scrubbed > $@ # old",
+)
+sh_test(
+    name = "timeout_test",
+    srcs = ["timeout_test.sh"],
+)
+genrule(
+    name = "remotable",
+    outs = ["remotable.out"],
+    cmd = "echo remotable > $@",
+)
+genrule(
+    name = "cacheable",
+    outs = ["cacheable.out"],
+    cmd = "echo cacheable > $@",
+)
+-- pkg/timeout_test.sh --
+echo "Test passed"
+-- scrubbing.cfg --
+rules {
+  matcher { label: ".*//pkg:salted" }
+  transform { salt: "old" }
+}
+rules {
+  matcher { label: ".*//pkg:scrubbed" }
+  transform {
+    arg_replacements { source: "# (old|new)" target: "" }
+  }
+}
+`,
+			changes: `
+-- pkg/BUILD --
+genrule(
+    name = "salted",
+    outs = ["salted.out"],
+    cmd = "echo salted > $@",
+)
+genrule(
+    name = "downstream",
+    srcs = [":salted"],
+    outs = ["downstream.out"],
+    cmd = "cat $< > $@",
+)
+genrule(
+    name = "scrubbed",
+    outs = ["scrubbed.out"],
+    cmd = "echo scrubbed > $@ # new",
+)
+sh_test(
+    name = "timeout_test",
+    srcs = ["timeout_test.sh"],
+)
+genrule(
+    name = "remotable",
+    outs = ["remotable.out"],
+    cmd = "echo remotable > $@",
+    tags = ["no-remote-exec"],
+)
+genrule(
+    name = "cacheable",
+    outs = ["cacheable.out"],
+    cmd = "echo cacheable > $@",
+    tags = ["no-cache"],
+)
+-- scrubbing.cfg --
+rules {
+  matcher { label: ".*//pkg:salted" }
+  transform { salt: "new" }
+}
+rules {
+  matcher { label: ".*//pkg:scrubbed" }
+  transform {
+    arg_replacements { source: "# (old|new)" target: "" }
+  }
+}
+`,
+			baselineArgs:  []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg", "--test_timeout=60"},
+			changedArgs:   []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg", "--test_timeout=120"},
+			diskCache:     true,
+			bazelVersions: []string{"8.1.0"},
+		},
+		{
+			// Both genrules have a changed input that is omitted from their action digest. Since each build uses its own
+			// disk cache, both are executed again, but only the output of //pkg:uses_input changes.
+			name: "scrubbed_inputs",
+			baseline: `
+-- MODULE.bazel --
+-- pkg/BUILD --
+genrule(
+    name = "ignores_input",
+    srcs = ["ignored.txt"],
+    outs = ["ignores_input.out"],
+    cmd = "echo constant > $@",
+)
+genrule(
+    name = "uses_input",
+    srcs = ["used.txt"],
+    outs = ["uses_input.out"],
+    cmd = "cat $< > $@",
+)
+-- pkg/ignored.txt --
+old
+-- pkg/used.txt --
+old
+-- scrubbing.cfg --
+rules {
+  matcher { label: ".*//pkg:.*" }
+  transform { omitted_inputs: "pkg/.*[.]txt" }
+}
+`,
+			changes: `
+-- pkg/ignored.txt --
+new
+-- pkg/used.txt --
+new
+`,
+			baselineArgs:       []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
+			changedArgs:        []string{"--experimental_remote_scrubbing_config=%workspace%/scrubbing.cfg"},
+			separateDiskCaches: true,
+			bazelVersions:      []string{"8.1.0"},
 		},
 		{
 			name: "non_hermetic",
@@ -1127,11 +1276,30 @@ param_file(
 			}
 			defer os.RemoveAll(tmpDir)
 
+			var oldDiskCacheArgs, newDiskCacheArgs []string
+			if tc.diskCache || tc.separateDiskCaches {
+				diskCache, err := os.MkdirTemp("", "explain-disk-cache-*")
+				if err != nil {
+					log.Fatalf("Failed to create disk cache dir: %s", err)
+				}
+				defer os.RemoveAll(diskCache)
+				oldDiskCacheArgs = []string{"--disk_cache=" + diskCache}
+				newDiskCacheArgs = oldDiskCacheArgs
+			}
+			if tc.separateDiskCaches {
+				diskCache, err := os.MkdirTemp("", "explain-disk-cache-*")
+				if err != nil {
+					log.Fatalf("Failed to create disk cache dir: %s", err)
+				}
+				defer os.RemoveAll(diskCache)
+				newDiskCacheArgs = []string{"--disk_cache=" + diskCache}
+			}
+
 			extractTxtar(tmpDir, tc.baseline)
-			collectLog(bazelisk, tc.baselineArgs, tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_old.pb.zstd"), bazelVersion)
+			collectLog(bazelisk, slices.Concat(tc.baselineArgs, oldDiskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_old.pb.zstd"), bazelVersion)
 
 			extractTxtar(tmpDir, tc.changes)
-			collectLog(bazelisk, tc.changedArgs, tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_new.pb.zstd"), bazelVersion)
+			collectLog(bazelisk, slices.Concat(tc.changedArgs, newDiskCacheArgs), tmpDir, filepath.Join(outDir, bazelVersion, tc.name+"_new.pb.zstd"), bazelVersion)
 		}
 	}
 }
@@ -1158,7 +1326,10 @@ func collectLog(bazelisk string, args []string, projectDir, logPath, bazelVersio
 		"--output_base="+outputBase,
 		"test", "//...",
 	)
-	cmd.Args = append(cmd.Args, args...)
+	for _, arg := range args {
+		// Allow tests to reference files in the workspace via absolute paths.
+		cmd.Args = append(cmd.Args, strings.ReplaceAll(arg, "%workspace%", projectDir))
+	}
 	cmd.Args = append(
 		cmd.Args,
 		"--java_runtime_version=remotejdk_21",

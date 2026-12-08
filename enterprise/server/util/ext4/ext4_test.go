@@ -310,13 +310,9 @@ func TestImageToDirectory(t *testing.T) {
 			},
 		},
 	} {
-		for _, useGo := range []bool{false, true} {
-			modeName := "debugfs"
-			if useGo {
-				modeName = "go"
-			}
+		for _, modeName := range []string{"debugfs", "go", "reader"} {
 			t.Run(test.name+"/"+modeName, func(t *testing.T) {
-				flags.Set(t, "executor.use_go_ext4_extractor", useGo)
+				flags.Set(t, "executor.use_go_ext4_extractor", modeName != "debugfs")
 				ctx := context.Background()
 				inputDir := testfs.MakeTempDir(t)
 				testfs.WriteAllFileContents(t, inputDir, test.image)
@@ -326,7 +322,14 @@ func TestImageToDirectory(t *testing.T) {
 				require.NoError(t, err)
 				outputDir := testfs.MakeTempDir(t)
 
-				err = ext4.ImageToDirectory(ctx, imagePath, outputDir, test.paths)
+				if modeName == "reader" {
+					data, readErr := os.ReadFile(imagePath)
+					require.NoError(t, readErr)
+					require.NoError(t, os.Remove(imagePath))
+					err = ext4.ImageReaderToDirectory(ctx, bytes.NewReader(data), int64(len(data)), outputDir, test.paths)
+				} else {
+					err = ext4.ImageToDirectory(ctx, imagePath, outputDir, test.paths)
+				}
 				require.NoError(t, err)
 
 				testfs.AssertExactFileContents(t, outputDir, test.expected)

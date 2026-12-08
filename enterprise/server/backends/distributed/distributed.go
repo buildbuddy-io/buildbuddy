@@ -28,6 +28,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/background"
+	"github.com/buildbuddy-io/buildbuddy/server/util/cacheopts"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/consistent_hash"
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
@@ -778,6 +779,18 @@ func dedupe(in []string) []string {
 // readPeers returns a PeerSet for reading, where the order is self, same zone
 // peers, other peers.
 func (c *Cache) readPeers(r *rspb.ResourceName) *peerset.PeerSet {
+	return c.readPeersWithLimit(r, 0)
+}
+
+// limitedReadPeers is readPeers with the cacheopts.MaxReadReplicas limit from
+// ctx applied. Only for reads, where a false miss is acceptable.
+func (c *Cache) limitedReadPeers(ctx context.Context, r *rspb.ResourceName) *peerset.PeerSet {
+	return c.readPeersWithLimit(r, cacheopts.MaxReadReplicas(ctx))
+}
+
+func (c *Cache) readPeersWithLimit(r *rspb.ResourceName, maxReplicas int) *peerset.PeerSet {
+	// Migrations deliberately read from every owner.
+	limited := maxReplicas > 0 && len(c.opts.NewNodes) == 0
 	d := r.GetDigest()
 	peers := c.consistentHash.GetAllReplicas(d.GetHash())
 	var primaryPeers, secondaryPeers []string
@@ -818,6 +831,13 @@ func (c *Cache) readPeers(r *rspb.ResourceName) *peerset.PeerSet {
 	slices.SortFunc(primaryPeers, func(a, b string) int {
 		return cmp.Compare(sortVal(a), sortVal(b))
 	})
+	if limited && maxReplicas < len(primaryPeers) {
+		// Fallback peers are only tried after a preferred peer fails, so a
+		// miss stops at the limit but an error still moves on to the next
+		// replica.
+		secondaryPeers = append(slices.Clone(primaryPeers[maxReplicas:]), secondaryPeers...)
+		primaryPeers = primaryPeers[:maxReplicas]
+	}
 	return peerset.New(primaryPeers, secondaryPeers)
 }
 
@@ -1060,7 +1080,7 @@ func (c *Cache) copyFile(ctx context.Context, rn *rspb.ResourceName, source stri
 	// If the source responds with a reference, forward it to the destination
 	// instead of reading the bytes through this node. Only immutable CAS
 	// entries go by reference; AC entries are generally small.
-	if c.backfillByReference(ctx) && rn.GetCacheType() == rspb.CacheType_CAS {
+	if rn.GetCacheType() == rspb.CacheType_CAS {
 		ref, r, err := c.distributedProxy.RemoteReaderOrReference(ctx, source, rn)
 		if err != nil {
 			return recordBackfill(rn, "bytes", err)
@@ -1115,14 +1135,6 @@ func (c *Cache) copyReference(ctx context.Context, ref *refpb.Reference, dest st
 	}
 	defer rwc.Close()
 	return rwc.Commit()
-}
-
-func (c *Cache) backfillByReference(ctx context.Context) bool {
-	fp := c.env.GetExperimentFlagProvider()
-	if fp == nil {
-		return false
-	}
-	return fp.Boolean(ctx, "distributed_cache.backfill_gcs_references", true)
 }
 
 type backfillOrder struct {
@@ -1196,7 +1208,7 @@ func (c *Cache) Contains(ctx context.Context, r *rspb.ResourceName) (bool, error
 	if _, found := c.getLookasideEntry(ctx, r); found {
 		return true, nil
 	}
-	ps := c.readPeers(r)
+	ps := c.limitedReadPeers(ctx, r)
 	for peer := ps.GetNextPeer(); peer != ""; peer = ps.GetNextPeer() {
 		exists, err := c.remoteContains(ctx, peer, r)
 		if err == nil {
@@ -1217,7 +1229,7 @@ func (c *Cache) Contains(ctx context.Context, r *rspb.ResourceName) (bool, error
 
 func (c *Cache) Metadata(ctx context.Context, r *rspb.ResourceName) (*interfaces.CacheMetadata, error) {
 	d := r.GetDigest()
-	ps := c.readPeers(r)
+	ps := c.limitedReadPeers(ctx, r)
 
 	for peer := ps.GetNextPeer(); peer != ""; peer = ps.GetNextPeer() {
 		md, err := c.remoteMetadata(ctx, peer, r)
@@ -1245,7 +1257,7 @@ func (c *Cache) GetWithMetadata(ctx context.Context, r *rspb.ResourceName) ([]by
 
 func (c *Cache) getWithMetadata(ctx context.Context, r *rspb.ResourceName, metricsLabel string) ([]byte, *interfaces.CacheMetadata, error) {
 	d := r.GetDigest()
-	ps := c.readPeers(r)
+	ps := c.limitedReadPeers(ctx, r)
 
 	lookups := 0
 	for peer := ps.GetNextPeer(); peer != ""; peer = ps.GetNextPeer() {
@@ -1386,7 +1398,7 @@ func (c *Cache) FindMissing(ctx context.Context, resources []*rspb.ResourceName)
 				}
 				peerMap[hash] = peerset.New(ps.PreferredPeers, nil)
 			} else {
-				peerMap[hash] = c.readPeers(r)
+				peerMap[hash] = c.limitedReadPeers(ctx, r)
 			}
 		}
 	}
@@ -1605,7 +1617,7 @@ func (c *Cache) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (m
 			gotMap[hash] = buf
 			continue
 		}
-		ps := c.readPeers(r)
+		ps := c.limitedReadPeers(ctx, r)
 		peerMap[hash] = &peerRead{r: r, ps: ps}
 		// When this node is the first peer, the peer loop below reads the
 		// local cache directly and records a "local" read, so checking the
@@ -1792,14 +1804,6 @@ func (mc *multiWriteCloser) Close() error {
 	return nil
 }
 
-// writeReferences returns whether writes should distribute a reference to
-// the blob's location in shared storage to the write peers instead of
-// streaming the blob's bytes.
-func (c *Cache) writeReferences(ctx context.Context) bool {
-	fp := c.env.GetExperimentFlagProvider()
-	return fp != nil && fp.Boolean(ctx, "distributed_cache.write_gcs_references", true)
-}
-
 // referenceWriteCloser stages a write in shared storage via the local
 // cache's CreateReference. The write peers receive only the created
 // reference; the reference writers are opened at Commit, once it exists.
@@ -1899,7 +1903,7 @@ func (c *Cache) multiWriter(ctx context.Context, r *rspb.ResourceName) (interfac
 		return nil, err
 	}
 
-	if c.writeReferences(ctx) && r.GetCacheType() == rspb.CacheType_CAS {
+	if r.GetCacheType() == rspb.CacheType_CAS {
 		if refCache, ok := c.local.(interfaces.ReferenceCache); ok && refCache.IsReferenceable(ctx, r) {
 			return c.referenceWriter(ctx, refCache, r)
 		}
@@ -1942,30 +1946,20 @@ func (l *localReferenceWriteCloser) Close() error {
 	return nil
 }
 
-func (c *Cache) shareGCSReferences(ctx context.Context) bool {
-	fp := c.env.GetExperimentFlagProvider()
-	if fp == nil {
-		return false
-	}
-	return fp.Boolean(ctx, "distributed_cache.share_gcs_references", true)
-}
-
 // referenceMultiWriter is like byteMultiWriter, but the peers receive only
 // the reference; committing the returned writer performs the reference
 // writes.
 func (c *Cache) referenceMultiWriter(ctx context.Context, refCache interfaces.ReferenceCache, r *rspb.ResourceName, ref *refpb.Reference) (interfaces.CommittedWriteCloser, error) {
 	shared := false
-	if c.shareGCSReferences(ctx) {
-		if ref.GetMetadata().GetStorageMetadata().GetGcsMetadata() != nil || ref.GetGcs() != nil {
-			ref = ref.CloneVT()
-			if gcs := ref.GetMetadata().GetStorageMetadata().GetGcsMetadata(); gcs != nil {
-				gcs.Shared = true
-			}
-			if gcs := ref.GetGcs(); gcs != nil {
-				gcs.Shared = true
-			}
-			shared = true
+	if ref.GetMetadata().GetStorageMetadata().GetGcsMetadata() != nil || ref.GetGcs() != nil {
+		ref = ref.CloneVT()
+		if gcs := ref.GetMetadata().GetStorageMetadata().GetGcsMetadata(); gcs != nil {
+			gcs.Shared = true
 		}
+		if gcs := ref.GetGcs(); gcs != nil {
+			gcs.Shared = true
+		}
+		shared = true
 	}
 	refMustBeCloned := false
 	return c.openMultiWriter(ctx, r, func(peer, hintedHandoff string) (interfaces.CommittedWriteCloser, error) {
@@ -2089,7 +2083,7 @@ func (c *Cache) Delete(ctx context.Context, r *rspb.ResourceName) error {
 //
 // Values found on a non-primary replica will be backfilled to the primary.
 func (c *Cache) Reader(ctx context.Context, rn *rspb.ResourceName, uncompressedOffset, limit int64) (io.ReadCloser, error) {
-	ps := c.readPeers(rn)
+	ps := c.limitedReadPeers(ctx, rn)
 	lookups := 0
 	for peer := ps.GetNextPeer(); peer != ""; peer = ps.GetNextPeer() {
 		lookups++

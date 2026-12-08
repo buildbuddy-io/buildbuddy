@@ -63,7 +63,7 @@ const (
 var (
 	reproducibleImages = flag.Bool("executor.reproducible_ext4_images", false, "If true, fix the filesystem UUID and directory hash seed of ext4 images created from directories, skip copying extended attributes, and clamp all timestamps newer than 2026-01-01 to that date, so that a freshly extracted directory tree produces a byte-identical image on every run. Files newer than that date lose their mtime, which breaks pre-warmed Bazel install bases. Requires e2fsprogs 1.47.2 or later.", flag.Internal)
 	debugfsJailEnabled = flag.Bool("executor.debugfs_jail_enabled", true, "If true, run debugfs in a separate mount namespace where only the output directory is writable when unpacking ext4 images. Requires CAP_SYS_ADMIN.", flag.Internal)
-	useGoExt4Extractor = flag.Bool("executor.use_go_ext4_extractor", false, "If true, unpack ext4 images in-process in Go instead of running debugfs (does not verify metadata_csum checksums).", flag.Internal)
+	useGoExt4Extractor = flag.Bool("executor.use_go_ext4_extractor", true, "If true, unpack ext4 images in-process in Go instead of running debugfs (does not verify metadata_csum checksums).", flag.Internal)
 )
 
 // EnsureDependencies verifies that all external binaries required for ext4
@@ -497,7 +497,7 @@ var ext4CopyBufPool = sync.Pool{
 }
 
 type ext4Reader struct {
-	f              *os.File
+	f              io.ReaderAt
 	imgSize        uint64
 	blockSize      uint64
 	blocksCount    uint64
@@ -547,15 +547,11 @@ type ext4Extent struct {
 	unwritten    bool
 }
 
-func openExt4Reader(f *os.File) (*ext4Reader, error) {
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
+func openExt4Reader(f io.ReaderAt, size int64) (*ext4Reader, error) {
+	if size < ext4SuperblockOffset+ext4SuperblockSize {
+		return nil, fmt.Errorf("image too small (%d bytes)", size)
 	}
-	imgSize := uint64(info.Size())
-	if imgSize < ext4SuperblockOffset+ext4SuperblockSize {
-		return nil, fmt.Errorf("image too small (%d bytes)", imgSize)
-	}
+	imgSize := uint64(size)
 
 	var sb [ext4SuperblockSize]byte
 	if _, err := f.ReadAt(sb[:], ext4SuperblockOffset); err != nil {
@@ -1157,12 +1153,41 @@ func extractImageGo(ctx context.Context, inputFile, outputDir string, paths []st
 	}
 	defer imgFile.Close()
 
-	reader, err := openExt4Reader(imgFile)
+	info, err := imgFile.Stat()
 	if err != nil {
-		return status.InternalErrorf("read ext4 image %q: %s", inputFile, err)
+		return err
+	}
+	ctx = log.EnrichContext(ctx, "ext4_image", inputFile)
+	if err := ImageReaderToDirectory(ctx, imgFile, info.Size(), outputDir, paths); err != nil {
+		return status.WrapErrorf(err, "ext4 image %q", inputFile)
+	}
+	return nil
+}
+
+// GoExtractorEnabled reports whether image extraction uses the in-process reader.
+func GoExtractorEnabled() bool {
+	return *useGoExt4Extractor
+}
+
+// ImageReaderToDirectory extracts paths directly from an ext4 image reader.
+// The caller retains ownership of the reader.
+func ImageReaderToDirectory(ctx context.Context, image io.ReaderAt, size int64, outputDir string, paths []string) error {
+	ctx, span := tracing.StartSpan(ctx)
+	defer span.End()
+
+	empty, err := isDirEmpty(outputDir)
+	if err != nil {
+		return err
+	}
+	if !empty {
+		return status.FailedPreconditionError("Unpacking image in non-empty directory is unsupported.")
+	}
+	reader, err := openExt4Reader(image, size)
+	if err != nil {
+		return status.InternalErrorf("read ext4 image: %s", err)
 	}
 	if reader.needsRecovery {
-		log.CtxWarningf(ctx, "Extracting ext4 image %q with needs_recovery flag set; uncheckpointed journal data may be missing", inputFile)
+		log.CtxWarningf(ctx, "Extracting ext4 image with needs_recovery flag set; uncheckpointed journal data may be missing")
 	}
 	defer func() {
 		if reader.bytesWritten > 0 {
