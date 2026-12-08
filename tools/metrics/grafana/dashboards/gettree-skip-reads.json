@@ -1475,6 +1475,109 @@
         "type": "prometheus",
         "uid": "vm"
       },
+      "description": "App CPU seconds per gRPC request handled, excluding app-to-app distributed cache calls (they are a side effect of other requests, and GetTree skipping shifts their mix).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "min": 0,
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 65
+      },
+      "id": 36,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(process_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}])) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_service!=\"distributed_cache.DistributedCache\"}[${window}]))",
+          "legendFormat": "Now",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(process_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare})) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_service!=\"distributed_cache.DistributedCache\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "App CPU per request, all traffic",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
       "description": "Skipping replaces GetWithMetadata (reads) with FindMissing (existence checks). Expect the first down, the second up.",
       "fieldConfig": {
         "defaults": {
@@ -1527,7 +1630,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 65
+        "y": 74
       },
       "id": 23,
       "options": {
@@ -1652,7 +1755,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 65
+        "y": 74
       },
       "id": 24,
       "options": {
@@ -1704,7 +1807,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 74
+        "y": 83
       },
       "id": 25,
       "panels": [],
@@ -1767,7 +1870,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 75
+        "y": 84
       },
       "id": 26,
       "options": {
@@ -1870,7 +1973,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 75
+        "y": 84
       },
       "id": 27,
       "options": {
@@ -1995,7 +2098,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 84
+        "y": 93
       },
       "id": 28,
       "options": {
@@ -2098,7 +2201,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 84
+        "y": 93
       },
       "id": 29,
       "options": {
@@ -2201,7 +2304,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 93
+        "y": 102
       },
       "id": 30,
       "options": {
@@ -2293,7 +2396,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 93
+        "y": 102
       },
       "id": 31,
       "options": {
@@ -2385,7 +2488,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 102
+        "y": 111
       },
       "id": 32,
       "options": {
@@ -2477,7 +2580,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 102
+        "y": 111
       },
       "id": 33,
       "options": {
