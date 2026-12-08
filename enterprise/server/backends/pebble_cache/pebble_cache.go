@@ -96,7 +96,7 @@ var (
 	evictionRateLimit             = flag.Int("cache.pebble.eviction_rate_limit", 2500, "Maximum number of entries to evict per second (per partition).")
 	includeMetadataSize           = flag.Bool("cache.pebble.include_metadata_size", false, "If true, include metadata size")
 	enableTableBloomFilter        = flag.Bool("cache.pebble.enable_table_bloom_filter", true, "If true, write bloom filter data with pebble SSTables.")
-	enableAutoRatchet             = flag.Bool("cache.pebble.enable_auto_ratchet", false, "If true, automatically upgrade on-disk format to the version set by cache.pebble.auto_ratchet_format_major_version.")
+	enableAutoRatchet             = flag.Bool("cache.pebble.enable_auto_ratchet", true, "If true, automatically upgrade on-disk format to the version set by cache.pebble.auto_ratchet_format_major_version.")
 	autoRatchetFormatMajorVersion = flag.Uint64("cache.pebble.auto_ratchet_format_major_version", uint64(pebble.FormatVirtualSSTables), "The pebble format major version to upgrade to when auto ratchet is enabled. The default, 16 (FormatVirtualSSTables), is the newest format pebble v1 supports. Upgrades cannot be undone, and versions above 16 require pebble v2.")
 	groupSizeSampleRate           = flag.Float64("cache.pebble.group_size_sample_rate", .01, "Compute estimated size per-group in partitions by sampling at this rate.")
 	groupSizeSampleDecayRate      = flag.Float64("cache.pebble.group_size_sample_decay_rate", .95, "Constant factor used to decay away partition size estimates.")
