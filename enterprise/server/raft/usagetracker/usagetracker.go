@@ -263,7 +263,7 @@ type deleteBatchResult struct {
 // Per-key failures are returned in the result so successful deletes can still
 // update metrics and enqueue GCS cleanup.
 func (pu *partitionUsage) deleteBatch(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, keys []*evictionKeyMeta) (*deleteBatchResult, error) {
-	batch := rbuilder.NewBatchBuilder()
+	batch := rbuilder.NewBatchBuilder().SetHeader(h)
 	candidates := make([]*evictionCandidate, 0, len(keys))
 	for _, k := range keys {
 		candidate := k.Meta

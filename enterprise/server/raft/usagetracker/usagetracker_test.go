@@ -117,7 +117,8 @@ func TestDeleteBatch(t *testing.T) {
 			candidates, keyMetas := testCandidates(3)
 			c := &fakeAPIClient{rsp: &rfpb.SyncProposeResponse{Batch: tc.rsp}}
 
-			res, err := pu.deleteBatch(context.Background(), c, &rfpb.Header{}, keyMetas)
+			h := &rfpb.Header{RangeId: 2, Generation: 3}
+			res, err := pu.deleteBatch(context.Background(), c, h, keyMetas)
 			require.NoError(t, err)
 
 			var wantEvicted, wantMissing []*evictionCandidate
@@ -133,6 +134,9 @@ func TestDeleteBatch(t *testing.T) {
 			if tc.wantNumFailed > 0 {
 				require.True(t, status.IsFailedPreconditionError(res.lastErr), "lastErr: %v", res.lastErr)
 			}
+
+			// The replica must validate the header when it applies the batch.
+			require.Equal(t, h, c.req.GetBatch().GetHeader())
 
 			// Deletes must match the candidates' atimes.
 			reqs := c.req.GetBatch().GetUnion()
