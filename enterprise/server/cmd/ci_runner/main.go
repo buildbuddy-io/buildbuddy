@@ -3322,6 +3322,50 @@ func (ws *workspace) getLastUsedStartupOptions() ([]string, error) {
 
 func (ws *workspace) runGitMaintenance(ctx context.Context) error {
 	// TODO: switch to git maintenance once it's more widely available.
+	// Setup can fail before the runner enters its own checkout.
+	checkoutDir := filepath.Join(ws.rootDir, repoDirName)
+	checkout, err := os.Lstat(checkoutDir)
+	if err != nil {
+		return fmt.Errorf("stat runner checkout: %w", err)
+	}
+	cwd, err := os.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat current directory: %w", err)
+	}
+	if !os.SameFile(checkout, cwd) {
+		ws.log.Println("Skipping git maintenance: not in the runner checkout")
+		return nil
+	}
+	// GC can write refs and reflogs as well as packs. Ask Git where all
+	// those files live rather than assuming a private object store is enough.
+	gitOutput, err := exec.CommandContext(ctx, "git", "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "objects/pack").Output()
+	if err != nil {
+		return fmt.Errorf("get git maintenance directories: %w", err)
+	}
+	gitPaths := strings.Split(strings.TrimSuffix(string(gitOutput), "\n"), "\n")
+	localPaths := []string{".git", ".git", filepath.Join(".git", "objects", "pack")}
+	if len(gitPaths) != len(localPaths) {
+		return fmt.Errorf("unexpected Git directory output")
+	}
+	// Resolve checkout ancestors, not a redirected .git or its children.
+	resolvedCheckout, err := filepath.EvalSymlinks(checkoutDir)
+	if err != nil {
+		return fmt.Errorf("resolve runner checkout: %w", err)
+	}
+	for i, path := range gitPaths {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fmt.Errorf("resolve Git maintenance directory: %w", err)
+		}
+		expected := localPaths[i]
+		if filepath.IsAbs(resolved) {
+			expected = filepath.Join(resolvedCheckout, expected)
+		}
+		if resolved != expected {
+			ws.log.Println("Skipping git maintenance: Git directories are redirected")
+			return nil
+		}
+	}
 	initialUsage, err := diskUsage()
 	if err != nil {
 		return fmt.Errorf("get disk usage: %s", err)
