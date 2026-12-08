@@ -2891,6 +2891,89 @@ func TestTransactionLockingMappedRange(t *testing.T) {
 	}
 }
 
+// TestSplitRejectsWritesToRightHalf applies writes to the left range of a split
+// while the split is prepared and after it commits. Writes are applied, not
+// proposed, so this covers requests proposed before the split that apply after
+// it. Every write to the right half must leave the data unchanged.
+func TestSplitRejectsWritesToRightHalf(t *testing.T) {
+	repl := testutil.NewTestingReplica(t, 1, 1)
+	t.Cleanup(func() { require.NoError(t, repl.Close()) })
+	_, err := repl.Open(make(chan struct{}))
+	require.NoError(t, err)
+	em := newEntryMaker(t)
+	rd := writeDefaultRangeDescriptor(t, em, repl.Replica)
+
+	records, recordKeys := testRecords(t, 4)
+	leftKey, rightKey := recordKeys[0], recordKeys[3]
+	for i, fr := range records {
+		rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(setRequest(fr, recordKeys[i], 1)))})
+		require.NoError(t, err)
+		require.NoError(t, rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError())
+	}
+
+	leftRD := rd.CloneVT()
+	leftRD.End = recordKeys[2]
+	leftRD.Generation++
+	leftRDBuf, err := proto.Marshal(leftRD)
+	require.NoError(t, err)
+	txid := []byte("split-txn")
+	prepare, err := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+		Kv: &rfpb.KV{Key: constants.LocalRangeKey, Value: leftRDBuf},
+	}).SetLockMappedRange(true).ToProto()
+	require.NoError(t, err)
+
+	writes := map[string]func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder{
+		"set": func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder {
+			return rbuilder.NewBatchBuilder().Add(setRequest(fr, key, 2))
+		},
+		"delete": func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder {
+			return rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{Key: key})
+		},
+		"update_atime": func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder {
+			return rbuilder.NewBatchBuilder().Add(&rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: 2})
+		},
+	}
+	// requireUnchanged applies the named writes to key and checks that the
+	// record still has its original atime.
+	requireUnchanged := func(t *testing.T, fr *sgpb.FileRecord, key []byte, names ...string) {
+		for _, name := range names {
+			_, err := repl.Update([]dbsm.Entry{em.makeEntry(writes[name](fr, key))})
+			require.NoError(t, err, name)
+			rsp, err := directRead(t, repl, key)
+			require.NoError(t, err, "%s removed the record", name)
+			md := &sgpb.FileMetadata{}
+			require.NoError(t, proto.Unmarshal(rsp.GetKv().GetValue(), md))
+			require.Equal(t, int64(1), md.GetLastAccessUsec(), "%s changed the record", name)
+		}
+	}
+
+	require.NoError(t, applyTransaction(t, em, repl.Replica, txid, prepare))
+	t.Run("prepared", func(t *testing.T) {
+		// The split locks the whole range until it is finalized.
+		requireUnchanged(t, records[0], leftKey, "set", "delete", "update_atime")
+		requireUnchanged(t, records[3], rightKey, "set", "delete", "update_atime")
+	})
+
+	require.NoError(t, applyTransaction(t, em, repl.Replica, txid, &rfpb.BatchCmdRequest{
+		FinalizeOperation: rfpb.FinalizeOperation_COMMIT.Enum(),
+	}))
+	verifyReplicaHasLocalRange(t, repl, leftRD)
+	t.Run("committed", func(t *testing.T) {
+		// TestDeleteOutOfRange covers deletes.
+		requireUnchanged(t, records[3], rightKey, "set", "update_atime")
+
+		// The left half still accepts writes.
+		rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(writes["update_atime"](records[0], leftKey))})
+		require.NoError(t, err)
+		require.NoError(t, rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError())
+		read, err := directRead(t, repl, leftKey)
+		require.NoError(t, err)
+		md := &sgpb.FileMetadata{}
+		require.NoError(t, proto.Unmarshal(read.GetKv().GetValue(), md))
+		require.Equal(t, int64(2), md.GetLastAccessUsec())
+	})
+}
+
 func TestTransactionPrepareAndRollback(t *testing.T) {
 	repl := testutil.NewTestingReplica(t, 1, 1)
 	require.NotNil(t, repl)

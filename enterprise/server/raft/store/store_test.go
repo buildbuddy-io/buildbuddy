@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +23,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/rbuilder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/replica"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/testutil"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/txn"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
@@ -34,6 +39,8 @@ import (
 	_ "github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/logger"
 	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	rfpb "github.com/buildbuddy-io/buildbuddy/proto/raft"
+	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
+	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
 )
 
@@ -3282,4 +3289,1800 @@ func TestNonSoftDeletedPartitionsNotDeleted(t *testing.T) {
 		require.Len(t, rd.GetReplicas(), 3)
 		require.False(t, rd.GetDeleted())
 	}
+}
+
+// Snapshot and split tests.
+//
+// The data range A [a, z) splits at m into A [a, m) and B [m, z). Ranges on a
+// node share one Pebble keyspace, and B inherits A's data in [m, z) without a
+// copy, so A and B on one node can overwrite each other's data.
+//
+// These tests assert properties of the data and eventual progress, not a
+// particular mechanism, so they hold for any correct fix. Each scenario must
+// be a legal Raft history: a test only delivers a snapshot that the receiving
+// replica would accept, and only skips work that a crash could skip.
+
+const (
+	// leftRangeID is the data range that every test splits.
+	leftRangeID = 2
+
+	partitionID = "default"
+
+	// settleTimeout bounds how long a test waits for the cluster to reach a
+	// state that it must eventually reach.
+	settleTimeout = 45 * time.Second
+
+	// janitorScanInterval matches cache.raft.zombie_node_scan_interval.
+	janitorScanInterval = 30 * time.Second
+)
+
+// Record hashes start with leftHashPrefix in A's new span and with
+// rightHashPrefix in B's. The split key is the record key with hash
+// splitHashPrefix followed by zeros, so it falls between the two.
+const (
+	leftHashPrefix  = '1'
+	splitHashPrefix = '8'
+	rightHashPrefix = 'c'
+
+	// Tests that split B again do it at the key with hash secondSplitHashPrefix
+	// followed by zeros. Hashes starting with farRightHashPrefix fall above it.
+	secondSplitHashPrefix = 'e'
+	farRightHashPrefix    = 'f'
+)
+
+// Reasons for skipping tests that fail because of known bugs. Remove a skip
+// when its bug is fixed.
+const (
+	skipOldSnapshot   = "known bug: a replica of A that is behind the split installs an old snapshot over B's newer data"
+	skipLogReplay     = "known bug: a replica of A that is behind the split replays old writes over B's newer data"
+	skipInheritedData = "known bug: a replica of B started by the janitor never gets the data B inherited from A"
+)
+
+// deletedValue marks an acknowledged delete in splitCluster.written.
+const deletedValue = "\x00deleted"
+
+// splitCluster is three stores running the meta range and data range A.
+type splitCluster struct {
+	ctx    context.Context
+	clock  *clockwork.FakeClock
+	sf     *testutil.StoreFactory
+	stores []*testutil.TestingStore
+	down   map[*testutil.TestingStore]bool
+
+	// dataStart and dataEnd are A's span before any split.
+	dataStart, dataEnd []byte
+	splitKey           []byte
+
+	mu sync.Mutex
+	// written maps each key to its latest acknowledged value.
+	written map[string]string
+	// records maps each key from newKeys to its file record.
+	records   map[string]*sgpb.FileRecord
+	nextIndex int
+}
+
+func newSplitCluster(t *testing.T) *splitCluster {
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.op_timeout", 3*time.Second)
+	flags.Set(t, "cache.raft.zombie_node_scan_interval", janitorScanInterval)
+	flags.Set(t, "gossip.retransmit_mult", 10)
+
+	clock := clockwork.NewFakeClock()
+	sf := testutil.NewStoreFactoryWithClock(t, clock)
+	c := &splitCluster{
+		ctx:     context.Background(),
+		clock:   clock,
+		sf:      sf,
+		down:    make(map[*testutil.TestingStore]bool),
+		written: make(map[string]string),
+		records: make(map[string]*sgpb.FileRecord),
+	}
+	for range 3 {
+		c.stores = append(c.stores, sf.NewStore(t, testutil.StoreOptions{}))
+	}
+	sf.StartShard(t, c.ctx, c.stores...)
+	testutil.WaitForRangeLease(t, c.ctx, c.stores, constants.MetaRangeID)
+	testutil.WaitForRangeLease(t, c.ctx, c.stores, leftRangeID)
+	// A replica that is still catching up when a test splits may skip the
+	// split's prepare entry by installing a later snapshot. Then only the
+	// janitor starts B on its node.
+	for _, s := range c.stores {
+		c.waitForCatchUp(t, s, constants.MetaRangeID)
+		c.waitForCatchUp(t, s, leftRangeID)
+	}
+
+	require.Eventually(t, func() bool {
+		rd := c.stores[0].GetRange(leftRangeID)
+		return rd != nil && len(rd.GetEnd()) > 0
+	}, settleTimeout, 50*time.Millisecond)
+	rd := c.stores[0].GetRange(leftRangeID)
+	c.dataStart, c.dataEnd = rd.GetStart(), rd.GetEnd()
+	_, c.splitKey = makeRecord(t, splitHashPrefix, 0)
+	require.True(t, bytes.Compare(c.dataStart, c.splitKey) < 0 && bytes.Compare(c.splitKey, c.dataEnd) < 0,
+		"split key %q is outside range [%q, %q)", c.splitKey, c.dataStart, c.dataEnd)
+	return c
+}
+
+// makeRecord returns the i-th record whose hash starts with prefix, and its
+// key.
+func makeRecord(t testing.TB, prefix byte, i int) (*sgpb.FileRecord, []byte) {
+	fr := &sgpb.FileRecord{
+		Isolation: &sgpb.Isolation{
+			CacheType:   rspb.CacheType_CAS,
+			PartitionId: partitionID,
+		},
+		Digest:         &repb.Digest{Hash: fmt.Sprintf("%c%063x", prefix, i), SizeBytes: 16},
+		DigestFunction: repb.DigestFunction_SHA256,
+	}
+	pk, err := filestore.New().PebbleKey(fr)
+	require.NoError(t, err)
+	key, err := pk.Bytes(filestore.Version5)
+	require.NoError(t, err)
+	return fr, key
+}
+
+// newKeys returns n keys that haven't been used yet, in A's new span if left
+// is true and in B's otherwise.
+func (c *splitCluster) newKeys(t testing.TB, left bool, n int) [][]byte {
+	prefix := byte(rightHashPrefix)
+	if left {
+		prefix = leftHashPrefix
+	}
+	return c.newKeysWithPrefix(t, prefix, n)
+}
+
+// newKeysWithPrefix returns n keys that haven't been used yet, whose hashes
+// start with prefix.
+func (c *splitCluster) newKeysWithPrefix(t testing.TB, prefix byte, n int) [][]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	keys := make([][]byte, 0, n)
+	for range n {
+		c.nextIndex++
+		fr, key := makeRecord(t, prefix, c.nextIndex)
+		c.records[string(key)] = fr
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func (c *splitCluster) liveStores() []*testutil.TestingStore {
+	var live []*testutil.TestingStore
+	for _, s := range c.stores {
+		if !c.down[s] {
+			live = append(live, s)
+		}
+	}
+	return live
+}
+
+func (c *splitCluster) storeByNHID(t testing.TB, nhid string) *testutil.TestingStore {
+	for _, s := range c.stores {
+		if s.NHID() == nhid {
+			return s
+		}
+	}
+	require.FailNow(t, "no store with NHID "+nhid)
+	return nil
+}
+
+func (c *splitCluster) leaseholder(t testing.TB, rangeID uint64) *testutil.TestingStore {
+	return testutil.GetStoreWithRangeLease(t, c.ctx, c.liveStores(), rangeID)
+}
+
+// follower returns a live store that doesn't hold the lease for rangeID.
+func (c *splitCluster) follower(t testing.TB, rangeID uint64) *testutil.TestingStore {
+	leaseholder := c.leaseholder(t, rangeID)
+	for _, s := range c.liveStores() {
+		if s != leaseholder {
+			return s
+		}
+	}
+	require.FailNow(t, "no follower")
+	return nil
+}
+
+// keyAt returns the key of the i-th record whose hash starts with prefix, and
+// makes it usable with setRequest.
+func (c *splitCluster) keyAt(t testing.TB, prefix byte, i int) []byte {
+	fr, key := makeRecord(t, prefix, i)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.records[string(key)] = fr
+	return key
+}
+
+// setRequest returns a request that stores value in the record for key, which
+// must come from newKeys.
+func (c *splitCluster) setRequest(t testing.TB, key []byte, value string) *rfpb.SetRequest {
+	c.mu.Lock()
+	fr, ok := c.records[string(key)]
+	c.mu.Unlock()
+	require.True(t, ok, "key %q didn't come from newKeys", key)
+	return &rfpb.SetRequest{
+		Key: key,
+		FileMetadata: &sgpb.FileMetadata{
+			FileRecord: fr,
+			StorageMetadata: &sgpb.StorageMetadata{
+				InlineMetadata: &sgpb.StorageMetadata_InlineMetadata{Data: []byte(value)},
+			},
+			StoredSizeBytes: int64(len(value)),
+		},
+	}
+}
+
+// tryWrite writes value to key once through the sender, giving up after
+// timeout.
+func (c *splitCluster) tryWrite(t testing.TB, key []byte, value string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	defer cancel()
+	req, err := rbuilder.NewBatchBuilder().Add(c.setRequest(t, key, value)).ToProto()
+	require.NoError(t, err)
+	rsp, err := c.liveStores()[0].Sender().SyncPropose(ctx, key, req)
+	if err != nil {
+		return err
+	}
+	return rbuilder.NewBatchResponseFromProto(rsp).AnyError()
+}
+
+// mustWrite writes value to key, retrying until the write succeeds, and
+// records it as acknowledged.
+func (c *splitCluster) mustWrite(t testing.TB, key []byte, value string) {
+	t.Helper()
+	var lastErr error
+	deadline := time.Now().Add(settleTimeout)
+	for time.Now().Before(deadline) {
+		if lastErr = c.tryWrite(t, key, value, 5*time.Second); lastErr == nil {
+			c.mu.Lock()
+			c.written[string(key)] = value
+			c.mu.Unlock()
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	require.FailNowf(t, "write didn't succeed", "key %q: %s", key, lastErr)
+}
+
+func (c *splitCluster) mustWriteAll(t testing.TB, keys [][]byte, value string) {
+	t.Helper()
+	for _, key := range keys {
+		c.mustWrite(t, key, value)
+	}
+}
+
+// mustDelete deletes key, retrying until the delete succeeds, and records it
+// as acknowledged.
+func (c *splitCluster) mustDelete(t testing.TB, key []byte) {
+	t.Helper()
+	req, err := rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{Key: key}).ToProto()
+	require.NoError(t, err)
+	var lastErr error
+	ok := waitUpTo(settleTimeout, func() bool {
+		ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+		defer cancel()
+		rsp, err := c.liveStores()[0].Sender().SyncPropose(ctx, key, req)
+		if err == nil {
+			err = rbuilder.NewBatchResponseFromProto(rsp).AnyError()
+		}
+		lastErr = err
+		return err == nil
+	})
+	require.True(t, ok, "delete of %q didn't succeed: %v", key, lastErr)
+	c.mu.Lock()
+	c.written[string(key)] = deletedValue
+	c.mu.Unlock()
+}
+
+// read reads key through the sender.
+func (c *splitCluster) read(t testing.TB, key []byte) (string, error) {
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+	req, err := rbuilder.NewBatchBuilder().Add(&rfpb.DirectReadRequest{Key: key}).ToProto()
+	require.NoError(t, err)
+	rsp, err := c.liveStores()[0].Sender().SyncRead(ctx, key, req)
+	if err != nil {
+		return "", err
+	}
+	readRsp, err := rbuilder.NewBatchResponseFromProto(rsp).DirectReadResponse(0)
+	if err != nil {
+		return "", err
+	}
+	return inlineData(t, readRsp.GetKv().GetValue()), nil
+}
+
+func inlineData(t testing.TB, buf []byte) string {
+	md := &sgpb.FileMetadata{}
+	require.NoError(t, proto.Unmarshal(buf, md))
+	return string(md.GetStorageMetadata().GetInlineMetadata().GetData())
+}
+
+// localValue reads key from s's Pebble database, bypassing Raft.
+func localValue(t testing.TB, s *testutil.TestingStore, key []byte) (string, bool) {
+	db, err := s.LeaserForTest().DB()
+	require.NoError(t, err)
+	defer db.Close()
+	buf, closer, err := db.Get(key)
+	if err == pebble.ErrNotFound {
+		return "", false
+	}
+	require.NoError(t, err)
+	defer closer.Close()
+	return inlineData(t, buf), true
+}
+
+func hasLocalValues(t testing.TB, s *testutil.TestingStore, keys [][]byte, value string) bool {
+	for _, key := range keys {
+		if got, ok := localValue(t, s, key); !ok || got != value {
+			return false
+		}
+	}
+	return true
+}
+
+// localData returns the data in [start, end) in s's Pebble database.
+func localData(t testing.TB, s *testutil.TestingStore, start, end []byte) map[string]string {
+	db, err := s.LeaserForTest().DB()
+	require.NoError(t, err)
+	defer db.Close()
+	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: start, UpperBound: end})
+	require.NoError(t, err)
+	defer iter.Close()
+	data := make(map[string]string)
+	for iter.First(); iter.Valid(); iter.Next() {
+		data[string(iter.Key())] = string(iter.Value())
+	}
+	return data
+}
+
+// isOpen reports whether s runs a replica of rangeID. The replica may not have
+// a range descriptor yet: a split's new range gets one only at commit.
+func (c *splitCluster) isOpen(s *testutil.TestingStore, rangeID uint64) bool {
+	if c.down[s] {
+		return false
+	}
+	return slices.ContainsFunc(s.ListOpenReplicasForTest(), func(r *rfpb.ReplicaDescriptor) bool {
+		return r.GetRangeId() == rangeID
+	})
+}
+
+// stopReplica stops s's replica of rangeID and returns its replica ID. The
+// store and its other replicas keep running.
+func (c *splitCluster) stopReplica(t testing.TB, s *testutil.TestingStore, rangeID uint64) uint64 {
+	var repl *replica.Replica
+	var err error
+	ok := waitUpTo(settleTimeout, func() bool {
+		repl, err = s.GetReplica(rangeID)
+		return err == nil
+	})
+	require.True(t, ok, "no replica of range %d on %s: %v", rangeID, s.NHID(), err)
+	replicaID := repl.ReplicaID()
+	require.NoError(t, s.NodeHost().StopReplica(rangeID, replicaID))
+	require.Eventually(t, func() bool { return !c.isOpen(s, rangeID) }, settleTimeout, 50*time.Millisecond)
+	return replicaID
+}
+
+// restartReplica restarts a replica stopped by stopReplica.
+func (c *splitCluster) restartReplica(t testing.TB, s *testutil.TestingStore, rangeID, replicaID uint64) {
+	_, err := s.StartShard(c.ctx, &rfpb.StartShardRequest{RangeId: rangeID, ReplicaId: replicaID})
+	require.NoError(t, err)
+}
+
+func (c *splitCluster) stopStore(t testing.TB, s *testutil.TestingStore) {
+	s.Stop()
+	c.down[s] = true
+}
+
+func (c *splitCluster) restartStore(t *testing.T, s *testutil.TestingStore) {
+	c.sf.RecreateStore(t, s)
+	delete(c.down, s)
+}
+
+// propose proposes batch to rangeID's leaseholder with a header for rd, or for
+// the leaseholder's current descriptor if rd is nil.
+func (c *splitCluster) propose(t testing.TB, rangeID uint64, rd *rfpb.RangeDescriptor, batch *rbuilder.BatchBuilder) error {
+	s := c.leaseholder(t, rangeID)
+	if rd == nil {
+		rd = s.GetRange(rangeID)
+	}
+	var repl *rfpb.ReplicaDescriptor
+	for _, r := range rd.GetReplicas() {
+		if r.GetNhid() == s.NHID() {
+			repl = r
+		}
+	}
+	require.NotNil(t, repl)
+	req, err := batch.ToProto()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+	rsp, err := s.SyncPropose(ctx, &rfpb.SyncProposeRequest{
+		Header: header.New(rd, repl, rfpb.Header_LINEARIZABLE),
+		Batch:  req,
+	})
+	if err != nil {
+		return err
+	}
+	return rbuilder.NewBatchResponseFromProto(rsp.GetBatch()).AnyError()
+}
+
+// advanceLog appends an entry to rangeID's log without touching data keys, so
+// it succeeds while a split locks the range.
+func (c *splitCluster) advanceLog(t testing.TB, rangeID uint64) {
+	key := append(slices.Clone(constants.LocalPrefix), []byte("snapshotsplit-test")...)
+	var err error
+	// Retry while the lease moves, for example right after a test stops a
+	// replica.
+	ok := waitUpTo(settleTimeout, func() bool {
+		err = c.propose(t, rangeID, nil, rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+			Kv: &rfpb.KV{Key: key, Value: []byte(time.Now().String())},
+		}))
+		return err == nil
+	})
+	require.True(t, ok, "failed to append to range %d's log: %v", rangeID, err)
+}
+
+// compactLog snapshots rangeID on every live store and drops the log entries
+// the snapshots cover, so a replica that's behind needs a snapshot. It first
+// appends an entry, because Dragonboat doesn't take a snapshot at an index it
+// already has one for.
+func (c *splitCluster) compactLog(t testing.TB, rangeID uint64) {
+	c.advanceLog(t, rangeID)
+	for _, s := range c.liveStores() {
+		if s.GetRange(rangeID) == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+		require.NoError(t, s.SnapshotCluster(ctx, rangeID))
+		cancel()
+	}
+}
+
+// runJanitor advances the clock past two replica janitor scans.
+func (c *splitCluster) runJanitor() {
+	for range 2 {
+		c.clock.Advance(janitorScanInterval + time.Second)
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// runJanitorUntil runs the janitor until cond is true, at most five times, and
+// reports whether cond became true. The cap bounds how far the fake clock
+// moves.
+func (c *splitCluster) runJanitorUntil(cond func() bool) bool {
+	for range 5 {
+		c.runJanitor()
+		if waitUpTo(10*time.Second, cond) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForOpenEverywhere waits until every live store runs a replica of
+// rangeID.
+func (c *splitCluster) waitForOpenEverywhere(t testing.TB, rangeID uint64) {
+	require.Eventually(t, func() bool {
+		return !slices.ContainsFunc(c.liveStores(), func(s *testutil.TestingStore) bool {
+			return !c.isOpen(s, rangeID)
+		})
+	}, settleTimeout, 50*time.Millisecond, "range %d didn't start everywhere", rangeID)
+}
+
+// waitForCatchUp waits until s's replica of rangeID has applied everything the
+// leaseholder had applied when it was called.
+func (c *splitCluster) waitForCatchUp(t testing.TB, s *testutil.TestingStore, rangeID uint64) {
+	leader, err := c.leaseholder(t, rangeID).GetReplica(rangeID)
+	require.NoError(t, err)
+	want, err := leader.LastAppliedIndex()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		r, err := s.GetReplica(rangeID)
+		if err != nil {
+			return false
+		}
+		got, err := r.LastAppliedIndex()
+		return err == nil && got >= want
+	}, settleTimeout, 50*time.Millisecond, "%s didn't catch up on range %d", s.NHID(), rangeID)
+}
+
+// waitUpTo polls cond until it's true or d passes, and reports whether it
+// became true. It never fails the test. Tests use it to give background work a
+// chance to happen without requiring that it does, because a fix may
+// legitimately delay that work.
+func waitUpTo(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return cond()
+}
+
+// phasedSplit is a range split driven one phase at a time, the way the txn
+// coordinator drives Store.SplitRange.
+type phasedSplit struct {
+	coordinator *txn.Coordinator
+	record      *rfpb.TxnRecord
+	oldLeft     *rfpb.RangeDescriptor
+	left        *rfpb.RangeDescriptor
+	right       *rfpb.RangeDescriptor
+}
+
+// prepareSplit splits rangeID at the cluster's split key through the prepare
+// phase. Every statement is prepared, and the decision isn't recorded yet.
+func (c *splitCluster) prepareSplit(t testing.TB, rangeID uint64) *phasedSplit {
+	return c.prepareSplitAt(t, rangeID, c.splitKey)
+}
+
+// prepareSplitAt is like prepareSplit but splits at splitKey.
+func (c *splitCluster) prepareSplitAt(t testing.TB, rangeID uint64, splitKey []byte) *phasedSplit {
+	s := c.leaseholder(t, rangeID)
+	rd := s.GetRange(rangeID)
+	newRangeID, err := s.ReserveRangeID(c.ctx)
+	require.NoError(t, err)
+	replicaIDs, err := s.ReserveReplicaIDsForTest(c.ctx, newRangeID, len(rd.GetReplicas()))
+	require.NoError(t, err)
+	splitTxn, err := s.BuildTxnForRangeSplit(rd, newRangeID, splitKey, replicaIDs)
+	require.NoError(t, err)
+	txnProto, err := splitTxn.TxnBuilder.ToProto()
+	require.NoError(t, err)
+
+	sp := &phasedSplit{
+		coordinator: txn.NewCoordinator(s, s.APIClient(), c.clock),
+		record: &rfpb.TxnRecord{
+			// PrepareStatement modifies the statements it's given.
+			TxnRequest:    txnProto.CloneVT(),
+			TxnState:      rfpb.TxnRecord_PENDING,
+			CreatedAtUsec: c.clock.Now().UnixMicro(),
+		},
+		oldLeft: rd,
+		left:    splitTxn.UpdatedLeftRange,
+		right:   splitTxn.NewRightRange,
+	}
+	// Like RunTxn, write the record first so the janitors leave the ranges
+	// alone while the txn is in flight.
+	require.NoError(t, sp.coordinator.WriteTxnRecord(c.ctx, sp.record))
+	for _, stmt := range txnProto.GetStatements() {
+		require.NoError(t, sp.coordinator.PrepareStatement(c.ctx, txnProto.GetTransactionId(), stmt))
+	}
+	t.Logf("Prepared split of range %d into %d [%q, %q) and %d [%q, %q)", rangeID,
+		sp.left.GetRangeId(), sp.left.GetStart(), sp.left.GetEnd(),
+		sp.right.GetRangeId(), sp.right.GetStart(), sp.right.GetEnd())
+	return sp
+}
+
+// finish records op as the decision and finalizes every statement.
+func (sp *phasedSplit) finish(t testing.TB, ctx context.Context, op rfpb.FinalizeOperation) {
+	record := sp.decide(t, ctx, op)
+	require.NoError(t, sp.coordinator.RecoverTxnRecordForTest(ctx, record))
+	t.Logf("Finalized split with %s", op)
+}
+
+// decide records op as the split's decision and returns the decided record.
+// It fails if the record changed since prepareSplit, for example because the
+// stores' txn recovery already rolled the split back.
+func (sp *phasedSplit) decide(t testing.TB, ctx context.Context, op rfpb.FinalizeOperation) *rfpb.TxnRecord {
+	record := sp.record.CloneVT()
+	record.TxnState = rfpb.TxnRecord_PREPARED
+	record.Op = op
+	matched, err := sp.coordinator.DecideTxnForTest(ctx, record)
+	require.NoError(t, err)
+	require.True(t, matched, "split txn record changed before the decision was recorded")
+	return record
+}
+
+// snapshotGates pauses snapshot saves or recoveries, one gate per range.
+type snapshotGates struct {
+	nhid  string
+	mu    sync.Mutex
+	gates map[uint64]*snapshotGate
+}
+
+// snapshotGate pauses every snapshot save or recovery of one range until
+// released.
+type snapshotGate struct {
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+// newSnapshotGates installs a hook with install that pauses snapshots of the
+// ranges passed to block. If nhid is set, it only pauses snapshots on that
+// node.
+func newSnapshotGates(t testing.TB, nhid string, install func(func(nhid string, rangeID, replicaID uint64, quit <-chan struct{})) func()) *snapshotGates {
+	gs := &snapshotGates{nhid: nhid, gates: make(map[uint64]*snapshotGate)}
+	restore := install(func(nhid string, rangeID, replicaID uint64, quit <-chan struct{}) {
+		if gs.nhid != "" && nhid != gs.nhid {
+			return
+		}
+		gs.mu.Lock()
+		g := gs.gates[rangeID]
+		gs.mu.Unlock()
+		if g == nil {
+			return
+		}
+		g.startOnce.Do(func() { close(g.started) })
+		select {
+		case <-g.release:
+		case <-quit:
+		}
+	})
+	t.Cleanup(func() {
+		gs.mu.Lock()
+		for _, g := range gs.gates {
+			g.Release()
+		}
+		gs.mu.Unlock()
+		restore()
+	})
+	return gs
+}
+
+func (gs *snapshotGates) block(rangeID uint64) *snapshotGate {
+	g := &snapshotGate{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	gs.gates[rangeID] = g
+	return g
+}
+
+// blockSnapshots pauses every snapshot of rangeID before it's sent.
+func blockSnapshots(t testing.TB, rangeID uint64) *snapshotGate {
+	return newSnapshotGates(t, "", replica.TestingSetSaveSnapshotHook).block(rangeID)
+}
+
+// blockRecoveries returns gates that pause snapshot recoveries on s after the
+// old data is cleared.
+func blockRecoveries(t testing.TB, s *testutil.TestingStore) *snapshotGates {
+	return newSnapshotGates(t, s.NHID(), replica.TestingSetRecoverSnapshotHook)
+}
+
+func (g *snapshotGate) waitStarted(t testing.TB) {
+	select {
+	case <-g.started:
+	case <-time.After(settleTimeout):
+		require.FailNow(t, "no snapshot reached the gate")
+	}
+}
+
+// hasStarted reports whether a snapshot has reached the gate.
+func (g *snapshotGate) hasStarted() bool {
+	select {
+	case <-g.started:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *snapshotGate) Release() {
+	g.releaseOnce.Do(func() { close(g.release) })
+}
+
+// skipPostCommitHooks skips each post-commit hook for which skip returns true,
+// as if the node crashed before running it.
+func skipPostCommitHooks(t testing.TB, skip func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool) func() {
+	var once sync.Once
+	restorePrev := replica.TestingSetPostCommitHookFilter(func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+		return !skip(nhid, rangeID, hook)
+	})
+	restore := func() { once.Do(restorePrev) }
+	t.Cleanup(restore)
+	return restore
+}
+
+func isSnapshotHook(hook *rfpb.PostCommitHook) bool {
+	return hook.GetSnapshotCluster() != nil
+}
+
+// checkInvariants waits for the cluster to settle and checks that:
+//   - every range accepts new writes,
+//   - every acknowledged write reads back with its latest value,
+//   - every replica of each range holds the same data,
+//   - no store has two open ranges with overlapping spans, and
+//   - no store has data outside the spans of its open ranges.
+func (c *splitCluster) checkInvariants(t *testing.T) {
+	t.Helper()
+	require.Empty(t, c.down, "all stores must be running")
+
+	// Progress. Each range contains keys with at least one of these prefixes.
+	for _, prefix := range []byte{leftHashPrefix, rightHashPrefix, farRightHashPrefix} {
+		c.mustWriteAll(t, c.newKeysWithPrefix(t, prefix, 1), "progress")
+	}
+
+	c.requireAcknowledgedWrites(t)
+	c.requireReplicasAgree(t)
+	c.requireNoOverlaps(t)
+	c.requireNoOrphans(t)
+}
+
+func (c *splitCluster) requireAcknowledgedWrites(t *testing.T) {
+	t.Helper()
+	c.mu.Lock()
+	written := maps.Clone(c.written)
+	c.mu.Unlock()
+	for key, want := range written {
+		var got string
+		var err error
+		ok := waitUpTo(settleTimeout, func() bool {
+			got, err = c.read(t, []byte(key))
+			if want == deletedValue {
+				return status.IsNotFoundError(err)
+			}
+			return err == nil && got == want
+		})
+		require.True(t, ok, "key %q: want %q, got %q (err: %v)", key, want, got, err)
+	}
+}
+
+func (c *splitCluster) rangesFromMeta(t testing.TB) []*rfpb.RangeDescriptor {
+	var rds []*rfpb.RangeDescriptor
+	require.Eventually(t, func() bool {
+		var err error
+		rds, err = c.liveStores()[0].Sender().LookupRangeDescriptorsForPartition(c.ctx, partitionID)
+		return err == nil && len(rds) > 0
+	}, settleTimeout, 100*time.Millisecond)
+	return rds
+}
+
+// requireReplicasAgree checks that every replica of every data range
+// eventually holds the same data. Reading through the leaseholder can't
+// detect replicas that disagree.
+func (c *splitCluster) requireReplicasAgree(t *testing.T) {
+	t.Helper()
+	for _, rd := range c.rangesFromMeta(t) {
+		var diff string
+		ok := waitUpTo(settleTimeout, func() bool {
+			diff = c.replicaDiff(t, rd)
+			return diff == ""
+		})
+		require.True(t, ok, "replicas of range %d [%q, %q) disagree:\n%s", rd.GetRangeId(), rd.GetStart(), rd.GetEnd(), diff)
+	}
+}
+
+// replicaDiff describes how the replicas of rd differ. It returns "" if every
+// replica is open with rd's span and holds the same data.
+func (c *splitCluster) replicaDiff(t testing.TB, rd *rfpb.RangeDescriptor) string {
+	type replicaData struct {
+		nhid string
+		data map[string]string
+	}
+	var all []replicaData
+	for _, r := range rd.GetReplicas() {
+		s := c.storeByNHID(t, r.GetNhid())
+		local := s.GetRange(rd.GetRangeId())
+		if local == nil {
+			return fmt.Sprintf("range %d isn't open on %s", rd.GetRangeId(), r.GetNhid())
+		}
+		if !bytes.Equal(local.GetStart(), rd.GetStart()) || !bytes.Equal(local.GetEnd(), rd.GetEnd()) {
+			return fmt.Sprintf("range %d on %s has rangeSpan [%q, %q)", rd.GetRangeId(), r.GetNhid(), local.GetStart(), local.GetEnd())
+		}
+		all = append(all, replicaData{r.GetNhid(), localData(t, s, rd.GetStart(), rd.GetEnd())})
+	}
+	var diffs []string
+	for _, other := range all[1:] {
+		for _, key := range unionKeys(all[0].data, other.data) {
+			a, aok := all[0].data[key]
+			b, bok := other.data[key]
+			if aok == bok && a == b {
+				continue
+			}
+			diffs = append(diffs, fmt.Sprintf("  key %q: %s has %s, %s has %s", key,
+				all[0].nhid, describeValue(t, a, aok), other.nhid, describeValue(t, b, bok)))
+		}
+	}
+	return strings.Join(diffs, "\n")
+}
+
+func unionKeys(a, b map[string]string) []string {
+	var keys []string
+	for k := range a {
+		keys = append(keys, k)
+	}
+	for k := range b {
+		if _, ok := a[k]; !ok {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func describeValue(t testing.TB, value string, ok bool) string {
+	if !ok {
+		return "nothing"
+	}
+	md := &sgpb.FileMetadata{}
+	if err := proto.Unmarshal([]byte(value), md); err != nil {
+		return fmt.Sprintf("%d bytes", len(value))
+	}
+	return fmt.Sprintf("%q", md.GetStorageMetadata().GetInlineMetadata().GetData())
+}
+
+type rangeSpan struct {
+	rangeID    uint64
+	start, end []byte
+}
+
+// openSpans returns the spans of the data ranges open on s, sorted by start.
+func openSpans(s *testutil.TestingStore) []rangeSpan {
+	var spans []rangeSpan
+	for _, r := range s.ListOpenReplicasForTest() {
+		if r.GetRangeId() == constants.MetaRangeID {
+			continue
+		}
+		if rd := s.GetRange(r.GetRangeId()); rd != nil {
+			spans = append(spans, rangeSpan{rd.GetRangeId(), rd.GetStart(), rd.GetEnd()})
+		}
+	}
+	sort.Slice(spans, func(i, j int) bool { return bytes.Compare(spans[i].start, spans[j].start) < 0 })
+	return spans
+}
+
+func overlaps(spans []rangeSpan) string {
+	for i := 1; i < len(spans); i++ {
+		if bytes.Compare(spans[i].start, spans[i-1].end) < 0 {
+			return fmt.Sprintf("range %d [%q, %q) overlaps range %d [%q, %q)",
+				spans[i-1].rangeID, spans[i-1].start, spans[i-1].end,
+				spans[i].rangeID, spans[i].start, spans[i].end)
+		}
+	}
+	return ""
+}
+
+func (c *splitCluster) requireNoOverlaps(t *testing.T) {
+	t.Helper()
+	for _, s := range c.stores {
+		var overlap string
+		ok := waitUpTo(settleTimeout, func() bool {
+			overlap = overlaps(openSpans(s))
+			return overlap == ""
+		})
+		require.True(t, ok, "%s: %s", s.NHID(), overlap)
+	}
+}
+
+// requireNoOrphans checks that each store only has data in the spans of the
+// data ranges open on it.
+func (c *splitCluster) requireNoOrphans(t *testing.T) {
+	t.Helper()
+	for _, s := range c.stores {
+		var orphan string
+		ok := waitUpTo(settleTimeout, func() bool {
+			orphan = ""
+			spans := openSpans(s)
+			for key := range localData(t, s, c.dataStart, c.dataEnd) {
+				covered := slices.ContainsFunc(spans, func(sp rangeSpan) bool {
+					return bytes.Compare(sp.start, []byte(key)) <= 0 && bytes.Compare([]byte(key), sp.end) < 0
+				})
+				if !covered {
+					orphan = key
+					return false
+				}
+			}
+			return true
+		})
+		require.True(t, ok, "%s has key %q outside its open ranges %v", s.NHID(), orphan, openSpans(s))
+	}
+}
+
+// TestSplitWritesAcrossTxn writes to both halves before, during, and after a
+// split that commits or rolls back.
+func TestSplitWritesAcrossTxn(t *testing.T) {
+	for _, op := range []rfpb.FinalizeOperation{rfpb.FinalizeOperation_COMMIT, rfpb.FinalizeOperation_ROLLBACK} {
+		t.Run(strings.ToLower(op.String()), func(t *testing.T) {
+			c := newSplitCluster(t)
+			leftKeys := c.newKeys(t, true, 3)
+			rightKeys := c.newKeys(t, false, 3)
+			c.mustWriteAll(t, leftKeys, "before")
+			c.mustWriteAll(t, rightKeys, "before")
+
+			sp := c.prepareSplit(t, leftRangeID)
+			c.waitForOpenEverywhere(t, sp.right.GetRangeId())
+
+			// The split locks the whole range, so writes to either half fail.
+			for _, key := range [][]byte{leftKeys[0], rightKeys[0]} {
+				require.Error(t, c.tryWrite(t, key, "while-prepared", 3*time.Second), "key %q", key)
+			}
+
+			sp.finish(t, c.ctx, op)
+
+			// The rejected writes changed nothing.
+			for _, key := range [][]byte{leftKeys[0], rightKeys[0]} {
+				got, err := c.read(t, key)
+				require.NoError(t, err)
+				require.Equal(t, "before", got, "key %q", key)
+			}
+
+			// The rejected writes succeed when retried.
+			c.mustWrite(t, leftKeys[0], "after")
+			c.mustWrite(t, rightKeys[0], "after")
+
+			if op == rfpb.FinalizeOperation_COMMIT {
+				// A request built for A before the split can't change B's data.
+				err := c.propose(t, leftRangeID, sp.oldLeft, rbuilder.NewBatchBuilder().Add(c.setRequest(t, rightKeys[1], "stale")))
+				require.Error(t, err)
+				require.True(t, status.IsOutOfRangeError(err), "got %v", err)
+				// Neither can a request to A with the current header.
+				err = c.propose(t, leftRangeID, nil, rbuilder.NewBatchBuilder().Add(c.setRequest(t, rightKeys[1], "stale")))
+				require.Error(t, err)
+			} else {
+				// Every node started B before the rollback. The janitor removes
+				// B without touching the data A owns again.
+				rightRangeID := sp.right.GetRangeId()
+				ok := c.runJanitorUntil(func() bool {
+					return !slices.ContainsFunc(c.stores, func(s *testutil.TestingStore) bool {
+						return c.isOpen(s, rightRangeID)
+					})
+				})
+				require.True(t, ok, "range %d is still open after the rollback", rightRangeID)
+			}
+			c.checkInvariants(t)
+		})
+	}
+}
+
+// TestOldSnapshotDeliveredAfterSplit delivers a snapshot of A taken before
+// the split commits to a node where B has newer writes. The snapshot is
+// legal for that node's A, which hasn't applied the split commit.
+func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
+	// B starts on node N through the split's prepare hook. N's A then falls
+	// behind and is sent a snapshot taken between prepare and commit.
+	t.Run("prepare_hook", func(t *testing.T) {
+		t.Skip(skipOldSnapshot)
+		c := newSplitCluster(t)
+		rightKeys := c.newKeys(t, false, 3)
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+		c.mustWriteAll(t, rightKeys, "before")
+
+		n := c.follower(t, leftRangeID)
+		sp := c.prepareSplit(t, leftRangeID)
+		require.Eventually(t, func() bool { return c.isOpen(n, sp.right.GetRangeId()) }, settleTimeout, 50*time.Millisecond)
+
+		nReplicaID := c.stopReplica(t, n, leftRangeID)
+		c.compactLog(t, leftRangeID)
+		gate := blockSnapshots(t, leftRangeID)
+		c.restartReplica(t, n, leftRangeID, nReplicaID)
+		gate.waitStarted(t)
+
+		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.mustWriteAll(t, rightKeys, "after")
+		// N's B has been running since prepare, so it applies the new writes.
+		require.Eventually(t, func() bool { return hasLocalValues(t, n, rightKeys, "after") }, settleTimeout, 100*time.Millisecond)
+
+		gate.Release()
+		c.checkInvariants(t)
+	})
+
+	// N's A misses the split while it waits for a snapshot taken before
+	// prepare. The janitor may start B on N in the meantime.
+	t.Run("janitor", func(t *testing.T) {
+		t.Skip(skipOldSnapshot)
+		c := newSplitCluster(t)
+		rightKeys := c.newKeys(t, false, 3)
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+		c.mustWriteAll(t, rightKeys, "before")
+
+		n := c.follower(t, leftRangeID)
+		nReplicaID := c.stopReplica(t, n, leftRangeID)
+		c.compactLog(t, leftRangeID)
+		gate := blockSnapshots(t, leftRangeID)
+		c.restartReplica(t, n, leftRangeID, nReplicaID)
+		gate.waitStarted(t)
+
+		sp := c.prepareSplit(t, leftRangeID)
+		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.mustWriteAll(t, rightKeys, "after")
+
+		c.runJanitor()
+		started := waitUpTo(15*time.Second, func() bool {
+			return c.isOpen(n, sp.right.GetRangeId()) && hasLocalValues(t, n, rightKeys, "after")
+		})
+		t.Logf("B started on N with the new writes before the old snapshot arrived: %t", started)
+
+		gate.Release()
+		c.checkInvariants(t)
+	})
+}
+
+// TestMissedSplit stops node N's replica of A for the whole split. N's store
+// keeps running, so the janitor can start B on N before N's A catches up.
+// N's A catches up by replaying its log or through a snapshot taken after the
+// split.
+func TestMissedSplit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// keepLeftLog keeps the entries N's A missed, so N's A replays them
+		// instead of receiving a snapshot.
+		keepLeftLog bool
+		// keepRightLog keeps B's log, so a new replica of B replays it
+		// instead of receiving a snapshot.
+		keepRightLog bool
+		// overwrite writes new values through B to some of the keys written
+		// before the split.
+		overwrite bool
+		// janitorFirst runs the janitor before N's A restarts.
+		janitorFirst bool
+		// skip is why the case is skipped, if it is.
+		skip string
+	}{
+		{name: "replay/janitor_first", keepLeftLog: true, janitorFirst: true},
+		{name: "replay/janitor_after", keepLeftLog: true},
+		{name: "replay/overwrite/janitor_first", keepLeftLog: true, overwrite: true, janitorFirst: true, skip: skipLogReplay},
+		{name: "replay/overwrite/janitor_after", keepLeftLog: true, overwrite: true},
+		// Fails only if N's A stopped before applying its last committed
+		// entries.
+		{name: "snapshot/overwrite/janitor_first", overwrite: true, janitorFirst: true, skip: skipLogReplay},
+		{name: "snapshot/overwrite/janitor_after", overwrite: true},
+		{name: "snapshot/keep_right_log/janitor_first", keepRightLog: true, overwrite: true, janitorFirst: true, skip: skipInheritedData},
+		{name: "snapshot/keep_right_log/janitor_after", keepRightLog: true, overwrite: true, skip: skipInheritedData},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skip != "" {
+				t.Skip(tc.skip)
+			}
+			c := newSplitCluster(t)
+			skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+				if !isSnapshotHook(hook) {
+					return false
+				}
+				if rangeID == leftRangeID {
+					return tc.keepLeftLog
+				}
+				return tc.keepRightLog
+			})
+			earlyLeft, earlyRight := c.newKeys(t, true, 3), c.newKeys(t, false, 3)
+			c.mustWriteAll(t, earlyLeft, "early")
+			c.mustWriteAll(t, earlyRight, "early")
+
+			n := c.follower(t, leftRangeID)
+			nReplicaID := c.stopReplica(t, n, leftRangeID)
+
+			// N misses these writes and the split.
+			lateLeft, lateRight := c.newKeys(t, true, 3), c.newKeys(t, false, 3)
+			c.mustWriteAll(t, lateLeft, "late")
+			c.mustWriteAll(t, lateRight, "late")
+			// Nothing writes these again, so B's log never has them. N's B can
+			// only get them from the data it inherits.
+			c.mustWriteAll(t, c.newKeys(t, false, 3), "late")
+			sp := c.prepareSplit(t, leftRangeID)
+			sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+			if !tc.keepLeftLog {
+				c.compactLog(t, leftRangeID)
+			}
+			if !tc.keepRightLog {
+				c.compactLog(t, sp.right.GetRangeId())
+			}
+
+			newRight := c.newKeys(t, false, 3)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "post")
+			c.mustWriteAll(t, newRight, "post")
+			if tc.overwrite {
+				c.mustWriteAll(t, earlyRight, "overwritten")
+				c.mustWriteAll(t, lateRight, "overwritten")
+			}
+
+			if tc.janitorFirst {
+				c.runJanitor()
+				started := waitUpTo(15*time.Second, func() bool {
+					return c.isOpen(n, sp.right.GetRangeId()) && hasLocalValues(t, n, newRight, "post")
+				})
+				t.Logf("B started on N before N's A restarted: %t", started)
+			}
+
+			c.restartReplica(t, n, leftRangeID, nReplicaID)
+			require.Eventually(t, func() bool {
+				rd := n.GetRange(leftRangeID)
+				return rd != nil && bytes.Equal(rd.GetEnd(), c.splitKey)
+			}, settleTimeout, 100*time.Millisecond, "N's A didn't apply the split")
+			c.runJanitor()
+			c.checkInvariants(t)
+		})
+	}
+}
+
+// TestRestartDuringSplit restarts node N at points in the split where
+// in-memory work is lost.
+func TestRestartDuringSplit(t *testing.T) {
+	// N applies prepare, but crashes before its hook starts B.
+	t.Run("before_prepare_hook", func(t *testing.T) {
+		c := newSplitCluster(t)
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+		c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+
+		n := c.follower(t, leftRangeID)
+		restore := skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+			return nhid == n.NHID() && hook.GetStartShard() != nil
+		})
+		sp := c.prepareSplit(t, leftRangeID)
+		// N must apply the prepare, with its hook skipped, before it stops.
+		c.waitForCatchUp(t, n, leftRangeID)
+		require.False(t, c.isOpen(n, sp.right.GetRangeId()))
+		c.stopStore(t, n)
+		restore()
+		c.restartStore(t, n)
+
+		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
+		c.runJanitor()
+		c.checkInvariants(t)
+	})
+
+	// N restarts after B starts, and the split finishes while N is down.
+	for _, op := range []rfpb.FinalizeOperation{rfpb.FinalizeOperation_COMMIT, rfpb.FinalizeOperation_ROLLBACK} {
+		t.Run("after_child_start/"+strings.ToLower(op.String()), func(t *testing.T) {
+			c := newSplitCluster(t)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+			c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+
+			n := c.follower(t, leftRangeID)
+			sp := c.prepareSplit(t, leftRangeID)
+			c.waitForOpenEverywhere(t, sp.right.GetRangeId())
+			c.stopStore(t, n)
+			sp.finish(t, c.ctx, op)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "after")
+			c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
+			c.restartStore(t, n)
+
+			if op == rfpb.FinalizeOperation_ROLLBACK {
+				rightRangeID := sp.right.GetRangeId()
+				ok := c.runJanitorUntil(func() bool {
+					return !slices.ContainsFunc(c.stores, func(s *testutil.TestingStore) bool {
+						return c.isOpen(s, rightRangeID)
+					})
+				})
+				require.True(t, ok, "range %d is still open after the rollback", rightRangeID)
+			}
+			c.runJanitor()
+			c.checkInvariants(t)
+		})
+	}
+
+	// Every node applies the commit but crashes before its snapshot hook runs,
+	// so the logs of A and B aren't compacted. N restarts afterwards.
+	t.Run("before_commit_hooks", func(t *testing.T) {
+		c := newSplitCluster(t)
+		skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+			return isSnapshotHook(hook)
+		})
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+		c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+
+		n := c.follower(t, leftRangeID)
+		sp := c.prepareSplit(t, leftRangeID)
+		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.stopStore(t, n)
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "after")
+		c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
+		c.restartStore(t, n)
+		c.runJanitor()
+		c.checkInvariants(t)
+	})
+}
+
+// finalizeStatement finalizes statement i of the split with op.
+func (c *splitCluster) finalizeStatement(t testing.TB, sp *phasedSplit, i int, op rfpb.FinalizeOperation) {
+	t.Helper()
+	txnProto := sp.record.GetTxnRequest()
+	stmt := txnProto.GetStatements()[i]
+	err := sp.coordinator.FinalizeStatementForTest(c.ctx, txnProto.GetTransactionId(), op, stmt)
+	require.NoError(t, err, "failed to finalize statement %d (range %d)", i, stmt.GetRange().GetRangeId())
+}
+
+// waitForTxnRecovery advances the clock until the stores' own txn recovery
+// finishes the split's txn and deletes its record.
+func (c *splitCluster) waitForTxnRecovery(t testing.TB, sp *phasedSplit) {
+	t.Helper()
+	txnID := sp.record.GetTxnRequest().GetTransactionId()
+	done := func() bool {
+		records, err := sp.coordinator.FetchTxnRecords(c.ctx, true /*=includeLive*/)
+		if err != nil {
+			return false
+		}
+		return !slices.ContainsFunc(records, func(r *rfpb.TxnRecord) bool {
+			return bytes.Equal(r.GetTxnRequest().GetTransactionId(), txnID)
+		})
+	}
+	for range 10 {
+		c.clock.Advance(16 * time.Second)
+		if waitUpTo(5*time.Second, done) {
+			return
+		}
+	}
+	require.FailNow(t, "txn recovery didn't finish the split")
+}
+
+func replicaOn(rd *rfpb.RangeDescriptor, s *testutil.TestingStore) *rfpb.ReplicaDescriptor {
+	for _, r := range rd.GetReplicas() {
+		if r.GetNhid() == s.NHID() {
+			return r
+		}
+	}
+	return nil
+}
+
+// moveLeadership tries to move rangeID's leadership and lease to s, and
+// reports whether s got the lease.
+func (c *splitCluster) moveLeadership(t testing.TB, rangeID uint64, s *testutil.TestingStore) bool {
+	return waitUpTo(settleTimeout, func() bool {
+		if s.HaveLease(c.ctx, rangeID) {
+			return true
+		}
+		leaseholder := c.leaseholder(t, rangeID)
+		target := replicaOn(leaseholder.GetRange(rangeID), s)
+		if target == nil {
+			return false
+		}
+		_, _ = leaseholder.TransferLeadership(c.ctx, &rfpb.TransferLeadershipRequest{
+			RangeId:         rangeID,
+			TargetReplicaId: target.GetReplicaId(),
+		})
+		time.Sleep(500 * time.Millisecond)
+		return s.HaveLease(c.ctx, rangeID)
+	})
+}
+
+// removeReplica removes s's replica of rangeID from the range and deletes its
+// data from s, the way a replica move does.
+func (c *splitCluster) removeReplica(t testing.TB, rangeID uint64, s *testutil.TestingStore) {
+	t.Helper()
+	var rd *rfpb.RangeDescriptor
+	var replicaID uint64
+	var lastErr error
+	if target := replicaOn(c.leaseholder(t, rangeID).GetRange(rangeID), s); target != nil {
+		replicaID = target.GetReplicaId()
+	}
+	require.NotZero(t, replicaID, "%s has no replica of range %d", s.NHID(), rangeID)
+	ok := waitUpTo(settleTimeout, func() bool {
+		leaseholder := c.leaseholder(t, rangeID)
+		current := leaseholder.GetRange(rangeID)
+		// An earlier attempt may have marked the replica as removed and then
+		// failed. Retrying with the current descriptor finishes the removal.
+		rsp, err := leaseholder.RemoveReplica(c.ctx, &rfpb.RemoveReplicaRequest{Range: current, ReplicaId: replicaID})
+		lastErr = err
+		rd = rsp.GetRange()
+		if rd == nil {
+			rd = current
+		}
+		return err == nil
+	})
+	require.True(t, ok, "failed to remove c%dn%d: %v", rangeID, replicaID, lastErr)
+	_, err := s.RemoveData(c.ctx, &rfpb.RemoveDataRequest{ReplicaId: replicaID, Range: rd})
+	require.NoError(t, err)
+}
+
+// addReplica tries once to add a replica of rangeID on s.
+func (c *splitCluster) addReplica(t testing.TB, rangeID uint64, s *testutil.TestingStore, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	defer cancel()
+	leaseholder := c.leaseholder(t, rangeID)
+	_, err := leaseholder.AddReplica(ctx, &rfpb.AddReplicaRequest{
+		Range: leaseholder.GetRange(rangeID),
+		Node: &rfpb.NodeDescriptor{
+			Nhid:        s.NHID(),
+			RaftAddress: s.RaftAddress,
+			GrpcAddress: s.GRPCAddress,
+		},
+	})
+	return err
+}
+
+// TestRequestsToWrongRangeAfterSplit sends requests for B's keys to A after
+// the split. None of them may change B's data, whether they carry A's old
+// descriptor (built before the split) or its current one. Deletes are covered
+// by TestDeleteOutOfRange in the replica package.
+func TestRequestsToWrongRangeAfterSplit(t *testing.T) {
+	c := newSplitCluster(t)
+	rightKeys := c.newKeys(t, false, 4)
+	c.mustWriteAll(t, rightKeys, "before")
+	sp := c.prepareSplit(t, leftRangeID)
+	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+
+	requests := map[string]func(t testing.TB, key []byte) *rbuilder.BatchBuilder{
+		"set": func(t testing.TB, key []byte) *rbuilder.BatchBuilder {
+			return rbuilder.NewBatchBuilder().Add(c.setRequest(t, key, "wrong-range"))
+		},
+		"update_atime": func(t testing.TB, key []byte) *rbuilder.BatchBuilder {
+			return rbuilder.NewBatchBuilder().Add(&rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: time.Now().UnixMicro()})
+		},
+	}
+	i := 0
+	for _, descriptor := range []string{"old_descriptor", "current_descriptor"} {
+		for name, request := range requests {
+			// Each case uses its own key.
+			key := rightKeys[i]
+			i++
+			t.Run(descriptor+"/"+name, func(t *testing.T) {
+				rd := sp.oldLeft
+				if descriptor == "current_descriptor" {
+					rd = nil
+				}
+				// The request may fail or succeed; only its effect on B
+				// matters.
+				err := c.propose(t, leftRangeID, rd, request(t, key))
+				t.Logf("%s with %s returned %v", name, descriptor, err)
+				// The read goes to B's leaseholder. Wait until A applied the
+				// request on every node.
+				for _, s := range c.stores {
+					c.waitForCatchUp(t, s, leftRangeID)
+				}
+				got, err := c.read(t, key)
+				require.NoError(t, err, "B's record is gone")
+				require.Equal(t, "before", got)
+			})
+		}
+	}
+	c.checkInvariants(t)
+}
+
+// TestPartialSplitFinalize stops the coordinator after it finalizes only some
+// of the split's statements (in order: A, B, meta). The stores' own txn
+// recovery must finish the split without losing data.
+func TestPartialSplitFinalize(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		finalized int
+	}{
+		{name: "left_committed", finalized: 1},
+		{name: "left_and_right_committed", finalized: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSplitCluster(t)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+			c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+
+			sp := c.prepareSplit(t, leftRangeID)
+			// Record the decision, then finalize only some of the statements.
+			sp.decide(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+			for i := range tc.finalized {
+				c.finalizeStatement(t, sp, i, rfpb.FinalizeOperation_COMMIT)
+			}
+
+			c.waitForTxnRecovery(t, sp)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "after")
+			c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
+			c.checkInvariants(t)
+		})
+	}
+}
+
+// TestSnapshotsRecoverConcurrently pauses N's A halfway through installing a
+// snapshot of A taken before the split, while B starts and recovers on N.
+func TestSnapshotsRecoverConcurrently(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// pauseRight also pauses N's B halfway through a snapshot of B.
+		pauseRight bool
+		// releaseRightFirst lets N's B finish recovering before N's A.
+		releaseRightFirst bool
+		// skip is why the case is skipped, if it is.
+		skip string
+	}{
+		{name: "right_starts_during_left_recovery", skip: skipOldSnapshot},
+		{name: "both_recover/left_finishes_first", pauseRight: true},
+		{name: "both_recover/right_finishes_first", pauseRight: true, releaseRightFirst: true, skip: skipOldSnapshot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skip != "" {
+				t.Skip(tc.skip)
+			}
+			c := newSplitCluster(t)
+			rightKeys := c.newKeys(t, false, 3)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+			c.mustWriteAll(t, rightKeys, "before")
+
+			n := c.follower(t, leftRangeID)
+			nReplicaID := c.stopReplica(t, n, leftRangeID)
+			c.compactLog(t, leftRangeID)
+			recoveries := blockRecoveries(t, n)
+			leftGate := recoveries.block(leftRangeID)
+			c.restartReplica(t, n, leftRangeID, nReplicaID)
+			leftGate.waitStarted(t)
+
+			sp := c.prepareSplit(t, leftRangeID)
+			rightGate := &snapshotGate{started: make(chan struct{}), release: make(chan struct{})}
+			if tc.pauseRight {
+				rightGate = recoveries.block(sp.right.GetRangeId())
+			}
+			sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+			c.compactLog(t, sp.right.GetRangeId())
+			c.mustWriteAll(t, rightKeys, "after")
+
+			c.runJanitor()
+			if tc.pauseRight {
+				paused := waitUpTo(15*time.Second, rightGate.hasStarted)
+				t.Logf("N's B paused in recovery: %t", paused)
+			} else {
+				started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, rightKeys, "after") })
+				t.Logf("N's B applied the new writes while N's A was recovering: %t", started)
+			}
+
+			if tc.releaseRightFirst {
+				rightGate.Release()
+				time.Sleep(time.Second)
+			}
+			leftGate.Release()
+			time.Sleep(time.Second)
+			rightGate.Release()
+			c.checkInvariants(t)
+		})
+	}
+}
+
+// TestInterruptedSnapshotRecovery stops N while its A is halfway through
+// installing a snapshot, after the old data is cleared. The janitor also runs.
+// The partial install must not become authoritative.
+func TestInterruptedSnapshotRecovery(t *testing.T) {
+	c := newSplitCluster(t)
+	c.mustWriteAll(t, c.newKeys(t, true, 3), "early")
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "early")
+
+	n := c.follower(t, leftRangeID)
+	nReplicaID := c.stopReplica(t, n, leftRangeID)
+	c.mustWriteAll(t, c.newKeys(t, true, 3), "late")
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "late")
+	sp := c.prepareSplit(t, leftRangeID)
+	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+	c.compactLog(t, leftRangeID)
+
+	gate := blockRecoveries(t, n).block(leftRangeID)
+	c.restartReplica(t, n, leftRangeID, nReplicaID)
+	gate.waitStarted(t)
+	c.runJanitor()
+
+	// Stopping N closes the recovery's quit channel, which ends the pause.
+	c.stopStore(t, n)
+	gate.Release()
+	c.restartStore(t, n)
+	c.runJanitor()
+	c.checkInvariants(t)
+}
+
+// TestIncompleteRightRangeLeads gives B on N authority while N's B may be
+// missing data it inherited from A: B's log was never compacted, so a B
+// started by the janitor replays only B's own writes. Reads through N must
+// still return the inherited data, and snapshots N sends must not copy a hole
+// to other replicas.
+func TestIncompleteRightRangeLeads(t *testing.T) {
+	t.Skip(skipInheritedData)
+	c := newSplitCluster(t)
+	skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+		return isSnapshotHook(hook) && rangeID != leftRangeID
+	})
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "early")
+
+	n := c.follower(t, leftRangeID)
+	nReplicaID := c.stopReplica(t, n, leftRangeID)
+	// Only A's log and N's missed writes have these.
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "late")
+	sp := c.prepareSplit(t, leftRangeID)
+	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+	c.compactLog(t, leftRangeID)
+	rightRangeID := sp.right.GetRangeId()
+
+	c.runJanitor()
+	c.restartReplica(t, n, leftRangeID, nReplicaID)
+	require.Eventually(t, func() bool {
+		rd := n.GetRange(leftRangeID)
+		return rd != nil && bytes.Equal(rd.GetEnd(), c.splitKey)
+	}, settleTimeout, 100*time.Millisecond, "N's A didn't apply the split")
+	c.runJanitor()
+
+	moved := c.moveLeadership(t, rightRangeID, n)
+	t.Logf("N got B's lease: %t", moved)
+	c.requireAcknowledgedWrites(t)
+
+	if moved {
+		// Make another replica of B rebuild itself from N's snapshot.
+		other := c.follower(t, rightRangeID)
+		otherReplicaID := c.stopReplica(t, other, rightRangeID)
+		c.compactLog(t, rightRangeID)
+		c.restartReplica(t, other, rightRangeID, otherReplicaID)
+	}
+	c.checkInvariants(t)
+}
+
+// TestAddReplicaWhileLeftRangeBehind adds a replica of B to N while N's A
+// still covers B's span with its pre-split descriptor. The add must
+// eventually succeed without losing data.
+func TestAddReplicaWhileLeftRangeBehind(t *testing.T) {
+	c := newSplitCluster(t)
+	c.mustWriteAll(t, c.newKeys(t, true, 3), "early")
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "early")
+
+	n := c.follower(t, leftRangeID)
+	nReplicaID := c.stopReplica(t, n, leftRangeID)
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "late")
+	sp := c.prepareSplit(t, leftRangeID)
+	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+	rightRangeID := sp.right.GetRangeId()
+	// N's replica of B never started. Take it out of B so it can be added
+	// back.
+	c.removeReplica(t, rightRangeID, n)
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
+
+	// N's A restarts and waits for a snapshot, so it's open with its
+	// pre-split descriptor.
+	c.compactLog(t, leftRangeID)
+	gate := blockSnapshots(t, leftRangeID)
+	c.restartReplica(t, n, leftRangeID, nReplicaID)
+	gate.waitStarted(t)
+
+	err := c.addReplica(t, rightRangeID, n, 15*time.Second)
+	t.Logf("Adding B to N while N's A is behind returned %v", err)
+
+	gate.Release()
+	ok := waitUpTo(2*settleTimeout, func() bool {
+		for _, rd := range c.rangesFromMeta(t) {
+			if rd.GetRangeId() != rightRangeID {
+				continue
+			}
+			if replicaOn(rd, n) != nil {
+				return true
+			}
+			// An earlier attempt may still be adding N.
+			if slices.ContainsFunc(rd.GetStaging(), func(r *rfpb.ReplicaDescriptor) bool { return r.GetNhid() == n.NHID() }) {
+				return false
+			}
+		}
+		err = c.addReplica(t, rightRangeID, n, 30*time.Second)
+		return false
+	})
+	require.True(t, ok, "B was never added to N: %v", err)
+	c.checkInvariants(t)
+}
+
+// TestRemoveStaleLeftReplica removes N's A, which missed the split, from A
+// while N may run B. Removing N's A deletes data from N and drops N's A from
+// the store, which must not affect B.
+func TestRemoveStaleLeftReplica(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// openStale restarts N's A before the removal. It stays open with its
+		// pre-split descriptor because its snapshot is held back. If N's A
+		// stopped before applying its last committed entries, it applies
+		// them on restart, over B's newer data. Whether any are left is
+		// timing-dependent.
+		openStale bool
+		// skip is why the case is skipped, if it is.
+		skip string
+	}{
+		{name: "stopped"},
+		{name: "open_with_stale_descriptor", openStale: true, skip: skipLogReplay},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skip != "" {
+				t.Skip(tc.skip)
+			}
+			c := newSplitCluster(t)
+			rightKeys := c.newKeys(t, false, 3)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "early")
+			c.mustWriteAll(t, rightKeys, "early")
+
+			n := c.follower(t, leftRangeID)
+			nReplicaID := c.stopReplica(t, n, leftRangeID)
+			c.mustWriteAll(t, c.newKeys(t, true, 3), "late")
+			sp := c.prepareSplit(t, leftRangeID)
+			sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+			c.mustWriteAll(t, rightKeys, "after")
+
+			c.runJanitor()
+			started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, rightKeys, "after") })
+			t.Logf("B started on N before N's A was removed: %t", started)
+
+			var gate *snapshotGate
+			if tc.openStale {
+				c.compactLog(t, leftRangeID)
+				gate = blockSnapshots(t, leftRangeID)
+				c.restartReplica(t, n, leftRangeID, nReplicaID)
+				gate.waitStarted(t)
+			}
+
+			c.removeReplica(t, leftRangeID, n)
+			if gate != nil {
+				gate.Release()
+			}
+			c.runJanitor()
+			require.Eventually(t, func() bool { return c.isOpen(n, sp.right.GetRangeId()) }, settleTimeout, 100*time.Millisecond)
+			c.checkInvariants(t)
+		})
+	}
+}
+
+// TestSplitCommitNeedsLaggingReplica commits a split when the only quorum for
+// A includes a replica that needs a snapshot taken while the split is
+// prepared. Snapshot recovery must not wait on the split it is needed for.
+func TestSplitCommitNeedsLaggingReplica(t *testing.T) {
+	c := newSplitCluster(t)
+	c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+
+	leaseholder := c.leaseholder(t, leftRangeID)
+	n := c.follower(t, leftRangeID)
+	var x *testutil.TestingStore
+	for _, s := range c.stores {
+		if s != leaseholder && s != n {
+			x = s
+		}
+	}
+
+	sp := c.prepareSplit(t, leftRangeID)
+	c.waitForOpenEverywhere(t, sp.right.GetRangeId())
+	nReplicaID := c.stopReplica(t, n, leftRangeID)
+	c.compactLog(t, leftRangeID)
+	// Stop X before N's A restarts. Then A's only quorum is the leaseholder
+	// and N, so the commit can't apply until N installs a snapshot taken
+	// while the split is prepared.
+	c.stopStore(t, x)
+	c.restartReplica(t, n, leftRangeID, nReplicaID)
+
+	ctx, cancel := context.WithTimeout(c.ctx, 2*time.Minute)
+	defer cancel()
+	sp.finish(t, ctx, rfpb.FinalizeOperation_COMMIT)
+
+	c.restartStore(t, x)
+	c.runJanitor()
+	c.checkInvariants(t)
+}
+
+// TestBlockedSnapshotDoesNotBlockOtherRanges keeps a snapshot of A stuck
+// while N's replica of the meta range also needs a snapshot. The meta range
+// must still catch up.
+func TestBlockedSnapshotDoesNotBlockOtherRanges(t *testing.T) {
+	c := newSplitCluster(t)
+	c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+
+	n := c.follower(t, leftRangeID)
+	if n.HaveLease(c.ctx, constants.MetaRangeID) {
+		require.True(t, c.moveLeadership(t, constants.MetaRangeID, c.leaseholder(t, leftRangeID)))
+	}
+	nLeftReplicaID := c.stopReplica(t, n, leftRangeID)
+	c.compactLog(t, leftRangeID)
+	gate := blockSnapshots(t, leftRangeID)
+	c.restartReplica(t, n, leftRangeID, nLeftReplicaID)
+	gate.waitStarted(t)
+
+	nMetaReplicaID := c.stopReplica(t, n, constants.MetaRangeID)
+	c.compactLog(t, constants.MetaRangeID)
+	c.restartReplica(t, n, constants.MetaRangeID, nMetaReplicaID)
+	c.waitForCatchUp(t, n, constants.MetaRangeID)
+
+	gate.Release()
+	c.checkInvariants(t)
+}
+
+// TestAbandonedSplit leaves a split prepared and never records a decision,
+// as if the coordinator died, while a replica of A needs a snapshot. The
+// stores' txn recovery rolls the split back, and the replica catches up.
+func TestAbandonedSplit(t *testing.T) {
+	c := newSplitCluster(t)
+	c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+
+	sp := c.prepareSplit(t, leftRangeID)
+	c.waitForOpenEverywhere(t, sp.right.GetRangeId())
+	n := c.follower(t, leftRangeID)
+	nReplicaID := c.stopReplica(t, n, leftRangeID)
+	c.compactLog(t, leftRangeID)
+	c.restartReplica(t, n, leftRangeID, nReplicaID)
+
+	c.waitForTxnRecovery(t, sp)
+	rightRangeID := sp.right.GetRangeId()
+	ok := c.runJanitorUntil(func() bool {
+		return !slices.ContainsFunc(c.stores, func(s *testutil.TestingStore) bool {
+			return c.isOpen(s, rightRangeID)
+		})
+	})
+	require.True(t, ok, "range %d is still open after the rollback", rightRangeID)
+	c.waitForCatchUp(t, n, leftRangeID)
+	c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
+	c.checkInvariants(t)
+}
+
+// TestRepeatedSplits splits A into A and B, then B into B and C, while N's A
+// misses both splits.
+func TestRepeatedSplits(t *testing.T) {
+	// N's A is sent a snapshot taken before the first split, and it arrives
+	// after B and C have newer writes.
+	t.Run("old_snapshot", func(t *testing.T) {
+		t.Skip(skipOldSnapshot)
+		c := newSplitCluster(t)
+		midKeys := c.newKeysWithPrefix(t, rightHashPrefix, 3)
+		farKeys := c.newKeysWithPrefix(t, farRightHashPrefix, 3)
+		c.mustWriteAll(t, midKeys, "before")
+		c.mustWriteAll(t, farKeys, "before")
+
+		n := c.follower(t, leftRangeID)
+		nReplicaID := c.stopReplica(t, n, leftRangeID)
+		c.compactLog(t, leftRangeID)
+		gate := blockSnapshots(t, leftRangeID)
+		c.restartReplica(t, n, leftRangeID, nReplicaID)
+		gate.waitStarted(t)
+
+		first := c.prepareSplit(t, leftRangeID)
+		first.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		second := c.prepareSplitAt(t, first.right.GetRangeId(), c.keyAt(t, secondSplitHashPrefix, 0))
+		second.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.mustWriteAll(t, midKeys, "after")
+		c.mustWriteAll(t, farKeys, "after")
+
+		c.runJanitor()
+		started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, farKeys, "after") })
+		t.Logf("C started on N with the new writes before the old snapshot arrived: %t", started)
+		gate.Release()
+		c.checkInvariants(t)
+	})
+
+	// N's A replays both splits from its log after the janitor may have
+	// started B and C on N.
+	t.Run("replay", func(t *testing.T) {
+		t.Skip(skipLogReplay)
+		c := newSplitCluster(t)
+		skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+			return isSnapshotHook(hook) && rangeID == leftRangeID
+		})
+		farKeys := c.newKeysWithPrefix(t, farRightHashPrefix, 3)
+		c.mustWriteAll(t, c.newKeysWithPrefix(t, rightHashPrefix, 3), "early")
+		c.mustWriteAll(t, farKeys, "early")
+
+		n := c.follower(t, leftRangeID)
+		nReplicaID := c.stopReplica(t, n, leftRangeID)
+		c.mustWriteAll(t, farKeys, "late")
+		first := c.prepareSplit(t, leftRangeID)
+		first.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		second := c.prepareSplitAt(t, first.right.GetRangeId(), c.keyAt(t, secondSplitHashPrefix, 0))
+		second.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.mustWriteAll(t, farKeys, "overwritten")
+
+		c.runJanitor()
+		started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, farKeys, "overwritten") })
+		t.Logf("C started on N before N's A restarted: %t", started)
+		c.restartReplica(t, n, leftRangeID, nReplicaID)
+		require.Eventually(t, func() bool {
+			rd := n.GetRange(leftRangeID)
+			return rd != nil && bytes.Equal(rd.GetEnd(), c.splitKey)
+		}, settleTimeout, 100*time.Millisecond, "N's A didn't apply the first split")
+		c.runJanitor()
+		c.checkInvariants(t)
+	})
+}
+
+// TestSplitEdgeCases splits at unusual points.
+func TestSplitEdgeCases(t *testing.T) {
+	t.Run("empty_right_half", func(t *testing.T) {
+		c := newSplitCluster(t)
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+		c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+		// No data sorts above this key.
+		sp := c.prepareSplitAt(t, leftRangeID, c.keyAt(t, secondSplitHashPrefix, 0))
+		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.checkInvariants(t)
+	})
+
+	t.Run("split_key_is_existing_key", func(t *testing.T) {
+		c := newSplitCluster(t)
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+		c.mustWrite(t, c.keyAt(t, splitHashPrefix, 0), "at-split-key")
+		sp := c.prepareSplit(t, leftRangeID)
+		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.mustWrite(t, c.splitKey, "after")
+		c.checkInvariants(t)
+	})
+
+	t.Run("delete_before_prepare", func(t *testing.T) {
+		c := newSplitCluster(t)
+		rightKeys := c.newKeys(t, false, 3)
+		c.mustWriteAll(t, rightKeys, "before")
+		c.mustDelete(t, rightKeys[0])
+		sp := c.prepareSplit(t, leftRangeID)
+		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.checkInvariants(t)
+	})
 }

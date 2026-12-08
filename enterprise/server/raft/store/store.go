@@ -3760,6 +3760,12 @@ func (s *Store) reserveReplicaIDs(ctx context.Context, rangeID uint64, n int) ([
 	return s.reserveIDs(ctx, key, n)
 }
 
+// ReserveReplicaIDsForTest reserves n replica IDs for rangeID, the way
+// SplitRange does for a new range.
+func (s *Store) ReserveReplicaIDsForTest(ctx context.Context, rangeID uint64, n int) ([]uint64, error) {
+	return s.reserveReplicaIDs(ctx, rangeID, n)
+}
+
 func (s *Store) ReserveRangeID(ctx context.Context) (uint64, error) {
 	ids, err := s.ReserveRangeIDs(ctx, 1)
 	if err != nil {
