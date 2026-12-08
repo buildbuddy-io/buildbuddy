@@ -37,6 +37,7 @@ const (
 
 	initialDeferredPollTimeoutMs = 1
 	maxDeferredPollTimeoutMs     = 1000
+	eventReadBatchSize           = 64
 )
 
 // uffdMsg is a notification from the userfaultfd object about a change in the
@@ -355,6 +356,8 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 	deferredPollTimeoutMs := initialDeferredPollTimeoutMs
 	loggedStallWarning := false
 
+	var msgBuf [eventReadBatchSize]UffdMsg
+	uffdEvents := make([]*uffdEvent, 0, eventReadBatchSize)
 	deferredPageFaultEvents := make([]*Pagefault, 0)
 	for {
 		// Poll UFFD for messages.
@@ -416,7 +419,8 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 		}
 
 		// Process page faults we couldn't handle last round.
-		uffdEvents := make([]*uffdEvent, 0)
+		clear(uffdEvents)
+		uffdEvents = uffdEvents[:0]
 		for _, pf := range deferredPageFaultEvents {
 			uffdEvents = append(uffdEvents, &uffdEvent{pagefault: pf})
 		}
@@ -427,17 +431,9 @@ func (h *Handler) handle(ctx context.Context, memoryStore *copy_on_write.COWStor
 		// remove event in the queue, all attempts to resolve page faults with
 		// UFFDIO_COPY and UFFDIO_ZEROPAGE will fail with EAGAIN and the handler
 		// will be blocked.
-		for {
-			event, err := readEvent(uffd)
-			if err != nil {
-				if errors.Is(err, unix.EAGAIN) {
-					// No more messages in the notification queue
-					break
-				}
-				return status.InternalErrorf("read event from uffd failed with errno(%d)", err)
-			}
-
-			uffdEvents = append(uffdEvents, event)
+		uffdEvents, err = readEvents(uffd, msgBuf[:], uffdEvents)
+		if err != nil {
+			return err
 		}
 
 		deferredPageFaultEvents, err = h.processEvents(uffd, memoryStore, mappings, uffdEvents)
@@ -629,48 +625,67 @@ func (h *Handler) copyDataFromMemorySnapshot(uffd uintptr, memoryStore *copy_on_
 	}
 	defer release()
 
-	var hostAddr, destAddr uintptr
-	var copySize int64
+	pageSize := int64(os.Getpagesize())
+	relOffset := memoryStore.GetRelativeOffsetFromChunkStart(faultStoreOffset)
+	faultHostAddr := chunkAddr + relOffset
 	if partiallyMapped {
 		// If the chunk is partially mapped (i.e. contains some removed
 		// pages), only page fault in 1 page at a time
 		// because holes and data must be handled differently and chunk-level
 		// operations don't provide enough granularity.
-		hostAddr = chunkAddr + memoryStore.GetRelativeOffsetFromChunkStart(faultStoreOffset)
-		destAddr = faultingAddress
-		copySize = int64(os.Getpagesize())
-	} else {
-		// To reduce the number of UFFD round trips, copy the aligned window of
-		// the chunk around the faulting address. Copying whole chunks makes
-		// each first touch slow.
-		copySize = chunkSize
-		relOffset := memoryStore.GetRelativeOffsetFromChunkStart(faultStoreOffset)
-		windowOffset := relOffset &^ uintptr(copyWindowBytes-1)
-		hostAddr = chunkAddr + windowOffset
-		destAddr = faultingAddress - relOffset + windowOffset
-		copySize = min(copySize-int64(windowOffset), copyWindowBytes)
+		return h.copyRange(uffd, faultingAddress, faultHostAddr, pageSize)
 	}
 
-	// Check that the request is within the valid guest memory range.
-	//
-	// Check for data below the valid memory range.
-	var invalidBytesAtChunkStart uintptr
+	// Copy the faulting page first so the vCPU wakes before we prefetch the
+	// rest of the window. If it's already mapped, skip the rest of the window
+	// rather than hitting EEXIST page by page.
+	copied, err := h.resolvePageFault(uffd, uint64(faultingAddress), uint64(faultHostAddr), uint64(pageSize))
+	if err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return nil
+		}
+		return err
+	}
+	if copied == 0 {
+		return status.InternalError("UFFDIO_COPY succeeded but copied 0 bytes")
+	}
+
+	// Prefetch the rest of the aligned window around the faulting page:
+	// forward suffix first, then prefix.
+	windowOffset := relOffset &^ uintptr(copyWindowBytes-1)
+	hostAddr := chunkAddr + windowOffset
+	destAddr := faultingAddress - relOffset + windowOffset
+	copySize := min(chunkSize-int64(windowOffset), copyWindowBytes)
+
+	// Clamp to the valid guest memory mapping.
 	if destAddr < mapping.BaseHostVirtAddr {
-		invalidBytesAtChunkStart = mapping.BaseHostVirtAddr - destAddr
+		invalidBytes := mapping.BaseHostVirtAddr - destAddr
 		destAddr = mapping.BaseHostVirtAddr
-		hostAddr += invalidBytesAtChunkStart
-		copySize -= int64(invalidBytesAtChunkStart)
+		hostAddr += invalidBytes
+		copySize -= int64(invalidBytes)
 	}
-	// Check for data above the valid memory range
 	mappingEndAddr := mapping.BaseHostVirtAddr + mapping.Size
-	copyEndAddr := destAddr + uintptr(copySize)
-	var invalidBytesAtChunkEnd int64
-	if copyEndAddr > mappingEndAddr {
-		invalidBytesAtChunkEnd = int64(copyEndAddr - mappingEndAddr)
-		copySize -= invalidBytesAtChunkEnd
-	}
+	windowEnd := min(destAddr+uintptr(copySize), mappingEndAddr)
 
-	return h.copyRange(uffd, destAddr, hostAddr, copySize)
+	if suffixDest := faultingAddress + uintptr(pageSize); suffixDest < windowEnd {
+		if err := h.copyRange(uffd, suffixDest, faultHostAddr+uintptr(pageSize), int64(windowEnd-suffixDest)); err != nil {
+			// The faulting page was resolved above; stop prefetching on EAGAIN
+			// so the handler can drain the queued remove event.
+			if errors.Is(err, unix.EAGAIN) {
+				return nil
+			}
+			return err
+		}
+	}
+	if faultingAddress > destAddr {
+		if err := h.copyRange(uffd, destAddr, hostAddr, int64(faultingAddress-destAddr)); err != nil {
+			if errors.Is(err, unix.EAGAIN) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // copyRange resolves page faults by copying memory from the host into the guest.
@@ -745,22 +760,39 @@ func (h *Handler) resolvePageFault(uffd uintptr, faultingRegion uint64, src uint
 	return copied, nil
 }
 
-// readEvent reads a notification from UFFD.
-func readEvent(uffd uintptr) (*uffdEvent, error) {
-	var event UffdMsg
-	_, _, errno := syscall.Syscall(syscall.SYS_READ, uffd, uintptr(unsafe.Pointer(&event)), unsafe.Sizeof(event))
-	if errno != 0 {
-		return nil, errno
+// readEvents reads all currently queued notifications from UFFD in batches and
+// appends them to dst.
+func readEvents(uffd uintptr, buf []UffdMsg, dst []*uffdEvent) ([]*uffdEvent, error) {
+	msgSize := unsafe.Sizeof(UffdMsg{})
+	for {
+		nBytes, _, errno := syscall.Syscall(syscall.SYS_READ, uffd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf))*msgSize)
+		if errno != 0 {
+			if errno == unix.EAGAIN {
+				return dst, nil
+			}
+			return nil, status.InternalErrorf("read event from uffd failed with errno(%d)", errno)
+		}
+		if nBytes%msgSize != 0 {
+			return nil, status.InternalErrorf("short read from uffd: %d bytes", nBytes)
+		}
+		n := int(nBytes / msgSize)
+		for i := range n {
+			event := &buf[i]
+			switch event.event {
+			case C.UFFD_EVENT_PAGEFAULT:
+				pagefault := *(*Pagefault)(unsafe.Pointer(&event.arg[0]))
+				dst = append(dst, &uffdEvent{pagefault: &pagefault})
+			case C.UFFD_EVENT_REMOVE:
+				remove := *(*Remove)(unsafe.Pointer(&event.arg[0]))
+				dst = append(dst, &uffdEvent{remove: &remove})
+			default:
+				return nil, status.InternalErrorf("unsupported uffd event type %v", event.event)
+			}
+		}
+		if n < len(buf) {
+			return dst, nil
+		}
 	}
-
-	if event.event == C.UFFD_EVENT_PAGEFAULT {
-		pagefault := (*(*Pagefault)(unsafe.Pointer(&event.arg[0])))
-		return &uffdEvent{pagefault: &pagefault}, nil
-	} else if event.event == C.UFFD_EVENT_REMOVE {
-		remove := (*(*Remove)(unsafe.Pointer(&event.arg[0])))
-		return &uffdEvent{remove: &remove}, nil
-	}
-	return nil, status.InternalErrorf("unsupported uffd event type %v", event.event)
 }
 
 // Gets the address of the start of the memory page containing `addr`
