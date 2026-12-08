@@ -158,6 +158,9 @@ func (bb *BatchBuilder) SetFinalizeOperation(op rfpb.FinalizeOperation) *BatchBu
 	return bb
 }
 
+// SetHeader sets the header that the replica validates when it applies the
+// batch. If the range's generation has changed, the replica rejects the whole
+// batch.
 func (bb *BatchBuilder) SetHeader(h *rfpb.Header) *BatchBuilder {
 	bb.cmd.Header = h
 	return bb
