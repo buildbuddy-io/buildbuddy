@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
@@ -46,7 +47,7 @@ func runACServer(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticat
 	return repb.NewActionCacheClient(conn)
 }
 
-func runACProxy(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticator, client repb.ActionCacheClient) repb.ActionCacheClient {
+func runACProxy(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticator, client repb.ActionCacheClient, opts ...grpc.DialOption) repb.ActionCacheClient {
 	env := testenv.GetTestEnv(t)
 	env.SetAuthenticator(ta)
 	env.SetActionCacheClient(client)
@@ -57,7 +58,7 @@ func runACProxy(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticato
 	grpcServer, runFunc, lis := testenv.RegisterLocalGRPCServer(t, env)
 	repb.RegisterActionCacheServer(grpcServer, proxyServer)
 	go runFunc()
-	conn, err := testenv.LocalGRPCConn(t, ctx, lis)
+	conn, err := testenv.LocalGRPCConn(t, ctx, lis, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 	return repb.NewActionCacheClient(conn)
@@ -197,6 +198,69 @@ func get(ctx context.Context, client repb.ActionCacheClient, digest *repb.Digest
 	resp, err := client.GetActionResult(ctx, req)
 	require.NoError(t, err)
 	return resp
+}
+
+// staticACClient returns a fixed ActionResult.
+type staticACClient struct {
+	repb.ActionCacheClient
+	rsp *repb.ActionResult
+}
+
+func (c *staticACClient) GetActionResult(ctx context.Context, req *repb.GetActionResultRequest, opts ...grpc.CallOption) (*repb.ActionResult, error) {
+	return c.rsp, nil
+}
+
+// encodingRecorder records the grpc-encoding of the last response.
+type encodingRecorder struct {
+	encoding string
+}
+
+func (r *encodingRecorder) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (r *encodingRecorder) HandleRPC(_ context.Context, s stats.RPCStats) {
+	if h, ok := s.(*stats.InHeader); ok {
+		r.encoding = h.Compression
+	}
+}
+
+func (r *encodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (r *encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
+
+func TestActionCacheProxy_CompressesInlinedOutputs(t *testing.T) {
+	flags.Set(t, "cache_proxy.cache_action_results", false)
+	ctx := context.Background()
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers())
+	remote := &staticACClient{}
+	recorder := &encodingRecorder{}
+	proxy := runACProxy(ctx, t, ta, remote, grpc.WithStatsHandler(recorder))
+
+	req := &repb.GetActionResultRequest{
+		ActionDigest:      &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1024},
+		DigestFunction:    repb.DigestFunction_SHA256,
+		InlineOutputFiles: []string{"out"},
+	}
+	for _, tc := range []struct {
+		name         string
+		contents     []byte
+		wantEncoding string
+	}{
+		{name: "not inlined"},
+		{name: "below threshold", contents: bytes.Repeat([]byte("a"), 2047)},
+		{name: "at threshold", contents: bytes.Repeat([]byte("a"), 2048), wantEncoding: "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote.rsp = &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "out", Contents: tc.contents}}}
+			rsp, err := proxy.GetActionResult(ctx, req)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(remote.rsp, rsp))
+			require.Equal(t, tc.wantEncoding, recorder.encoding)
+		})
+	}
 }
 
 func TestActionCacheProxy(t *testing.T) {

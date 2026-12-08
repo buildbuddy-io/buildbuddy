@@ -17,6 +17,7 @@ go_library(
         "//server/interfaces",
         "//server/metrics",
         "//server/real_environment",
+        "//server/remote_cache/action_cache_server",
         "//server/remote_cache/cachetools",
         "//server/remote_cache/config",
         "//server/remote_cache/digest",
@@ -59,6 +60,7 @@ go_test(
         "@com_github_stretchr_testify//require",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//stats",
         "@org_golang_google_protobuf//types/known/timestamppb",
     ],
 )
