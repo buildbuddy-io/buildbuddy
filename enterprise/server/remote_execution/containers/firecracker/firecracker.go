@@ -2076,10 +2076,11 @@ func (c *FirecrackerContainer) inputTreeToImage(ctx context.Context, imagePath s
 		dirs = append(dirs, filepath.Join(layout.WorkingDirectory, outputDirectory))
 	}
 	opener := vfs_server.NewInputFileOpener(c.env, layout.RemoteInstanceName, layout.DigestFunction, layout.InputFetcher)
-	// The guest only reads the workspace while Exec runs, so the Store can
-	// download files with the ctx of Exec.
+	// Use vmCtx for fetching inputs since IO may be done outside of the task
+	// ctx, for example when Exec copies an output that the command never read.
+	vmCtx := c.vmCtx
 	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
-		return opener.OpenForTask(ctx, path, node)
+		return opener.OpenForTask(vmCtx, path, node)
 	}
 	store, err := vext4.InputTreeToImage(ctx, layout.Inputs, layout.DigestFunction, dirs, openFile, imagePath, *workspaceDiskSlackSpaceMB*1e6)
 	if err != nil {
