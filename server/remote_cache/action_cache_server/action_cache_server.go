@@ -299,9 +299,8 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 	return rsp, rsp.GetExecutionMetadata(), resultSizeBytes, nil
 }
 
-// minInlinedBytesToCompress is the default value of
-// --cache.pebble.min_bytes_auto_zstd_compression. gzip starts to pay off at a
-// similar size as zstd.
+// Below this size, gzip's fixed overhead tends to make the compressed contents
+// larger than the original.
 const minInlinedBytesToCompress = 100
 
 // MaybeCompressInlinedOutputs gzip-compresses the GetActionResult response if
