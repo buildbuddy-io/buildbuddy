@@ -38,7 +38,7 @@ type Filter struct {
 	mu        sync.Mutex
 	cur, prev *bloom.BloomFilter // prev may be nil
 	rotatedAt time.Time
-	addCount     int // keys new to cur
+	addCount  int // keys new to cur
 	rotating  bool
 }
 
