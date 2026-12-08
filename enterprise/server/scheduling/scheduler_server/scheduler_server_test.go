@@ -1273,6 +1273,39 @@ func TestScheduleTask_SignReservationJWTsWithES256(t *testing.T) {
 	}
 }
 
+func TestReservationJWT_SelfHostedTargeting(t *testing.T) {
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
+	fp := newTestFlagProvider(t, map[string]memprovider.InMemoryFlag{
+		"remote_execution.sign_reservation_jwts_with_es256": {
+			State:          memprovider.Enabled,
+			DefaultVariant: "false",
+			Variants:       map[string]any{"true": true, "false": false},
+			ContextEvaluator: targeted(func(ctx openfeature.FlattenedContext) string {
+				if ctx["self_hosted"] == false {
+					return "true"
+				}
+				return ""
+			}),
+		},
+	})
+	expflag.SetFlagProvider(fp)
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+	env.SetExperimentFlagProvider(fp)
+	s := env.GetSchedulerService().(*SchedulerServer)
+	callerJWT := ctx.Value(authutil.ContextTokenStringKey).(string)
+
+	sharedJWT := s.reservationJWT(ctx, &scpb.SchedulingMetadata{ExecutorGroupId: "sharedGroupID"})
+	token, _, err := new(jwt.Parser).ParseUnverified(sharedJWT, &claims.Claims{})
+	require.NoError(t, err)
+	require.Equal(t, jwt.SigningMethodES256, token.Method)
+
+	selfHostedJWT := s.reservationJWT(ctx, &scpb.SchedulingMetadata{ExecutorGroupId: "group1"})
+	require.Equal(t, callerJWT, selfHostedJWT)
+}
+
 func TestExecutorShutdown_ReturnedReservationDoesNotAllowConcurrentClaim(t *testing.T) {
 	// Set up 3 executors: holder (holds a valid task lease), thief (tries to
 	// steal the lease), and shuttingdown (shuts down and leaves the pool)
