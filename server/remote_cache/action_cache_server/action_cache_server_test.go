@@ -164,7 +164,7 @@ func TestInlineCompression(t *testing.T) {
 	small := []byte("hello world")
 	smallDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, small)
 	require.NoError(t, err)
-	large := bytes.Repeat([]byte("a"), 2048-len(small))
+	large := bytes.Repeat([]byte("a"), 100-len(small))
 	largeDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, large)
 	require.NoError(t, err)
 

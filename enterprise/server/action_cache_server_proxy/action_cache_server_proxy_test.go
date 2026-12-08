@@ -250,8 +250,8 @@ func TestActionCacheProxy_CompressesInlinedOutputs(t *testing.T) {
 		wantEncoding string
 	}{
 		{name: "not inlined"},
-		{name: "below threshold", contents: bytes.Repeat([]byte("a"), 2047)},
-		{name: "at threshold", contents: bytes.Repeat([]byte("a"), 2048), wantEncoding: "gzip"},
+		{name: "below threshold", contents: bytes.Repeat([]byte("a"), 99)},
+		{name: "at threshold", contents: bytes.Repeat([]byte("a"), 100), wantEncoding: "gzip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			remote.rsp = &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "out", Contents: tc.contents}}}
