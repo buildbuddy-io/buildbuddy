@@ -205,7 +205,7 @@ func pebbleCacheFromConfig(env environment.Env, cfg *cache_config.PebbleCacheCon
 		GCSAtimeUpdateThreshold:     cfg.GCSConfig.AtimeUpdateThreshold,
 		MinGCSFileSizeBytes:         cfg.GCSConfig.MinGCSFileSizeBytes,
 		IncludeMetadataSize:         cfg.IncludeMetadataSize,
-		EnableAutoRatchet:           cfg.EnableAutoRatchet,
+		EnableAutoRatchet:           cfg.EnableAutoRatchet == nil || *cfg.EnableAutoRatchet,
 	}
 
 	c, err := pebble_cache.NewPebbleCache(env, opts)

@@ -152,6 +152,8 @@ func TestConfiguredClusters(t *testing.T) {
 }
 
 func TestAutoRatchetPebbleFormat(t *testing.T) {
+	// Create the store with auto ratchet disabled so it starts at an old format.
+	flags.Set(t, "cache.raft.enable_auto_ratchet", false)
 	sf := testutil.NewStoreFactory(t)
 	s1 := sf.NewStore(t, testutil.StoreOptions{})
 	key := []byte("auto-ratchet-test-key")

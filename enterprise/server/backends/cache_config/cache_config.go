@@ -68,7 +68,8 @@ type PebbleCacheConfig struct {
 	ActiveKeyVersion            *int64                  `yaml:"active_key_version"`
 	GCSConfig                   GCSConfig               `yaml:"gcs"`
 	IncludeMetadataSize         bool                    `yaml:"include_metadata_size"`
-	EnableAutoRatchet           bool                    `yaml:"enable_auto_ratchet"`
+	// EnableAutoRatchet defaults to true if unset.
+	EnableAutoRatchet *bool `yaml:"enable_auto_ratchet"`
 }
 
 type MetaCacheConfig struct {
