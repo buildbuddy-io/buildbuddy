@@ -1,5 +1,6 @@
 import React from "react";
 import { build_event_stream } from "../../proto/build_event_stream_ts_proto";
+import { command_line } from "../../proto/command_line_ts_proto";
 import { grp } from "../../proto/group_ts_proto";
 import { invocation_status } from "../../proto/invocation_status_ts_proto";
 import { invocation } from "../../proto/invocation_ts_proto";
@@ -70,24 +71,29 @@ describe("getSuggestions", () => {
       const model = new InvocationModel(
         new invocation.Invocation({
           event: [
-            {
-              buildEvent: {
-                started: { command, buildToolVersion: "9.3.3" },
-              },
-            },
+            new invocation.InvocationEvent({
+              buildEvent: new build_event_stream.BuildEvent({
+                started: new build_event_stream.BuildStarted({ command, buildToolVersion: "9.3.3" }),
+              }),
+            }),
           ],
           structuredCommandLine: [
-            {
+            new command_line.CommandLine({
               commandLineLabel: "canonical",
               sections: [
-                {
+                new command_line.CommandLineSection({
                   sectionLabel: "command options",
-                  optionList: {
-                    option: [{ optionName: "remote_executor", optionValue: "grpcs://executor.example.com" }],
-                  },
-                },
+                  optionList: new command_line.OptionList({
+                    option: [
+                      new command_line.Option({
+                        optionName: "remote_executor",
+                        optionValue: "grpcs://executor.example.com",
+                      }),
+                    ],
+                  }),
+                }),
               ],
-            },
+            }),
           ],
         })
       );
