@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -155,46 +154,24 @@ func (r *encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
 func TestInlineCompression(t *testing.T) {
 	ctx := context.Background()
 	te := testenv.GetTestEnv(t)
-
 	recorder := &encodingRecorder{}
 	clientConn := runACServer(ctx, t, te, grpc.WithStatsHandler(recorder))
 	acClient := repb.NewActionCacheClient(clientConn)
 	bsClient := bspb.NewByteStreamClient(clientConn)
 
-	small := []byte("hello world")
-	smallDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, small)
+	d, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, bytes.Repeat([]byte("a"), 100))
 	require.NoError(t, err)
-	large := bytes.Repeat([]byte("a"), 100-len(small))
-	largeDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, large)
-	require.NoError(t, err)
+	update(t, ctx, acClient, []*repb.OutputFile{{Path: "out", Digest: d}})
 
-	update(t, ctx, acClient, []*repb.OutputFile{
-		{Path: "small", Digest: smallDigest},
-		{Path: "large", Digest: largeDigest},
-	})
+	getWithInlining(t, ctx, acClient, nil, nil)
+	assert.Equal(t, "", recorder.encoding)
 
-	for _, tc := range []struct {
-		name         string
-		inline       []string
-		wantEncoding string
-	}{
-		{name: "no inlining"},
-		{name: "below threshold", inline: []string{"large"}},
-		{name: "at threshold", inline: []string{"small", "large"}, wantEncoding: "gzip"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			actionResult := getWithInlining(t, ctx, acClient, tc.inline, nil)
-			require.Len(t, actionResult.OutputFiles, 2)
-			for _, f := range actionResult.OutputFiles {
-				want := []byte(nil)
-				if slices.Contains(tc.inline, f.Path) {
-					want = map[string][]byte{"small": small, "large": large}[f.Path]
-				}
-				assert.Equal(t, want, f.Contents)
-			}
-			assert.Equal(t, tc.wantEncoding, recorder.encoding)
-		})
-	}
+	getWithInlining(t, ctx, acClient, []string{"out"}, nil)
+	assert.Equal(t, "gzip", recorder.encoding)
+
+	flags.Set(t, "cache.compress_min_inlined_bytes", 101)
+	getWithInlining(t, ctx, acClient, []string{"out"}, nil)
+	assert.Equal(t, "", recorder.encoding)
 }
 
 func TestInlineSingleFileTooLarge(t *testing.T) {

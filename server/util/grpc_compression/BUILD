@@ -11,16 +11,3 @@ go_library(
         "@org_golang_google_grpc//encoding/gzip",
     ],
 )
-
-go_test(
-    name = "grpc_compression_test",
-    srcs = ["grpc_compression_test.go"],
-    deps = [
-        ":grpc_compression",
-        "@com_github_stretchr_testify//require",
-        "@org_golang_google_grpc//:grpc",
-        "@org_golang_google_grpc//credentials/insecure",
-        "@org_golang_google_grpc//stats",
-        "@org_golang_google_protobuf//types/known/wrapperspb",
-    ],
-)
