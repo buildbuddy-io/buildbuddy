@@ -927,8 +927,7 @@ func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWor
 		}
 	}
 
-	// After the invocation is complete, attempt to reclaim disk space if
-	// we're low on disk.
+	// Try Git cleanup, then print diagnostics if disk usage is still high.
 	if err := ws.reclaimDiskSpace(ctx); err != nil {
 		log.Printf("WARNING: failed to reclaim disk space: %s", err)
 	}
