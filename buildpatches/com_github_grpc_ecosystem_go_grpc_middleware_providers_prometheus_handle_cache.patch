@@ -108,7 +108,7 @@ diff --git a/reporter.go b/reporter.go
  	}
  }
  
-@@ -86,28 +77,151 @@
+@@ -86,28 +77,131 @@
  	r := &reporter{
  		clientMetrics: cm,
  		serverMetrics: sm,
@@ -129,10 +129,10 @@ diff --git a/reporter.go b/reporter.go
  	case KindServer:
 -		r.incrementWithExemplar(r.serverMetrics.serverStartedCounter, string(r.typ), r.service, r.method)
 +		r.metrics = sm.methodMetrics(key)
-+	}
+ 	}
 +	if c.exemplarFn != nil {
 +		r.exemplar = c.exemplarFn(ctx)
- 	}
++	}
 +	r.incrementWithExemplar(r.metrics.started)
  	return r, ctx
  }
@@ -141,10 +141,8 @@ diff --git a/reporter.go b/reporter.go
 -	c.WithLabelValues(lvals...).(prometheus.ExemplarAdder).AddWithExemplar(1, r.exemplar)
 +func (r *reporter) incrementWithExemplar(c prometheus.Counter) {
 +	c.(prometheus.ExemplarAdder).AddWithExemplar(1, r.exemplar)
- }
- 
--func (r *reporter) observeWithExemplar(h *prometheus.HistogramVec, value float64, lvals ...string) {
--	h.WithLabelValues(lvals...).(prometheus.ExemplarObserver).ObserveWithExemplar(value, r.exemplar)
++}
++
 +func (r *reporter) observeWithExemplar(o prometheus.Observer, value float64) {
 +	o.(prometheus.ExemplarObserver).ObserveWithExemplar(value, r.exemplar)
 +}
@@ -201,8 +199,10 @@ diff --git a/reporter.go b/reporter.go
 +	return m.handled[code].get(func() prometheus.Counter {
 +		return m.vecs.handled.WithLabelValues(m.typ, m.service, m.method, code.String())
 +	})
-+}
-+
+ }
+ 
+-func (r *reporter) observeWithExemplar(h *prometheus.HistogramVec, value float64, lvals ...string) {
+-	h.WithLabelValues(lvals...).(prometheus.ExemplarObserver).ObserveWithExemplar(value, r.exemplar)
 +func (m *methodMetrics) msgReceivedCounter() prometheus.Counter {
 +	return m.msgRecv.get(func() prometheus.Counter {
 +		return m.vecs.msgReceived.WithLabelValues(m.typ, m.service, m.method)
@@ -233,45 +233,25 @@ diff --git a/reporter.go b/reporter.go
 +	})
 +}
 +
-+// methodCache is a copy-on-write map: reads are lock-free and allocation-free,
-+// and writes happen once per method.
++// methodCache is keyed by client-controlled method names, so it must not copy
++// the whole map per new key.
 +type methodCache struct {
-+	mu sync.Mutex
-+	m  atomic.Pointer[map[methodKey]*methodMetrics]
++	m sync.Map // methodKey -> *methodMetrics
 +}
 +
 +func (c *methodCache) get(vecs metricVecs, key methodKey) *methodMetrics {
-+	if m := c.m.Load(); m != nil {
-+		if mm, ok := (*m)[key]; ok {
-+			return mm
-+		}
-+	}
-+	c.mu.Lock()
-+	defer c.mu.Unlock()
-+	old := c.m.Load()
-+	if old != nil {
-+		if mm, ok := (*old)[key]; ok {
-+			return mm
-+		}
++	if mm, ok := c.m.Load(key); ok {
++		return mm.(*methodMetrics)
 +	}
 +	typ := string(key.typ)
-+	mm := &methodMetrics{
++	mm, _ := c.m.LoadOrStore(key, &methodMetrics{
 +		vecs:    vecs,
 +		typ:     typ,
 +		service: key.service,
 +		method:  key.method,
 +		started: vecs.started.WithLabelValues(typ, key.service, key.method),
-+	}
-+	next := make(map[methodKey]*methodMetrics, 1)
-+	if old != nil {
-+		next = make(map[methodKey]*methodMetrics, len(*old)+1)
-+		for k, v := range *old {
-+			next[k] = v
-+		}
-+	}
-+	next[key] = mm
-+	c.m.Store(&next)
-+	return mm
++	})
++	return mm.(*methodMetrics)
  }
 diff --git a/server_metrics.go b/server_metrics.go
 --- a/server_metrics.go

@@ -172,28 +172,114 @@ func TestServerMetrics_NoHistogram(t *testing.T) {
 }
 
 func TestServerMetrics_Concurrent(t *testing.T) {
-	sm, reg := newServerMetrics()
-	const goroutines, calls = 8, 100
+	sm, reg := newServerMetrics(grpc_prometheus.WithServerHandlingTimeHistogram())
+	errs := []error{nil, status.Error(codes.NotFound, "x"), status.Error(codes.Internal, "x")}
+	codeNames := []string{"OK", "NotFound", "Internal"}
+	bidi := &grpc.StreamServerInfo{FullMethod: "/pkg.A/Watch", IsClientStream: true, IsServerStream: true}
+	const goroutines, calls = 8, 90
 	var wg sync.WaitGroup
 	for range goroutines {
 		wg.Go(func() {
 			for i := range calls {
-				callUnaryServer(sm, fmt.Sprintf("/pkg.A/M%d", i%3), nil)
+				if i%2 == 0 {
+					callUnaryServer(sm, fmt.Sprintf("/pkg.A/M%d", i%3), errs[(i/3)%3])
+				} else {
+					callStreamServer(sm, bidi, 2, 1, errs[(i/3)%3])
+				}
 			}
 		})
 	}
 	wg.Wait()
 
-	got := series(t, reg)
-	total := 0.0
-	for k, v := range got {
-		if strings.HasPrefix(k, "grpc_server_handled_total{") {
-			total += v
+	want := expected{}
+	for i := range calls {
+		if i%2 == 0 {
+			m := fmt.Sprintf("M%d", i%3)
+			want.add(goroutines, "grpc_server_started_total", "unary", "pkg.A", m)
+			want.add(goroutines, "grpc_server_msg_received_total", "unary", "pkg.A", m)
+			want.add(goroutines, "grpc_server_msg_sent_total", "unary", "pkg.A", m)
+			want.add(goroutines, "grpc_server_handled_total", "unary", "pkg.A", m, codeNames[(i/3)%3])
+			want.add(goroutines, "grpc_server_handling_seconds", "unary", "pkg.A", m)
+		} else {
+			want.add(goroutines, "grpc_server_started_total", "bidi_stream", "pkg.A", "Watch")
+			want.add(2*goroutines, "grpc_server_msg_received_total", "bidi_stream", "pkg.A", "Watch")
+			want.add(goroutines, "grpc_server_msg_sent_total", "bidi_stream", "pkg.A", "Watch")
+			want.add(goroutines, "grpc_server_handled_total", "bidi_stream", "pkg.A", "Watch", codeNames[(i/3)%3])
+			want.add(goroutines, "grpc_server_handling_seconds", "bidi_stream", "pkg.A", "Watch")
 		}
 	}
-	require.Equal(t, float64(goroutines*calls), total)
-	// started, msg_received, msg_sent and handled(OK) for each of 3 methods.
-	require.Len(t, got, 3*4)
+	require.Equal(t, map[string]float64(want), series(t, reg))
+}
+
+func TestServerMetrics_InitializeMetrics(t *testing.T) {
+	sm, reg := newServerMetrics()
+	srv := grpc.NewServer()
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "pkg.A",
+		HandlerType: (*any)(nil),
+		Methods:     []grpc.MethodDesc{{MethodName: "Get"}},
+		Streams:     []grpc.StreamDesc{{StreamName: "List", ServerStreams: true}},
+	}, struct{}{})
+	sm.InitializeMetrics(srv)
+
+	allCodes := []string{"OK", "Canceled", "Unknown", "InvalidArgument", "DeadlineExceeded", "NotFound",
+		"AlreadyExists", "PermissionDenied", "ResourceExhausted", "FailedPrecondition", "Aborted",
+		"OutOfRange", "Unimplemented", "Internal", "Unavailable", "DataLoss", "Unauthenticated"}
+	want := expected{}
+	for _, m := range []struct{ typ, method string }{{"unary", "Get"}, {"server_stream", "List"}} {
+		want.add(0, "grpc_server_started_total", m.typ, "pkg.A", m.method)
+		want.add(0, "grpc_server_msg_received_total", m.typ, "pkg.A", m.method)
+		want.add(0, "grpc_server_msg_sent_total", m.typ, "pkg.A", m.method)
+		for _, c := range allCodes {
+			want.add(0, "grpc_server_handled_total", m.typ, "pkg.A", m.method, c)
+		}
+	}
+	require.Equal(t, map[string]float64(want), series(t, reg))
+
+	// Calls increment the pre-created series rather than adding new ones.
+	callUnaryServer(sm, "/pkg.A/Get", status.Error(codes.NotFound, "x"))
+	callUnaryServer(sm, "/pkg.A/Get", nil)
+	callStreamServer(sm, &grpc.StreamServerInfo{FullMethod: "/pkg.A/List", IsServerStream: true}, 0, 2, nil)
+	want.add(2, "grpc_server_started_total", "unary", "pkg.A", "Get")
+	want.add(2, "grpc_server_msg_received_total", "unary", "pkg.A", "Get")
+	want.add(2, "grpc_server_msg_sent_total", "unary", "pkg.A", "Get")
+	want.add(1, "grpc_server_handled_total", "unary", "pkg.A", "Get", "OK")
+	want.add(1, "grpc_server_handled_total", "unary", "pkg.A", "Get", "NotFound")
+	want.add(1, "grpc_server_started_total", "server_stream", "pkg.A", "List")
+	want.add(2, "grpc_server_msg_sent_total", "server_stream", "pkg.A", "List")
+	want.add(1, "grpc_server_handled_total", "server_stream", "pkg.A", "List", "OK")
+	require.Equal(t, map[string]float64(want), series(t, reg))
+}
+
+func TestClientMetrics_NoHistogram(t *testing.T) {
+	cm, reg := newClientMetrics()
+	want := expected{}
+
+	invoker := func(err error) grpc.UnaryInvoker {
+		return func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return err }
+	}
+	_ = cm.UnaryClientInterceptor()(context.Background(), "/pkg.A/Get", nil, nil, nil, invoker(nil))
+	_ = cm.UnaryClientInterceptor()(context.Background(), "/pkg.A/Get", nil, nil, nil, invoker(status.Error(codes.NotFound, "x")))
+	want.add(2, "grpc_client_started_total", "unary", "pkg.A", "Get")
+	want.add(2, "grpc_client_msg_sent_total", "unary", "pkg.A", "Get")
+	want.add(2, "grpc_client_msg_received_total", "unary", "pkg.A", "Get")
+	want.add(1, "grpc_client_handled_total", "unary", "pkg.A", "Get", "OK")
+	want.add(1, "grpc_client_handled_total", "unary", "pkg.A", "Get", "NotFound")
+
+	streamer := func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+		return fakeClientStream{recvErr: io.EOF}, nil
+	}
+	cs, err := cm.StreamClientInterceptor()(context.Background(), &grpc.StreamDesc{ClientStreams: true, ServerStreams: true}, nil, "/pkg.B/Watch", streamer)
+	require.NoError(t, err)
+	_ = cs.SendMsg(nil)
+	_ = cs.SendMsg(nil)
+	_ = cs.RecvMsg(nil)
+	want.add(1, "grpc_client_started_total", "bidi_stream", "pkg.B", "Watch")
+	want.add(2, "grpc_client_msg_sent_total", "bidi_stream", "pkg.B", "Watch")
+	want.add(1, "grpc_client_msg_received_total", "bidi_stream", "pkg.B", "Watch")
+	want.add(1, "grpc_client_handled_total", "bidi_stream", "pkg.B", "Watch", "OK")
+
+	require.Equal(t, map[string]float64(want), series(t, reg))
 }
 
 func TestClientMetrics(t *testing.T) {
