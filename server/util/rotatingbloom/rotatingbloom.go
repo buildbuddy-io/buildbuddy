@@ -36,10 +36,12 @@ type Filter struct {
 	clock clockwork.Clock
 
 	mu        sync.Mutex
-	cur, prev *bloom.BloomFilter // prev may be nil
+	cur, prev *bloom.BloomFilter // prev is nil until the first rotation, and after one following two idle periods
 	rotatedAt time.Time
 	addCount  int // keys new to cur
-	rotating  bool
+	// Set while one caller allocates the next filter with mu released, so
+	// that other callers don't rotate too.
+	rotating bool
 }
 
 func New(clock clockwork.Clock, opts Options) *Filter {

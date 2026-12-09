@@ -1369,7 +1369,7 @@ var (
 		Namespace: bbNamespace,
 		Subsystem: "remote_cache",
 		Name:      "tree_cache_seen_filter_rotation_count",
-		Help:      "Number of rotations of the filter of directories GetTree recently walked, by reason. Rotations because it is full shorten the window in which a second walk admits a TreeCache write.",
+		Help:      "Number of rotations of the filter of directories GetTree recently walked, by reason: `time` (on schedule) or `full` (early, because too many directories were added). Early rotations make the filter forget directories sooner, so fewer second walks lead to a TreeCache write.",
 	}, []string{
 		TreeCacheSeenFilterRotationReason,
 	})

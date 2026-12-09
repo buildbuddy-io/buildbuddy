@@ -1162,11 +1162,14 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		writeTreeCache := *enableTreeCaching && level >= *minTreeCacheLevel
 		if writeTreeCache {
 			if admitOnSecondWalk {
-				var keyBuf [128]byte
-				key := append(append(keyBuf[:0], groupPrefix...), treeCachePointer.GetDigest().GetHash()...)
+				hash := treeCachePointer.GetDigest().GetHash()
+				key := make([]byte, 0, len(groupPrefix)+len(hash))
+				key = append(append(key, groupPrefix...), hash...)
+				// Record the walk even when an ancestor is being written
+				// (contentsNeeded): this directory can show up again under a
+				// different parent, and should be admitted then. It isn't written
+				// now, since the ancestor's entry already contains it.
 				walkedBefore := s.walked.TestAndAdd(key)
-				// If contentsNeeded is true, it means an ancestor is being written.
-				// We don't cache children in the same request as an ancestor.
 				writeTreeCache = walkedBefore && !contentsNeeded
 			} else {
 				writeTreeCache = rand.Float64() <= *treeCacheWriteProbability
