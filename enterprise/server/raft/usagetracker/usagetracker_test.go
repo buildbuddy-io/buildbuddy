@@ -393,6 +393,8 @@ func TestScanAtimeIndex(t *testing.T) {
 	oldAtime := keys.AtimeIndexKey(testPartition, old+2, fileKey(second))
 	require.NoError(t, db.Set(oldAtime, nil, pebble.NoSync))
 	noRange := writeRecord(t, db, old+6, true /*=withEntry*/)
+	noRangeOldAtime := keys.AtimeIndexKey(testPartition, old+2, fileKey(noRange))
+	require.NoError(t, db.Set(noRangeOldAtime, nil, pebble.NoSync))
 	third := writeRecord(t, db, old+7, true /*=withEntry*/)
 	tooNew := writeRecord(t, db, time.Now().UnixMicro(), true /*=withEntry*/)
 	pu.hasLocalRange = func(key []byte) bool { return !bytes.Equal(key, fileKey(noRange)) }
@@ -410,8 +412,8 @@ func TestScanAtimeIndex(t *testing.T) {
 	}))
 	require.Equal(t, [][]byte{negativeAtime, first, second, third}, got)
 	require.ElementsMatch(t, [][]byte{negativeAtime, first, second, noRange, third, tooNew}, atimeIndexEntries(t, db))
-	// noRecord and oldAtime, but not evictedDuringScan.
-	require.Equal(t, 2.0, testutil.ToFloat64(pu.metrics.atimeIndexOrphansDeleted))
+	// noRecord, oldAtime and noRangeOldAtime, but not evictedDuringScan.
+	require.Equal(t, 3.0, testutil.ToFloat64(pu.metrics.atimeIndexOrphansDeleted))
 	require.Equal(t, 1.0, testutil.ToFloat64(pu.metrics.atimeIndexEntriesWithoutRange))
 
 	// The scan stops when fn returns false.
