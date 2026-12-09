@@ -33,6 +33,8 @@ const (
 	maxNameLen = 255
 	// Linux limits symlink targets to 4095 bytes (PATH_MAX minus the NUL).
 	maxSymlinkTargetLen = 4095
+	// Linux follows at most 40 symlinks when it resolves a path.
+	maxSymlinksFollowed = 40
 )
 
 type inodeKind uint8
@@ -496,6 +498,12 @@ func (w *inputTreeWalker) addFile(path string, f *repb.FileNode) *inode {
 // mkdirAll adds the directory at dirPath to the tree, along with any parent
 // directories that the tree doesn't have yet. dirPath is a slash-separated
 // path relative to the root directory.
+//
+// If a component of the path is a symlink in the tree, mkdirAll follows the
+// symlink, as the guest does when it resolves the path, and as the executor
+// does when it creates output directories in a workspace on the host. The
+// directories are then added where the symlink points. It's an error if a
+// symlink points outside the tree.
 func (w *inputTreeWalker) mkdirAll(dirPath string) error {
 	cleanPath := filepath.Clean(dirPath)
 	if cleanPath == "." {
@@ -505,17 +513,46 @@ func (w *inputTreeWalker) mkdirAll(dirPath string) error {
 		return fmt.Errorf("directory %q is outside the tree", dirPath)
 	}
 	in := w.root
-	for name := range strings.SplitSeq(cleanPath, "/") {
+	// names holds the path components that are left to visit. Following a
+	// symlink puts the components of the target at the front.
+	names := strings.Split(cleanPath, "/")
+	symlinksFollowed := 0
+	for len(names) > 0 {
+		name := names[0]
+		names = names[1:]
+		// cleanPath has none of these components, but a symlink target can.
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			if in == w.root {
+				return fmt.Errorf("directory %q: a symlink points outside the tree", dirPath)
+			}
+			in = w.inodes[in.parentNum-1]
+			continue
+		}
 		child := in.child(name)
 		if child == nil {
 			if err := validateName(name); err != nil {
 				return fmt.Errorf("directory %q: %w", dirPath, err)
 			}
 			child = w.addDir(in, name, inputTreeDirPerms)
-		} else if child.kind != kindDir {
+		}
+		switch child.kind {
+		case kindDir:
+			in = child
+		case kindSymlink:
+			if filepath.IsAbs(child.target) {
+				return fmt.Errorf("directory %q: symlink %s points outside the tree", dirPath, name)
+			}
+			symlinksFollowed++
+			if symlinksFollowed > maxSymlinksFollowed {
+				return fmt.Errorf("directory %q: too many levels of symbolic links", dirPath)
+			}
+			names = append(strings.Split(child.target, "/"), names...)
+		default:
 			return fmt.Errorf("directory %q: %s is not a directory", dirPath, name)
 		}
-		in = child
 	}
 	return nil
 }

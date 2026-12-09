@@ -84,7 +84,9 @@ type OpenInputFileFunc func(path string, node *repb.FileNode) (*os.File, error)
 // extraDirs are directories to create in the image if the input tree doesn't
 // have them, such as the directories that the action writes outputs to. They
 // are slash-separated paths relative to the root of the tree, and missing
-// parent directories are created too.
+// parent directories are created too. If a path goes through a symlink in the
+// tree, the directories are created where the symlink points, which has to be
+// inside the tree.
 //
 // InputTreeToImage ignores node properties such as mtime and unix_mode, as the
 // executor does when it downloads an input tree to a directory. In the image:
