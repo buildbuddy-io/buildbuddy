@@ -2915,14 +2915,17 @@ func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
 	preorder(top)
 
 	readTreeHashes(ctx, t, casClient, root)
+	// No require calls in the condition: it runs on another goroutine.
 	var got []string
 	require.Eventually(t, func() bool {
 		spy.mu.Lock()
-		n := len(spy.pointers)
-		spy.mu.Unlock()
-		for _, e := range spy.treeCaches(t, n) {
+		defer spy.mu.Unlock()
+		for _, h := range spy.pointers {
+			e := &capb.TreeCache{}
+			if proto.Unmarshal(spy.blobs[h], e) != nil || len(e.GetChildren()) == 0 {
+				continue
+			}
 			if e.GetChildren()[0].GetResourceName().GetDigest().GetHash() == top.GetHash() {
-				got = got[:0]
 				for _, c := range e.GetChildren() {
 					got = append(got, c.GetResourceName().GetDigest().GetHash())
 				}
