@@ -493,6 +493,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 			if err := nodeHost.StartOnDiskReplica(nil, false /*=join*/, s.ReplicaFactoryFn, rc); err != nil {
 				if errors.Is(err, dragonboat.ErrReplicaRemoved) {
 					s.log.Debugf("Replica c%dn%d was removed in the past, skipping.", logInfo.ShardID, logInfo.ReplicaID)
+					s.replicaInitStatusWaiter.StopWaiting(logInfo.ShardID, logInfo.ReplicaID)
 					return nil
 				}
 				return status.InternalErrorf("failed to start c%dn%d: %w", logInfo.ShardID, logInfo.ReplicaID, err)
@@ -2735,17 +2736,19 @@ type replicaStatusWaiter struct {
 	mu         sync.RWMutex // protects allReady
 	allReady   bool
 
-	log       log.Logger
-	listener  *listener.RaftListener
-	nodeReady <-chan raftio.NodeInfo
-	quitChan  chan struct{}
+	log          log.Logger
+	listener     *listener.RaftListener
+	nodeReady    <-chan raftio.NodeInfo
+	nodeUnloaded <-chan raftio.NodeInfo
+	quitChan     chan struct{}
 }
 
 func newReplicaStatusWaiter(listener *listener.RaftListener, log log.Logger) *replicaStatusWaiter {
 	return &replicaStatusWaiter{
-		log:       log,
-		listener:  listener,
-		nodeReady: listener.AddNodeReadyListener(listenerID),
+		log:          log,
+		listener:     listener,
+		nodeReady:    listener.AddNodeReadyListener(listenerID),
+		nodeUnloaded: listener.AddNodeUnloadedListener(listenerID),
 	}
 }
 
@@ -2758,6 +2761,11 @@ func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
 
 	w.initStates.Store(key, replicaInitStatusStarted)
 	return nil
+}
+
+// StopWaiting stops waiting for a replica that was removed or unloaded.
+func (w *replicaStatusWaiter) StopWaiting(rangeID, replicaID uint64) {
+	w.initStates.Delete(replicaKey(rangeID, replicaID))
 }
 
 func (w *replicaStatusWaiter) InitStatus(rangeID, replicaID uint64) string {
@@ -2789,8 +2797,15 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 			if ok {
 				w.initStates.Store(key, replicaInitStatusCompleted)
 			}
+		case info, ok := <-w.nodeUnloaded:
+			if !ok {
+				// channel was closed and drained
+				continue
+			}
+			w.StopWaiting(info.ShardID, info.ReplicaID)
 		case <-ctx.Done():
 			w.listener.RemoveNodeReadyListener(listenerID)
+			w.listener.RemoveNodeUnloadedListener(listenerID)
 			return
 		}
 	}

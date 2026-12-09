@@ -1717,6 +1717,84 @@ func TestAddRangeBack(t *testing.T) {
 	}
 }
 
+// A store must not wait for a removed replica at startup.
+func TestReplicasInitDone_RemovedReplica(t *testing.T) {
+	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	stores := []*testutil.TestingStore{s1}
+	sf.StartShard(t, ctx, stores...)
+	testutil.WaitForRangeLease(t, ctx, stores, 2)
+
+	replicaID := getReplica(t, s1, 2).ReplicaID()
+	_, err := s1.RemoveData(ctx, &rfpb.RemoveDataRequest{RangeId: 2, ReplicaId: replicaID})
+	require.NoError(t, err)
+	// This fails, but leaves a record of the replica on disk.
+	_, err = s1.StartShard(ctx, &rfpb.StartShardRequest{
+		RangeId:       2,
+		ReplicaId:     replicaID,
+		InitialMember: map[uint64]string{replicaID: s1.NHID()},
+	})
+	require.ErrorContains(t, err, dragonboat.ErrReplicaRemoved.Error())
+	require.True(t, s1.NodeHost().HasNodeInfo(2, replicaID))
+
+	s1.Stop()
+	sf.RecreateStore(t, s1)
+	require.Eventually(t, s1.ReplicasInitDone, 30*time.Second, 10*time.Millisecond)
+}
+
+// A replica that restarts without its store can still get the range lease.
+func TestRestartedReplicaAcquiresLease(t *testing.T) {
+	flags.Set(t, "cache.raft.enable_txn_cleanup", false)
+	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	s2 := sf.NewStore(t, testutil.StoreOptions{})
+	s3 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	stores := []*testutil.TestingStore{s1, s2, s3}
+	sf.StartShard(t, ctx, stores...)
+
+	leaseholder := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+	restarted := s1
+	if leaseholder == s1 {
+		restarted = s2
+	}
+	replicaID := getReplica(t, restarted, 2).ReplicaID()
+
+	require.NoError(t, restarted.NodeHost().StopReplica(2, replicaID))
+	// The replica closes in the background.
+	require.Eventually(t, func() bool {
+		_, err := restarted.GetReplica(2)
+		return err != nil
+	}, 30*time.Second, 10*time.Millisecond)
+	_, err := restarted.StartShard(ctx, &rfpb.StartShardRequest{RangeId: 2, ReplicaId: replicaID})
+	require.NoError(t, err)
+
+	leader, err := leaseholder.GetReplica(2)
+	require.NoError(t, err)
+	lastAppliedIndex, err := leader.LastAppliedIndex()
+	require.NoError(t, err)
+	waitForReplicaToCatchUp(t, ctx, getReplica(t, restarted, 2), lastAppliedIndex)
+
+	require.Eventually(t, func() bool {
+		// Transfer requests can be dropped, so retry.
+		_, err := leaseholder.TransferLeadership(ctx, &rfpb.TransferLeadershipRequest{
+			RangeId:         2,
+			TargetReplicaId: replicaID,
+		})
+		if err != nil {
+			log.Infof("TransferLeadership failed: %s", err)
+		}
+		return restarted.HaveLease(ctx, 2)
+	}, 30*time.Second, 500*time.Millisecond, "the restarted replica never got the lease")
+}
+
 func readRecord(ctx context.Context, t *testing.T, ts *testutil.TestingStore, fr *sgpb.FileRecord) {
 	fs := filestore.New()
 	fk := testutil.MetadataKey(t, fr)

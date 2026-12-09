@@ -374,20 +374,18 @@ func (lk *LeaseKeeper) watchLeases() {
 			rangeID := rangeID(nodeInfo.ShardID)
 			lk.mu.Lock()
 			la := lk.leases[rangeID]
-			delete(lk.leases, rangeID)
+			// Don't remove the agent of a newer replica of this range.
+			unloaded := la != nil && la.replicaID == nodeInfo.ReplicaID
+			if unloaded {
+				delete(lk.leases, rangeID)
+			}
 			lk.mu.Unlock()
-			if la != nil {
-				if la.replicaID == nodeInfo.ReplicaID {
-					// This is the terminal teardown for the range's replica
-					// on this node. Remove its RaftLeaders/RaftLeases series
-					// so a stale leader=1 or lease=1 value doesn't linger:
-					// once the lease agent is gone, later callbacks find no
-					// agent and are dropped, so nothing else would reset the
-					// gauges. (stop() does not process a lease Drop.)
-					metrics.RaftLeaders.Delete(la.labels)
-					metrics.RaftLeases.Delete(la.labels)
-					la.stop()
-				}
+			if unloaded {
+				// Stop the agent before deleting its gauges, so it can't set
+				// them again.
+				la.stop()
+				metrics.RaftLeaders.Delete(la.labels)
+				metrics.RaftLeases.Delete(la.labels)
 			}
 		}
 	}
