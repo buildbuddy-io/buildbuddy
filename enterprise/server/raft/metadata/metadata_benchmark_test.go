@@ -23,9 +23,8 @@ const benchPoolSize = 512
 
 // setUpBenchmarkCluster starts a 3-node metadata cluster, writes benchPoolSize
 // records owned by group1, and returns a leader Server, a context authenticated
-// as the records' owner, and the file records that were written. The test
-// partitions are configured with NumRanges: 1, so every request below maps to a
-// single range.
+// as the records' owner, and the file records that were written. Each partition
+// starts with one range, so every request below maps to a single range.
 func setUpBenchmarkCluster(b *testing.B) (*metadata.Server, context.Context, []*sgpb.FileRecord) {
 	*log.LogLevel = "error"
 	*log.IncludeShortFileName = true

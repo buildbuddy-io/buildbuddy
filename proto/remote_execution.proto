@@ -2889,7 +2889,7 @@ message OriginMetadata {
   string invocation_id = 1;
 }
 
-// Next tag: 13
+// Next tag: 14
 message ExecutionTask {
   ExecuteRequest execute_request = 1;
   Action action = 4;
@@ -2908,6 +2908,10 @@ message ExecutionTask {
   // these instead of evaluating experiments itself, so that both sides see the
   // same values. See server/util/expflag.
   repeated experiments.EvaluatedFlag experiment_flags = 12;
+
+  // The digest of the TreeMask representing input paths used by a previous
+  // execution of this action.
+  Digest used_inputs_digest = 13;
 }
 
 // ScheduledTask encapsulates a task based on a client's ExecuteRequest as well
@@ -2975,6 +2979,13 @@ message VfsStats {
 
   // The total size of CAS files in the filesystem that were actually accessed.
   int64 cas_files_accessed_bytes = 7;
+}
+
+// TreeMask selects a subset of files in a directory tree.
+message TreeMask {
+  // The paths of files *included* in the tree.
+  // The remaining paths are excluded.
+  repeated string included_paths = 1;
 }
 
 // Compute usage sampled throughout a task's execution.
@@ -3399,4 +3410,9 @@ message StoredExecution {
   // Maps experiment flag names to the variant selected for this execution.
   // Flags with an empty variant are omitted.
   map<string, string> experiment_variants = 97;
+
+  // SHA256 hash of the kernel image that the guest VM is running. VMs
+  // resumed from a snapshot keep running the kernel they were first booted
+  // with. Only set for firecracker executions.
+  string guest_kernel_image_hash = 98;
 }

@@ -1594,6 +1594,9 @@ func getAndCacheTreeFromRootDirectoryDigest(ctx context.Context, casClient repb.
 }
 
 func GetAndMaybeCacheTreeFromRootDirectoryDigest(ctx context.Context, casClient repb.ContentAddressableStorageClient, r *digest.CASResourceName, fc interfaces.FileCache, bs bspb.ByteStreamClient) (*repb.Tree, error) {
+	if r.IsEmpty() {
+		return &repb.Tree{Root: &repb.Directory{}}, nil
+	}
 	var dirs []*repb.Directory
 	if fc != nil && bs != nil && *requestCachedSubtreeDigests {
 		out, err := getAndCacheTreeFromRootDirectoryDigest(ctx, casClient, r, fc, bs)

@@ -19,7 +19,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/rbuilder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/replica"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/testutil"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
@@ -36,6 +35,7 @@ import (
 	dbconfig "github.com/lni/dragonboat/v4/config"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 
+	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	rfpb "github.com/buildbuddy-io/buildbuddy/proto/raft"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
@@ -112,9 +112,7 @@ func writeMetaRangeDescriptor(t *testing.T, em *entryMaker, r *replica.Replica, 
 func reader(t *testing.T, r *replica.Replica, h *rfpb.Header, fileRecord *sgpb.FileRecord) (io.ReadCloser, error) {
 	fs := filestore.New()
 
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	buf, err := rbuilder.NewBatchBuilder().Add(&rfpb.GetRequest{
@@ -136,9 +134,7 @@ func reader(t *testing.T, r *replica.Replica, h *rfpb.Header, fileRecord *sgpb.F
 
 func writer(t *testing.T, em *entryMaker, r *replica.Replica, h *rfpb.Header, fileRecord *sgpb.FileRecord) interfaces.CommittedWriteCloser {
 	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	writeCloserMetadata := fs.InlineWriter(context.TODO(), fileRecord.GetDigest().GetSizeBytes())
@@ -193,6 +189,66 @@ func randomRecord(t *testing.T, partition string, sizeBytes int64) (*sgpb.FileRe
 	}, buf
 }
 
+// inlinePayloadSize approximates a typical record's inline payload.
+const inlinePayloadSize = 100
+
+var inlinePayload = make([]byte, inlinePayloadSize)
+
+// openTestReplica opens a replica whose range covers the whole data keyspace.
+func openTestReplica(t testing.TB) (*testutil.TestingReplica, *entryMaker) {
+	repl := testutil.NewTestingReplica(t, 1, 1)
+	t.Cleanup(func() {
+		require.NoError(t, repl.Close())
+	})
+	stopc := make(chan struct{})
+	_, err := repl.Open(stopc)
+	require.NoError(t, err)
+
+	em := newEntryMaker(t)
+	writeDefaultRangeDescriptor(t, em, repl.Replica)
+	return repl, em
+}
+
+// testRecords returns n records with distinct digests, and their keys, in key
+// order.
+func testRecords(t testing.TB, n int) ([]*sgpb.FileRecord, [][]byte) {
+	records := make([]*sgpb.FileRecord, 0, n)
+	recordKeys := make([][]byte, 0, n)
+	for i := range n {
+		fr := &sgpb.FileRecord{
+			Isolation: &sgpb.Isolation{
+				CacheType:   rspb.CacheType_CAS,
+				PartitionId: defaultPartition,
+				GroupId:     interfaces.AuthAnonymousUser,
+			},
+			Digest:         &repb.Digest{Hash: fmt.Sprintf("%064x", i+1), SizeBytes: inlinePayloadSize},
+			DigestFunction: repb.DigestFunction_SHA256,
+		}
+		kb, err := filestore.RaftKey(fr)
+		require.NoError(t, err)
+		records = append(records, fr)
+		recordKeys = append(recordKeys, kb)
+	}
+	return records, recordKeys
+}
+
+// setRequest returns a request that writes the record with an inline payload.
+func setRequest(fr *sgpb.FileRecord, key []byte, atimeUsec int64) *rfpb.SetRequest {
+	md := &sgpb.FileMetadata{
+		FileRecord: fr,
+		StorageMetadata: &sgpb.StorageMetadata{
+			InlineMetadata: &sgpb.StorageMetadata_InlineMetadata{Data: inlinePayload},
+		},
+		StoredSizeBytes: inlinePayloadSize,
+		LastAccessUsec:  atimeUsec,
+		LastModifyUsec:  atimeUsec,
+	}
+	return &rfpb.SetRequest{
+		Key:          key,
+		FileMetadata: md,
+	}
+}
+
 func directRead(t *testing.T, repl *testutil.TestingReplica, key []byte) (*rfpb.DirectReadResponse, error) {
 	buf, err := rbuilder.NewBatchBuilder().Add(&rfpb.DirectReadRequest{
 		Key: key,
@@ -235,11 +291,7 @@ func (wt *replicaTester) writeRandom(header *rfpb.Header, partition string, size
 }
 
 func (wt *replicaTester) delete(fileRecord *sgpb.FileRecord) {
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(wt.t, err)
-
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(wt.t, err)
 
 	entry := wt.em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{
@@ -314,10 +366,7 @@ func TestDirectWriteRefusesFileRecordKeys(t *testing.T) {
 		Digest:         r.GetDigest(),
 		DigestFunction: repb.DigestFunction_SHA256,
 	}
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
@@ -1061,6 +1110,41 @@ func countPresentKeys(t *testing.T, repl *testutil.TestingReplica, keys [][]byte
 	return present
 }
 
+// A snapshot whose range changes while it is being saved must be
+// self-consistent: it must hold the data for the whole range in its
+// descriptor, not the range in the live descriptor.
+func TestSnapshotConcurrentWithSplit(t *testing.T) {
+	stopc := make(chan struct{})
+	repl := testutil.NewTestingReplica(t, 1, 1)
+	t.Cleanup(func() { require.NoError(t, repl.Close()) })
+	_, err := repl.Open(stopc)
+	require.NoError(t, err)
+
+	em := newEntryMaker(t)
+	rd := writeDefaultRangeDescriptor(t, em, repl.Replica)
+	dataKeys := writeDirectKVs(t, em, repl.Replica, 100, 100)
+
+	snapI, err := repl.PrepareSnapshot()
+	require.NoError(t, err)
+
+	// Commit the split after the snapshot is taken but before it is saved.
+	leftRD := rd.CloneVT()
+	leftRD.End = dataKeys[50]
+	leftRD.Generation++
+	writeLocalRangeDescriptor(t, em, repl.Replica, leftRD)
+
+	buf := &bytes.Buffer{}
+	require.NoError(t, repl.SaveSnapshot(snapI, buf, nil /*=quitChan*/))
+
+	repl2 := testutil.NewTestingReplica(t, 1, 2)
+	t.Cleanup(func() { require.NoError(t, repl2.Close()) })
+	_, err = repl2.Open(stopc)
+	require.NoError(t, err)
+	require.NoError(t, repl2.RecoverFromSnapshot(buf, nil /*=quitChan*/))
+	verifyReplicaHasLocalRange(t, repl2, rd)
+	require.Equal(t, len(dataKeys), countPresentKeys(t, repl2, dataKeys))
+}
+
 // A partial restore must not persist the snapshot's applied index, so
 // Dragonboat reapplies the snapshot after restart.
 func TestRecoverFromSnapshotCrashMidApply(t *testing.T) {
@@ -1633,8 +1717,93 @@ func TestClearStateBeforeApplySnapshot(t *testing.T) {
 	require.True(t, status.IsNotFoundError(err), "CommitTransaction should return NotFound error")
 }
 
+func TestRecoverFromSnapshotMappedRangeLock(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prepared=%t", prepared), func(t *testing.T) {
+			source := testutil.NewTestingReplica(t, 1, 1)
+			destination := testutil.NewTestingReplica(t, 1, 2)
+			for _, repl := range []*testutil.TestingReplica{source, destination} {
+				_, err := repl.Open(make(chan struct{}))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, repl.Close()) })
+			}
+
+			rd := &rfpb.RangeDescriptor{
+				Start:      keys.Key("a"),
+				End:        keys.Key("z"),
+				RangeId:    1,
+				Generation: 1,
+			}
+			splitRD := rd.CloneVT()
+			splitRD.End = keys.Key("m")
+			splitRD.Generation++
+			rdBuf, err := proto.Marshal(splitRD)
+			require.NoError(t, err)
+			// Lock the mapped range without taking a per-key lock on "foo".
+			prepare, err := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+				Kv: &rfpb.KV{Key: constants.LocalRangeKey, Value: rdBuf},
+			}).SetLockMappedRange(true).ToProto()
+			require.NoError(t, err)
+			write := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+				Kv: &rfpb.KV{Key: []byte("foo"), Value: []byte("after-recovery")},
+			})
+
+			// Both replicas apply the same prefix, ending with a prepared txn.
+			oldTXID := []byte("old-txn")
+			for _, repl := range []*testutil.TestingReplica{source, destination} {
+				em := newEntryMaker(t)
+				writeLocalRangeDescriptor(t, em, repl.Replica, rd)
+				require.NoError(t, applyTransaction(t, em, repl.Replica, oldTXID, prepare))
+				rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(write)})
+				require.NoError(t, err)
+				require.True(t, status.IsUnavailableError(rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()))
+			}
+
+			// Only the source advances past the old txn. Its snapshot either
+			// has no range lock or has a range lock owned by a new txn.
+			em := newEntryMaker(t)
+			require.NoError(t, applyTransaction(t, em, source.Replica, oldTXID, &rfpb.BatchCmdRequest{
+				FinalizeOperation:  rfpb.FinalizeOperation_ROLLBACK.Enum(),
+				TxnFinalizedAtUsec: time.Now().UnixMicro(),
+			}))
+			newTXID := []byte("new-txn")
+			if prepared {
+				require.NoError(t, applyTransaction(t, em, source.Replica, newTXID, prepare))
+			}
+			snapshot, err := source.PrepareSnapshot()
+			require.NoError(t, err)
+			var buf bytes.Buffer
+			require.NoError(t, source.SaveSnapshot(snapshot, &buf, nil))
+			require.NoError(t, destination.RecoverFromSnapshot(&buf, nil))
+			index, err := destination.LastAppliedIndex()
+			require.NoError(t, err)
+			require.Equal(t, em.index, index)
+			verifyReplicaHasLocalRange(t, destination, rd)
+
+			rsp, err := destination.Update([]dbsm.Entry{em.makeEntry(write)})
+			require.NoError(t, err)
+			writeErr := rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()
+			if prepared {
+				require.True(t, status.IsUnavailableError(writeErr), "got %v", writeErr)
+				_, err := directRead(t, destination, []byte("foo"))
+				require.True(t, status.IsNotFoundError(err), "rejected write must not persist")
+				require.NoError(t, applyTransaction(t, em, destination.Replica, newTXID, &rfpb.BatchCmdRequest{
+					FinalizeOperation: rfpb.FinalizeOperation_COMMIT.Enum(),
+				}))
+				verifyReplicaHasLocalRange(t, destination, splitRD)
+				rsp, err = destination.Update([]dbsm.Entry{em.makeEntry(write)})
+				require.NoError(t, err)
+				writeErr = rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()
+			}
+			require.NoError(t, writeErr)
+			read, err := directRead(t, destination, []byte("foo"))
+			require.NoError(t, err)
+			require.Equal(t, []byte("after-recovery"), read.GetKv().GetValue())
+		})
+	}
+}
+
 func TestReplicaFileWriteDelete(t *testing.T) {
-	fs := filestore.New()
 	repl := testutil.NewTestingReplica(t, 1, 1)
 	require.NotNil(t, repl)
 	t.Cleanup(func() {
@@ -1675,11 +1844,10 @@ func TestReplicaFileWriteDelete(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, r.GetDigest().GetHash(), testdigest.ReadDigestAndClose(t, readCloser).GetHash())
 	}
-	// Delete the file.
-	{
-		key, err := fs.PebbleKey(fileRecord)
-		require.NoError(t, err)
-		fileMetadataKey, err := key.Bytes(filestore.Version5)
+	// Delete the file twice. The second delete finds nothing, and still
+	// succeeds.
+	for _, wantMissing := range []bool{false, true} {
+		fileMetadataKey, err := filestore.RaftKey(fileRecord)
 		require.NoError(t, err)
 
 		entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{
@@ -1689,6 +1857,9 @@ func TestReplicaFileWriteDelete(t *testing.T) {
 		deleteRsp, err := repl.Update(entries)
 		require.NoError(t, err)
 		require.Equal(t, 1, len(deleteRsp))
+		rsp, err := rbuilder.NewBatchResponse(deleteRsp[0].Result.Data).DeleteResponse(0)
+		require.NoError(t, err)
+		require.Equal(t, wantMissing, rsp.GetMissing())
 	}
 	// Verify that the file is no longer readable and reading it returns a
 	// NotFoundError.
@@ -1697,6 +1868,30 @@ func TestReplicaFileWriteDelete(t *testing.T) {
 		require.NotNil(t, err)
 		require.True(t, status.IsNotFoundError(err), err)
 	}
+}
+
+func TestDeleteOutOfRange(t *testing.T) {
+	repl, em := openTestReplica(t)
+	records, recordKeys := testRecords(t, 1)
+	fr, key := records[0], recordKeys[0]
+	applyRequests(t, em, repl, setRequest(fr, key, 1 /*=atimeUsec*/))
+
+	// Update the range to end right before the key.
+	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+		Start:      keys.Key{constants.UnsplittableMaxByte},
+		End:        key,
+		RangeId:    1,
+		Generation: 2,
+	})
+
+	rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{Key: key}))})
+	require.NoError(t, err)
+	_, err = rbuilder.NewBatchResponse(rsp[0].Result.Data).DeleteResponse(0)
+	require.True(t, status.IsOutOfRangeError(err), "got %v", err)
+
+	// The record is still there.
+	_, err = directRead(t, repl, key)
+	require.NoError(t, err)
 }
 
 func TestFileWriteAndFind(t *testing.T) {
@@ -1739,11 +1934,7 @@ func TestFileWriteAndFind(t *testing.T) {
 		LastAccessUsec:  now,
 	}
 
-	fs := filestore.New()
-
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	// Write the record.
@@ -1805,10 +1996,7 @@ func TestFileFindZeroLengthReportsAbsent(t *testing.T) {
 		LastAccessUsec:  time.Now().UnixMicro(),
 	}
 
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.SetRequest{
@@ -1845,11 +2033,8 @@ func TestFileFindMissingAndInline(t *testing.T) {
 	em := newEntryMaker(t)
 	writeDefaultRangeDescriptor(t, em, repl.Replica)
 
-	fs := filestore.New()
 	fileMetadataKey := func(fileRecord *sgpb.FileRecord) []byte {
-		key, err := fs.PebbleKey(fileRecord)
-		require.NoError(t, err)
-		keyBytes, err := key.Bytes(filestore.Version5)
+		keyBytes, err := filestore.RaftKey(fileRecord)
 		require.NoError(t, err)
 		return keyBytes
 	}
@@ -1929,7 +2114,6 @@ func benchmarkFind(b *testing.B, digestSizeBytes int64, gcs bool, present bool) 
 	em := newEntryMaker(b)
 	writeDefaultRangeDescriptor(b, em, repl.Replica)
 
-	fs := filestore.New()
 	now := time.Now().UnixMicro()
 	batch := rbuilder.NewBatchBuilder()
 	numRecords := 100
@@ -1944,9 +2128,7 @@ func benchmarkFind(b *testing.B, digestSizeBytes int64, gcs bool, present bool) 
 			Digest:         r.GetDigest(),
 			DigestFunction: repb.DigestFunction_SHA256,
 		}
-		key, err := fs.PebbleKey(fileRecord)
-		require.NoError(b, err)
-		fileMetadataKey, err := key.Bytes(filestore.Version5)
+		fileMetadataKey, err := filestore.RaftKey(fileRecord)
 		require.NoError(b, err)
 		batch.Add(&rfpb.FindRequest{Key: fileMetadataKey})
 		if !present {
@@ -2042,6 +2224,59 @@ func TestUsage(t *testing.T) {
 		ru, err := repl.Usage()
 		require.NoError(t, err)
 		require.InDelta(t, 1100, ru.GetEstimatedDiskBytesUsed(), 500.0)
+	}
+}
+
+func TestFindSplitPoint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The size of each record's data, in key order.
+		recordSizes []int
+		// The range should be split at this record's key.
+		wantRecord int
+		wantErr    bool
+	}{
+		{name: "equal records", recordSizes: []int{100, 100, 100, 100, 100, 100, 100, 100, 100, 100}, wantRecord: 5},
+		{name: "two records", recordSizes: []int{100, 100}, wantRecord: 1},
+		{name: "large first record", recordSizes: []int{5000, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100}, wantRecord: 1},
+		{name: "no key between 20% and 80%", recordSizes: []int{20000, 100, 100, 100}, wantErr: true},
+		{name: "one record", recordSizes: []int{100}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repl, em := openTestReplica(t)
+			var recordKeys [][]byte
+			var reqs []proto.Message
+			for i, size := range tc.recordSizes {
+				fr := &sgpb.FileRecord{
+					Isolation: &sgpb.Isolation{
+						CacheType:   rspb.CacheType_CAS,
+						PartitionId: defaultPartition,
+						GroupId:     "GR1",
+					},
+					Digest:         &repb.Digest{Hash: fmt.Sprintf("%064x", i+1), SizeBytes: int64(size)},
+					DigestFunction: repb.DigestFunction_SHA256,
+				}
+				key, err := filestore.RaftKey(fr)
+				require.NoError(t, err)
+				recordKeys = append(recordKeys, key)
+				req := setRequest(fr, key, 1 /*=atimeUsec*/)
+				req.FileMetadata.StorageMetadata.InlineMetadata.Data = make([]byte, size)
+				reqs = append(reqs, req)
+			}
+			applyRequests(t, em, repl, reqs...)
+
+			buf, err := rbuilder.NewBatchBuilder().Add(&rfpb.FindSplitPointRequest{}).ToBuf()
+			require.NoError(t, err)
+			rspBuf, err := repl.Lookup(buf)
+			require.NoError(t, err)
+			rsp, err := rbuilder.NewBatchResponse(rspBuf).FindSplitPointResponse(0)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, string(recordKeys[tc.wantRecord]), string(rsp.GetSplitKey()))
+		})
 	}
 }
 
@@ -3204,10 +3439,7 @@ func TestUpdateATime(t *testing.T) {
 		LastAccessUsec: initialATime,
 	}
 
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	// Write the initial file metadata
@@ -3305,10 +3537,7 @@ func TestUpdateATimeGCSCustomTime(t *testing.T) {
 		LastAccessUsec: int64(1_000_000),
 	}
 
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.SetRequest{
@@ -3377,4 +3606,109 @@ func TestUpdateATimeGCSCustomTime(t *testing.T) {
 		require.Equal(t, int64(4_000_000), gotMd.GetLastAccessUsec(), "atime should not move backwards")
 		require.Equal(t, int64(5_000_000), gotMd.GetStorageMetadata().GetGcsMetadata().GetLastCustomTimeUsec(), "custom time should be recorded even when the atime is stale")
 	}
+}
+
+// applyRequests applies the requests to the replica as one batch and requires
+// them all to succeed.
+func applyRequests(t testing.TB, em *entryMaker, repl *testutil.TestingReplica, reqs ...proto.Message) {
+	batch := rbuilder.NewBatchBuilder()
+	for _, req := range reqs {
+		batch.Add(req)
+	}
+	rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(batch)})
+	require.NoError(t, err)
+	require.NoError(t, rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError())
+}
+
+// readAtimeIndex returns the default partition's atime-index entries as
+// atime->fileKey.
+func readAtimeIndex(t testing.TB, repl *testutil.TestingReplica) map[int64]string {
+	start, end := keys.AtimeIndexPartitionRange(defaultPartition)
+	iter, err := repl.DB().NewIter(&pebble.IterOptions{LowerBound: start, UpperBound: end})
+	require.NoError(t, err)
+	defer iter.Close()
+	entries := map[int64]string{}
+	for valid := iter.First(); valid; valid = iter.Next() {
+		_, atime, fileKey, err := keys.ParseAtimeIndexKey(iter.Key())
+		require.NoError(t, err)
+		entries[atime] = string(fileKey)
+	}
+	return entries
+}
+
+func TestAtimeIndexMaintenance(t *testing.T) {
+	repl, em := openTestReplica(t)
+	records, recordKeys := testRecords(t, 1)
+	fr, key := records[0], recordKeys[0]
+	entryAt := func(atimeUsec int64) map[int64]string {
+		return map[int64]string{atimeUsec: string(key)}
+	}
+
+	const t0, t1, t2 = int64(1_000_000), int64(2_000_000), int64(3_000_000)
+	for _, step := range []struct {
+		name string
+		req  proto.Message
+		want map[int64]string
+	}{
+		{"Set adds an entry", setRequest(fr, key, t0), entryAt(t0)},
+		{"an overwriting Set moves it", setRequest(fr, key, t1), entryAt(t1)},
+		{"UpdateAtime moves it", &rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: t2}, entryAt(t2)},
+		{"a backwards UpdateAtime changes nothing", &rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: t1}, entryAt(t2)},
+		{"Delete removes it", &rfpb.DeleteRequest{Key: key}, map[int64]string{}},
+	} {
+		applyRequests(t, em, repl, step.req)
+		require.Equal(t, step.want, readAtimeIndex(t, repl), step.name)
+	}
+}
+
+// The atime index is not part of a snapshot. Recovering from one indexes the
+// snapshot's records and drops the entries of the records it replaces.
+func TestAtimeIndexSnapshotRestore(t *testing.T) {
+	records, recordKeys := testRecords(t, 1)
+	fr, key := records[0], recordKeys[0]
+	const staleAtime, snapshotAtime = int64(1_000_000), int64(2_000_000)
+
+	src, em := openTestReplica(t)
+	applyRequests(t, em, src, setRequest(fr, key, snapshotAtime))
+	snapI, err := src.PrepareSnapshot()
+	require.NoError(t, err)
+	snap := &bytes.Buffer{}
+	require.NoError(t, src.SaveSnapshot(snapI, snap, nil /*=quitChan*/))
+
+	// The recovering replica holds an older copy of the record.
+	dst, em := openTestReplica(t)
+	applyRequests(t, em, dst, setRequest(fr, key, staleAtime))
+
+	require.NoError(t, dst.RecoverFromSnapshot(snap, nil /*=quitChan*/))
+	require.Equal(t, map[int64]string{snapshotAtime: string(key)}, readAtimeIndex(t, dst))
+}
+
+func TestDeleteRangeDataAndAtimeIndexEntries(t *testing.T) {
+	// Commit a chunk every few records.
+	prev := replica.TestingSetAtimeIndexCleanupCommitSizeBytes(256)
+	t.Cleanup(func() { replica.TestingSetAtimeIndexCleanupCommitSizeBytes(prev) })
+
+	repl, em := openTestReplica(t)
+	const n = 10
+	records, recordKeys := testRecords(t, n)
+	atime := func(i int) int64 { return int64(1_000_000 + i) }
+	reqs := make([]proto.Message, n)
+	for i := range n {
+		reqs[i] = setRequest(records[i], recordKeys[i], atime(i))
+	}
+	applyRequests(t, em, repl, reqs...)
+
+	// Delete all but the first and last record.
+	err := replica.DeleteRangeDataAndAtimeIndexEntries(repl.DB(), recordKeys[1], recordKeys[n-1], pebble.NoSync)
+	require.NoError(t, err)
+
+	iter, err := repl.DB().NewIter(&pebble.IterOptions{LowerBound: recordKeys[1], UpperBound: recordKeys[n-1]})
+	require.NoError(t, err)
+	defer iter.Close()
+	require.False(t, iter.First(), "records left in the deleted span")
+	require.Equal(t, 2, countPresentKeys(t, repl, [][]byte{recordKeys[0], recordKeys[n-1]}))
+	require.Equal(t, map[int64]string{
+		atime(0):     string(recordKeys[0]),
+		atime(n - 1): string(recordKeys[n-1]),
+	}, readAtimeIndex(t, repl))
 }

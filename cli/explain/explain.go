@@ -8,10 +8,12 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"runtime"
 	"runtime/pprof"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
@@ -31,7 +33,6 @@ import (
 	bespb "github.com/buildbuddy-io/buildbuddy/proto/build_event_stream"
 	bbpb "github.com/buildbuddy-io/buildbuddy/proto/buildbuddy_service"
 	inpb "github.com/buildbuddy-io/buildbuddy/proto/invocation"
-	gocmp "github.com/google/go-cmp/cmp"
 )
 
 const (
@@ -466,6 +467,9 @@ func writeSingleDiff(w io.Writer, diff *spawn_diff.Diff) {
 	case *spawn_diff.Diff_ExecProperties:
 		_, _ = fmt.Fprintln(w, "  exec properties changed:")
 		writeDictDiff(w, d.ExecProperties)
+	case *spawn_diff.Diff_ActionDigest:
+		_, _ = fmt.Fprintln(w, "  action digest changed (cause not recorded in the execution log):")
+		_, _ = fmt.Fprintf(w, "    %s/%d -> %s/%d\n", d.ActionDigest.GetOld().GetHash(), d.ActionDigest.GetOld().GetSizeBytes(), d.ActionDigest.GetNew().GetHash(), d.ActionDigest.GetNew().GetSizeBytes())
 	case *spawn_diff.Diff_Args:
 		_, _ = fmt.Fprintln(w, "  args changed:")
 		writeListDiff(w, d.Args)
@@ -481,6 +485,14 @@ func writeSingleDiff(w io.Writer, diff *spawn_diff.Diff) {
 	case *spawn_diff.Diff_OutputContents:
 		_, _ = fmt.Fprintln(w, "  outputs changed (action is non-hermetic):")
 		writeFileSetDiff(w, d.OutputContents)
+	case *spawn_diff.Diff_Timeout:
+		_, _ = fmt.Fprintf(w, "  timeout changed: %s -> %s\n", d.Timeout.GetOld().AsDuration(), d.Timeout.GetNew().AsDuration())
+	case *spawn_diff.Diff_Remotable:
+		_, _ = fmt.Fprintf(w, "  remotable changed: %t -> %t\n", d.Remotable.GetOld(), d.Remotable.GetNew())
+	case *spawn_diff.Diff_Cacheable:
+		_, _ = fmt.Fprintf(w, "  cacheable changed: %t -> %t\n", d.Cacheable.GetOld(), d.Cacheable.GetNew())
+	case *spawn_diff.Diff_RemoteCacheable:
+		_, _ = fmt.Fprintf(w, "  remote cacheable changed: %t -> %t\n", d.RemoteCacheable.GetOld(), d.RemoteCacheable.GetNew())
 	case *spawn_diff.Diff_ExitCode:
 		_, _ = fmt.Fprintf(w, "  exit code changed (action is flaky): %d -> %d\n", d.ExitCode.Old, d.ExitCode.New)
 	default:
@@ -497,14 +509,69 @@ func writeStringSetDiff(w io.Writer, d *spawn_diff.StringSetDiff) {
 	}
 }
 
+// writeListDiff writes the differing elements on a single line, together with
+// the unchanged elements next to them. All other elements are shown as "...".
 func writeListDiff(w io.Writer, d *spawn_diff.ListDiff) {
-	lines := strings.Split(gocmp.Diff(d.Old, d.New), "\n")
-	for i, l := range lines {
-		_, _ = fmt.Fprintf(w, "    %s", l)
-		if i < len(lines)-1 {
-			_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintf(
+		w,
+		"    %s -> %s\n",
+		formatListExcerpt(d.Old, int(d.CommonPrefixLength), int(d.CommonSuffixLength)),
+		formatListExcerpt(d.New, int(d.CommonPrefixLength), int(d.CommonSuffixLength)),
+	)
+}
+
+// listDiffContext is the number of unchanged elements shown before and after
+// the changed elements of a list.
+const listDiffContext = 1
+
+// maxContextElementLength is the length above which an unchanged element is
+// shown as "..." even if it is next to a changed one, e.g. for the script of a
+// genrule.
+const maxContextElementLength = 100
+
+func formatListExcerpt(list []string, prefixLength, suffixLength int) string {
+	var parts []string
+	lastIsEllipsis := false
+	appendEllipsis := func() {
+		if !lastIsEllipsis {
+			parts = append(parts, "...")
+			lastIsEllipsis = true
 		}
 	}
+	start := max(prefixLength-listDiffContext, 0)
+	end := min(len(list)-suffixLength+listDiffContext, len(list))
+	if start > 0 {
+		appendEllipsis()
+	}
+	for i := start; i < end; i++ {
+		isContext := i < prefixLength || i >= len(list)-suffixLength
+		if isContext && len(list[i]) > maxContextElementLength {
+			appendEllipsis()
+		} else {
+			parts = append(parts, quoteListElement(list[i]))
+			lastIsEllipsis = false
+		}
+	}
+	if end < len(list) {
+		appendEllipsis()
+	}
+	if len(parts) == 0 {
+		return "(none)"
+	}
+	return strings.Join(parts, " ")
+}
+
+var plainListElement = regexp.MustCompile(`^[A-Za-z0-9_:\-,.%@/=+]+$`)
+
+// quoteListElement quotes the given element unless it consists only of
+// characters that can't be confused with the separators of a list diff. Quoted
+// elements are guaranteed to fit on a single line and not contain control
+// characters.
+func quoteListElement(s string) string {
+	if s != "..." && plainListElement.MatchString(s) {
+		return s
+	}
+	return strconv.Quote(s)
 }
 
 func writeDictDiff(w io.Writer, d *spawn_diff.DictDiff) {

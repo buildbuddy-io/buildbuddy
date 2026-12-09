@@ -140,7 +140,7 @@ func (s *workspaceService) SaveWorkspace(ctx context.Context, req *wspb.SaveWork
 			return nil, err
 		}
 	} else {
-		if s.env.GetCache().Set(ctx, resourceNameForWorkspace(ws.GetName()), protoBytes) != nil {
+		if err := s.env.GetCache().Set(ctx, resourceNameForWorkspace(ws.GetName()), protoBytes); err != nil {
 			return nil, err
 		}
 	}

@@ -67,6 +67,7 @@ import (
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
+	sipb "github.com/buildbuddy-io/buildbuddy/proto/stored_invocation"
 	flagd "github.com/open-feature/go-sdk-contrib/providers/flagd/pkg"
 	gstatus "google.golang.org/grpc/status"
 	tspb "google.golang.org/protobuf/types/known/timestamppb"
@@ -80,27 +81,31 @@ const (
 type schedulerServerMock struct {
 	interfaces.SchedulerService
 
-	canceledCount int
-	scheduleReqs  []*scpb.ScheduleTaskRequest
-	scheduleErr   error
+	mu               sync.Mutex
+	canceledCount    int
+	scheduleReqs     []*scpb.ScheduleTaskRequest
+	scheduleErr      error
+	emptyDefaultPool bool
 	// WatchTaskLiveness returns taskLost for every task. Tests close it to
 	// simulate the scheduler losing a task.
 	taskLost chan struct{}
 }
 
 func (s *schedulerServerMock) GetPoolInfo(_ context.Context, os, arch, requestedPool, originalPool, workflowID string, poolType platform.PoolType) (*interfaces.PoolInfo, error) {
+	isSelfHosted := poolType == platform.PoolTypeSelfHosted
 	groupID := sharedPoolGroupID
-	if poolType == platform.PoolTypeSelfHosted {
+	if isSelfHosted {
 		groupID = selfHostedPoolGroupID
 	}
 
 	effectivePool := requestedPool
-	if effectivePool == "" {
+	if effectivePool == "" && !s.emptyDefaultPool {
 		effectivePool = "default-pool"
 	}
 	return &interfaces.PoolInfo{
 		GroupID:      groupID,
-		IsSelfHosted: poolType == platform.PoolTypeSelfHosted,
+		IsShared:     !isSelfHosted,
+		IsSelfHosted: isSelfHosted,
 		Name:         effectivePool,
 	}, nil
 }
@@ -109,11 +114,19 @@ func (s *schedulerServerMock) GetSharedExecutorPoolGroupID() string {
 }
 
 func (s *schedulerServerMock) ScheduleTask(ctx context.Context, req *scpb.ScheduleTaskRequest) (*scpb.ScheduleTaskResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.scheduleReqs = append(s.scheduleReqs, req)
 	if s.scheduleErr != nil {
 		return nil, s.scheduleErr
 	}
 	return &scpb.ScheduleTaskResponse{}, nil
+}
+
+func (s *schedulerServerMock) getScheduleReqs() []*scpb.ScheduleTaskRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.scheduleReqs)
 }
 
 func (s *schedulerServerMock) AuthorizeTaskWrites(ctx context.Context, taskID string) error {
@@ -154,6 +167,28 @@ type secretServiceMock struct {
 
 func (s *secretServiceMock) GetSecretEnvVars(ctx context.Context, groupID string, secretNames ...string) ([]*repb.Command_EnvironmentVariable, error) {
 	return s.envVars, nil
+}
+
+type fakeOLAPDBHandle struct {
+	interfaces.OLAPDBHandle
+
+	mu         sync.Mutex
+	executions []*repb.StoredExecution
+}
+
+func (f *fakeOLAPDBHandle) FlushExecutionStats(_ context.Context, _ *sipb.StoredInvocation, executions []*repb.StoredExecution) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range executions {
+		f.executions = append(f.executions, e.CloneVT())
+	}
+	return nil
+}
+
+func (f *fakeOLAPDBHandle) FlushedExecutions() []*repb.StoredExecution {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.executions)
 }
 
 func setupEnvWithClock(t *testing.T, clock clockwork.Clock) (*testenv.TestEnv, *grpc.ClientConn, *testredis.Handle) {
@@ -1221,7 +1256,7 @@ func testExecuteAndPublishOperation(t *testing.T, test publishTest) {
 	})
 	require.NoError(t, err)
 	for k, v := range test.platformOverrides {
-		clientCtx = metadata.AppendToOutgoingContext(clientCtx, "x-buildbuddy-platform."+k, v)
+		clientCtx = metadata.AppendToOutgoingContext(clientCtx, "x-buildbuddy-platform", k+"="+v)
 	}
 	platformProperties := []*repb.Platform_Property{
 		{Name: "EstimatedFreeDiskBytes", Value: "1000"},
@@ -1353,6 +1388,7 @@ func testExecuteAndPublishOperation(t *testing.T, test publishTest) {
 			VmDnsWaitDurationUsec:   4002,
 			VmExecInitDurationUsec:  4003,
 			VmExecDialDurationUsec:  4004,
+			GuestKernelImageHash:    "test-guest-kernel-image-hash",
 		}
 		aux.ExperimentFlags = []*expb.EvaluatedFlag{
 			{Name: "executor.foo_experiment", Variant: "treatment", Value: &expb.EvaluatedFlag_BoolValue{BoolValue: true}},
@@ -1619,6 +1655,7 @@ func testExecuteAndPublishOperation(t *testing.T, test publishTest) {
 		expectedExecution.VmDnsWaitDurationUsec = 4002
 		expectedExecution.VmExecInitDurationUsec = 4003
 		expectedExecution.VmExecDialDurationUsec = 4004
+		expectedExecution.GuestKernelImageHash = "test-guest-kernel-image-hash"
 		expectedExecution.ExperimentVariants = map[string]string{"executor.foo_experiment": "treatment"}
 	}
 	require.Empty(t, cmp.Diff(
@@ -2254,7 +2291,7 @@ func testPublishOperationSecondCompletedCarriesSnapshotStats(t *testing.T, flush
 	assert.Equal(t, (5 * time.Second).Microseconds(), foundExecutorUsage.Counts.LinuxExecutionDurationUsec)
 
 	// OLAP snapshot bytes are only recorded when the snapshot fields actually
-	// reach the StoredExecution that updateUsageFromStoredExecution reads.
+	// reach the StoredExecution that updateUsageAndQuotaFromStoredExecution reads.
 	// That only happens on the flushAfterCleanup path; on the legacy path
 	// the second COMPLETED is dropped before the OLAP flush runs.
 	var foundRemoteSnapshotBytes, foundLocalSnapshotBytes int64
@@ -3209,18 +3246,27 @@ func TestRedactCachedExecuteResponse(t *testing.T) {
 	}
 }
 
-// fakeQuotaManager reports the configured namespaces as over quota and
-// records all usage charged to it.
+// fakeQuotaManager records usage and rejects requests once a configured limit
+// is exceeded. Individual namespaces can also be marked exhausted up front.
 type fakeQuotaManager struct {
 	mu           sync.Mutex
 	exhausted    map[string]bool
 	recorded     map[string]int64
 	allowForced  map[string]bool
 	recordForced map[string]bool
+	limits       map[string]int64
+	calls        map[string]int
 }
 
 func newFakeQuotaManager(exhausted ...string) *fakeQuotaManager {
-	qm := &fakeQuotaManager{exhausted: map[string]bool{}, recorded: map[string]int64{}, allowForced: map[string]bool{}, recordForced: map[string]bool{}}
+	qm := &fakeQuotaManager{
+		exhausted:    map[string]bool{},
+		recorded:     map[string]int64{},
+		allowForced:  map[string]bool{},
+		recordForced: map[string]bool{},
+		limits:       map[string]int64{},
+		calls:        map[string]int{},
+	}
 	for _, ns := range exhausted {
 		qm.exhausted[ns] = true
 	}
@@ -3242,6 +3288,10 @@ func (qm *fakeQuotaManager) RecordUsage(ctx context.Context, namespace string, q
 	defer qm.mu.Unlock()
 	qm.recordForced[namespace] = force
 	qm.recorded[namespace] += quantity
+	qm.calls[namespace]++
+	if limit, ok := qm.limits[namespace]; ok && qm.recorded[namespace] > limit {
+		qm.exhausted[namespace] = true
+	}
 	return !qm.exhausted[namespace], nil
 }
 
@@ -3261,10 +3311,228 @@ func (qm *fakeQuotaManager) Forced(namespace string) (allow, record bool) {
 	return qm.allowForced[namespace], qm.recordForced[namespace]
 }
 
+func (qm *fakeQuotaManager) RecordCount(namespace string) int {
+	qm.mu.Lock()
+	defer qm.mu.Unlock()
+	return qm.calls[namespace]
+}
+
 var (
-	localSnapshotQuotaKey  = quota.GetSKUKey(sku.RemoteExecutionExecuteLocalSnapshotSavedBytes)
-	remoteSnapshotQuotaKey = quota.GetSKUKey(sku.RemoteExecutionExecuteRemoteSnapshotSavedBytes)
+	localSnapshotQuotaKey   = quota.GetSKUKey(sku.RemoteExecutionExecuteLocalSnapshotSavedBytes)
+	remoteSnapshotQuotaKey  = quota.GetSKUKey(sku.RemoteExecutionExecuteRemoteSnapshotSavedBytes)
+	workflowComputeQuotaKey = quota.RemoteRunnerComputeNamespace
 )
+
+func TestExecute_ComputeQuota(t *testing.T) {
+	const quotaNanos = int64(10 * time.Second)
+	cpuQuotaKey := quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)
+	for _, tc := range []struct {
+		name                 string
+		isRemoteRunner       bool
+		secondIsRemoteRunner bool
+		executionDuration    time.Duration
+		pauseDuration        time.Duration
+		cpuNanos             int64
+		props                map[string]string
+		firstSelfHosted      bool
+		secondSelfHosted     bool
+		wantComputeNanos     int64
+		wantCPUNanos         int64
+		wantSecondRejected   bool
+	}{
+		{
+			name: "runner execution fits but pause exceeds quota", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 4 * time.Second, pauseDuration: 2 * time.Second,
+			wantComputeNanos: int64(12 * time.Second), wantSecondRejected: true,
+		},
+		{
+			name: "runner execution alone exceeds quota", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 6 * time.Second,
+			wantComputeNanos:  int64(12 * time.Second), wantSecondRejected: true,
+		},
+		{
+			name: "execution and pause stay within quota", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 2 * time.Second, pauseDuration: 2 * time.Second,
+			wantComputeNanos: int64(8 * time.Second),
+		},
+		{
+			name: "execution and pause exactly reach quota", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 3 * time.Second, pauseDuration: 2 * time.Second,
+			wantComputeNanos: int64(10 * time.Second),
+		},
+		{
+			name: "memory determines compute units", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 2 * time.Second, pauseDuration: time.Second,
+			props:            map[string]string{"EstimatedMemory": "10GiB"},
+			wantComputeNanos: int64(12 * time.Second), wantSecondRejected: true,
+		},
+		{
+			name: "CPU request determines compute units", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 2 * time.Second, pauseDuration: time.Second,
+			props:            map[string]string{"EstimatedCPU": "4"},
+			wantComputeNanos: int64(12 * time.Second), wantSecondRejected: true,
+		},
+		{
+			name: "self hosted usage does not exhaust quota", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 6 * time.Second, pauseDuration: 2 * time.Second,
+			firstSelfHosted:    true,
+			wantSecondRejected: false,
+		},
+		{
+			name: "self hosted runner allowed after hosted quota exhausted", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 6 * time.Second, pauseDuration: 2 * time.Second,
+			secondSelfHosted: true, wantComputeNanos: int64(16 * time.Second),
+			wantSecondRejected: false,
+		},
+		{
+			name:                 "RBE CPU usage exceeds quota",
+			isRemoteRunner:       false,
+			secondIsRemoteRunner: false,
+			executionDuration:    6 * time.Second, cpuNanos: int64(12 * time.Second),
+			wantCPUNanos:       int64(12 * time.Second),
+			wantSecondRejected: true,
+		},
+		{
+			name:                 "RBE quota uses CPU time without pause",
+			isRemoteRunner:       false,
+			secondIsRemoteRunner: false,
+			executionDuration:    6 * time.Second, pauseDuration: 10 * time.Second, cpuNanos: int64(8 * time.Second),
+			wantCPUNanos: int64(8 * time.Second),
+		},
+		{
+			name:                 "RBE allowed after runner compute quota exhausted",
+			isRemoteRunner:       true,
+			secondIsRemoteRunner: false,
+			executionDuration:    6 * time.Second, wantComputeNanos: int64(12 * time.Second),
+			wantSecondRejected: false,
+		},
+		{
+			name:                 "runner allowed after RBE CPU quota exhausted",
+			isRemoteRunner:       false,
+			secondIsRemoteRunner: true,
+			executionDuration:    6 * time.Second, cpuNanos: int64(12 * time.Second), wantCPUNanos: int64(12 * time.Second),
+			wantSecondRejected: false,
+		},
+		{
+			name: "runner uses fixed compute rather than actual CPU time", isRemoteRunner: true, secondIsRemoteRunner: true,
+			executionDuration: 2 * time.Second, pauseDuration: 2 * time.Second, cpuNanos: int64(20 * time.Second),
+			wantComputeNanos: int64(8 * time.Second),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "app.enable_write_executions_to_olap_db", true)
+			flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
+			env, conn, _ := setupEnv(t)
+			configureExperiments(t, env, map[string]bool{"remote_execution.flush_executions_after_cleanup": true})
+			qm := newFakeQuotaManager()
+			qm.limits[workflowComputeQuotaKey] = quotaNanos
+			qm.limits[cpuQuotaKey] = quotaNanos
+			env.SetQuotaManager(qm)
+			client := repb.NewExecutionClient(conn)
+			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "US1")
+			require.NoError(t, err)
+
+			for run := range 2 {
+				isRemoteRunner, selfHosted := tc.isRemoteRunner, tc.firstSelfHosted
+				if run == 1 {
+					isRemoteRunner = tc.secondIsRemoteRunner
+					selfHosted = tc.secondSelfHosted
+				}
+				invocationID := uuid.NewString()
+				clientCtx, err := bazel_request.WithRequestMetadata(ctx, &repb.RequestMetadata{
+					ToolInvocationId: invocationID,
+				})
+				require.NoError(t, err)
+				props := &repb.Platform{Properties: []*repb.Platform_Property{
+					{Name: "EstimatedComputeUnits", Value: "2"},
+					{Name: "workload-isolation-type", Value: "firecracker"},
+					{Name: "pool", Value: "test-pool"},
+				}}
+				for name, value := range tc.props {
+					platform.SetValue(props, name, value)
+				}
+				if selfHosted {
+					platform.SetValue(props, platform.UseSelfHostedExecutorsPropertyName, "true")
+				}
+				command := "run"
+				if isRemoteRunner {
+					command = "./" + platform.CIRunnerExecutableBaseName
+				}
+				arn := uploadActionWithCommand(clientCtx, t, env, "", repb.DigestFunction_SHA256,
+					&repb.Action{DoNotCache: true, Platform: props},
+					&repb.Command{Arguments: []string{command, invocationID}})
+				execStream, err := client.Execute(clientCtx, &repb.ExecuteRequest{
+					ActionDigest: arn.GetDigest(), DigestFunction: arn.GetDigestFunction(), SkipCacheLookup: true,
+				})
+				require.NoError(t, err)
+				require.NoError(t, execStream.CloseSend())
+				op, err := execStream.Recv()
+				if run == 1 && tc.wantSecondRejected {
+					require.True(t, status.IsResourceExhaustedError(err), "expected the second execution to be rejected: %v", err)
+					require.Len(t, env.GetSchedulerService().(*schedulerServerMock).scheduleReqs, 1)
+					failed, err := env.GetExecutionCollector().GetExecutions(ctx, invocationID, 0, -1)
+					require.NoError(t, err)
+					require.Len(t, failed, 1, "quota errors must be recorded for the invocation UI")
+					assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), failed[0].GetStage())
+					assert.Equal(t, int32(codes.ResourceExhausted), failed[0].GetStatusCode())
+					assert.Contains(t, failed[0].GetStatusMessage(), "quota exceeded")
+					assert.Equal(t, tc.wantComputeNanos, qm.Recorded(workflowComputeQuotaKey))
+					assert.Equal(t, tc.wantCPUNanos, qm.Recorded(cpuQuotaKey))
+					continue
+				}
+				require.NoError(t, err, "execution %d should be accepted", run+1)
+				taskID := op.GetName()
+				executorGroupID := sharedPoolGroupID
+				if selfHosted {
+					executorGroupID = selfHostedPoolGroupID
+				}
+				aux, err := anypb.New(&espb.ExecutionAuxiliaryMetadata{
+					IsolationType:      "firecracker",
+					SchedulingMetadata: &scpb.SchedulingMetadata{ExecutorGroupId: executorGroupID, Pool: "test-pool"},
+				})
+				require.NoError(t, err)
+				start := time.Unix(100, 0)
+				completed, err := operation.Assemble(taskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+					Result: &repb.ActionResult{ExecutionMetadata: &repb.ExecutedActionMetadata{
+						WorkerStartTimestamp: tspb.New(start), WorkerCompletedTimestamp: tspb.New(start.Add(tc.executionDuration)),
+						AuxiliaryMetadata: []*anypb.Any{aux}, UsageStats: &repb.UsageStats{CpuNanos: tc.cpuNanos},
+					}},
+				})
+				require.NoError(t, err)
+				executorCtx := metadata.AppendToOutgoingContext(clientCtx, usageutil.ClientHeaderName, "executor")
+				publishStream, err := client.PublishOperation(executorCtx)
+				require.NoError(t, err)
+				require.NoError(t, publishStream.Send(completed))
+				pauseStats, err := anypb.New(&espb.PostCompletionStats{PauseDurationUsec: tc.pauseDuration.Microseconds()})
+				require.NoError(t, err)
+				paused, err := operation.Assemble(taskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+					Result: &repb.ActionResult{ExecutionMetadata: &repb.ExecutedActionMetadata{AuxiliaryMetadata: []*anypb.Any{pauseStats}}},
+				})
+				require.NoError(t, err)
+				require.NoError(t, publishStream.Send(paused))
+				_, err = publishStream.CloseAndRecv()
+				require.NoError(t, err)
+				for {
+					result, err := execStream.Recv()
+					if err == io.EOF {
+						break
+					}
+					require.NoError(t, err, "an accepted execution must finish even if it exceeds quota")
+					if operation.ExtractStage(result) == repb.ExecutionStage_COMPLETED {
+						assert.Zero(t, operation.ExtractExecuteResponse(result).GetStatus().GetCode())
+					}
+				}
+				if run == 0 {
+					assert.Equal(t, tc.wantComputeNanos, qm.Recorded(workflowComputeQuotaKey))
+					assert.Equal(t, tc.wantCPUNanos, qm.Recorded(cpuQuotaKey))
+					if tc.wantComputeNanos > 0 {
+						assert.Equal(t, 1, qm.RecordCount(workflowComputeQuotaKey), "execution and pause must be charged in one call")
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestDispatch_SnapshotSaveQuotaOverridesUserProperties(t *testing.T) {
 	for _, tc := range []struct {
@@ -3285,8 +3553,8 @@ func TestDispatch_SnapshotSaveQuotaOverridesUserProperties(t *testing.T) {
 			// The user tries to opt back into snapshot saves via both the
 			// action platform and remote header overrides.
 			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
-				platform.OverrideHeaderPrefix+platform.SkipLocalSnapshotSavePropertyName, "false",
-				platform.OverrideHeaderPrefix+platform.SkipRemoteSnapshotSavePropertyName, "false",
+				platform.OverrideHeader, platform.SkipLocalSnapshotSavePropertyName+"=false",
+				platform.OverrideHeader, platform.SkipRemoteSnapshotSavePropertyName+"=false",
 			))
 			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
 			require.NoError(t, err)
@@ -3435,4 +3703,360 @@ func TestPublishOperation_RecordsSnapshotSaveQuotaUsage(t *testing.T) {
 			assert.Equal(t, tc.wantForce && !tc.reconnect && tc.wantLocalBytesRecorded > 0, recordForced)
 		})
 	}
+}
+
+func TestTeeExecution_IsolatedFromActionCacheSizerAndUsage(t *testing.T) {
+	for _, flushAfterCleanup := range []bool{false, true} {
+		name := "FlushOnComplete"
+		if flushAfterCleanup {
+			name = "FlushAfterCleanup"
+		}
+		t.Run(name, func(t *testing.T) {
+			const (
+				originalInstanceName = "prod-instance"
+				teePrefix            = "tee-prefix-"
+				teeSuffix            = "lab"
+				teeInstanceName      = teePrefix + teeSuffix
+				teePool              = "isolation-lab"
+			)
+			flags.Set(t, "remote_execution.tee_instance_name_prefix", teePrefix)
+			flags.Set(t, "remote_execution.use_measured_task_sizes", true)
+			flags.Set(t, "app.enable_write_executions_to_olap_db", true)
+			flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
+
+			env, conn, _ := setupEnv(t)
+			sched := env.GetSchedulerService().(*schedulerServerMock)
+			sched.emptyDefaultPool = true
+			qm := newFakeQuotaManager()
+			env.SetQuotaManager(qm)
+			olapDB := &fakeOLAPDBHandle{}
+			env.SetOLAPDBHandle(olapDB)
+
+			testProvider := memprovider.NewInMemoryProvider(map[string]memprovider.InMemoryFlag{
+				"remote_execution.task_teeing": {
+					State:          memprovider.Enabled,
+					DefaultVariant: "lab",
+					Variants: map[string]any{
+						"lab": map[string]any{
+							"rate":          100.0,
+							"pool":          teePool,
+							"instance-name": teeSuffix,
+						},
+					},
+				},
+				"remote_execution.flush_executions_after_cleanup": {
+					State:          memprovider.Enabled,
+					DefaultVariant: "default",
+					Variants:       map[string]any{"default": flushAfterCleanup},
+				},
+			})
+			require.NoError(t, openfeature.SetProviderAndWait(testProvider))
+			fp, err := experiments.NewFlagProvider("test")
+			require.NoError(t, err)
+			env.SetExperimentFlagProvider(fp)
+
+			client := repb.NewExecutionClient(conn)
+			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "US1")
+			require.NoError(t, err)
+			invocationID := uuid.NewString()
+			clientCtx, err := bazel_request.WithRequestMetadata(ctx, &repb.RequestMetadata{
+				ToolInvocationId: invocationID,
+				TargetId:         "//some:target",
+				ActionMnemonic:   "TestRunner",
+			})
+			require.NoError(t, err)
+
+			cmd := &repb.Command{Arguments: []string{"echo", "hello"}}
+			arn := uploadActionWithCommand(clientCtx, t, env, originalInstanceName, repb.DigestFunction_SHA256, &repb.Action{}, cmd)
+
+			execCtx, cancelExec := context.WithCancel(clientCtx)
+			defer cancelExec()
+			executionClient, err := client.Execute(execCtx, &repb.ExecuteRequest{
+				InstanceName:   originalInstanceName,
+				ActionDigest:   arn.GetDigest(),
+				DigestFunction: arn.GetDigestFunction(),
+			})
+			require.NoError(t, err)
+			require.NoError(t, executionClient.CloseSend())
+			_, err = executionClient.Recv()
+			require.NoError(t, err)
+
+			// Wait for the background teeExecution goroutine to schedule the teed task.
+			var teedReq *scpb.ScheduleTaskRequest
+			require.Eventually(t, func() bool {
+				reqs := sched.getScheduleReqs()
+				if len(reqs) < 2 {
+					return false
+				}
+				teedReq = reqs[1]
+				return true
+			}, 5*time.Second, 10*time.Millisecond)
+
+			assert.Equal(t, teePool, teedReq.GetMetadata().GetPool())
+			teedTaskID := teedReq.GetTaskId()
+			teedRN, err := digest.ParseUploadResourceName(teedTaskID)
+			require.NoError(t, err)
+			assert.Equal(t, teeInstanceName, teedRN.GetInstanceName())
+
+			var teedTask repb.ExecutionTask
+			require.NoError(t, proto.Unmarshal(teedReq.GetSerializedTask(), &teedTask))
+			assert.Equal(t, teeInstanceName, teedTask.GetExecuteRequest().GetInstanceName())
+
+			// Publish completion (including post-completion snapshot stats) for the teed task.
+			executorCtx := metadata.AppendToOutgoingContext(clientCtx, usageutil.ClientHeaderName, "executor")
+			stream, err := client.PublishOperation(executorCtx)
+			require.NoError(t, err)
+
+			start := time.Unix(100, 0)
+			auxAny, err := anypb.New(&espb.ExecutionAuxiliaryMetadata{
+				PlatformOverrides: teedTask.GetPlatformOverrides(),
+				SchedulingMetadata: &scpb.SchedulingMetadata{
+					ExecutorGroupId: sharedPoolGroupID,
+					Pool:            teePool,
+				},
+			})
+			require.NoError(t, err)
+			completedOp, err := operation.Assemble(teedTaskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{
+					ExecutionMetadata: &repb.ExecutedActionMetadata{
+						QueuedTimestamp:          tspb.New(start),
+						WorkerStartTimestamp:     tspb.New(start.Add(time.Second)),
+						WorkerCompletedTimestamp: tspb.New(start.Add(6 * time.Second)),
+						UsageStats: &repb.UsageStats{
+							PeakMemoryBytes: 512_000_000,
+							CpuNanos:        5_000_000_000,
+						},
+						AuxiliaryMetadata: []*anypb.Any{auxAny},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, stream.Send(completedOp))
+
+			statsAny, err := anypb.New(&espb.PostCompletionStats{
+				FirecrackerPostExecStats: &espb.FirecrackerPostExecStats{
+					SnapshotSavedLocally:  true,
+					SnapshotSavedRemotely: true,
+					SnapshotSavedBytes:    12345,
+				},
+			})
+			require.NoError(t, err)
+			postExecOp, err := operation.Assemble(teedTaskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{
+					ExecutionMetadata: &repb.ExecutedActionMetadata{
+						AuxiliaryMetadata: []*anypb.Any{statsAny},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, stream.Send(postExecOp))
+			_, err = stream.CloseAndRecv()
+			require.NoError(t, err)
+
+			// Cancel the original Execute stream before assertions so it doesn't linger.
+			cancelExec()
+			for {
+				if _, err := executionClient.Recv(); err != nil {
+					break
+				}
+			}
+
+			// The teed result must populate the tee AC, not the real AC.
+			cacheCtx, err := prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+			require.NoError(t, err)
+			realAC := digest.NewACResourceName(arn.GetDigest(), originalInstanceName, arn.GetDigestFunction())
+			realCached, err := env.GetCache().Contains(cacheCtx, realAC.ToProto())
+			require.NoError(t, err)
+			assert.False(t, realCached, "teed execution must not populate the original action cache")
+
+			teeAC := digest.NewACResourceName(arn.GetDigest(), teeInstanceName, arn.GetDigestFunction())
+			teeCached, err := env.GetCache().Contains(cacheCtx, teeAC.ToProto())
+			require.NoError(t, err)
+			assert.True(t, teeCached, "teed execution should populate the tee action cache")
+
+			// Task sizer must not be updated by teed work.
+			assert.Nil(t, env.GetTaskSizer().Get(cacheCtx, cmd, &platform.Properties{}), "teed execution must not update task sizer")
+
+			// Execution usage and quota must not be recorded for teed work.
+			ut := env.GetUsageTracker().(*testusage.Tracker)
+			for _, u := range ut.Totals() {
+				assert.Zero(t, u.Counts.LinuxExecutionDurationUsec, "teed execution must not record execution duration usage")
+				assert.Zero(t, u.Counts.SelfHostedLinuxExecutionDurationUsec, "teed execution must not record self-hosted execution duration usage")
+				assert.Zero(t, u.Counts.CPUNanos, "teed execution must not record CPU usage")
+			}
+			for _, u := range ut.OLAPTotals() {
+				for _, execSKU := range []sku.SKU{
+					sku.RemoteExecutionExecuteWorkerCPUNanos,
+					sku.RemoteExecutionExecuteWorkerDurationNanos,
+					sku.RemoteExecutionExecuteWorkerMemoryGBNanos,
+					sku.RemoteExecutionExecuteFixedComputeNanos,
+					sku.RemoteExecutionExecuteFlexibleComputeNanos,
+					sku.RemoteExecutionExecuteLocalSnapshotSavedBytes,
+					sku.RemoteExecutionExecuteRemoteSnapshotSavedBytes,
+				} {
+					assert.Zero(t, u.Counts[execSKU], "teed execution must not record OLAP SKU %s", execSKU)
+				}
+			}
+			assert.Zero(t, qm.Recorded(quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)))
+			assert.Zero(t, qm.Recorded(localSnapshotQuotaKey))
+			assert.Zero(t, qm.Recorded(remoteSnapshotQuotaKey))
+
+			// Redis in-progress state should still be cleaned up.
+			_, err = env.GetExecutionCollector().GetInProgressExecution(ctx, teedTaskID)
+			assert.True(t, status.IsNotFoundError(err), "teed execution in-progress state should be cleaned up from redis, got err: %v", err)
+
+			// Teed execution should be flushed to ClickHouse under the shared
+			// executor group ID so it is not visible to customer queries.
+			flushed := olapDB.FlushedExecutions()
+			require.Len(t, flushed, 1)
+			assert.Equal(t, sharedPoolGroupID, flushed[0].GetGroupId())
+			assert.Empty(t, flushed[0].GetUserId())
+			assert.Equal(t, teedTaskID, flushed[0].GetExecutionId())
+			assert.Equal(t, teePool, flushed[0].GetEffectivePool())
+			assert.Equal(t, strings.ReplaceAll(invocationID, "-", ""), flushed[0].GetInvocationUuid())
+			if flushAfterCleanup {
+				assert.True(t, flushed[0].GetSnapshotSavedLocally())
+				assert.Equal(t, int64(12345), flushed[0].GetSnapshotSavedBytes())
+			}
+		})
+	}
+}
+
+func TestPublishOperation_RBECacheWrite(t *testing.T) {
+	newKeyUser := func(id, groupID string, caps ...capability.Capability) *testauth.TestUser {
+		u := testauth.User("", groupID)
+		u.APIKeyID = id
+		u.APIKeyOwnerGroupID = groupID
+		u.Capabilities = caps
+		u.GroupMemberships[0].Capabilities = caps
+		return u
+	}
+	users := map[string]interfaces.UserInfo{
+		"rbe-key":          apiKeyUser("AK_RBE", capability.Capability_CAS_WRITE, capability.Capability_RBE_CACHE_WRITE),
+		"rbe-and-exec-key": apiKeyUser("AK_RBE_EXEC", capability.Capability_CAS_WRITE, capability.Capability_RBE_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"cas-key":          apiKeyUser("AK_CAS", capability.Capability_CAS_WRITE),
+		"exec-key":         apiKeyUser("AK_EXEC", capability.Capability_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"shared-exec-key":  newKeyUser("AK_SHARED_EXEC", sharedPoolGroupID, capability.Capability_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"other-exec-key":   newKeyUser("AK_OTHER_EXEC", "GR2", capability.Capability_CACHE_WRITE, capability.Capability_REGISTER_EXECUTOR),
+		"non-exec-key":     apiKeyUser("AK_NON_EXEC", capability.Capability_CACHE_WRITE),
+	}
+
+	for _, tc := range []struct {
+		name            string
+		taskKey         string
+		executorAPIKeys []string
+		wantCached      bool
+	}{
+		{name: "RBE-only key with org executor key caches AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"exec-key"}, wantCached: true},
+		{name: "RBE-only key with shared executor key caches AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"shared-exec-key"}, wantCached: true},
+		{name: "RBE-only key with other org executor key does not cache AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"other-exec-key"}, wantCached: false},
+		{name: "RBE-only key with non-executor key does not cache AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"non-exec-key"}, wantCached: false},
+		{name: "RBE-only key without executor key does not cache AC entry", taskKey: "rbe-key", wantCached: false},
+		{name: "RBE-only key with multiple executor headers does not cache AC entry", taskKey: "rbe-key", executorAPIKeys: []string{"bogus-key", "exec-key"}, wantCached: false},
+		{name: "RBE+REGISTER_EXECUTOR key with invalid executor header does not cache AC entry", taskKey: "rbe-and-exec-key", executorAPIKeys: []string{"invalid-key"}, wantCached: false},
+		{name: "CAS-only key with org executor key does not cache AC entry", taskKey: "cas-key", executorAPIKeys: []string{"exec-key"}, wantCached: false},
+		{name: "CAS-only key with shared executor key does not cache AC entry", taskKey: "cas-key", executorAPIKeys: []string{"shared-exec-key"}, wantCached: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, conn, _ := setupEnv(t)
+			env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+			client := repb.NewExecutionClient(conn)
+
+			taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), tc.taskKey)
+			require.NoError(t, err)
+
+			arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
+			execStream, err := client.Execute(taskCtx, &repb.ExecuteRequest{
+				ActionDigest:   arn.GetDigest(),
+				DigestFunction: arn.GetDigestFunction(),
+			})
+			require.NoError(t, err)
+			require.NoError(t, execStream.CloseSend())
+			op, err := execStream.Recv()
+			require.NoError(t, err)
+			taskID := op.GetName()
+
+			publishCtx := taskCtx
+			for _, key := range tc.executorAPIKeys {
+				publishCtx = metadata.AppendToOutgoingContext(publishCtx, authutil.ExecutorAPIKeyHeader, key)
+			}
+			pubStream, err := client.PublishOperation(publishCtx)
+			require.NoError(t, err)
+			completedOp, err := operation.Assemble(taskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{ExitCode: 0},
+			})
+			require.NoError(t, err)
+			require.NoError(t, pubStream.Send(completedOp))
+			_, err = pubStream.CloseAndRecv()
+			require.NoError(t, err)
+
+			for {
+				_, err := execStream.Recv()
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+			}
+
+			acRN := digest.NewACResourceName(arn.GetDigest(), arn.GetInstanceName(), arn.GetDigestFunction())
+			_, err = cachetools.GetActionResult(taskCtx, env.GetActionCacheClient(), acRN)
+			if tc.wantCached {
+				require.NoError(t, err)
+				_, err = execution.GetCachedExecuteResponse(taskCtx, env.GetActionCacheClient(), taskID)
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got: %v", err)
+				_, err = execution.GetCachedExecuteResponse(taskCtx, env.GetActionCacheClient(), taskID)
+				require.True(t, status.IsNotFoundError(err), "expected no cached execute response, got: %v", err)
+			}
+		})
+	}
+
+	t.Run("direct ActionCache write with RBE-only key is dropped even with executor header", func(t *testing.T) {
+		env, _, _ := setupEnv(t)
+		env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+
+		taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), "rbe-key")
+		require.NoError(t, err)
+
+		arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
+		acRN := digest.NewACResourceName(arn.GetDigest(), arn.GetInstanceName(), arn.GetDigestFunction())
+
+		directCtx := metadata.AppendToOutgoingContext(taskCtx, authutil.ExecutorAPIKeyHeader, "exec-key")
+		require.NoError(t, cachetools.UploadActionResult(directCtx, env.GetActionCacheClient(), acRN, &repb.ActionResult{ExitCode: 0}))
+
+		_, err = cachetools.GetActionResult(taskCtx, env.GetActionCacheClient(), acRN)
+		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got: %v", err)
+	})
+
+	t.Run("RBE-only key rejects platform header overrides on cacheable actions", func(t *testing.T) {
+		env, conn, _ := setupEnv(t)
+		env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+		client := repb.NewExecutionClient(conn)
+
+		taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), "rbe-key")
+		require.NoError(t, err)
+
+		// Cacheable action with platform override header must be rejected.
+		arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
+		overrideCtx := metadata.AppendToOutgoingContext(taskCtx, platform.OverrideHeader, "container-image=docker://evil")
+		execStream, err := client.Execute(overrideCtx, &repb.ExecuteRequest{
+			ActionDigest:   arn.GetDigest(),
+			DigestFunction: arn.GetDigestFunction(),
+		})
+		require.NoError(t, err)
+		_, err = execStream.Recv()
+		require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDeniedError, got: %v", err)
+
+		// Uncacheable action (DoNotCache) with platform override header is still allowed.
+		uncacheableARN := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{DoNotCache: true}, &repb.Command{Arguments: []string{"test"}})
+		execStream, err = client.Execute(overrideCtx, &repb.ExecuteRequest{
+			ActionDigest:   uncacheableARN.GetDigest(),
+			DigestFunction: uncacheableARN.GetDigestFunction(),
+		})
+		require.NoError(t, err)
+		require.NoError(t, execStream.CloseSend())
+		_, err = execStream.Recv()
+		require.NoError(t, err)
+	})
 }

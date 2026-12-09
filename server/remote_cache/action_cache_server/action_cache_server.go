@@ -23,6 +23,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
+	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_compression"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
@@ -92,7 +93,7 @@ func checkFilesExist(ctx context.Context, cache interfaces.Cache, instanceName s
 	}
 	for _, d := range missing {
 		if d.GetSizeBytes() <= maxChunkSizeBytes {
-			return status.NotFoundErrorf("ActionResult output file %q not found in cache", digest.String(d))
+			return status.NotFoundErrorf("ActionResult blob %q not found in cache", digest.String(d))
 		}
 	}
 	checker := chunking.NewMissingChunkChecker(cache, repb.FindMissingBlobsRequest_AC_MISSING_CHUNK_VALIDATION)
@@ -102,14 +103,14 @@ func checkFilesExist(ctx context.Context, cache interfaces.Cache, instanceName s
 		eg.Go(func() error {
 			manifest, err := chunking.LoadManifest(egCtx, cache, d, instanceName, digestFunction)
 			if err != nil {
-				return status.WrapErrorf(err, "ActionResult output file %q: load chunk manifest", digest.String(d))
+				return status.WrapErrorf(err, "ActionResult blob %q: load chunk manifest", digest.String(d))
 			}
 			anyMissing, err := checker.AnyChunkMissing(egCtx, manifest)
 			if err != nil {
-				return status.WrapErrorf(err, "ActionResult output file %q: failed to check chunks", digest.String(d))
+				return status.WrapErrorf(err, "ActionResult blob %q: failed to check chunks", digest.String(d))
 			}
 			if anyMissing {
-				return status.NotFoundErrorf("ActionResult output file %q: missing chunks", digest.String(d))
+				return status.NotFoundErrorf("ActionResult blob %q: missing chunks", digest.String(d))
 			}
 			return nil
 		})
@@ -170,6 +171,8 @@ func ValidateActionResult(ctx context.Context, cache interfaces.Cache, remoteIns
 	for _, f := range r.OutputFiles {
 		appendDigest(f.GetDigest())
 	}
+	appendDigest(r.GetStdoutDigest())
+	appendDigest(r.GetStderrDigest())
 
 	g, gCtx := errgroup.WithContext(ctx)
 	chunkedTreeReadLimiter := semaphore.NewWeighted(chunkedTreeReadConcurrency)
@@ -296,6 +299,25 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 	return rsp, rsp.GetExecutionMetadata(), resultSizeBytes, nil
 }
 
+// Below this size, the fixed overhead of compression tends to make the
+// compressed contents larger than the original.
+const minInlinedBytesToCompress = 100
+
+// MaybeCompressInlinedOutputs compresses the GetActionResult response if
+// it contains enough inlined output file contents to make that worthwhile.
+//
+// REAPI doesn't support compression for inlined outputs, so this uses gRPC's
+// per-message compression instead.
+func MaybeCompressInlinedOutputs(ctx context.Context, ar *repb.ActionResult) {
+	inlinedBytes := int64(0)
+	for _, f := range ar.GetOutputFiles() {
+		inlinedBytes += int64(len(f.GetContents()))
+	}
+	if inlinedBytes >= minInlinedBytesToCompress {
+		grpc_compression.CompressResponse(ctx)
+	}
+}
+
 // Retrieve a cached execution result.
 //
 // Implementations SHOULD ensure that any blobs referenced from the
@@ -335,6 +357,7 @@ func (s *ActionCacheServer) GetActionResult(ctx context.Context, req *repb.GetAc
 	rsp, metadata, downloadSizeBytes, err := s.fetchActionResult(ctx, rn, req)
 	ht.SetExecutedActionMetadata(metadata)
 	if err == nil {
+		MaybeCompressInlinedOutputs(ctx, rsp)
 		if trackerErr := downloadTracker.CloseWithBytesTransferred(downloadSizeBytes, downloadSizeBytes, repb.Compressor_IDENTITY, "ac_server"); trackerErr != nil {
 			log.Debugf("GetActionResult: download tracker error: %s", trackerErr)
 		}

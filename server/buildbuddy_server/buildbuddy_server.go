@@ -1843,6 +1843,14 @@ func (s *BuildBuddyServer) GetExecutionNodes(ctx context.Context, req *scpb.GetE
 	return nil, status.UnimplementedError("Not implemented")
 }
 
+func (s *BuildBuddyServer) GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error) {
+	ss := s.env.GetSchedulerService()
+	if ss == nil {
+		return nil, status.UnimplementedError("Not implemented")
+	}
+	return ss.GetExecutor(ctx, req)
+}
+
 func (s *BuildBuddyServer) GetCacheProxies(ctx context.Context, req *cppb.GetCacheProxiesRequest) (*cppb.GetCacheProxiesResponse, error) {
 	cps := s.env.GetCacheProxyRegistryService()
 	if cps == nil {

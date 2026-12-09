@@ -37,7 +37,9 @@ import (
 const (
 	// Maximum number of entries in JWT -> Claims cache.
 	claimsCacheSize = 1_000
-	defaultJWTKey   = "set_the_jwt_in_config"
+	// Maximum number of entries in JWT -> ES256 copy cache.
+	es256CopiesCacheSize = 1_000
+	defaultJWTKey        = "set_the_jwt_in_config"
 
 	// The key the Claims are stored under in the context.
 	// If unset, the JWT can be used to reconstitute the claims.
@@ -474,20 +476,76 @@ func assembleES256JWT(token *jwt.Token) (string, error) {
 	return token.SignedString(es256PrivateKey)
 }
 
+// ES256Resigner re-signs JWTs with ES256. The resigned JWTs maintain the
+// same claims and expiration as the original JWT.
+//
+// ES256 signatures are randomized which would defeat JWT caching in
+// apps/proxies so we maintain an internal cache to return the same output
+// for the same input when possible.
+type ES256Resigner struct {
+	copies lru.LRU[string]
+}
+
+func NewES256Resigner() (*ES256Resigner, error) {
+	copies, err := lru.New(&lru.Config[string]{
+		MaxSize:    es256CopiesCacheSize,
+		SizeFn:     func(string) int64 { return 1 },
+		ThreadSafe: true,
+		Name:       "claims_es256_resigner",
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ES256Resigner{copies: copies}, nil
+}
+
+// Resign verifies the given JWT and returns a copy with the same claims and
+// expiration, signed with ES256.
+func (r *ES256Resigner) Resign(ctx context.Context, tokenString string) (string, error) {
+	if es256Copy, ok := r.copies.Get(tokenString); ok {
+		return es256Copy, nil
+	}
+	c, err := parseClaims(ctx, tokenString, DefaultKeyProvider)
+	if err != nil {
+		return "", err
+	}
+	es256Copy, err := AssembleJWT(c, jwt.SigningMethodES256)
+	if err != nil {
+		return "", err
+	}
+	r.copies.Add(tokenString, es256Copy)
+	return es256Copy, nil
+}
+
 // Returns a context containing auth state for the provided Claims and auth
 // error. Note that this function assembles a JWT out of the provided Claims
 // and sets that in the context as well, so it should only be used in cases
 // where that is necessary.
 func AuthContextWithJWT(ctx context.Context, c *Claims, err error) context.Context {
 	if err != nil {
+		ctx = context.WithValue(ctx, contextClaimsKey, nil)
+		ctx = context.WithValue(ctx, authutil.ContextTokenStringKey, nil)
 		return authutil.AuthContextWithError(ctx, err)
 	}
 	tokenString, err := AssembleJWT(c, jwt.SigningMethodHS256)
 	if err != nil {
-		return authutil.AuthContextWithError(ctx, err)
+		return AuthContextWithJWT(ctx, nil, err)
 	}
 	ctx = context.WithValue(ctx, authutil.ContextTokenStringKey, tokenString)
 	return AuthContext(ctx, c)
+}
+
+// WithCapability returns a context with cap added to the authenticated user's
+// Claims and a freshly assembled JWT. If ctx has no valid Claims or already
+// has cap, ctx is returned unchanged.
+func WithCapability(ctx context.Context, cap cappb.Capability) context.Context {
+	c, err := ClaimsFromContext(ctx)
+	if err != nil || c.HasCapability(cap) {
+		return ctx
+	}
+	upgraded := *c
+	upgraded.Capabilities = append(slices.Clone(c.Capabilities), cap)
+	return AuthContextWithJWT(ctx, &upgraded, nil)
 }
 
 // Returns a Context containing auth state for the the provided Claims.

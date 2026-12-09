@@ -434,6 +434,11 @@
   align-self: start;
 }
 
+.workflows-github-import .install-app-icon {
+  margin-inline-start: 8px;
+  flex-shrink: 0;
+}
+
 .workflows-github-import .installation-import-actions {
   display: flex;
   align-items: center;

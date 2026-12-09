@@ -28,7 +28,9 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/background"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/error_util"
+	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -78,6 +80,9 @@ var (
 
 	upgradePromptMaxLags     = flag.Map("remote_execution.upgrade_prompt_max_lags", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the maximum version lag (a semver-shaped diff, e.g. \"0.10.0\" tolerates at most 10 minor versions) an executor may fall behind the latest public release before GetExecutionNodes prompts an upgrade at that urgency.")
 	upgradePromptMinVersions = flag.Map("remote_execution.upgrade_prompt_min_versions", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the minimum version (semver) below which GetExecutionNodes prompts an upgrade at that urgency.")
+
+	taskAccessCheck              = expflag.Bool("remote_execution.task_access_check", true, "Reject lease and re-enqueue requests that do not authenticate as the task owner's group. When disabled, mismatches are only logged.")
+	signReservationJWTsWithES256 = expflag.Bool("remote_execution.sign_reservation_jwts_with_es256", false, "If true, sign the JWTs that task reservations carry with ES256 rather than HS256, so that executors can verify them with the app's public keys. Requires auth.jwt_es256_private_key.")
 )
 
 const (
@@ -578,7 +583,8 @@ func (h *executorHandle) EnqueueTaskReservation(ctx context.Context, req *scpb.E
 
 	// Apply cgroup settings based on the adjusted size.
 	if *cgroupSettingsEnabled && (req.GetSchedulingMetadata().GetOs() == "" || req.GetSchedulingMetadata().GetOs() == platform.LinuxOperatingSystemName) {
-		req.SchedulingMetadata.CgroupSettings = tasksize.GetCgroupSettings(ctx, h.env.GetExperimentFlagProvider(), req.GetTaskSize(), req.GetSchedulingMetadata())
+		selfHosted := h.scheduler.enableUserOwnedExecutors && h.GroupID() != h.scheduler.GetSharedExecutorPoolGroupID()
+		req.SchedulingMetadata.CgroupSettings = tasksize.GetCgroupSettings(ctx, h.env.GetExperimentFlagProvider(), req.GetTaskSize(), req.GetSchedulingMetadata(), selfHosted)
 	}
 
 	reqProto := &scpb.RegisterAndStreamWorkResponse{
@@ -1532,6 +1538,8 @@ type SchedulerServer struct {
 	// task ID.
 	livenessMu      sync.Mutex
 	livenessWatches map[string]*taskLivenessWatch
+
+	reservationJWTResigner *claims.ES256Resigner
 }
 
 func Register(env *real_environment.RealEnv) error {
@@ -1600,6 +1608,10 @@ func NewSchedulerServerWithOptions(env environment.Env, options *Options) (*Sche
 	if options.LeaseDuration == 0 {
 		options.LeaseDuration = *leaseDuration
 	}
+	reservationJWTResigner, err := claims.NewES256Resigner()
+	if err != nil {
+		return nil, err
+	}
 	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
 	s := &SchedulerServer{
 		env:                               env,
@@ -1622,6 +1634,7 @@ func NewSchedulerServerWithOptions(env environment.Env, options *Options) (*Sche
 		checkTaskAccessLogLimiter:         newPerKeyLogLimiter(clock, checkTaskAccessLogInterval),
 		unclaimedTasksJanitor:             newUnclaimedTasksJanitor(env.GetRemoteExecutionRedisClient(), clock),
 		livenessWatches:                   make(map[string]*taskLivenessWatch),
+		reservationJWTResigner:            reservationJWTResigner,
 	}
 	s.schedulerClientCache, err = newSchedulerClientCache(env, clock, s.ownHostPort, s)
 	if err != nil {
@@ -2594,7 +2607,18 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 					log.CtxWarningf(ctx, "Could not remove task from unclaimed list: %s", err)
 				}
 			}
-			task.serializedTask = s.modifyTaskForLease(ctx, req.GetExecutorHostname(), req.GetSupportsExperimentFlags(), key, task.serializedTask, task.metadata.GetTaskGroupId())
+
+			// If this is not a reconnect attempt, update the task with values
+			// computed at lease time. Reconnect attempts are skipped because
+			// the executor is already running the task (and also ignores the
+			// task in the response), so an error here would needlessly fail the
+			// lease.
+			if req.GetReconnectToken() == "" {
+				task.serializedTask, err = s.modifyTaskForLease(ctx, req.GetExecutorHostname(), req.GetSupportsExperimentFlags(), key, task.serializedTask, task.metadata.GetTaskGroupId())
+				if err != nil {
+					return status.WrapError(err, "modify task for lease")
+				}
+			}
 
 			// Prometheus: observe queue wait time. Skip reconnects, since the
 			// executor has been running the task since its first claim.
@@ -2696,19 +2720,6 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 	return nil
 }
 
-// checkTaskAccessExperiment is a boolean experiment that controls whether
-// requests failing checkTaskAccess are rejected. It defaults to false, in
-// which case mismatches are only logged.
-const checkTaskAccessExperiment = "remote_execution.task_access_check"
-
-func (s *SchedulerServer) taskAccessCheckEnforced(ctx context.Context, taskGroupID string) bool {
-	fp := s.env.GetExperimentFlagProvider()
-	if fp == nil {
-		return false
-	}
-	return fp.Boolean(ctx, checkTaskAccessExperiment, false, experiments.WithContext("group_id", taskGroupID))
-}
-
 // checkTaskAccessLogInterval bounds how often checkTaskAccess logs about a
 // given task owner group.
 const checkTaskAccessLogInterval = time.Minute
@@ -2756,7 +2767,7 @@ func peerAddress(ctx context.Context) string {
 // presents the task owner's identity.
 //
 // Mismatches are always logged. A mismatch is only rejected if
-// checkTaskAccessExperiment is enabled for the task owner's group.
+// taskAccessCheck is enabled for the task owner's group.
 func (s *SchedulerServer) checkTaskAccess(ctx context.Context, task *persistedTask, executorID string) error {
 	taskGroupID := task.metadata.GetTaskGroupId()
 	if taskGroupID == "" || taskGroupID == interfaces.AuthAnonymousUser {
@@ -2772,7 +2783,7 @@ func (s *SchedulerServer) checkTaskAccess(ctx context.Context, task *persistedTa
 		return nil
 	}
 
-	enforced := s.taskAccessCheckEnforced(ctx, taskGroupID)
+	enforced := taskAccessCheck.Get(ctx, experiments.WithContext("group_id", taskGroupID))
 	if s.checkTaskAccessLogLimiter.allow(taskGroupID) {
 		if enforced {
 			log.CtxWarningf(ctx, "Rejected request from executor %q for task owned by group %q: %s", executorID, taskGroupID, mismatchErr)
@@ -2788,32 +2799,34 @@ func (s *SchedulerServer) checkTaskAccess(ctx context.Context, task *persistedTa
 
 // modifyTaskForLease applies lease-time mutations to the serialized task.
 //
-// We do this at lease time so each execution attempt gets the latest values
+// This allows each execution attempt to get the latest values
 // for things like experiments and token refreshes.
 // This is important for tasks that are queued for a long time or are retried
 // after some time, as values computed at initial enqueue can be stale.
-func (s *SchedulerServer) modifyTaskForLease(ctx context.Context, executorHostname string, supportsExperimentFlags bool, poolKey nodePoolKey, task []byte, taskGroupID string) []byte {
+func (s *SchedulerServer) modifyTaskForLease(ctx context.Context, executorHostname string, supportsExperimentFlags bool, poolKey nodePoolKey, task []byte, taskGroupID string) ([]byte, error) {
 	taskProto := &repb.ExecutionTask{}
 	if err := proto.Unmarshal(task, taskProto); err != nil {
-		log.CtxWarningf(ctx, "Failed to unmarshal ExecutionTask: %s", err)
-		return task
+		// This should never happen. Alert and return a retryable error.
+		alert.CtxUnexpectedEvent(ctx, "task_proto_unmarshal_error", "Failed to unmarshal execution task: %s", err)
+		return nil, status.UnavailableErrorf("unmarshal ExecutionTask: %s", err)
 	}
 
 	taskProto = s.modifyTaskForExperiments(ctx, executorHostname, supportsExperimentFlags, poolKey, taskProto)
+
+	// Set the GitHub token if applicable.
 	if err := ci_runner_util.SetTaskRepositoryToken(ctx, s.env, taskProto, taskGroupID); err != nil {
-		if status.IsNotFoundError(err) {
-			// This can be expected with Remote Bazel on public repos, where tokens are not needed.
-			return task
-		}
 		log.CtxWarningf(ctx, "Failed to set repository token: %s", err)
+		return nil, status.UnavailableErrorf("set git repository token for task: %s", err)
 	}
 
-	if newTask, err := proto.Marshal(taskProto); err != nil {
-		log.CtxWarningf(ctx, "Failed to marshal updated ExecutionTask: %s", err)
-		return task
-	} else {
-		return newTask
+	newTaskBytes, err := proto.Marshal(taskProto)
+	if err != nil {
+		// This should never happen. Alert and return a retryable error.
+		alert.CtxUnexpectedEvent(ctx, "task_proto_marshal_error", "Failed to marshal execution task: %s", err)
+		return nil, status.UnavailableErrorf("marshal ExecutionTask: %s", err)
 	}
+
+	return newTaskBytes, nil
 }
 
 func (s *SchedulerServer) modifyTaskForExperiments(ctx context.Context, executorHostname string, supportsExperimentFlags bool, poolKey nodePoolKey, taskProto *repb.ExecutionTask) *repb.ExecutionTask {
@@ -3142,6 +3155,26 @@ func (s *SchedulerServer) cancelOnRemoteExecutor(ctx context.Context, node *exec
 	}
 }
 
+// reservationJWT returns the JWT that is sent with the reservation which is
+// used during task execution.
+//
+// The (already-verified) base JWT is taken from the context. If
+// remote_execution.sign_reservation_jwts_with_es256 is enabled the JWT is
+// resigned using ES256 so that the executors can verify using a public key.
+func (s *SchedulerServer) reservationJWT(ctx context.Context) string {
+	jwt := s.env.GetAuthenticator().TrustedJWTFromAuthContext(ctx)
+	if jwt == "" || !signReservationJWTsWithES256.Get(ctx) {
+		return jwt
+	}
+	es256JWT, err := s.reservationJWTResigner.Resign(ctx, jwt)
+	if err != nil {
+		// Executors still accept the HS256 JWT, so don't fail the task.
+		alert.CtxUnexpectedEvent(ctx, "reservation_jwt_es256_signing_failed", "Error signing reservation JWT with ES256: %s", err)
+		return jwt
+	}
+	return es256JWT
+}
+
 func (s *SchedulerServer) ScheduleTask(ctx context.Context, req *scpb.ScheduleTaskRequest) (*scpb.ScheduleTaskResponse, error) {
 	if req.GetTaskId() == "" {
 		return nil, status.FailedPreconditionError("A task_id is required")
@@ -3157,7 +3190,7 @@ func (s *SchedulerServer) ScheduleTask(ctx context.Context, req *scpb.ScheduleTa
 	}
 	taskID := req.GetTaskId()
 	metadata := req.GetMetadata()
-	jwt := s.env.GetAuthenticator().TrustedJWTFromAuthContext(ctx)
+	jwt := s.reservationJWT(ctx)
 	if err := s.insertTask(ctx, taskID, metadata, req.GetSerializedTask(), jwt); err != nil {
 		return nil, err
 	}
@@ -3215,6 +3248,17 @@ func (s *SchedulerServer) AuthorizeTaskWrites(ctx context.Context, taskID string
 	}
 	taskGroupID := md.GetTaskGroupId()
 	if taskGroupID == "" || taskGroupID == interfaces.AuthAnonymousUser {
+		// Anonymous tasks have no task JWT, so executors can only identify
+		// themselves with client identity. Without it (e.g. on-prem), there
+		// is no credential to check.
+		cis := s.env.GetClientIdentityService()
+		if cis == nil {
+			return nil
+		}
+		identity, err := cis.IdentityFromContext(ctx)
+		if err != nil || identity.Client != interfaces.ClientIdentityExecutor {
+			return status.PermissionDeniedErrorf("only executors may act on anonymous task %q", taskID)
+		}
 		return nil
 	}
 	user, err := s.env.GetAuthenticator().AuthenticatedUser(ctx)
@@ -3672,12 +3716,17 @@ func (s *SchedulerServer) getRegisteredExecutionNodesFromRedis(ctx context.Conte
 // the given executors meets one of the configured upgrade triggers (see the
 // --remote_execution.upgrade_prompt_* flags), and nil otherwise. The urgency
 // reflects the most-outdated executor in the list.
-func (s *SchedulerServer) upgradePrompt(executors []*scpb.GetExecutionNodesResponse_Executor) *uppb.Prompt {
+func (s *SchedulerServer) upgradePrompt(executors []*scpb.Executor) *uppb.Prompt {
 	versions := make([]string, 0, len(executors))
 	for _, e := range executors {
 		versions = append(versions, e.GetNode().GetVersion())
 	}
 	return s.detector.Detect(versions, upgradePromptMessage)
+}
+
+// TODO(go/b/8434): implement.
+func (s *SchedulerServer) GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error) {
+	return nil, status.UnimplementedError("Not implemented")
 }
 
 func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetExecutionNodesRequest) (*scpb.GetExecutionNodesResponse, error) {
@@ -3711,12 +3760,12 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 		return nil, err
 	}
 
-	executors := make([]*scpb.GetExecutionNodesResponse_Executor, len(registeredNodes))
+	executors := make([]*scpb.Executor, len(registeredNodes))
 	for i, regNode := range registeredNodes {
 		node := regNode.GetRegistration()
 		isDarwinExecutor := strings.EqualFold(node.OsFamily, platform.DarwinOperatingSystemName)
 		isWindowsExecutor := strings.EqualFold(node.OsFamily, platform.WindowsOperatingSystemName)
-		executors[i] = &scpb.GetExecutionNodesResponse_Executor{
+		executors[i] = &scpb.Executor{
 			Node: node,
 			IsDefault: !s.requireExecutorAuthorization ||
 				groupID == *sharedExecutorPoolGroupID ||
@@ -3727,7 +3776,7 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 			LastCheckInTime: regNode.GetLastPingTime(),
 		}
 	}
-	slices.SortFunc(executors, func(a, b *scpb.GetExecutionNodesResponse_Executor) int {
+	slices.SortFunc(executors, func(a, b *scpb.Executor) int {
 		if c := strings.Compare(a.GetNode().GetHost(), b.GetNode().GetHost()); c != 0 {
 			return c
 		}

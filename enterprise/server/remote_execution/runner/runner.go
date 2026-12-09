@@ -29,7 +29,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/persistentworker"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_util"
@@ -88,8 +87,6 @@ var (
 
 	overlayfsEnabled = flag.Bool("executor.workspace.overlayfs_enabled", false, "Enable overlayfs support for anonymous action workspaces. ** UNSTABLE **")
 
-	measureWorkspaceDiskUsage = flag.Bool("executor.workspace.measure_disk_usage", false, "If set, measure the disk space used by the task's buildroot (workspace) after each task finishes and report it in the task's usage stats. Note: this requires walking the entire workspace tree, which may add CPU/IO overhead for tasks with large workspaces.")
-
 	// workspacePoolIsolationTypes are the isolation types whose containers stop
 	// all of the task's processes when the runner removes them.
 	workspacePoolIsolationTypes = []platform.ContainerType{platform.DockerContainerType, platform.PodmanContainerType, platform.OCIContainerType, platform.FirecrackerContainerType}
@@ -121,10 +118,6 @@ const (
 	// Memory usage estimate multiplier for pooled runners, relative to the
 	// default memory estimate for execution tasks.
 	runnerMemUsageEstimateMultiplierBytes = 6.5
-
-	// Maximum number of attempts to take a paused runner from the pool before
-	// giving up and creating a new runner.
-	maxUnpauseAttempts = 5
 
 	// If a runner exceeds this percentage of its total memory or disk allocation,
 	// it should not be recycled, because it may cause failures if it's reused
@@ -222,6 +215,9 @@ type taskRunner struct {
 	Container *container.TracedCommandContainer
 	// Workspace holds the data which is used by this runner.
 	Workspace *workspace.Workspace
+	// lazyInputs is whether the container fetches each input file when the
+	// task first reads it. The workspace directory has no input files then.
+	lazyInputs bool
 
 	// task is the current task assigned to the runner.
 	task *repb.ExecutionTask
@@ -231,6 +227,15 @@ type taskRunner struct {
 	// atomic because in some cases we want to print runner metadata for debug
 	// purposes but without having to hold the pool lock.
 	state atomic.Int32
+	// containerPaused is whether the container is paused. When Get takes a
+	// runner from the pool, the container stays paused until Run, so that
+	// nothing in the container runs while the executor prepares the workspace
+	// for the task.
+	containerPaused bool
+	// containerRemoved is whether the container has been removed. This can
+	// happen before the runner is removed, if the container could not be paused
+	// before uploading outputs.
+	containerRemoved bool
 
 	worker *persistentworker.Worker
 
@@ -336,8 +341,14 @@ func (r *taskRunner) DownloadInputs(ctx context.Context) error {
 		OutputPaths:        r.task.GetCommand().GetOutputPaths(),
 	}
 
-	if err := r.prepareVFS(ctx, layout); err != nil {
-		return err
+	if r.PlatformProperties.EnableVFS || r.lazyInputs {
+		// Unlike other "container" implementations, for Firecracker VFS is
+		// mounted inside the guest VM so we need to pass the layout information
+		// to the implementation. Firecracker also serves lazy inputs from the
+		// layout.
+		if vm, ok := r.Container.Delegate.(container.VM); ok {
+			vm.SetTaskFileSystemLayout(layout)
+		}
 	}
 	err = r.Workspace.DownloadInputs(ctx, layout)
 	if err != nil {
@@ -540,6 +551,12 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 		r.setState(ready)
 		r.p.mu.Unlock()
 	case ready:
+		if r.containerPaused {
+			if err := r.Container.Unpause(ctx); err != nil {
+				return commandutil.ErrorResult(status.UnavailableErrorf("unpause container: %s", err))
+			}
+			r.containerPaused = false
+		}
 	case removed:
 		return commandutil.ErrorResult(status.UnavailableErrorf("Not starting new task since executor is shutting down"))
 	default:
@@ -565,7 +582,7 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 // result has been returned to the client and before the workspace is cleaned
 // up), so it doesn't add latency to task completion.
 func (r *taskRunner) measureWorkspaceDiskUsage(ctx context.Context) {
-	if !*measureWorkspaceDiskUsage {
+	if !execution_experiments.MeasureWorkspaceDiskUsage.Get(ctx) {
 		return
 	}
 
@@ -611,6 +628,28 @@ func (r *taskRunner) UploadOutputs(ctx context.Context, ioStats *repb.IOStats, e
 		// SpliceWithoutValidation only makes sense for tasks instructed to use
 		// chunking.
 		ctx = cdc.ContextWithSpliceWithoutValidation(ctx)
+	}
+	// If the container can write to the host workspace, pause it so that nothing
+	// in the container runs while the executor uploads outputs from the
+	// workspace. Other containers are paused when the runner is added back to
+	// the pool. Only runners in the ready state have a container that can be
+	// paused.
+	r.p.mu.RLock()
+	s := r.getState()
+	r.p.mu.RUnlock()
+	if s == ready && !r.containerPaused && r.Container.ExecutionWritesHostWorkspace() {
+		if err := r.Container.Pause(ctx); err != nil {
+			// If pause failed (e.g. all processes have exited), remove
+			// instead, and prevent recycling since the container cannot be
+			// reused in this state.
+			log.CtxWarningf(ctx, "Failed to pause container before uploading outputs, removing it instead: %s", err)
+			r.doNotReuse = true
+			if err := r.removeContainer(ctx); err != nil {
+				return status.UnavailableErrorf("remove container: %s", err)
+			}
+		} else {
+			r.containerPaused = true
+		}
 	}
 	txInfo, err := r.Workspace.UploadOutputs(ctx, r.task.Command, executeResponse, cmdResult)
 	if err != nil {
@@ -661,6 +700,30 @@ func (r *taskRunner) shutdown(ctx context.Context) error {
 	return nil
 }
 
+// removeContainer stops the persistent worker, if there is one, and removes
+// the container, which kills any processes that are still running in it. It
+// does nothing if the container was already removed.
+func (r *taskRunner) removeContainer(ctx context.Context) error {
+	if r.containerRemoved {
+		return nil
+	}
+	errs := []error{}
+	if r.worker != nil {
+		if err := r.worker.Stop(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := r.Container.Remove(ctx); err != nil {
+		errs = append(errs, err)
+	} else {
+		r.containerRemoved = true
+	}
+	if len(errs) > 0 {
+		return errSlice(errs)
+	}
+	return nil
+}
+
 func (r *taskRunner) Remove(ctx context.Context) error {
 	r.p.mu.Lock()
 	s := r.getState()
@@ -678,14 +741,10 @@ func (r *taskRunner) Remove(ctx context.Context) error {
 	if err := r.shutdown(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	if r.worker != nil {
-		if err := r.worker.Stop(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if err := r.Container.Remove(ctx); err != nil {
+	if err := r.removeContainer(ctx); err != nil {
 		errs = append(errs, err)
-	} else {
+	}
+	if r.containerRemoved {
 		// Pool the workspace for later tasks, now that no container uses it.
 		// Note: if we don't move the workspace to the pool dir here (e.g. if
 		// the task is not eligible for pooling or if pooling fails), then
@@ -893,11 +952,14 @@ func (p *pool) add(ctx context.Context, r *taskRunner) *labeledError {
 		return err
 	}
 
-	if err := r.Container.Pause(ctx); err != nil {
-		return &labeledError{
-			status.WrapError(err, "failed to pause container before adding to the pool"),
-			"pause_failed",
+	if !r.containerPaused {
+		if err := r.Container.Pause(ctx); err != nil {
+			return &labeledError{
+				status.WrapError(err, "failed to pause container before adding to the pool"),
+				"pause_failed",
+			}
 		}
+		r.containerPaused = true
 	}
 
 	stats, err := r.Container.Stats(ctx)
@@ -1279,7 +1341,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 		key.OciSeccompDisableNewUserns = execution_experiments.SeccompDisableNewUserNS.Get(ctx)
 	}
 
-	// If snapshot sharing is enabled, a firecracker VM can be cloned from the
+	// A firecracker VM can be cloned from a snapshot in the
 	// cache and does not rely on previous state set on the runner, so we can
 	// circumvent the runner pool. In fact we *should* circumvent the runner pool
 	// and create a new runner with data from the incoming task, which can be used
@@ -1287,10 +1349,9 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 	// (Ex. If runner A was created for branch `feature_one` and an incoming
 	// workload is for branch `feature_two`, we should create a new runner intended
 	// for `feature_two`, rather than reuse the runner for branch `feature_one`, which would be more stale
-	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType &&
-		snaputil.IsChunkedSnapshotSharingEnabled()
+	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType
 	if props.RecycleRunner && !snapshotEnabledRunner {
-		r := p.takeWithRetry(ctx, key)
+		r := p.take(ctx, key)
 		if r != nil {
 			p.mu.Lock()
 			r.task = task
@@ -1334,23 +1395,28 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	if err != nil {
 		return nil, err
 	}
+	lazyInputs := lazyInputsEnabledForAction(ctx, props, st.GetExecutionTask())
+	if lazyInputs {
+		// Lazy inputs requires VEXT4. Ensure VFS is disabled
+		props.EnableVFS = false
+	}
 	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
-	var vfsPrefetchMode workspace.VFSPrefetchMode
-	if props.EnableVFS {
-		vfsPrefetchMode = workspace.VFSPrefetchMode(props.VFSPrefetchMode)
+	var inputPrefetchMode workspace.InputPrefetchMode
+	if props.EnableVFS || lazyInputs {
+		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
 	}
 	wsOpts := &workspace.Opts{
-		Preserve:        props.PreserveWorkspace,
-		CleanInputs:     props.CleanWorkspaceInputs,
-		CaseInsensitive: p.caseInsensitiveFS,
-		UseOverlayfs:    useOverlayfs,
-		UseVFS:          useHostVFS,
-		VFSPrefetchMode: vfsPrefetchMode,
+		Preserve:          props.PreserveWorkspace,
+		CleanInputs:       props.CleanWorkspaceInputs,
+		CaseInsensitive:   p.caseInsensitiveFS,
+		UseOverlayfs:      useOverlayfs,
+		UseVFS:            useHostVFS,
+		InputPrefetchMode: inputPrefetchMode,
 	}
 	// We only pool workspaces if all of these are true:
 	//  - The executor.workspace_pool.enabled experiment is on for the task.
 	//  - It's a "normal," ephemeral action workspace (non-FUSE, non-overlayfs,
-	//    non-recycled, not preserved).
+	//    non-recycled, not preserved, with its inputs on the host).
 	//  - It's a hardlinked workspace, not copy-on-write, with a file cache.
 	//    When the workspace returns to the pool, we only detect inputs that
 	//    the task added, removed or replaced, not inputs that it wrote to in
@@ -1367,7 +1433,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	//    the same rule as for runner recycling, since on a shared executor,
 	//    unrelated users can send anonymous tasks under one group.
 	if p.workspacePool != nil && execution_experiments.WorkspacePoolEnabled.Get(ctx) &&
-		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS &&
+		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS && !lazyInputs &&
 		!filecache.ClonesInputs(ctx) && p.env.GetFileCache() != nil &&
 		slices.Contains(workspacePoolIsolationTypes, platform.ContainerType(props.WorkloadIsolationType)) &&
 		(key.GetGroupId() != "" || container.AnonymousRecyclingEnabled()) {
@@ -1398,6 +1464,7 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 		PlatformProperties: props,
 		Container:          ctr,
 		Workspace:          ws,
+		lazyInputs:         lazyInputs,
 	}
 
 	p.mu.Lock()
@@ -1447,6 +1514,29 @@ func (p *pool) newContainer(ctx context.Context, props *platform.Properties, tas
 	return container.NewTracedCommandContainer(c), nil
 }
 
+func lazyInputsEnabledForAction(ctx context.Context, props *platform.Properties, task *repb.ExecutionTask) bool {
+	if props.WorkloadIsolationType != string(platform.FirecrackerContainerType) {
+		return false
+	}
+	if !execution_experiments.FirecrackerVEXT4LazyInputsEnabled.Get(ctx) {
+		return false
+	}
+	// TODO: support lazy inputs when preserve-workspace=true
+	if props.PreserveWorkspace {
+		return false
+	}
+	// TODO: eagerly fetch flag files, and enable for persistent workers
+	if _, ok := persistentworker.Key(props, task.GetCommand().GetArguments()); ok {
+		return false
+	}
+	// TODO: simplify how the CI runner is provisioned so that we can remove
+	// special cases like this.
+	if platform.IsCIRunner(task.GetCommand(), platform.GetProto(task.GetAction(), task.GetCommand())) {
+		return false
+	}
+	return true
+}
+
 func isOverlayfsEnabledForAction(ctx context.Context, props *platform.Properties) (bool, error) {
 	if !*overlayfsEnabled {
 		// overlayfs is disabled executor-wide.
@@ -1493,39 +1583,9 @@ func (p *pool) String() string {
 	return runnerSlice(p.runners).String()
 }
 
-// takeWithRetry attempts to take (unpause) a runner from the pool. If the
-// unpause fails, it retries up to 5 times. For any given attempt, if there
-// are no runners available to unpause, this will return nil. If an unpause
-// operation fails on a given attempt, the runner is removed from the pool.
-func (p *pool) takeWithRetry(ctx context.Context, key *rnpb.RunnerKey) *taskRunner {
-	for i := 1; i <= maxUnpauseAttempts; i++ {
-		r := p.take(ctx, key)
-		if r == nil {
-			// No matches found; return.
-			return nil
-		}
-
-		// Found a match; unpause it.
-		if err := r.Container.Unpause(ctx); err != nil {
-			log.CtxWarningf(ctx, "Unpause attempt for runner %s failed: %s", r, err)
-			// If we fail to unpause, subsequent unpause attempts are also
-			// likely to fail, so remove the container from the pool and also
-			// remove the runner itself.
-			p.mu.Lock()
-			p.remove(r)
-			p.mu.Unlock()
-			r.RemoveInBackground(ctx)
-			continue
-		}
-
-		return r
-	}
-	return nil
-}
-
 // take finds the most recently used runner in the pool that matches the given
-// query. If one is found, it is marked ready and returned. The caller must
-// unpause the runner.
+// query. If one is found, it is marked ready and returned. The container is
+// still paused.
 func (p *pool) take(ctx context.Context, key *rnpb.RunnerKey) *taskRunner {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1669,9 +1729,11 @@ func (p *pool) remove(r *taskRunner) {
 
 func (p *pool) finalize(ctx context.Context, r *taskRunner) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.remove(r)
-	r.RemoveInBackground(ctx)
+	p.mu.Unlock()
+	if err := r.RemoveWithTimeout(ctx); err != nil {
+		log.CtxErrorf(ctx, "Failed to remove runner %s: %s", r, err)
+	}
 }
 
 // TryRecycle either adds r back to the pool if appropriate, or removes it,
@@ -1725,8 +1787,7 @@ func (p *pool) TryRecycle(ctx context.Context, r interfaces.Runner, finishedClea
 	// Don't add snapshot enabled runners back to the pool because we don't need
 	// the pool logic for them. Just save the snapshot with `Container.Pause`,
 	// which also removes the container.
-	snapshotEnabledRunner := platform.ContainerType(cr.PlatformProperties.WorkloadIsolationType) == platform.FirecrackerContainerType &&
-		snaputil.IsChunkedSnapshotSharingEnabled()
+	snapshotEnabledRunner := platform.ContainerType(cr.PlatformProperties.WorkloadIsolationType) == platform.FirecrackerContainerType
 	if snapshotEnabledRunner {
 		if err := cr.Container.Pause(ctx); err != nil {
 			// TODO(vanja) maybe recycled should be set to true here?

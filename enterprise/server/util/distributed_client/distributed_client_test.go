@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/distributed_client"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -34,8 +33,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/docker/go-units"
 	"github.com/google/go-cmp/cmp"
-	"github.com/open-feature/go-sdk/openfeature"
-	"github.com/open-feature/go-sdk/openfeature/memprovider"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -2071,36 +2068,6 @@ func (c *serverReferenceCache) lastWriteReference() (*refpb.Reference, *rspb.Res
 	return c.writtenRef, c.writtenRN, c.writtenCloned
 }
 
-func setReferenceReadExperiments(t *testing.T, te *testenv.TestEnv, readReferences bool) {
-	setExperimentFlags(t, te, map[string]bool{
-		"distributed_cache.read_gcs_references": readReferences,
-	})
-}
-
-func setExperimentFlags(t *testing.T, te *testenv.TestEnv, flags map[string]bool) {
-	inMemFlags := make(map[string]memprovider.InMemoryFlag, len(flags))
-	for name, enabled := range flags {
-		inMemFlags[name] = memprovider.InMemoryFlag{
-			State:          memprovider.Enabled,
-			DefaultVariant: "on",
-			Variants:       map[string]any{"on": enabled},
-		}
-	}
-	provider := memprovider.NewInMemoryProvider(inMemFlags)
-	require.NoError(t, openfeature.SetProviderAndWait(provider))
-	fp, err := experiments.NewFlagProvider("")
-	require.NoError(t, err)
-	te.SetExperimentFlagProvider(fp)
-	// Restore the no-experiment-provider state when the (sub)test finishes,
-	// so tests do not depend on their ordering. Note that openfeature's
-	// provider is process-global state, so tests that use this helper must
-	// not run in parallel.
-	t.Cleanup(func() {
-		te.SetExperimentFlagProvider(nil)
-		require.NoError(t, openfeature.SetProviderAndWait(openfeature.NoopProvider{}))
-	})
-}
-
 // readRawResponses reads rn from peer with a raw gRPC client, returning any
 // received reference and the concatenated data bytes.
 func readRawResponses(t *testing.T, peer string, rn *rspb.ResourceName) (*refpb.Reference, []byte) {
@@ -2129,7 +2096,7 @@ func readRawResponses(t *testing.T, peer string, rn *rspb.ResourceName) (*refpb.
 	return ref, data
 }
 
-func TestReadReferenceExperiments(t *testing.T) {
+func TestReadReference(t *testing.T) {
 	te := getTestEnv(t, emptyUserMap)
 	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
 	require.NoError(t, err)
@@ -2155,53 +2122,20 @@ func TestReadReferenceExperiments(t *testing.T) {
 	require.NoError(t, te.GetCache().Set(ctx, rn, buf))
 	require.NoError(t, te.GetCache().Set(ctx, noRefRN, noRefBuf))
 
-	t.Run("no experiment provider", func(t *testing.T) {
-		ref, data := readRawResponses(t, peer, rn)
-		require.Nil(t, ref)
-		require.Equal(t, buf, data)
-	})
-
-	t.Run("experiment off", func(t *testing.T) {
-		setReferenceReadExperiments(t, te, false)
-		ref, data := readRawResponses(t, peer, rn)
-		require.Nil(t, ref)
-		require.Equal(t, buf, data)
-	})
-
-	t.Run("read flag sends reference only", func(t *testing.T) {
-		setReferenceReadExperiments(t, te, true)
+	t.Run("sends reference only", func(t *testing.T) {
 		ref, data := readRawResponses(t, peer, rn)
 		require.Empty(t, cmp.Diff(expectedRef, ref, protocmp.Transform()))
 		require.Empty(t, data)
 	})
 
-	t.Run("read flag falls back to bytes when no reference can be minted", func(t *testing.T) {
-		setReferenceReadExperiments(t, te, true)
+	t.Run("falls back to bytes when no reference can be minted", func(t *testing.T) {
 		ref, data := readRawResponses(t, peer, noRefRN)
 		require.Nil(t, ref)
 		require.Equal(t, noRefBuf, data)
 	})
 }
 
-func setGetWithMetadataReferenceExperiment(t *testing.T, te *testenv.TestEnv, enabled bool) {
-	provider := memprovider.NewInMemoryProvider(map[string]memprovider.InMemoryFlag{
-		"distributed_cache.get_with_metadata_gcs_references": {
-			State:          memprovider.Enabled,
-			DefaultVariant: "on",
-			Variants:       map[string]any{"on": enabled},
-		},
-	})
-	require.NoError(t, openfeature.SetProviderAndWait(provider))
-	fp, err := experiments.NewFlagProvider("")
-	require.NoError(t, err)
-	te.SetExperimentFlagProvider(fp)
-	t.Cleanup(func() {
-		te.SetExperimentFlagProvider(nil)
-		require.NoError(t, openfeature.SetProviderAndWait(openfeature.NoopProvider{}))
-	})
-}
-
-func TestGetWithMetadataReferenceExperiment(t *testing.T) {
+func TestGetWithMetadataReference(t *testing.T) {
 	te := getTestEnv(t, emptyUserMap)
 	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
 	require.NoError(t, err)
@@ -2241,17 +2175,7 @@ func TestGetWithMetadataReferenceExperiment(t *testing.T) {
 		require.Equal(t, cacheMD.DigestSizeBytes, rsp.GetMetadata().GetDigestSizeBytes())
 	}
 
-	t.Run("no experiment provider", func(t *testing.T) {
-		expectBytes(t, rn, buf)
-	})
-
-	t.Run("experiment off", func(t *testing.T) {
-		setGetWithMetadataReferenceExperiment(t, te, false)
-		expectBytes(t, rn, buf)
-	})
-
-	t.Run("experiment on sends reference and metadata only", func(t *testing.T) {
-		setGetWithMetadataReferenceExperiment(t, te, true)
+	t.Run("sends reference and metadata only", func(t *testing.T) {
 		rsp, err := c.GetWithMetadata(ctx, &dcpb.GetWithMetadataRequest{Resource: rn})
 		require.NoError(t, err)
 		require.Empty(t, cmp.Diff(expectedRef, rsp.GetReference(), protocmp.Transform()))
@@ -2262,8 +2186,7 @@ func TestGetWithMetadataReferenceExperiment(t *testing.T) {
 		require.Equal(t, int64(5678), rsp.GetMetadata().GetLastModifyUsec())
 	})
 
-	t.Run("experiment on falls back to bytes when no reference can be minted", func(t *testing.T) {
-		setGetWithMetadataReferenceExperiment(t, te, true)
+	t.Run("falls back to bytes when no reference can be minted", func(t *testing.T) {
 		expectBytes(t, noRefRN, noRefBuf)
 	})
 }
@@ -2285,7 +2208,7 @@ func getMultiRaw(t *testing.T, peer string, rns ...*rspb.ResourceName) map[strin
 	return kvs
 }
 
-func TestGetMultiReferenceExperiment(t *testing.T) {
+func TestGetMultiReference(t *testing.T) {
 	te := getTestEnv(t, emptyUserMap)
 	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
 	require.NoError(t, err)
@@ -2311,26 +2234,7 @@ func TestGetMultiReferenceExperiment(t *testing.T) {
 	require.NoError(t, te.GetCache().Set(ctx, rn, buf))
 	require.NoError(t, te.GetCache().Set(ctx, noRefRN, noRefBuf))
 
-	expectAllBytes := func(t *testing.T) {
-		kvs := getMultiRaw(t, peer, rn, noRefRN)
-		require.Len(t, kvs, 2)
-		require.Equal(t, buf, kvs[rn.GetDigest().GetHash()].GetValue())
-		require.Nil(t, kvs[rn.GetDigest().GetHash()].GetValueReference())
-		require.Equal(t, noRefBuf, kvs[noRefRN.GetDigest().GetHash()].GetValue())
-		require.Nil(t, kvs[noRefRN.GetDigest().GetHash()].GetValueReference())
-	}
-
-	t.Run("no experiment provider", func(t *testing.T) {
-		expectAllBytes(t)
-	})
-
-	t.Run("experiment off", func(t *testing.T) {
-		setExperimentFlags(t, te, map[string]bool{"distributed_cache.get_multi_gcs_references": false})
-		expectAllBytes(t)
-	})
-
-	t.Run("experiment sends references where available", func(t *testing.T) {
-		setExperimentFlags(t, te, map[string]bool{"distributed_cache.get_multi_gcs_references": true})
+	t.Run("sends references where available", func(t *testing.T) {
 		kvs := getMultiRaw(t, peer, rn, noRefRN)
 		require.Len(t, kvs, 2)
 		refKV := kvs[rn.GetDigest().GetHash()]

@@ -4176,6 +4176,103 @@
           ],
           "title": "Network",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "description": "Highest average die-sensor temperature per host over the selected window.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  }
+                ]
+              },
+              "unit": "celsius"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 19250
+          },
+          "id": 6309,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": false
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "11.6.2",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "vm"
+              },
+              "editorMode": "code",
+              "exemplar": false,
+              "expr": "max by (inventory_hostname) (\n  avg_over_time(node_thermal_temperature_celsius{\n    job=\"mac-node\",\n    region=~\"${region}\",\n    group_name=~\"${group_name}\",\n    inventory_hostname=~\"${inventory_hostname_pattern}\",\n    sensor=~\"PMU[0-9]* tdie.*\"\n  }[${window}])\n)",
+              "hide": false,
+              "interval": "",
+              "legendFormat": "{{inventory_hostname}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Die temperature by host",
+          "type": "timeseries"
         }
       ],
       "repeat": "kubepool",
@@ -5074,13 +5171,17 @@
           "text": "All",
           "value": "$__all"
         },
-        "definition": "label_values(up{job=\"mac-executor\"},region)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "vm"
+        },
+        "definition": "label_values(up{job=~\"mac-executor|mac-node\"},region)",
         "includeAll": true,
         "name": "region",
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(up{job=\"mac-executor\"},region)",
+          "query": "label_values(up{job=~\"mac-executor|mac-node\"},region)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
@@ -5194,13 +5295,13 @@
           "type": "prometheus",
           "uid": "vm"
         },
-        "definition": "label_values(node_uname_info{region=~\"${region}\"}, group_name)",
+        "definition": "label_values(node_uname_info{job=\"mac-node\", region=~\"${region}\"}, group_name)",
         "includeAll": true,
         "multi": true,
         "name": "group_name",
         "options": [],
         "query": {
-          "query": "label_values(node_uname_info{region=~\"${region}\"}, group_name)",
+          "query": "label_values(node_uname_info{job=\"mac-node\", region=~\"${region}\"}, group_name)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,

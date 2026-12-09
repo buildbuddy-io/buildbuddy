@@ -13,6 +13,7 @@ go_library(
         "//server/util/alert",
         "//server/util/clientip",
         "//server/util/expflag",
+        "//server/util/grpc_compression",
         "//server/util/grpc_forward",
         "//server/util/log",
         "//server/util/rpcutil",

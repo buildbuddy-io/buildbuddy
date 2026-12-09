@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,14 +43,16 @@ type BlockDevice interface {
 }
 
 // FS represents a handle on a VBD FS. Once mounted, the mounted directory
-// exposes a single file. The file name is the const FileName. IO operations on
-// the file are backed by the wrapped BlockDevice.
+// exposes FileName backed by the initial BlockDevice; AddFile adds more devices.
 type FS struct {
 	store     BlockDevice
 	root      *Node
 	server    *fuse.Server
 	lockFile  *os.File
 	mountPath string
+
+	// liveFiles counts file inodes that go-fuse hasn't forgotten yet.
+	liveFiles atomic.Int64
 }
 
 // New returns a new FS serving the given file.
@@ -63,8 +66,13 @@ func (f *FS) SetFile(file BlockDevice) {
 	f.store = file
 }
 
+// File returns the BlockDevice that the FS serves.
+func (f *FS) File() BlockDevice {
+	return f.store
+}
+
 // Mount mounts the FS to the given directory path.
-// It exposes a single file "store" which points to the backing store.
+// It exposes the initial BlockDevice as FileName.
 func (f *FS) Mount(ctx context.Context, path string) error {
 	if f.mountPath != "" {
 		return status.InternalErrorf("vbd is already mounted")
@@ -116,10 +124,48 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 
 	attr := fusefs.StableAttr{Mode: fuse.S_IFREG}
 	child := &Node{fs: f, file: f.store}
+	f.liveFiles.Add(1)
 	inode := f.root.NewPersistentInode(ctx, child, attr)
 	f.root.AddChild(FileName, inode, false /*=overwrite*/)
 
 	return nil
+}
+
+// AddFile exposes another block device on this mount.
+func (f *FS) AddFile(ctx context.Context, name string, file BlockDevice) error {
+	if f.server == nil {
+		return status.FailedPreconditionError("vbd is not mounted")
+	}
+	if f.root.GetChild(name) != nil {
+		return status.AlreadyExistsErrorf("vbd file %q already exists", name)
+	}
+	f.liveFiles.Add(1)
+	inode := f.root.NewPersistentInode(ctx, &Node{fs: f, file: file}, fusefs.StableAttr{Mode: fuse.S_IFREG})
+	f.root.AddChild(name, inode, false /*=overwrite*/)
+	f.root.NotifyEntry(name)
+	return nil
+}
+
+// RemoveFile removes a device after its users have closed it.
+func (f *FS) RemoveFile(name string) {
+	if f.server == nil {
+		return
+	}
+	inode := f.root.GetChild(name)
+	if inode == nil {
+		return
+	}
+	// NotifyDelete unlinks the inode in the kernel so it's evicted, along with
+	// its page cache, once the last reference is dropped.
+	f.root.NotifyDelete(name, inode)
+	f.root.RmChild(name)
+	inode.ForgetPersistent()
+}
+
+// LiveFiles returns the number of files, including removed ones, that the
+// kernel hasn't forgotten yet.
+func (f *FS) LiveFiles() int64 {
+	return f.liveFiles.Load()
 }
 
 func (f *FS) Unmount(ctx context.Context) error {
@@ -189,13 +235,21 @@ type Node struct {
 var _ fusefs.NodeOpener = (*Node)(nil)
 var _ fusefs.NodeGetattrer = (*Node)(nil)
 var _ fusefs.NodeSetattrer = (*Node)(nil)
+var _ fusefs.NodeOnForgetter = (*Node)(nil)
+
+func (n *Node) OnForget() {
+	if n != n.fs.root {
+		n.fs.liveFiles.Add(-1)
+	}
+}
 
 func (n *Node) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uint32, syscall.Errno) {
 	if n.file == nil {
 		log.CtxErrorf(ctx, "open root dir: not supported")
 		return nil, 0, syscall.EOPNOTSUPP
 	}
-	return &fileHandle{file: n.file}, 0, 0
+	// A vfork child closing an inherited FD must not wait on its FUSE-serving parent.
+	return &fileHandle{file: n.file}, fuse.FOPEN_NOFLUSH, 0
 }
 
 func (n *Node) Getattr(ctx context.Context, _ fusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {

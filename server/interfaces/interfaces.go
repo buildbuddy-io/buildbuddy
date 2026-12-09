@@ -1115,6 +1115,7 @@ type SchedulerService interface {
 	ReEnqueueTask(ctx context.Context, req *scpb.ReEnqueueTaskRequest) (*scpb.ReEnqueueTaskResponse, error)
 	TaskExists(ctx context.Context, req *scpb.TaskExistsRequest) (*scpb.TaskExistsResponse, error)
 	GetExecutionNodes(ctx context.Context, req *scpb.GetExecutionNodesRequest) (*scpb.GetExecutionNodesResponse, error)
+	GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error)
 	GetPoolInfo(ctx context.Context, os, arch, requestedPool, originalPool, workflowID string, poolType platform.PoolType) (*PoolInfo, error)
 	GetSharedExecutorPoolGroupID() string
 }
@@ -1256,6 +1257,14 @@ type TaskLease interface {
 
 	// Close releases the lease.
 	Close(ctx context.Context, err error, retry bool)
+}
+
+// JWTAuthenticator authenticates JWTs issued by the app.
+type JWTAuthenticator interface {
+	// AuthContextFromJWT returns a context authenticated as the user that the
+	// given JWT was issued to. An empty JWT means the user is anonymous. It
+	// returns an error if the JWT is not acceptable.
+	AuthContextFromJWT(ctx context.Context, tokenString string) (context.Context, error)
 }
 
 // Runner represents an isolated execution environment.
@@ -1561,6 +1570,7 @@ type XcodeLocator interface {
 
 	// Finds the Xcode matching the given Xcode version selector. Returns the
 	// developer directory for that Xcode and the SDK root for the given SDK.
+	// An empty SDK selector returns only the developer directory.
 	PathsForVersionAndSDK(xcodeVersion string, sdk string) (string, string, error)
 }
 
@@ -1592,6 +1602,7 @@ type QuotaManager interface {
 	// quantity. If so, it consumes quantity. Otherwise, it returns
 	// ResourceExhaustedError and consumes nothing. Returns nil if no quota
 	// applies or the quota service fails, so service errors do not block usage.
+	// Returns InvalidArgumentError if quantity is negative.
 	//
 	// If force is true, quota is applied even if quota management is globally
 	// disabled. This lets infrequent operations opt into quota without
@@ -1609,7 +1620,8 @@ type QuotaManager interface {
 	// If force is true, usage is recorded even if quota management is
 	// globally disabled.
 	//
-	// Returns false if the usage went over quota.
+	// Returns false if the usage went over quota. Returns InvalidArgumentError
+	// if quantity is negative.
 	RecordUsage(ctx context.Context, namespace string, quantity int64, force bool) (withinQuota bool, err error)
 
 	// Reloads the quota buckets, but does not reset their state. This would

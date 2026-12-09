@@ -64,6 +64,7 @@ go_deps.module_override(
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_jailer.patch",
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_cgroup.patch",
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_extra_args.patch",
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_firecracker_microvm_firecracker_go_sdk_huge_pages.patch",
     ],
     path = "github.com/firecracker-microvm/firecracker-go-sdk",
 )
@@ -74,8 +75,25 @@ go_deps.module_override(
 )
 go_deps.module_override(
     patch_strip = 1,
+    patches = [
+        # Lets callers choose the number of TCP segment processor goroutines
+        # instead of always starting GOMAXPROCS of them per stack.
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:dev_gvisor_gvisor_tcp_processors.patch",
+    ],
+    path = "gvisor.dev/gvisor",
+)
+go_deps.module_override(
+    patch_strip = 1,
     patches = ["@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_mattn_go_sqlite3.patch"],
     path = "github.com/mattn/go-sqlite3",
+)
+go_deps.module_override(
+    patch_strip = 1,
+    patches = [
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_block_cache_shards.patch",
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_clockpro_stats.patch",
+    ],
+    path = "github.com/cockroachdb/pebble",
 )
 go_deps.module_override(
     patch_strip = 1,
@@ -233,6 +251,7 @@ use_repo(
     "com_github_cilium_ebpf",
     "com_github_clickhouse_clickhouse_go_v2",
     "com_github_cockroachdb_pebble",
+    "com_github_cockroachdb_pebble_v2",
     "com_github_containerd_errdefs",
     "com_github_coreos_go_oidc_v3",
     "com_github_creack_pty",
@@ -243,6 +262,7 @@ use_repo(
     "com_github_dop251_goja",
     "com_github_dustinkirkland_golang_petname",
     "com_github_elastic_gosigar",
+    "com_github_erofs_go_erofs",
     "com_github_firecracker_microvm_firecracker_go_sdk",
     "com_github_fsnotify_fsnotify",
     "com_github_gabriel_vasile_mimetype",

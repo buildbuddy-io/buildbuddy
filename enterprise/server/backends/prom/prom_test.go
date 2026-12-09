@@ -2,13 +2,20 @@ package prom
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
+	"github.com/prometheus/client_golang/api"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
+	promapi "github.com/prometheus/client_golang/api/prometheus/v1"
 	dto "github.com/prometheus/client_model/go"
 )
 
@@ -175,4 +182,73 @@ func TestRecordSkippedSeries(t *testing.T) {
 		{invocationDuration, metrics.ExportedMetricMissingSumReason}: 2,
 	})
 	require.Equal(t, before+2, testutil.ToFloat64(counter))
+}
+
+func TestQueryRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// Status codes returned before the server starts succeeding.
+		failures []int
+		// Expected error type and message; empty means no error.
+		wantErrType promapi.ErrorType
+		wantErrMsg  string
+		wantCalls   int32
+	}{
+		{
+			name:      "success",
+			wantCalls: 1,
+		},
+		{
+			name:      "429 then success",
+			failures:  []int{http.StatusTooManyRequests},
+			wantCalls: 2,
+		},
+		{
+			name: "429 until retries run out",
+			failures: []int{
+				http.StatusTooManyRequests,
+				http.StatusTooManyRequests,
+				http.StatusTooManyRequests,
+				http.StatusTooManyRequests,
+			},
+			wantErrType: promapi.ErrClient,
+			wantErrMsg:  "client error: 429",
+			wantCalls:   4,
+		},
+		{
+			name:        "500 is not retried",
+			failures:    []int{http.StatusInternalServerError},
+			wantErrType: promapi.ErrServer,
+			wantErrMsg:  "server error: 500",
+			wantCalls:   1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := int(calls.Add(1))
+				if n <= len(tc.failures) {
+					http.Error(w, "failed", tc.failures[n-1])
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			}))
+			defer srv.Close()
+			c, err := api.NewClient(api.Config{Address: srv.URL})
+			require.NoError(t, err)
+			q := &promQuerier{api: promapi.NewAPI(c)}
+
+			_, err = q.query(context.Background(), "some_metric", nil, "GR1", time.Now())
+			if tc.wantErrType == "" {
+				require.NoError(t, err)
+			} else {
+				var apiErr *promapi.Error
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, tc.wantErrType, apiErr.Type)
+				require.Equal(t, tc.wantErrMsg, apiErr.Msg)
+			}
+			require.Equal(t, tc.wantCalls, calls.Load())
+		})
+	}
 }

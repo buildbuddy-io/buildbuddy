@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/githubapp"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testauth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testenv"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_util"
@@ -18,7 +17,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
-	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgit"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
@@ -229,9 +227,9 @@ func TestRemoteHeaders_EnvOverrides(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = r.Run(ctx, &rnpb.RunRequest{
-		GitRepo:       &gitpb.GitRepo{RepoUrl: "sample"},
+		GitRepo:       &gitpb.GitRepo{RepoUrl: "sample", AccessToken: "repo-token"},
 		RepoState:     &gitpb.RepoState{Branch: "test"},
-		RemoteHeaders: []string{"x-buildbuddy-platform.env-overrides=PWD=supersecret,USERNAME=bb"},
+		RemoteHeaders: []string{"x-buildbuddy-platform=env-overrides=PWD=supersecret,USERNAME=bb"},
 		Steps:         []*rnpb.Step{{Run: "test-val"}},
 	})
 	require.NoError(t, err)
@@ -240,7 +238,7 @@ func TestRemoteHeaders_EnvOverrides(t *testing.T) {
 	execClient := te.GetRemoteExecutionClient().(*fakeExecutionClient)
 	require.Equal(t, 1, len(execClient.executeRequests))
 	execReq := execClient.executeRequests[0]
-	envOverridesMetadata := execReq.Metadata.Get(platform.OverrideHeaderPrefix + platform.EnvOverridesPropertyName)
+	envOverridesMetadata := execReq.Metadata.Get(platform.DeprecatedOverrideHeaderPrefix + platform.EnvOverridesPropertyName)
 	require.Greater(t, len(envOverridesMetadata), 0)
 	// If a platform property is specified multiple times, the latest value is applied.
 	// Check that value to simulate what would actually be applied.
@@ -391,84 +389,33 @@ func TestActionFromRunRequest(t *testing.T) {
 	}
 }
 
-func TestCredentialEnvOverrides_PrivateRepo(t *testing.T) {
-	const (
-		mockAppID = int64(1234)
-		fakeToken = "fake-github-token"
-		// repoURL is the raw input; normalizedURL is what git.NormalizeRepoURL produces
-		// (they are the same here, but keeping them distinct documents the expectation).
-		repoURL        = "https://github.com/test-org/test-repo"
-		normalizedURL  = "https://github.com/test-org/test-repo"
-		repoOwner      = "test-org"
-		installationID = int64(1)
-	)
-
-	// Enable the read-write GitHub app flag so that IsReadWriteAppEnabled() returns true.
-	flags.Set(t, "github.app.enabled", true)
-
+func TestRun_GitTokenFromSecrets(t *testing.T) {
 	te, ctx := getEnv(t)
-
-	// Derive groupID from the authenticated user context rather than hard-coding it.
-	u, err := te.GetAuthenticator().AuthenticatedUser(ctx)
-	require.NoError(t, err)
-	groupID := u.GetGroupID()
-	require.NotEmpty(t, groupID)
-
-	dbh := te.GetDBHandle()
-	require.NotNil(t, dbh)
-
-	// Insert a GitHubAppInstallation row (required by production GetRepositoryInstallationToken).
-	err = dbh.NewQuery(ctx, "create_github_app_install_for_test").Create(&tables.GitHubAppInstallation{
-		UserID:         "US1",
-		GroupID:        groupID,
-		AppID:          mockAppID,
-		Owner:          repoOwner,
-		InstallationID: installationID,
-		Perms:          1,
-	})
-	require.NoError(t, err)
-
-	// Insert a GitRepositories row (required by production GetRepositoryInstallationToken).
-	err = dbh.NewQuery(ctx, "create_git_repo_for_test").Create(&tables.GitRepository{
-		UserID:  "US1",
-		GroupID: groupID,
-		RepoURL: normalizedURL,
-		AppID:   mockAppID,
-		Perms:   1,
-	})
-	require.NoError(t, err)
-
-	// Set up a fake GitHub app that asserts the correct groupID, repoURL, and
-	// owner are passed through, and that both the GitRepositories and
-	// GitHubAppInstallations rows required by production are present.
-	vApp := &testgit.FakeGitHubApp{
-		Token:           fakeToken,
-		MockAppID:       mockAppID,
-		DBHandle:        dbh,
-		ExpectedGroupID: groupID,
-		ExpectedRepoURL: normalizedURL,
-		ExpectedOwner:   repoOwner,
-	}
-	gh, err := githubapp.NewAppService(te, vApp, nil)
-	require.NoError(t, err)
-	te.SetGitHubAppService(gh)
-
-	// Build the runner service.
 	r, err := New(te)
 	require.NoError(t, err)
 
-	// Call credentialEnvOverrides with a RunRequest that has a repo URL but no explicit access token.
-	req := &rnpb.RunRequest{
-		GitRepo: &gitpb.GitRepo{
-			RepoUrl: repoURL,
+	_, err = r.Run(ctx, &rnpb.RunRequest{
+		GitRepo:   &gitpb.GitRepo{RepoUrl: "https://ghe.example.com/org/repo"},
+		RepoState: &gitpb.RepoState{Branch: "main"},
+		ExecProperties: []*repb.Platform_Property{
+			{Name: platform.EnvSecretsPropertyName, Value: "REPO_TOKEN"},
 		},
 		Steps: []*rnpb.Step{{Run: "echo hello"}},
-	}
-	envOverrides, err := r.credentialEnvOverrides(ctx, req)
+	})
 	require.NoError(t, err)
 
-	// Assert that REPO_TOKEN is set to the fake token.
-	require.Contains(t, envOverrides, "REPO_TOKEN="+fakeToken)
+	execClient := te.GetRemoteExecutionClient().(*fakeExecutionClient)
+	require.Len(t, execClient.executeRequests, 1)
+	execReq := execClient.executeRequests[0]
+	overrides := execReq.Metadata.Get(platform.DeprecatedOverrideHeaderPrefix + platform.EnvOverridesPropertyName)
+	require.NotEmpty(t, overrides)
+	for _, override := range overrides {
+		require.NotContains(t, override, "REPO_TOKEN=")
+	}
+	command := getExecution(t, ctx, te, execReq.Payload).Command
+	require.Contains(t, command.GetPlatform().GetProperties(), &repb.Platform_Property{
+		Name: platform.EnvSecretsPropertyName, Value: "REPO_TOKEN",
+	})
 }
 
 func TestRun_GitCredentialsFromEnv(t *testing.T) {
@@ -487,7 +434,7 @@ func TestRun_GitCredentialsFromEnv(t *testing.T) {
 	execClient := te.GetRemoteExecutionClient().(*fakeExecutionClient)
 	require.Equal(t, 1, len(execClient.executeRequests))
 	execReq := execClient.executeRequests[0]
-	overrides := execReq.Metadata.Get(platform.OverrideHeaderPrefix + platform.EnvOverridesPropertyName)
+	overrides := execReq.Metadata.Get(platform.DeprecatedOverrideHeaderPrefix + platform.EnvOverridesPropertyName)
 	require.Greater(t, len(overrides), 0)
 	require.Contains(t, overrides[len(overrides)-1], "REPO_USER=user,REPO_TOKEN=token")
 	for _, ev := range getExecution(t, ctx, te, execReq.Payload).Command.GetEnvironmentVariables() {

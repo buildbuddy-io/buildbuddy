@@ -163,7 +163,8 @@ type COWStore struct {
 	// Chunk offsets to be eagerly fetched. This is using a bounded stack data
 	// structure so that if the buffer is full, a new item can still be appended,
 	// evicting the least recently added chunk.
-	eagerFetchStack  *boundedstack.BoundedStack[int64]
+	// Read without locks by page fault handlers, so it must be atomic.
+	eagerFetchStack  atomic.Pointer[boundedstack.BoundedStack[int64]]
 	eagerFetchEg     *errgroup.Group
 	eagerFetchChunks int
 	quitOnce         sync.Once
@@ -265,13 +266,13 @@ func NewCOWStore(ctx context.Context, env environment.Env, name string, chunks [
 		chunkSizeBytes:               opts.ChunkSizeBytes,
 		totalSizeBytes:               opts.TotalSizeBytes,
 		ioBlockSize:                  int64(stat.Sys().(*syscall.Stat_t).Blksize),
-		eagerFetchStack:              eagerFetchStack,
 		eagerFetchEg:                 &errgroup.Group{},
 		eagerFetchChunks:             eagerFetchChunks,
 		quitChan:                     make(chan struct{}),
 		chunkOperationToUsageSummary: make(map[string]usageSummary, 0),
 		mmapLRU:                      lru,
 	}
+	s.eagerFetchStack.Store(eagerFetchStack)
 
 	// Stores that manage their own LRU (opts.MaxMmappedChunks > 0) are expected to be accessed
 	// sequentially. If chunks are accessed once in order,
@@ -297,65 +298,60 @@ func (c *COWStore) GetRelativeOffsetFromChunkStart(offset uintptr) uintptr {
 	return chunkRelativeAddress
 }
 
-// GetChunkStartAddressAndSize returns the start address of the chunk containing
-// the input offset, and the size of the chunk. Note that the returned chunk
-// size may not be equal to ChunkSizeBytes() if it's the last chunk in the file.
-func (c *COWStore) GetChunkStartAddressAndSize(offset uintptr, write bool) (uintptr, int64, error) {
-	chunkStartOffset := c.ChunkStartOffset(int64(offset))
-	chunkStartAddress, err := c.GetPageAddress(uintptr(chunkStartOffset), write)
-	if err != nil {
-		return 0, 0, err
+// AcquireUFFDChunk maps the chunk containing offset for a UFFD copy. The chunk
+// stays locked until release; it then stays mapped only if an LRU tracks it.
+func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, release func(), err error) {
+	defer c.updateUsageSummary("AcquireUFFDChunk", time.Now())
+	start := c.ChunkStartOffset(int64(offset))
+	c.eagerFetchNextChunks(start)
+	unlock := c.chunkLock.RLock(start)
+	c.storeLock.RLock()
+	m := c.chunks[start]
+	c.storeLock.RUnlock()
+	size = c.calculateChunkSize(start)
+	if m == nil {
+		return memoryAddress(c.zeroBuf), size, unlock, nil
 	}
-	return chunkStartAddress, c.calculateChunkSize(chunkStartOffset), nil
+	// Holding m.mu keeps the chunk from being unmapped mid-copy.
+	m.mu.Lock()
+	if err := m.initMap(); err != nil {
+		m.mu.Unlock()
+		unlock()
+		return 0, 0, nil, err
+	}
+	if m.lru != nil {
+		// Refresh recency, and re-add a chunk the LRU evicted while it was locked.
+		m.lru.Add(m)
+	}
+	return memoryAddress(m.data), size, func() {
+		if m.lru == nil || !m.lru.contains(m) {
+			if unmapped, err := m.unmap(); err != nil {
+				log.Warningf("Failed to unmap UFFD source chunk: %s", err)
+			} else if unmapped && m.lru != nil {
+				m.lru.Remove(m)
+			}
+		}
+		m.mu.Unlock()
+		unlock()
+	}, nil
 }
 
-// GetPageAddress returns the memory address for the given byte offset into
-// the store.
-//
-// This memory address can be used to handle a page fault with userfaultfd.
-//
-// If reading a lazily mmapped chunk, this will cause the chunk to be mmapped
-// so that the returned address is valid.
-//
-// If write is set to true, and the page is not dirty, then a copy is first
-// performed so that the returned chunk can be written to without modifying
-// readonly chunks.
-func (c *COWStore) GetPageAddress(offset uintptr, write bool) (uintptr, error) {
-	startTime := time.Now()
-	defer func() {
-		c.updateUsageSummary("GetPageAddress", startTime)
-	}()
+var getUFFDLRU = sync.OnceValues(newUFFDLRU)
 
-	chunkStartOffset := c.ChunkStartOffset(int64(offset))
-	chunkRelativeAddress := offset - uintptr(chunkStartOffset)
-
-	c.eagerFetchNextChunks(chunkStartOffset)
-
-	if write {
-		if err := c.copyChunkIfNotDirty(chunkStartOffset); err != nil {
-			return 0, status.WrapError(err, "copy chunk")
-		}
-	}
-
-	chunkUnlockFn := c.chunkLock.RLock(chunkStartOffset)
-	defer chunkUnlockFn()
-
-	c.storeLock.RLock()
-	chunk := c.chunks[chunkStartOffset]
-	c.storeLock.RUnlock()
-	if chunk == nil {
-		// No data (yet); map into our static zero-filled buf. Note that this
-		// can only happen for reads, since for writes we call copyChunkIfNotDirty above.
-		return memoryAddress(c.zeroBuf) + chunkRelativeAddress, nil
-	}
-
-	// Non-empty chunk; initialize the lazy mmap (if applicable) and return
-	// the offset relative to the memory start address.
-	start, err := chunk.StartAddress()
+func newUFFDLRU() (*MmapLRU, error) {
+	lru, err := NewMmapLRU(resources.GetAllocatedUFFDMmapRAMBytes())
 	if err != nil {
-		return 0, status.WrapError(err, "mmap start adddress")
+		return nil, err
 	}
-	return start + chunkRelativeAddress, nil
+	lru.isShared = true
+	return lru, nil
+}
+
+func ResetUFFDLRUForTest() {
+	if ml, err := getUFFDLRU(); err == nil {
+		ml.Close()
+	}
+	getUFFDLRU = sync.OnceValues(newUFFDLRU)
 }
 
 // SortedChunks returns all chunks sorted by offset.
@@ -368,6 +364,26 @@ func (c *COWStore) SortedChunks() []*Mmap {
 		return chunks[i].Offset < chunks[j].Offset
 	})
 	return chunks
+}
+
+// HoleRanges returns the coalesced [start, end) byte ranges of chunks that
+// have no data and read as zeroes.
+func (c *COWStore) HoleRanges() [][2]int64 {
+	c.storeLock.RLock()
+	defer c.storeLock.RUnlock()
+	var holes [][2]int64
+	for off := int64(0); off < c.totalSizeBytes; off += c.chunkSizeBytes {
+		if c.chunks[off] != nil {
+			continue
+		}
+		end := min(off+c.chunkSizeBytes, c.totalSizeBytes)
+		if n := len(holes); n > 0 && holes[n-1][1] == off {
+			holes[n-1][1] = end
+		} else {
+			holes = append(holes, [2]int64{off, end})
+		}
+	}
+	return holes
 }
 
 // ChunkStartOffset returns the chunk start offset for an offset within the
@@ -654,7 +670,7 @@ func (s *COWStore) StopEagerFetch() {
 		close(s.quitChan)
 		s.eagerFetchEg.Wait()
 	})
-	s.eagerFetchStack = nil
+	s.eagerFetchStack.Store(nil)
 }
 
 // DisableLRUEviction disables LRU-driven unmapping for this store.
@@ -697,10 +713,9 @@ func (s *COWStore) LimitMmappedChunks(maxMmappedChunks int64) error {
 	defer s.storeLock.Unlock()
 
 	for _, chunk := range s.chunks {
-		if err := chunk.Unmap(); err != nil {
+		if err := chunk.setLRU(lru); err != nil {
 			log.CtxWarningf(s.ctx, "failed to unmap chunk at offset %d: %s", chunk.Offset, err)
 		}
-		chunk.lru = lru
 	}
 	s.mmapLRU = lru
 	return nil
@@ -815,12 +830,13 @@ func (s *COWStore) initDirtyChunk(offset int64, size int64) (ogChunk *Mmap, newC
 }
 
 func (s *COWStore) eagerFetchNextChunks(offset int64) {
-	if s.eagerFetchStack == nil {
+	stack := s.eagerFetchStack.Load()
+	if stack == nil {
 		return
 	}
 	currentOffset := offset + s.chunkSizeBytes
 	for i := 0; i < s.eagerFetchChunks; i++ {
-		s.eagerFetchStack.Push(currentOffset)
+		stack.Push(currentOffset)
 		currentOffset += s.chunkSizeBytes
 	}
 }
@@ -838,8 +854,9 @@ func (s *COWStore) eagerFetchChunksInBackground() {
 		cancel()
 	}()
 
+	stack := s.eagerFetchStack.Load()
 	for {
-		offset, err := s.eagerFetchStack.Recv(ctx)
+		offset, err := stack.Recv(ctx)
 		if err != nil {
 			break // context canceled
 		}
@@ -858,6 +875,17 @@ func (s *COWStore) eagerFetchChunksInBackground() {
 			return nil
 		})
 	}
+}
+
+// FetchAll fetches every chunk without mapping it, so the store no longer
+// depends on the cache.
+func (s *COWStore) FetchAll() error {
+	for _, c := range s.SortedChunks() {
+		if err := s.fetchChunk(c.Offset); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *COWStore) fetchChunk(offset int64) error {
@@ -1095,10 +1123,13 @@ func getFileSize(filePath string) (totalSizeBytes int64, err error) {
 // GetSharedMmapLRU returns the shared LRU instance to be used for the mmap,
 // if applicable.
 func GetSharedMmapLRU(dataDir string) (*MmapLRU, error) {
-	// We constrain UFFD memory usage by only allowing one chunk to be mapped
-	// at once, so don't use the shared LRU for UFFD.
 	if filepath.Base(dataDir) != snaputil.MemoryFileName {
 		return getSharedLRU()
+	}
+	// Memory chunks get a separate budget so they don't evict disk chunks.
+	// Without one, UFFD unmaps each chunk after every fault.
+	if resources.GetAllocatedUFFDMmapRAMBytes() > 0 {
+		return getUFFDLRU()
 	}
 	return nil, nil
 }
@@ -1412,6 +1443,18 @@ func (m *Mmap) Unmap() error {
 	return nil
 }
 
+func (m *Mmap) setLRU(lru *MmapLRU) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.lru != nil {
+		m.lru.Remove(m)
+	}
+	m.lru = lru
+	_, err := m.unmap()
+	return err
+}
+
 func (m *Mmap) disableLRUEviction() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1605,6 +1648,12 @@ func (ml *MmapLRU) Remove(m *Mmap) {
 	ml.mu.Lock()
 	defer ml.mu.Unlock()
 	ml.lru.Remove(ml.key(m))
+}
+
+func (ml *MmapLRU) contains(m *Mmap) bool {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	return ml.lru.Contains(ml.key(m))
 }
 
 func (ml *MmapLRU) Close() error {

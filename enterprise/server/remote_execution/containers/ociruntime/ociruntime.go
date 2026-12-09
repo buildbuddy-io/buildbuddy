@@ -128,6 +128,9 @@ const (
 
 	// Path to tini binary in the container.
 	tiniMountPoint = "/usr/local/buildbuddy-container-tools/tini"
+
+	// How long Pause waits for the container's processes to stop.
+	pauseTimeout = 10 * time.Second
 )
 
 var (
@@ -527,14 +530,14 @@ func (p *provider) New(ctx context.Context, args *container.Init) (container.Com
 		lxcfsMount:     p.lxcfsMount,
 		cdiRegistry:    p.cdiRegistry,
 		seccompProfile: seccompProfile,
-
 		fileAccessTracker: p.fileAccessTracker,
-
-		blockDevice:        args.BlockDevice,
-		cgroupParent:       args.CgroupParent,
-		cgroupSettings:     &scpb.CgroupSettings{},
-		imageRef:           args.Props.ContainerImage,
-		networkEnabled:     networkMode != "off",
+		blockDevice:    args.BlockDevice,
+		cgroupParent:   args.CgroupParent,
+		cgroupSettings: &scpb.CgroupSettings{},
+		imageRef:       args.Props.ContainerImage,
+		// GetEffectiveDockerNetwork maps network=off to "none", but
+		// dockerNetwork and executor.oci.default_network_mode can supply "off".
+		networkEnabled:     networkMode != "off" && networkMode != "none",
 		userspaceNetwork:   execution_experiments.UserspaceNetworking.Get(ctx),
 		enableIPv6:         args.Props.NetworkEnableIPv6,
 		isPersistentWorker: args.Props.PersistentWorkerKey != "",
@@ -752,6 +755,10 @@ func (c *ociContainer) IsolationType() string {
 	return "oci" // TODO: make const in platform.go
 }
 
+func (c *ociContainer) ExecutionWritesHostWorkspace() bool {
+	return true
+}
+
 func (c *ociContainer) IsImageCached(ctx context.Context) (bool, error) {
 	if c.lockedImage != nil {
 		return true, nil
@@ -909,13 +916,24 @@ func (c *ociContainer) Signal(ctx context.Context, sig syscall.Signal) error {
 }
 
 func (c *ociContainer) Pause(ctx context.Context) error {
-	err := c.invokeRuntimeSimple(ctx, "pause", c.cid)
-
+	if c.cid == "" {
+		return status.FailedPreconditionError("container is not created")
+	}
 	if c.releaseCPUs != nil {
-		c.releaseCPUs()
+		defer c.releaseCPUs()
 	}
 
-	return err
+	// Freeze the cgroup directly, because the runtime's pause command costs a
+	// process spawn and returns before the container's processes have stopped.
+	if err := cgroup.WriteFreeze(c.cgroupPath(), true); err != nil {
+		return fmt.Errorf("freeze cgroup: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, pauseTimeout)
+	defer cancel()
+	if err := cgroup.WaitFrozen(ctx, c.cgroupPath(), true); err != nil {
+		return fmt.Errorf("wait for cgroup to freeze: %w", err)
+	}
+	return nil
 }
 
 func (c *ociContainer) Unpause(ctx context.Context) error {
@@ -924,7 +942,10 @@ func (c *ociContainer) Unpause(ctx context.Context) error {
 		return fmt.Errorf("setup cgroup: %w", err)
 	}
 
-	return c.invokeRuntimeSimple(ctx, "resume", c.cid)
+	if err := cgroup.WriteFreeze(c.cgroupPath(), false); err != nil {
+		return fmt.Errorf("unfreeze cgroup: %w", err)
+	}
+	return nil
 }
 
 func (c *ociContainer) Remove(ctx context.Context) error {
@@ -942,8 +963,9 @@ func (c *ociContainer) Remove(ctx context.Context) error {
 
 	var firstErr error
 
-	if err := c.invokeRuntimeSimple(ctx, "delete", "--force", c.cid); err != nil {
-		firstErr = status.UnavailableErrorf("delete container: %s", err)
+	deleteErr := c.invokeRuntimeSimple(ctx, "delete", "--force", c.cid)
+	if deleteErr != nil {
+		firstErr = status.UnavailableErrorf("delete container: %s", deleteErr)
 	}
 
 	if len(c.mergedMounts) > 0 {
@@ -960,7 +982,7 @@ func (c *ociContainer) Remove(ctx context.Context) error {
 		}
 	}
 
-	if err := c.cleanupNetwork(ctx); err != nil && firstErr == nil {
+	if err := c.cleanupNetwork(ctx, deleteErr == nil); err != nil && firstErr == nil {
 		firstErr = status.UnavailableErrorf("cleanup network: %s", err)
 	}
 
@@ -1008,7 +1030,9 @@ func (c *ociContainer) createNetwork(ctx context.Context) error {
 	return nil
 }
 
-func (c *ociContainer) cleanupNetwork(ctx context.Context) error {
+// cleanupNetwork pools the network only if recycle is set; it should not be set
+// if processes from the container may still be using the network.
+func (c *ociContainer) cleanupNetwork(ctx context.Context, recycle bool) error {
 	n := c.network
 	c.network = nil
 
@@ -1018,7 +1042,7 @@ func (c *ociContainer) cleanupNetwork(ctx context.Context) error {
 
 	// Add to the pool but only if this is not a loopback-only or userspace
 	// network.
-	if containerNetwork, ok := n.(*networking.ContainerNetwork); ok && c.networkEnabled {
+	if containerNetwork, ok := n.(*networking.ContainerNetwork); ok && c.networkEnabled && recycle {
 		if c.networkPool.Add(ctx, containerNetwork) {
 			return nil
 		}

@@ -94,6 +94,10 @@ const (
 	maxQuotedBytes = 576 - header.IPv4MinimumSize - header.ICMPv4MinimumSize
 )
 
+// tcpProcessors is the number of TCP segment processor goroutines per stack.
+// gVisor defaults to GOMAXPROCS, which is hundreds on large hosts.
+const tcpProcessors = 4
+
 // udpIdleTimeout is how long a UDP flow may go without traffic in either
 // direction before it's closed. It's a var so that tests can shorten it; each
 // Network copies it when created.
@@ -130,7 +134,7 @@ type Network struct {
 	cancel context.CancelFunc
 
 	gateway         tcpip.Address
-	externalNetwork bool
+	externalNetwork atomic.Bool
 	allowedPrefixes []netip.Prefix
 	pings           chan struct{}
 	udpIdleTimeout  time.Duration
@@ -213,18 +217,18 @@ func newNetwork(ctx context.Context, gatewayCIDR string, enableExternalNetworkin
 	n := &Network{
 		fd:              -1,
 		gateway:         tcpip.AddrFrom4(gateway.Addr().As4()),
-		externalNetwork: enableExternalNetworking,
 		allowedPrefixes: allowed,
 		pings:           make(chan struct{}, maxPingsInFlight),
 		udpIdleTimeout:  udpIdleTimeout,
 	}
+	n.externalNetwork.Store(enableExternalNetworking)
 	defer func() {
 		if err != nil {
 			n.Cleanup(ctx)
 		}
 	}()
 
-	n.netns, err = networking.CreateUniqueNetNamespace(ctx)
+	n.netns, err = networking.CreateAnonymousNetNamespace(ctx)
 	if err != nil {
 		return nil, status.WrapError(err, "create net namespace")
 	}
@@ -253,7 +257,7 @@ func newNetwork(ctx context.Context, gatewayCIDR string, enableExternalNetworkin
 func (n *Network) startStack(prefixLen int) error {
 	n.stack = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol, arp.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, gicmp.NewProtocol4, gicmp.NewProtocol6},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolWithProcessors(tcpProcessors), udp.NewProtocol, gicmp.NewProtocol4, gicmp.NewProtocol6},
 	})
 	sack := tcpip.TCPSACKEnabled(true)
 	moderateReceiveBuffer := tcpip.TCPModerateReceiveBufferOption(true)
@@ -321,8 +325,13 @@ func (n *Network) startStack(prefixLen int) error {
 	return nil
 }
 
+// SetExternalNetworking sets whether hosts other than the gateway are reachable.
+func (n *Network) SetExternalNetworking(enabled bool) {
+	n.externalNetwork.Store(enabled)
+}
+
 func (n *Network) isAllowed(addr tcpip.Address) bool {
-	if !n.externalNetwork {
+	if !n.externalNetwork.Load() {
 		return false
 	}
 	ip, _ := netip.AddrFromSlice(addr.AsSlice())

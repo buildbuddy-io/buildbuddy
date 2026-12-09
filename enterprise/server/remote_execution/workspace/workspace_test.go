@@ -416,6 +416,23 @@ func TestWorkspaceCleanup_PreserveWorkspace_PreservesAllFilesExceptOutputs(t *te
 	)
 }
 
+func TestWorkspaceCleanup_PreserveWorkspace_OutputSymlinkCannotEscapeWorkspace(t *testing.T) {
+	ctx := context.Background()
+	ws := newWorkspace(t, &workspace.Opts{Preserve: true})
+	ws.SetTask(ctx, &repb.ExecutionTask{
+		Command: &repb.Command{OutputPaths: []string{"wd/canary.txt"}},
+	})
+
+	outsideDir := testfs.MakeTempDir(t)
+	canaryPath := filepath.Join(outsideDir, "canary.txt")
+	require.NoError(t, os.WriteFile(canaryPath, []byte("canary"), 0644))
+	require.NoError(t, os.Symlink(outsideDir, filepath.Join(ws.Path(), "wd")))
+
+	err := ws.Clean()
+	require.Error(t, err)
+	assert.FileExists(t, canaryPath)
+}
+
 func TestCleanInputsIfNecessary_CleanNone(t *testing.T) {
 	filePaths := []string{
 		"some_input_directory/foo.framework/KEEPME",
@@ -508,6 +525,22 @@ func TestCleanInputsIfNecessary_CleanMatching(t *testing.T) {
 		t, keepmePaths(filePaths), actualFilePaths(t, ws),
 		"expected all KEEPME filePaths (and no others) in the workspace after cleanup",
 	)
+}
+
+func TestCleanInputsIfNecessary_SymlinkCannotEscapeWorkspace(t *testing.T) {
+	ws := newWorkspace(t, &workspace.Opts{Preserve: true, CleanInputs: "**"})
+	inputPath := fspath.NewKey("wd/canary.txt", ws.Opts.CaseInsensitive)
+	ws.Inputs[inputPath] = &repb.FileNode{}
+
+	outsideDir := testfs.MakeTempDir(t)
+	canaryPath := filepath.Join(outsideDir, "canary.txt")
+	require.NoError(t, os.WriteFile(canaryPath, []byte("canary"), 0644))
+	require.NoError(t, os.Symlink(outsideDir, filepath.Join(ws.Path(), "wd")))
+
+	err := ws.CleanInputsIfNecessary(map[fspath.Key]*repb.FileNode{})
+	require.Error(t, err)
+	assert.FileExists(t, canaryPath)
+	assert.Contains(t, ws.Inputs, inputPath)
 }
 
 func TestManyNewWorkspaces(t *testing.T) {
@@ -785,7 +818,7 @@ func TestDownloadInputs_WorkingDirectoryNestedMissing(t *testing.T) {
 	assert.Contains(t, err.Error(), "a/b")
 }
 
-func TestDownloadInputs_VFSPrefetchModeAll_PreserveWorkspace(t *testing.T) {
+func TestDownloadInputs_InputPrefetchModeAll_PreserveWorkspace(t *testing.T) {
 	ctx := t.Context()
 	te := testenv.GetTestEnv(t)
 	_, runServer, lis := testenv.RegisterLocalGRPCServer(t, te)
@@ -805,9 +838,9 @@ func TestDownloadInputs_VFSPrefetchModeAll_PreserveWorkspace(t *testing.T) {
 		}},
 	}
 	ws, err := workspace.New(te, testfs.MakeTempDir(t), &workspace.Opts{
-		Preserve:        true,
-		CleanInputs:     "*",
-		VFSPrefetchMode: workspace.VFSPrefetchModeAll,
+		Preserve:          true,
+		CleanInputs:       "*",
+		InputPrefetchMode: workspace.InputPrefetchModeAll,
 	})
 	require.NoError(t, err)
 
@@ -844,10 +877,10 @@ func TestDownloadInputs_VFSPrefetchModeAll_PreserveWorkspace(t *testing.T) {
 	require.NoError(t, ws.Clean())
 }
 
-func TestDownloadInputs_VFSPrefetchMode(t *testing.T) {
+func TestDownloadInputs_InputPrefetchMode(t *testing.T) {
 	for _, testCase := range []struct {
 		name             string
-		mode             workspace.VFSPrefetchMode
+		mode             workspace.InputPrefetchMode
 		wantInputFetcher bool
 		wantCached       bool
 		wantMaterialized bool
@@ -859,13 +892,13 @@ func TestDownloadInputs_VFSPrefetchMode(t *testing.T) {
 		},
 		{
 			name:             "all",
-			mode:             workspace.VFSPrefetchModeAll,
+			mode:             workspace.InputPrefetchModeAll,
 			wantInputFetcher: true,
 			wantCached:       true,
 		},
 		{
 			name: "none",
-			mode: workspace.VFSPrefetchModeNone,
+			mode: workspace.InputPrefetchModeNone,
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -890,7 +923,7 @@ func TestDownloadInputs_VFSPrefetchMode(t *testing.T) {
 				}},
 			}
 
-			ws, err := workspace.New(te, testfs.MakeTempDir(t), &workspace.Opts{Preserve: true, VFSPrefetchMode: testCase.mode})
+			ws, err := workspace.New(te, testfs.MakeTempDir(t), &workspace.Opts{Preserve: true, InputPrefetchMode: testCase.mode})
 			require.NoError(t, err)
 			ws.SetTask(ctx, &repb.ExecutionTask{})
 			require.NoError(t, ws.DownloadInputs(ctx, layout))
@@ -899,7 +932,7 @@ func TestDownloadInputs_VFSPrefetchMode(t *testing.T) {
 
 			require.Equal(t, testCase.wantInputFetcher, layout.InputFetcher != nil)
 			require.Equal(t, testCase.wantCached, fc.ContainsFile(ctx, inputNode))
-			if testCase.mode != workspace.VFSPrefetchModeNone {
+			if testCase.mode != workspace.InputPrefetchModeNone {
 				require.Contains(t, ws.Inputs, fspath.NewKey(inputNode.GetName(), false))
 			}
 			contents, err := os.ReadFile(filepath.Join(ws.Path(), inputNode.GetName()))

@@ -376,6 +376,29 @@ func TestGetSet(t *testing.T) {
 	}
 }
 
+func TestBlockCacheShards(t *testing.T) {
+	te := testenv.GetTestEnv(t)
+	te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
+	ctx := getAnonContext(t, te)
+
+	options := &pebble_cache.Options{
+		RootDirectory:       testfs.MakeTempDir(t),
+		MaxSizeBytes:        1_000_000_000,
+		BlockCacheSizeBytes: 64 << 20,
+		BlockCacheShards:    7,
+	}
+	pc, err := pebble_cache.NewPebbleCache(te, options)
+	require.NoError(t, err)
+	require.NoError(t, pc.Start())
+	defer pc.Stop()
+
+	r, buf := testdigest.RandomCASResourceBuf(t, 1000)
+	require.NoError(t, pc.Set(ctx, r, buf))
+	rbuf, err := pc.Get(ctx, r)
+	require.NoError(t, err)
+	require.Equal(t, buf, rbuf)
+}
+
 func TestPresenceCache(t *testing.T) {
 	// The default configuration enables the presence cache without overrides.
 	te := testenv.GetTestEnv(t)
@@ -1704,6 +1727,7 @@ func TestLRU(t *testing.T) {
 		desc                   string
 		maxInlineFileSizeBytes int64
 		digestSize             int64
+		evictionLastWriteSlots int64
 	}{
 		{
 			desc:                   "inline",
@@ -1715,9 +1739,29 @@ func TestLRU(t *testing.T) {
 			maxInlineFileSizeBytes: 1,
 			digestSize:             100,
 		},
+		{
+			desc:                   "inline_eviction_last_writes",
+			maxInlineFileSizeBytes: 1024,
+			digestSize:             100,
+			evictionLastWriteSlots: 1 << 20,
+		},
+		{
+			desc:                   "disk_eviction_last_writes",
+			maxInlineFileSizeBytes: 1,
+			digestSize:             100,
+			evictionLastWriteSlots: 1 << 20,
+		},
+		{
+			// Every write lands in the only slot, so samples are looked up.
+			desc:                   "inline_eviction_last_writes_one_slot",
+			maxInlineFileSizeBytes: 1024,
+			digestSize:             100,
+			evictionLastWriteSlots: 1,
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
+			flags.Set(t, "cache.pebble.eviction_last_write_slots", tc.evictionLastWriteSlots)
 			te := testenv.GetTestEnv(t)
 			te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
 			ctx := getAnonContext(t, te)
@@ -1738,6 +1782,7 @@ func TestLRU(t *testing.T) {
 				SamplesPerBatch:             new(50),
 				SampleBufferSize:            new(10), // Don't allow filling the sample channel with many copies of the same key.
 			}
+			skippedLookups := testutil.ToFloat64(metrics.PebbleCacheEvictionLookups.WithLabelValues(pebble_cache.DefaultPartitionID, pebble_cache.DefaultName, "skipped"))
 			pc, err := pebble_cache.NewPebbleCache(te, opts)
 			require.NoError(t, err)
 			err = pc.Start()
@@ -1837,6 +1882,10 @@ func TestLRU(t *testing.T) {
 			}
 
 			require.Greater(t, evictedCount, 0)
+			if tc.evictionLastWriteSlots > 1 {
+				skipped := testutil.ToFloat64(metrics.PebbleCacheEvictionLookups.WithLabelValues(pebble_cache.DefaultPartitionID, pebble_cache.DefaultName, "skipped")) - skippedLookups
+				require.Positive(t, skipped, "evictions that used the sampled metadata")
+			}
 
 			avgEvictedAgeSeconds := evictedAgeTotal.Seconds() / float64(evictedCount)
 			avgKeptAgeSeconds := keptAgeTotal.Seconds() / float64(keptCount)
@@ -2110,14 +2159,14 @@ func TestUnspecifiedActiveKeyVersion_NewDatabase(t *testing.T) {
 	options := &pebble_cache.Options{RootDirectory: rootDir, MaxSizeBytes: maxSizeBytes}
 
 	// Confirm that a newly-created pebble database with an unspecified key
-	// version is written at version 5.
+	// version is written at the highest available key version.
 	activeKeyVersion := int64(filestore.UnspecifiedKeyVersion)
 	options.ActiveKeyVersion = &activeKeyVersion
 	pc := openPebbleCache(ctx, t, te, options, []string{"remote-instance-name-1"})
 	versionMetadata, err := pc.DatabaseVersionMetadata()
 	require.NoError(t, err)
-	require.Equal(t, int64(filestore.Version5), versionMetadata.MinVersion)
-	require.Equal(t, int64(filestore.Version5), versionMetadata.MaxVersion)
+	require.Equal(t, int64(filestore.MaxKeyVersion)-1, versionMetadata.MinVersion)
+	require.Equal(t, int64(filestore.MaxKeyVersion)-1, versionMetadata.MaxVersion)
 
 	require.NoError(t, pc.Stop())
 }
@@ -3204,7 +3253,7 @@ func TestRatchetDB(t *testing.T) {
 	require.NoError(t, err)
 	desc, err := pebble.Peek(rootDir, vfs.Default)
 	require.NoError(t, err)
-	require.Equal(t, pebble.FormatNewest, desc.FormatMajorVersion, "db should be ratcheted to the newest format")
+	require.Equal(t, pebble.FormatVirtualSSTables, desc.FormatMajorVersion, "db should be ratcheted to the default auto-ratchet format")
 }
 
 func TestGCSBlobStorage(t *testing.T) {
@@ -3279,6 +3328,31 @@ func TestGCSBlobStorage(t *testing.T) {
 	}
 }
 
+// requireReferenceFieldsMatchMetadata checks that ref's fields describe the
+// same blob as its legacy metadata field.
+func requireReferenceFieldsMatchMetadata(t *testing.T, ref *refpb.Reference, bucket string) {
+	md := ref.GetMetadata()
+	fr := md.GetFileRecord()
+	require.True(t, proto.Equal(fr.GetDigest(), ref.GetResource().GetDigest()))
+	require.Equal(t, fr.GetIsolation().GetRemoteInstanceName(), ref.GetResource().GetInstanceName())
+	require.Equal(t, fr.GetCompressor(), ref.GetResource().GetCompressor())
+	require.Equal(t, fr.GetIsolation().GetCacheType(), ref.GetResource().GetCacheType())
+	require.Equal(t, fr.GetDigestFunction(), ref.GetResource().GetDigestFunction())
+	require.Equal(t, md.GetStoredSizeBytes(), ref.GetStoredSizeBytes())
+	if em := md.GetEncryptionMetadata(); em != nil {
+		require.Equal(t, em.GetEncryptionKeyId(), ref.GetEncryption().GetKeyId())
+		require.Equal(t, em.GetVersion(), ref.GetEncryption().GetVersion())
+	} else {
+		require.Nil(t, ref.GetEncryption())
+	}
+	gcs := md.GetStorageMetadata().GetGcsMetadata()
+	require.NotNil(t, ref.GetGcs())
+	require.Equal(t, bucket, ref.GetGcs().GetBucket())
+	require.Equal(t, gcs.GetBlobName(), ref.GetGcs().GetBlobName())
+	require.Equal(t, gcs.GetLastCustomTimeUsec(), ref.GetGcs().GetLastCustomTimeUsec())
+	require.Equal(t, gcs.GetShared(), ref.GetGcs().GetShared())
+}
+
 func TestReadReference(t *testing.T) {
 	te := testenv.GetTestEnv(t)
 	te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
@@ -3300,6 +3374,7 @@ func TestReadReference(t *testing.T) {
 		MaxInlineFileSizeBytes: 10,
 		MinGCSFileSizeBytes:    &minGCSFileSize,
 		GCSTTLDays:             &gcsTTLDays,
+		GCSBucket:              "test-bucket",
 	}
 	pc, err := pebble_cache.NewPebbleCache(te, options)
 	require.NoError(t, err)
@@ -3314,6 +3389,7 @@ func TestReadReference(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetBlobName())
 	require.Equal(t, gcsRN.GetDigest().GetHash(), ref.GetMetadata().GetFileRecord().GetDigest().GetHash())
+	requireReferenceFieldsMatchMetadata(t, ref, "test-bucket")
 
 	// The reference should carry everything needed to read unencrypted bytes
 	// back out of GCS without going through this cache.
@@ -3374,6 +3450,7 @@ func TestCreateReference(t *testing.T) {
 		MaxInlineFileSizeBytes: 10,
 		MinGCSFileSizeBytes:    &minGCSFileSize,
 		GCSTTLDays:             &gcsTTLDays,
+		GCSBucket:              "test-bucket",
 	}
 	pc, err := pebble_cache.NewPebbleCache(te, options)
 	require.NoError(t, err)
@@ -3392,6 +3469,7 @@ func TestCreateReference(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetBlobName())
 	require.Equal(t, gcsRN.GetDigest().GetHash(), ref.GetMetadata().GetFileRecord().GetDigest().GetHash())
+	requireReferenceFieldsMatchMetadata(t, ref, "test-bucket")
 
 	// The blob is only staged, not written to the cache.
 	_, err = pc.Get(ctx, gcsRN)
@@ -4369,6 +4447,8 @@ func TestDereference(t *testing.T) {
 		// The reference must carry the encryption metadata needed to
 		// decrypt, and dereferencing must return the decrypted bytes.
 		require.NotNil(t, ref.GetMetadata().GetEncryptionMetadata())
+		require.NotEmpty(t, ref.GetEncryption().GetKeyId())
+		requireReferenceFieldsMatchMetadata(t, ref, "")
 
 		rc, err := pc.Dereference(ctx, ref, rn, 0, 0)
 		require.NoError(t, err)
@@ -4479,7 +4559,7 @@ func TestWriteReference(t *testing.T) {
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 	})
 
-	t.Run("take ownership deletes the blob", func(t *testing.T) {
+	t.Run("unshared blob survives delete", func(t *testing.T) {
 		te := testenv.GetTestEnv(t)
 		te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
 		ctx := getAnonContext(t, te)
@@ -4491,11 +4571,14 @@ func TestWriteReference(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
 
-		// The accepting cache owns the blob, so deleting its record deletes
-		// the blob out from under the source cache.
+		// Even though the accepting cache's record is not marked as shared,
+		// deleting it leaves the blob in place for the source cache.
 		require.NoError(t, dst.Delete(ctx, rn))
-		_, err = src.Get(ctx, rn)
+		_, err = dst.Get(ctx, rn)
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
+		got, err := src.Get(ctx, rn)
+		require.NoError(t, err)
+		require.Equal(t, buf, got)
 	})
 
 	t.Run("shared blob survives delete", func(t *testing.T) {

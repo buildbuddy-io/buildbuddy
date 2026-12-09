@@ -243,8 +243,9 @@ func TestIsAllowed(t *testing.T) {
 	flags.Set(t, "executor.task_allowed_private_ips", []string{"10.1.2.3"})
 	allowed, err := networking.TaskAllowedPrivateIPs(context.Background())
 	require.NoError(t, err)
-	n := &Network{externalNetwork: true, allowedPrefixes: allowed}
-	local := &Network{externalNetwork: false}
+	n := &Network{allowedPrefixes: allowed}
+	n.SetExternalNetworking(true)
+	local := &Network{}
 	for _, tc := range []struct {
 		addr    string
 		allowed bool
@@ -407,4 +408,40 @@ func TestOneWayUDPFlowStaysOpen(t *testing.T) {
 		time.Sleep(udpIdleTimeout / 4)
 	}
 	require.Len(t, slices.Compact(sources), 1)
+}
+
+func TestVMNetworkNamespace(t *testing.T) {
+	testnetworking.Setup(t)
+	ctx := context.Background()
+	host, err := os.Stat("/proc/self/ns/net")
+	require.NoError(t, err)
+	var previous os.FileInfo
+	for range 2 {
+		n, err := NewVMNetwork(ctx, "tap0", "192.168.241.1/29", false)
+		require.NoError(t, err)
+		func() {
+			path := n.NamespacePath()
+			t.Cleanup(func() {
+				require.NoError(t, n.Cleanup(ctx))
+				_, err := os.Stat(path)
+				require.True(t, os.IsNotExist(err), "%v", err)
+			})
+			require.True(t, strings.HasPrefix(path, "/proc/"))
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.False(t, os.SameFile(host, info))
+			if previous != nil {
+				require.False(t, os.SameFile(previous, info))
+			}
+			previous = info
+			require.NoError(t, inNamespace(n.netns, func() error {
+				link, err := netlink.LinkByName("tap0")
+				if err != nil {
+					return err
+				}
+				assert.NotZero(t, link.Attrs().Flags&net.FlagUp)
+				return nil
+			}))
+		}()
+	}
 }

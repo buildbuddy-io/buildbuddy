@@ -415,46 +415,19 @@ func (r *runnerService) credentialEnvOverrides(ctx context.Context, req *rnpb.Ru
 	if accessToken == "" {
 		accessToken = req.GetEnv()[ci_runner_env.RepoTokenEnvVarName]
 	}
-	// If the token is still not set, try fetching the token from a Workflow
-	// configured for the same repo.
-	if accessToken == "" && req.GetGitRepo().GetRepoUrl() != "" {
-		repoURL, err := git.NormalizeRepoURL(req.GetGitRepo().GetRepoUrl())
-		if err != nil {
-			return nil, status.WrapError(err, "normalize git repo url")
-		}
 
-		gitToken, err := r.getGitHubAccessToken(ctx, u.GetGroupID(), repoURL.String())
-		if err != nil {
-			log.Warningf("Could not fetch git auth token for %s for hosted runner"+
-				" (Note: The token is not needed for public repos): %s", repoURL, err)
-		}
-		accessToken = gitToken
-	}
-
-	// Use env override headers for credentials.
-	// TODO(Maggie): Remove REPO_TOKEN once the leaser fetches the token.
+	// Use env override headers for credentials. If the repo is linked to the
+	// org through the GitHub app, the scheduler replaces the token set here
+	// (if any) with a GitHub app token when an executor leases the task.
 	envOverrides := []string{
 		ci_runner_env.BuildBuddyAPIKeyEnvVarName + "=" + apiKey.Value,
 		ci_runner_env.RepoUserEnvVarName + "=" + username,
-		ci_runner_env.RepoTokenEnvVarName + "=" + accessToken,
+	}
+	// Leave tokens injected via env-secrets intact when no token was resolved.
+	if accessToken != "" {
+		envOverrides = append(envOverrides, ci_runner_env.RepoTokenEnvVarName+"="+accessToken)
 	}
 	return envOverrides, nil
-}
-
-func (r *runnerService) getGitHubAccessToken(ctx context.Context, groupID string, repoURL string) (string, error) {
-	gh := r.env.GetGitHubAppService()
-	if gh == nil {
-		return "", status.UnimplementedError("No GitHub app configured")
-	}
-	app, err := gh.GetGitHubAppForAuthenticatedUser(ctx)
-	if err != nil {
-		return "", err
-	}
-	token, err := app.GetRepositoryInstallationToken(ctx, groupID, repoURL)
-	if err != nil {
-		return "", err
-	}
-	return token, nil
 }
 
 // Run creates and dispatches an execution that will call the CI-runner and run
@@ -504,8 +477,12 @@ func (r *runnerService) Run(ctx context.Context, req *rnpb.RunRequest) (*rnpb.Ru
 
 		// We must set all env overrides in a single platform property, so add them
 		// to credential-related env overrides that were set above.
-		if headerKey == platform.OverrideHeaderPrefix+platform.EnvOverridesPropertyName {
+		if headerKey == platform.DeprecatedOverrideHeaderPrefix+platform.EnvOverridesPropertyName {
 			envOverrides = append(envOverrides, headerVal)
+			continue
+		}
+		if propName, propVal, ok := strings.Cut(headerVal, "="); ok && headerKey == platform.OverrideHeader && strings.EqualFold(propName, platform.EnvOverridesPropertyName) {
+			envOverrides = append(envOverrides, propVal)
 			continue
 		}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,13 +13,14 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/client"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/config"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/constants"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/header"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/rbuilder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/registry"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/replica"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/sender"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/store"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/server/gossip"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/mockgcs"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
@@ -28,13 +30,15 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/jonboulle/clockwork"
 	"github.com/lni/dragonboat/v4"
 	"github.com/lni/dragonboat/v4/raftio"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	_ "github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/logger"
+	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	rfpb "github.com/buildbuddy-io/buildbuddy/proto/raft"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
 	guuid "github.com/google/uuid"
@@ -53,6 +57,7 @@ type StoreFactory struct {
 	gossipAddrs []string
 	clock       clockwork.Clock
 	session     *client.Session
+	stores      []*TestingStore
 
 	partitions []disk.Partition
 }
@@ -79,11 +84,15 @@ func newStoreFactory(t *testing.T, rootDir string, clock clockwork.Clock) *Store
 	require.NoError(t, err)
 	session := client.NewSessionWithClock(clock)
 	t.Cleanup(session.Close)
-	return &StoreFactory{
+	sf := &StoreFactory{
 		rootDir: rootDir,
 		clock:   clock,
 		session: session,
 	}
+	t.Cleanup(func() {
+		sf.stopStores(t)
+	})
+	return sf
 }
 
 type nodeRegistryFactory func(nhid string, streamConnections uint64, v dbConfig.TargetValidator) (raftio.INodeRegistry, error)
@@ -155,6 +164,9 @@ func (sf *StoreFactory) RecreateStore(t *testing.T, ts *TestingStore) {
 		FileStorer:        fileStorer,
 		GossipManager:     ts.gm,
 	}
+	if ts.wrapGossip != nil {
+		serverConfig.GossipManager = ts.wrapGossip(ts.gm)
+	}
 
 	store, err := store.New(te, serverConfig,
 		store.WithNodeRegistryFactory(nrf),
@@ -178,11 +190,16 @@ type StoreOptions struct {
 
 	// CrashablePebble lets Crash drop unsynced Pebble writes, preserving Raft logs.
 	CrashablePebble bool
+
+	// WrapGossip, if set, wraps the gossip service passed to the store. The
+	// node registry still uses the unwrapped gossip manager because
+	// RecreateStore installs its own node registry factory.
+	WrapGossip func(interfaces.GossipService) interfaces.GossipService
 }
 
-// newCrashableFS syncs dir and its parents so they survive ResetToSyncedState.
+// newCrashableFS syncs dir and its parents so they survive CrashClone.
 func newCrashableFS(t testing.TB, dir string) *vfs.MemFS {
-	fs := vfs.NewStrictMem()
+	fs := vfs.NewCrashableMem()
 	require.NoError(t, fs.MkdirAll(dir, 0755))
 	for {
 		d, err := fs.OpenDir(dir)
@@ -215,15 +232,27 @@ func (sf *StoreFactory) NewStore(t *testing.T, opts StoreOptions) *TestingStore 
 		nhid:             id.String(),
 		Zone:             opts.Zone,
 		GRPCServerConfig: opts.GrpcServerConfig,
+		wrapGossip:       opts.WrapGossip,
 	}
 	if opts.CrashablePebble {
 		ts.pebbleFS = newCrashableFS(t, ts.RootDir)
 	}
 	sf.RecreateStore(t, ts)
-	t.Cleanup(func() {
-		ts.Stop()
-	})
+	sf.stores = append(sf.stores, ts)
 	return ts
+}
+
+// stopStores stops the stores that are still running. It stops them
+// concurrently because stopping a store is mostly waiting.
+//
+// Serf warns "timeout waiting for leave broadcast" for the last store to
+// leave gossip: by then the others have left, so it has no one to tell.
+func (sf *StoreFactory) stopStores(t testing.TB) {
+	var eg errgroup.Group
+	for _, ts := range sf.stores {
+		eg.Go(ts.stop)
+	}
+	require.NoError(t, eg.Wait())
 }
 
 func (sf *StoreFactory) NewStoreWithGRPCServerConfig(t *testing.T, grpcServerConfig grpc_server.GRPCServerConfig) *TestingStore {
@@ -261,6 +290,7 @@ type TestingStore struct {
 	GRPCServerConfig grpc_server.GRPCServerConfig
 	GossipAddress    string
 	closed           bool
+	wrapGossip       func(interfaces.GossipService) interfaces.GossipService
 
 	pebbleFS *vfs.MemFS
 }
@@ -280,26 +310,36 @@ func (ts *TestingStore) NewReplica(rangeID, replicaID uint64) *replica.Replica {
 }
 
 func (ts *TestingStore) Stop() {
+	require.NoError(ts.t, ts.stop())
+}
+
+func (ts *TestingStore) stop() error {
 	if ts.closed {
-		return
+		return nil
 	}
-	ctx := context.Background()
-	ctx, cancelFn := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancelFn := context.WithTimeout(context.Background(), time.Second)
 	defer cancelFn()
-	require.NoError(ts.t, ts.Store.Stop(ctx))
-	require.NoError(ts.t, ts.gm.Leave())
-	require.NoError(ts.t, ts.gm.Shutdown())
+	if err := ts.Store.Stop(ctx); err != nil {
+		return err
+	}
+	if err := ts.gm.Leave(); err != nil {
+		return err
+	}
+	if err := ts.gm.Shutdown(); err != nil {
+		return err
+	}
 	ts.closed = true
+	return nil
 }
 
 // Crash drops unsynced Pebble writes, ignoring shutdown syncs.
 // Requires CrashablePebble; restart with StoreFactory.RecreateStore.
 func (ts *TestingStore) Crash() {
 	require.NotNil(ts.t, ts.pebbleFS, "Crash requires StoreOptions.CrashablePebble")
-	ts.pebbleFS.SetIgnoreSyncs(true)
+	// Clone before Stop so syncs during shutdown are not kept.
+	crashedFS := ts.pebbleFS.CrashClone(vfs.CrashCloneCfg{})
 	ts.Stop()
-	ts.pebbleFS.ResetToSyncedState()
-	ts.pebbleFS.SetIgnoreSyncs(false)
+	ts.pebbleFS = crashedFS
 }
 
 func (sf *StoreFactory) StartShard(t *testing.T, ctx context.Context, stores ...*TestingStore) {
@@ -307,8 +347,7 @@ func (sf *StoreFactory) StartShard(t *testing.T, ctx context.Context, stores ...
 	err := bringup.InitializeShardsForMetaRange(ctx, sf.session, stores[0], MakeNodeGRPCAddressesMap(stores...))
 	require.NoError(t, err)
 	partition := disk.Partition{
-		ID:        constants.DefaultPartitionID,
-		NumRanges: 1,
+		ID: constants.DefaultPartitionID,
 	}
 	err = bringup.InitializeShardsForPartition(ctx, stores[0], MakeNodeGRPCAddressesMap(stores...), partition)
 	require.NoError(t, err)
@@ -358,6 +397,67 @@ type TestingProposer struct {
 	id  string
 	r   *replica.Replica
 	idx uint64
+}
+
+// SplitRange splits the given range, waits for the new range to be up on every
+// store that has a replica of it, and returns the new range's ID. It writes
+// records to the range's partition first, because an empty range cannot be
+// split.
+func SplitRange(t testing.TB, ctx context.Context, stores []*TestingStore, rangeID uint64) uint64 {
+	s := GetStoreWithRangeLease(t, ctx, stores, rangeID)
+	rd := s.GetRange(rangeID)
+	for range 50 {
+		WriteRecord(ctx, t, s, rd.GetPartitionId(), 1000)
+	}
+	req := &rfpb.SplitRangeRequest{
+		Header: header.MakeLinearizableWithRangeValidation(rd, rd.GetReplicas()[0]),
+		Range:  rd,
+	}
+	var right *rfpb.RangeDescriptor
+	for right == nil {
+		s = GetStoreWithRangeLease(t, ctx, stores, rangeID)
+		rsp, err := s.SplitRange(ctx, req)
+		if status.IsOutOfRangeError(err) && strings.HasPrefix(status.Message(err), constants.RangeLeaseInvalidMsg) {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		require.NoError(t, err)
+		right = rsp.GetRight()
+	}
+	// A store that catches up on the split from a snapshot does not start the
+	// new shard. The replica janitor would start it on its next scan; start it
+	// here, so that the test does not depend on the janitor.
+	initialMembers := make(map[uint64]string, len(right.GetReplicas()))
+	for _, repl := range right.GetReplicas() {
+		initialMembers[repl.GetReplicaId()] = repl.GetNhid()
+	}
+	var replicaStores []*TestingStore
+	for _, repl := range right.GetReplicas() {
+		for _, s := range stores {
+			if s.NHID() != repl.GetNhid() {
+				continue
+			}
+			_, err := s.StartShard(ctx, &rfpb.StartShardRequest{
+				RangeId:       right.GetRangeId(),
+				ReplicaId:     repl.GetReplicaId(),
+				InitialMember: initialMembers,
+			})
+			if !status.IsAlreadyExistsError(err) {
+				require.NoError(t, err)
+			}
+			replicaStores = append(replicaStores, s)
+		}
+	}
+	require.Eventually(t, func() bool {
+		for _, s := range replicaStores {
+			if s.GetRange(right.GetRangeId()) == nil {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 10*time.Millisecond, "range %d is not up on every store", right.GetRangeId())
+	WaitForRangeLease(t, ctx, stores, right.GetRangeId())
+	return right.GetRangeId()
 }
 
 func NewTestingProposer(t testing.TB, id string, r *replica.Replica) *TestingProposer {
@@ -473,10 +573,7 @@ func (tr *TestingReplica) DB() pebble.IPebbleDB {
 // MetadataKey generates a pebble key for a FileRecord, matching the
 // key format used by the metadata server.
 func MetadataKey(t testing.TB, fr *sgpb.FileRecord) []byte {
-	fs := filestore.New()
-	pebbleKey, err := fs.PebbleKey(fr)
-	require.NoError(t, err)
-	keyBytes, err := pebbleKey.Bytes(filestore.Version5)
+	keyBytes, err := filestore.RaftKey(fr)
 	require.NoError(t, err)
 	return keyBytes
 }
@@ -490,6 +587,7 @@ func WriteRecord(ctx context.Context, t testing.TB, ts *TestingStore, groupID st
 		Isolation: &sgpb.Isolation{
 			CacheType:   r.GetCacheType(),
 			PartitionId: groupID,
+			GroupId:     "GR123",
 		},
 		Digest:         r.GetDigest(),
 		DigestFunction: r.GetDigestFunction(),

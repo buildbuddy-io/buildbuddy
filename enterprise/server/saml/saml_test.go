@@ -408,7 +408,7 @@ func emailSession(nameID, email string) *saml.Session {
 func TestSAMLOrgSessionAudience(t *testing.T) {
 	org1IDP := startTestIDP(t)
 	org2IDP := startTestIDP(t)
-	bb := startBuildBuddy(t, org1IDP, "--auth.saml.per_org_session_audience=true")
+	bb := startBuildBuddy(t, org1IDP)
 	const org2Slug = "saml-int-test-org2"
 	addSAMLGroup(t, bb, org2Slug, org2IDP)
 

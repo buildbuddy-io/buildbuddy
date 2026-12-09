@@ -230,6 +230,13 @@ The following configuration options are supported:
   - If multiple git remotes are configured, `bb remote` uses the remote named by
     `buildbuddy.remote-bazel-remote-name` in `.git/config`. In non-interactive environments, set
     `git config buildbuddy.remote-bazel-remote-name <remote name>`.
+- `--git_fetch_depth`: The `--depth` of the remote runner's git fetch. By default, the
+  remote runner chooses the depth. Set it to `0` to fetch the full history, or `N >= 1` to
+  fetch the last `N` commits.
+- `--git_fetch_filters`: Filters for the remote runner's git fetch. Can be specified more than once.
+  - Ex. On a large repo, `--git_fetch_depth=0 --git_fetch_filters=blob:none` keeps the full
+    commit history without past file contents. Fetches of new commits can then be much faster
+    than shallow fetches.
 
 In order to run the CLI with debug logs enabled, you can add `--verbose=1` between
 `bb` and `remote`. Note that this is a different syntax from the rest of the
@@ -434,11 +441,26 @@ bb remote \
   --script='bazel run :my_script --password=$PWD'
 ```
 
-To set multiple variables, pass a comma separated list:
-`--remote_run_header=x-buildbuddy-platform.secret-env-overrides=K1=V1,K2=V2`.
+To set multiple secrets, pass a single flag for the remote header, and escape
+the commas between each key-value pair. Single-quote the flag value so your shell preserves the
+backslashes:
 
-For values containing commas or special characters, use
-`secret-env-overrides-base64` with base64-encoded `KEY=VALUE` pairs.
+```bash
+bb remote \
+  --remote_run_header='x-buildbuddy-platform.secret-env-overrides=K1=V1\,K2=V2' \
+  build //...
+```
+
+If there's a comma in the secret's value, use `secret-env-overrides-base64` and
+base64-encode the entire `KEY=VALUE` pair.
+
+For example, to set `DB_PASSWORD` to `secret,with,commas`:
+
+```bash
+bb remote \
+  --remote_run_header="x-buildbuddy-platform.secret-env-overrides-base64=$(printf %s 'DB_PASSWORD=secret,with,commas' | base64 | tr -d '\n')" \
+  build //...
+```
 
 **Note**: You should not use `--env` or `--runner_exec_properties` to set secrets
 because:

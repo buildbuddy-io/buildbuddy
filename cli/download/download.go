@@ -324,13 +324,7 @@ func HandleDownload(args []string) (int, error) {
 		return 0, nil
 	}
 
-	uri := flags.Args()[0]
-	if !strings.HasPrefix(uri, "/blobs") {
-		// Interpret HASH/SIZE as a resource name using the default digest
-		// function (SHA256).
-		uri = "/blobs/" + uri
-	}
-	rn, err := digest.ParseDownloadResourceName(uri)
+	rn, err := digest.ParseUserInputDownloadResourceName(flags.Args()[0], repb.DigestFunction_UNKNOWN)
 	if err != nil {
 		return -1, fmt.Errorf("parse resource name: %w", err)
 	}
@@ -349,6 +343,9 @@ func HandleDownload(args []string) (int, error) {
 			ctx, casClient, rn, nil, bsClient)
 		if err != nil {
 			return -1, fmt.Errorf("get tree: %w", err)
+		}
+		if err := os.MkdirAll(*outputDirectory, 0755); err != nil {
+			return -1, fmt.Errorf("create output directory %q: %w", *outputDirectory, err)
 		}
 		env := real_environment.NewBatchEnv()
 		// TODO: remove env dependency from DownloadTree

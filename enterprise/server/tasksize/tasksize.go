@@ -19,6 +19,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_execution/config"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
@@ -37,13 +38,14 @@ var (
 	psiCorrectionFactor       = flag.Float64("remote_execution.task_size_psi_correction", 1.0, "What percentage of full-stall time should be subtracted from the execution duration.")
 	cpuQuotaLimit             = flag.Duration("remote_execution.cpu_quota_limit", 30*100*time.Millisecond /*30 cores*/, "Maximum CPU time allowed for each quota period.")
 	cpuQuotaPeriod            = flag.Duration("remote_execution.cpu_quota_period", 100*time.Millisecond, "How often the CPU quota is refreshed.")
-	memoryLimitBytes          = flag.Int64("remote_execution.memory_limit_bytes", 0, "Task cgroup memory limit in bytes.")
 	memoryOOMGroup            = flag.Bool("remote_execution.memory_oom_group", true, "If there is an OOM within any process in a cgroup, fail the entire execution with an OOM error.")
 	pidLimit                  = flag.Int64("remote_execution.pids_limit", 4096, "Maximum number of processes allowed per task at any time.")
 	additionalPIDsLimitPerCPU = flag.Int64("remote_execution.additional_pids_limit_per_cpu", 4096, "Additional number of processes allowed per estimated CPU.")
 	// TODO: enforce a lower CPU hard limit for tasks in general, instead of
 	// just limiting the task size that gets stored in redis.
 	milliCPULimit = flag.Int64("remote_execution.stored_task_size_millicpu_limit", 7500, "Limit placed on milliCPU calculated from task execution statistics.")
+
+	memoryLimitBytes = expflag.Int64("remote_execution.memory_limit_bytes", 0, "Task cgroup memory limit in bytes. Zero disables the limit.")
 )
 
 const (
@@ -743,7 +745,7 @@ func applyLimits(ctx context.Context, efp interfaces.ExperimentFlagProvider, cmd
 
 // GetCgroupSettings returns cgroup settings for a task, based on server
 // and scheduled task size.
-func GetCgroupSettings(ctx context.Context, fp interfaces.ExperimentFlagProvider, size *scpb.TaskSize, metadata *scpb.SchedulingMetadata) *scpb.CgroupSettings {
+func GetCgroupSettings(ctx context.Context, fp interfaces.ExperimentFlagProvider, size *scpb.TaskSize, metadata *scpb.SchedulingMetadata, selfHosted bool) *scpb.CgroupSettings {
 	settings := &scpb.CgroupSettings{
 		PidsMax: proto.Int64(*pidLimit + (*additionalPIDsLimitPerCPU*size.GetEstimatedMilliCpu())/1000),
 
@@ -758,8 +760,15 @@ func GetCgroupSettings(ctx context.Context, fp interfaces.ExperimentFlagProvider
 		CpuQuotaLimitUsec:  proto.Int64((*cpuQuotaLimit).Microseconds()),
 		CpuQuotaPeriodUsec: proto.Int64((*cpuQuotaPeriod).Microseconds()),
 	}
-	if *memoryLimitBytes > 0 {
-		settings.MemoryLimitBytes = proto.Int64(*memoryLimitBytes)
+	// The caller's auth context can belong to the executor. Use the task
+	// owner's group ID from scheduling metadata when evaluating the limit.
+	// WARNING: other fields auto-populated in the experiment context may refer to the executor's auth context, and not the task owner's.
+	limit := memoryLimitBytes.Get(ctx,
+		experiments.WithContext("group_id", metadata.GetTaskGroupId()),
+		experiments.WithContext("self_hosted", selfHosted),
+	)
+	if limit > 0 {
+		settings.MemoryLimitBytes = proto.Int64(limit)
 	}
 	if *memoryOOMGroup {
 		settings.MemoryOomGroup = proto.Bool(*memoryOOMGroup)

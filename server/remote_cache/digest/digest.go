@@ -216,7 +216,7 @@ func Validate(d *repb.Digest, digestFunction repb.DigestFunction_Value) error {
 		return status.InvalidArgumentError("Invalid (zero-length) hash")
 	}
 	hash := d.GetHash()
-	if expected := hashLength(digestFunction); len(hash) != expected {
+	if expected := HashLength(digestFunction); len(hash) != expected {
 		return status.InvalidArgumentErrorf("Invalid length hash. Expected len %v for %s function. Got %v",
 			expected, digestFunction.String(), len(hash))
 	}
@@ -330,20 +330,6 @@ func ResourceNames(cacheType rspb.CacheType, remoteInstanceName string, digests 
 	return rns
 }
 
-func ResourceNameMap(cacheType rspb.CacheType, remoteInstanceName string, digestMap map[*repb.Digest][]byte) map[*rspb.ResourceName][]byte {
-	rnMap := make(map[*rspb.ResourceName][]byte, len(digestMap))
-	for d, data := range digestMap {
-		rn := &rspb.ResourceName{
-			Digest:       d,
-			InstanceName: remoteInstanceName,
-			Compressor:   repb.Compressor_IDENTITY,
-			CacheType:    cacheType,
-		}
-		rnMap[rn] = data
-	}
-	return rnMap
-}
-
 // Key is a representation of a digest that can be used as a map key.
 type Key struct {
 	Hash      string
@@ -422,7 +408,9 @@ func IsEmptyHash(d *repb.Digest, digestFunction repb.DigestFunction_Value) bool 
 	}
 }
 
-func hashLength(digestFunction repb.DigestFunction_Value) int {
+// HashLength returns the length of digestFunction's hashes in hex, or -1 if
+// the function is not supported.
+func HashLength(digestFunction repb.DigestFunction_Value) int {
 	switch digestFunction {
 	case repb.DigestFunction_BLAKE3:
 		return 32 * 2
@@ -552,7 +540,7 @@ func parseResourceName(resourceName string, cacheType rspb.CacheType, resourceTy
 	default:
 		pieceIdx++
 	}
-	if len(hash) != hashLength(digestFunction) {
+	if len(hash) != HashLength(digestFunction) {
 		return nil, "", status.InvalidArgumentErrorf("Unparseable resource name, invalid hash (wrong length): %s", resourceName)
 	}
 	pieceIdx--
@@ -650,6 +638,41 @@ func ParseDownloadResourceName(resourceName string) (*CASResourceName, error) {
 		return nil, err
 	}
 	return rn.CheckCAS()
+}
+
+// ParseUserInputDownloadResourceName leniently parses a user-typed HASH/SIZE or
+// CAS download resource name; use ParseDownloadResourceName for RPC inputs.
+// A bare HASH/SIZE uses defaultDigestFunction, or infers it if UNKNOWN.
+func ParseUserInputDownloadResourceName(s string, defaultDigestFunction repb.DigestFunction_Value) (*CASResourceName, error) {
+	s = strings.TrimPrefix(s, "/")
+	if strings.Contains("/"+s, "/blobs/") || strings.Contains("/"+s, "/compressed-blobs/") {
+		return ParseDownloadResourceName(s)
+	}
+	hash, sizeStr, ok := strings.Cut(s, "/")
+	if !ok || strings.Contains(sizeStr, "/") {
+		// May be FUNCTION/HASH/SIZE.
+		return ParseDownloadResourceName("blobs/" + s)
+	}
+	size, err := strconv.ParseInt(sizeStr, 10, 64)
+	if err != nil || size < 0 {
+		return nil, status.InvalidArgumentErrorf("invalid size in digest %q", s)
+	}
+	if hash == "" || !isLowerHex(hash) {
+		return nil, status.InvalidArgumentErrorf("invalid hash in digest %q: must be lowercase hex", s)
+	}
+	d := &repb.Digest{Hash: hash, SizeBytes: size}
+	df := defaultDigestFunction
+	if df == repb.DigestFunction_UNKNOWN {
+		df = InferOldStyleDigestFunctionInDesperation(d)
+		if df == repb.DigestFunction_UNKNOWN {
+			return nil, status.InvalidArgumentErrorf("cannot infer digest function from hash length in %q", s)
+		}
+	}
+	// HashLength only knows some functions (e.g. not VSO or SHA256TREE).
+	if want := HashLength(df); want != -1 && len(hash) != want {
+		return nil, status.InvalidArgumentErrorf("invalid hash in digest %q: want length %d for %s, got %d", s, want, df, len(hash))
+	}
+	return NewCASResourceName(d, "", df), nil
 }
 
 func ParseActionCacheResourceName(resourceName string) (*ACResourceName, error) {

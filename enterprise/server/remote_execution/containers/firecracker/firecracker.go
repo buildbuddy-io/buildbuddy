@@ -30,6 +30,7 @@ import (
 
 	"github.com/armon/circbuf"
 	"github.com/bazelbuild/rules_go/go/runfiles"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ociconv"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/block_io"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/cgroup"
@@ -44,9 +45,11 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vmexec_client"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/cpuset"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/diskimage"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/usernet"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vext4"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vfs_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/vsock"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -77,6 +80,7 @@ import (
 	"google.golang.org/grpc"
 
 	vmsupport_bundle "github.com/buildbuddy-io/buildbuddy/enterprise/vmsupport"
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	espb "github.com/buildbuddy-io/buildbuddy/proto/execution_stats"
 	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
@@ -90,6 +94,7 @@ import (
 )
 
 var (
+	uffdNUMABinding                       = flag.Bool("executor.firecracker_uffd_numa_binding", false, "Prefer the VM NUMA node for UFFD allocations.")
 	firecrackerCgroupVersion              = flag.String("executor.firecracker_cgroup_version", "", "Specifies the cgroup version for firecracker to use.")
 	debugStreamVMLogs                     = flag.Bool("executor.firecracker_debug_stream_vm_logs", false, "Stream firecracker VM logs to the terminal.")
 	debugTerminal                         = flag.Bool("executor.firecracker_debug_terminal", false, "Run an interactive terminal in the Firecracker VM connected to the executor's controlling terminal. For debugging only.")
@@ -103,8 +108,15 @@ var (
 	firecrackerVMDockerInsecureRegistries = flag.Slice("executor.firecracker_vm_docker_insecure_registries", []string{}, "Tell Docker to communicate over HTTP with these URLs. Only used if InitDockerd is set to true.")
 	firecrackerVMResolvConfPath           = flag.String("executor.firecracker_vm_resolv_conf", "", "Path to a resolv.conf file to use inside firecracker VMs. If empty, VMs use default nameservers (8.8.8.8, 8.8.4.4, 1.1.1.1).")
 	enableLinux6_18                       = flag.Bool("executor.firecracker_enable_linux_6_18", false, "Enable the 6.18 guest kernel for firecracker microVMs. x86_64 only.", flag.Internal)
+	genericVMPoolMaxSize                  = flag.Int("executor.firecracker_generic_vm_pool_max_size", 0, "Max VMs per generic snapshot shape to restore ahead of time, so that tasks only need to attach their container root. Each pool grows when tasks arrive faster than it can restore VMs, and shrinks as demand falls. 0 disables pooling.")
+	genericVMPoolIdleTTL                  = flag.Duration("executor.firecracker_generic_vm_pool_idle_ttl", 30*time.Minute, "Replace pooled generic VMs idle for longer than this. Pooled VMs hard-link their snapshot's chunks, so this bounds how long they keep disk space that the file cache has already evicted, including chunks of snapshots that have since been rebuilt.")
+	genericVMPoolMaxRestores              = flag.Int("executor.firecracker_generic_vm_pool_max_concurrent_restores", 8, "Max pooled generic VMs restored at once, across all shapes.")
+	uploadVMLogsOnSuccess                 = flag.Bool("executor.firecracker_upload_vm_logs_on_success", false, "Upload VM logs for successful actions. Failed actions always include VM logs.", flag.Internal)
 	enableGenericSnapshots                = flag.Bool("executor.firecracker_enable_generic_snapshots", false, "Build generic snapshots on startup for each shape that fits on the executor. Actions with use-generic-snapshot are rounded up to the smallest shape that fits them.")
+	requireACWriteForLocalSnapshots       = flag.Bool("executor.firecracker_require_ac_write_for_local_snapshots", false, "Require action cache write capability to save task snapshots locally.")
+	genericErofsRoot                      = flag.Bool("executor.firecracker_generic_erofs_root", true, "Give generic snapshot VMs a read-only EROFS container root under an overlay whose writes go to a sparse ext4 scratch disk.", flag.Internal)
 	enablePCI                             = flag.Bool("executor.firecracker_enable_pci", true, "Enable PCI for firecracker VMs. Should only be enabled if firecracker version is v1.14.4+.", flag.Internal)
+	enableTransparentHugePages            = flag.Bool("executor.firecracker_transparent_huge_pages", false, "Enable transparent huge pages for non-recyclable Firecracker VMs.")
 	dnsOverrides                          = flag.Slice("executor.firecracker_dns_overrides", []*networking.DNSOverride{}, "DNS entries to override in the guest.")
 
 	forceRemoteSnapshotting = flag.Bool("debug_force_remote_snapshots", false, "When remote snapshotting is enabled, force remote snapshotting even for tasks which otherwise wouldn't support it.")
@@ -199,12 +211,16 @@ const (
 	// This is needed because the init binary needs some space to copy files around.
 	minScratchDiskSizeBytes = 64e6
 
+	// genericScratchDiskSizeBytes is the size of the sparse scratch disk that
+	// holds root filesystem writes in VMs with an EROFS root. It fits
+	// tasksize.MaxEstimatedFreeDiskRecycleFalse plus ext4 metadata.
+	genericScratchDiskSizeBytes = 200 << 30
+
 	// Chunk size to use when creating COW images from files.
 	cowChunkSizeInPages = 1000
 
-	// The containerfs drive ID.
-	containerFSName  = "containerfs.ext4"
-	containerDriveID = "containerfs"
+	// The containerfs image name.
+	containerFSName = "containerfs.ext4"
 
 	// The networking deets for host and vm interfaces.
 	// All VMs are configured with the same IP and tap device via boot args,
@@ -236,6 +252,9 @@ const (
 
 	// Timeout when mounting/unmounting the workspace within the guest.
 	mountTimeout = 1 * time.Minute
+
+	// Timeout when waiting for dockerd to initialize within the guest.
+	dockerdInitTimeout = 30 * time.Second
 
 	// How long to allow for the VM to be finalized (paused, outputs copied, etc.)
 	finalizationTimeout = 10 * time.Second
@@ -567,6 +586,35 @@ type Provider struct {
 
 	// genericRebuilds rebuilds generic snapshots, keyed by configuration hash.
 	genericRebuilds singleflight.Group[string, struct{}]
+
+	// poolsCtx is done once the executor starts shutting down.
+	poolsCtx    context.Context
+	cancelPools context.CancelFunc
+	poolsMu     sync.Mutex
+	stopPools   []func()
+}
+
+// startGenericVMPool starts a VM pool for the generic snapshot, unless the
+// executor is shutting down.
+func (p *Provider) startGenericVMPool(experiments []string, opts ContainerOpts) {
+	p.poolsMu.Lock()
+	defer p.poolsMu.Unlock()
+	if p.poolsCtx.Err() != nil {
+		return
+	}
+	p.stopPools = append(p.stopPools, StartGenericVMPool(p.poolsCtx, p.env, experiments, opts))
+}
+
+// shutdownGenericVMPools stops building snapshots and removes pooled VMs.
+func (p *Provider) shutdownGenericVMPools(ctx context.Context) error {
+	p.poolsMu.Lock()
+	p.cancelPools()
+	stops := p.stopPools
+	p.poolsMu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
+	return nil
 }
 
 // NewProvider returns a Firecracker provider. It builds any generic snapshots
@@ -619,6 +667,8 @@ func NewProvider(ctx context.Context, env environment.Env, buildRoot, cacheRoot,
 		marshalledDNSOverrides: dns,
 		hostResolvConf:         hostResolvConf,
 	}
+	p.poolsCtx, p.cancelPools = context.WithCancel(env.GetServerContext())
+	env.GetHealthChecker().RegisterShutdownFunction(p.shutdownGenericVMPools)
 	if err := p.buildGenericSnapshots(ctx, cgroupParent); err != nil {
 		return nil, status.WrapError(err, "build generic snapshots")
 	}
@@ -642,13 +692,14 @@ func vcpuCount(milliCPU int64) int64 {
 var genericSnapshotCPUs = []int64{1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}
 
 // GenericSnapshotShape rounds size up to the smallest generic snapshot shape
-// that fits on the executor, or returns nil if none fits.
+// that fits on the executor, or returns nil if none fits. Memory is rounded to
+// 2 MiB because transparent huge pages require an even MiB guest memory size.
 func GenericSnapshotShape(size *scpb.TaskSize) *scpb.TaskSize {
 	if size == nil {
 		return nil
 	}
 	for _, cpus := range genericSnapshotCPUs {
-		memory := ((cpus*int64(tasksize.ComputeUnitsToRAMBytes) + mib - 1) / mib) * mib
+		memory := ((cpus*int64(tasksize.ComputeUnitsToRAMBytes) + 2*mib - 1) / (2 * mib)) * 2 * mib
 		if cpus*1000 > resources.GetAllocatedCPUMillis() || memory > resources.GetAllocatedRAMBytes() {
 			return nil
 		}
@@ -687,9 +738,6 @@ func (p *Provider) buildGenericSnapshots(ctx context.Context, cgroupParent strin
 	if !*enableGenericSnapshots {
 		return nil
 	}
-	if !*snaputil.EnableLocalSnapshotSharing {
-		return status.FailedPreconditionError("generic snapshots require local snapshot sharing")
-	}
 	var eg errgroup.Group
 	eg.SetLimit(4)
 	for _, cpus := range genericSnapshotCPUs {
@@ -699,7 +747,7 @@ func (p *Provider) buildGenericSnapshots(ctx context.Context, cgroupParent strin
 		}
 		eg.Go(func() error {
 			vmConfig := genericVMConfig(ctx, shape, fcpb.NetworkMode_NETWORK_MODE_OFF)
-			vmConfig.BootArgs = getBootArgs(vmConfig, true /*=deferRootfsMount*/)
+			vmConfig.BootArgs = getBootArgs(vmConfig, true /*=genericSnapshot*/)
 			p.buildGenericSnapshot(ctx, cgroupParent, nil /*=experiments*/, vmConfig)
 			return nil
 		})
@@ -723,6 +771,13 @@ func (p *Provider) buildGenericSnapshot(ctx context.Context, cgroupParent string
 		return
 	}
 	log.CtxInfof(ctx, "Built %d vCPU generic snapshot in %s", vmConfig.GetNumCpus(), time.Since(start))
+	p.startGenericVMPool(experiments, ContainerOpts{
+		VMConfiguration:        vmConfig,
+		CgroupParent:           cgroupParent,
+		ExecutorConfig:         p.executorConfig,
+		MarshalledDNSOverrides: p.marshalledDNSOverrides,
+		HostResolvConf:         p.hostResolvConf,
+	})
 }
 
 // rebuildGenericSnapshot builds c's generic snapshot in the background.
@@ -730,7 +785,12 @@ func (p *Provider) rebuildGenericSnapshot(c *FirecrackerContainer, cgroupParent 
 	hash := c.snapshotKeySet.GetWriteKey().GetConfigurationHash()
 	experiments := c.task.GetExperiments()
 	vmConfig := c.vmConfig.CloneVT()
-	go p.genericRebuilds.Do(p.env.GetServerContext(), hash, func(ctx context.Context) (struct{}, error) {
+	go p.genericRebuilds.Do(p.poolsCtx, hash, func(ctx context.Context) (struct{}, error) {
+		vmConfig.InitDockerd = false
+		vmConfig.EnableDockerdTcp = false
+		// Match the startup build, since network mode isn't in the snapshot key.
+		vmConfig.NetworkMode = fcpb.NetworkMode_NETWORK_MODE_LOCAL
+		vmConfig.BootArgs = getBootArgs(vmConfig, true /*=genericSnapshot*/)
 		p.buildGenericSnapshot(ctx, cgroupParent, experiments, vmConfig)
 		return struct{}{}, nil
 	})
@@ -759,7 +819,12 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		EnablePci:         *enablePCI,
 		EnableKvmClock:    execution_experiments.FirecrackerGuestKvmClock.Get(ctx),
 	}
-	vmConfig.BootArgs = getBootArgs(vmConfig, false /*=deferRootfsMount*/)
+	// Transparent huge pages require an even MiB memory size. Recycled VMs
+	// keep the exact size so their snapshot keys don't change.
+	if !args.Props.RecycleRunner && args.Props.OverrideSnapshotKey == nil && *enableTransparentHugePages && vmConfig.MemSizeMb%2 == 1 {
+		vmConfig.MemSizeMb++
+	}
+	vmConfig.BootArgs = getBootArgs(vmConfig, false /*=genericSnapshot*/)
 	opts := ContainerOpts{
 		VMConfiguration:        vmConfig,
 		ContainerImage:         args.Props.ContainerImage,
@@ -791,7 +856,7 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	enableLogging := platform.IsTrue(platform.FindEffectiveValue(args.Task.GetExecutionTask(), "debug-enable-vm-logs"))
 	// Generic VMs use userspace networking, which doesn't support IPv6.
 	// Snapshots are built without logging, so VMs with logging never match one.
-	if !props.UseGenericSnapshot || props.RecycleRunner || props.InitDockerd || props.EnableVFS ||
+	if !props.UseGenericSnapshot || props.RecycleRunner || props.EnableVFS ||
 		props.NetworkEnableIPv6 || props.OverrideSnapshotKey != nil || enableLogging || *debugTerminal {
 		return nil, status.FailedPreconditionError("task can't use a generic snapshot")
 	}
@@ -808,7 +873,9 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	}
 	vmConfig := genericVMConfig(ctx, shape, networkMode)
 	vmConfig.ScratchDiskSizeMb = int64(float64(sizeEstimate.GetEstimatedFreeDiskBytes()) / 1e6)
-	vmConfig.BootArgs = getBootArgs(vmConfig, true /*=deferRootfsMount*/)
+	vmConfig.BootArgs = getBootArgs(vmConfig, true /*=genericSnapshot*/)
+	vmConfig.InitDockerd = props.InitDockerd
+	vmConfig.EnableDockerdTcp = props.EnableDockerdTCP
 	// The host memory limit is computed from the scheduled size, which the
 	// guest's memory exceeds, so the guest enforces that size instead.
 	cgroupSettings := args.Task.GetSchedulingMetadata().GetCgroupSettings().CloneVT()
@@ -899,8 +966,9 @@ type FirecrackerContainer struct {
 	// genericSnapshot is set if the VM boots without a container root, which
 	// attachContainerRoot adds later. This lets one snapshot of the booted VM
 	// serve any container image.
-	genericSnapshot       bool
-	guestMemoryLimitBytes int64
+	genericSnapshot         bool
+	buildingGenericSnapshot bool
+	guestMemoryLimitBytes   int64
 
 	// TODO: Cleanup after remote container image reads/writes are fully rolled out.
 	// remoteContainerImageAccess is resolved once per container so the remote
@@ -928,7 +996,7 @@ type FirecrackerContainer struct {
 	hostResolvConf         string
 
 	// when VFS is enabled, this contains the layout for the next execution
-	fsLayout  *container.FileSystemLayout
+	vfsLayout *container.FileSystemLayout
 	vfsServer *vfs_server.Server
 
 	scratchStore            *copy_on_write.COWStore
@@ -936,6 +1004,17 @@ type FirecrackerContainer struct {
 	rootStore               *copy_on_write.COWStore
 	rootVBD                 *vbd.FS
 	memorySnapshotExportVBD *vbd.FS
+	// workspaceStore serves the VEXT4 workspace image as a file on the root
+	// VBD mount, or is nil. The workspace drive points at it until we detach
+	// the workspace in Pause, Remove, or the next Exec.
+	workspaceStore *vext4.Store
+	// vext4Layout is the layout of the current task if the task has lazy
+	// inputs. See SetTaskFileSystemLayout.
+	vext4Layout *container.FileSystemLayout
+	// lazyInputOpener opens the input files that the workspace image serves,
+	// when the current task has lazy inputs.
+	// TODO: move InputFileOpener somewhere more generic.
+	lazyInputOpener *vfs_server.InputFileOpener
 
 	uffdHandler *uffd.Handler
 	memoryStore *copy_on_write.COWStore
@@ -1002,9 +1081,6 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 	}
 	if opts.VMConfiguration.InitDockerd && !networkingEnabled(opts.VMConfiguration.NetworkMode) {
 		return nil, status.FailedPreconditionError("InitDockerd set to true but NetworkMode set to OFF. Networking must be enabled to pass dockerd configuration over MMDS.")
-	}
-	if opts.GenericSnapshot && !*snaputil.EnableLocalSnapshotSharing {
-		return nil, status.FailedPreconditionError("generic snapshots require local snapshot sharing")
 	}
 
 	vmLog, err := NewVMLog(vmLogTailBufSize)
@@ -1100,12 +1176,8 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 			return nil, err
 		}
 
-		runnerID := c.id
-		if snaputil.IsChunkedSnapshotSharingEnabled() {
-			runnerID = ""
-		}
 		vmConfigHash := vmConfigurationHash(c.vmConfig)
-		c.snapshotKeySet, err = loader.SnapshotKeySet(ctx, task, vmConfigHash, runnerID)
+		c.snapshotKeySet, err = loader.SnapshotKeySet(ctx, task, vmConfigHash, "" /*=runnerID*/)
 		if err != nil {
 			return nil, err
 		}
@@ -1114,7 +1186,7 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 
 		recyclingEnabled := platform.IsRecyclingEnabled(task)
 		c.recyclingEnabled = recyclingEnabled
-		if recyclingEnabled && snaputil.IsChunkedSnapshotSharingEnabled() {
+		if recyclingEnabled {
 			readPolicy, err := snapshotReadPolicy(task)
 			if err != nil {
 				return nil, err
@@ -1138,9 +1210,6 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 			}).Inc()
 		}
 	} else {
-		if !snaputil.IsChunkedSnapshotSharingEnabled() {
-			return nil, status.InvalidArgumentError("chunked snapshot sharing must be enabled to provide an override snapshot key")
-		}
 		writeSnapshotID := uuid.New()
 		writeKey := opts.OverrideSnapshotKey.CloneVT()
 		writeKey.SnapshotId = writeSnapshotID
@@ -1313,6 +1382,8 @@ func (c *FirecrackerContainer) genericSnapshotKey() (*fcpb.SnapshotKey, error) {
 	config.ScratchDiskSizeMb = 0
 	// Only the host side of the network depends on the network mode.
 	config.NetworkMode = fcpb.NetworkMode_NETWORK_MODE_UNSPECIFIED
+	config.InitDockerd = false
+	config.EnableDockerdTcp = false
 	configurationDigest, err := digest.ComputeForMessage(config, repb.DigestFunction_SHA256)
 	if err != nil {
 		return nil, err
@@ -1359,9 +1430,6 @@ func (c *FirecrackerContainer) saveSnapshot(ctx context.Context, snapshotDetails
 		return status.InvalidArgumentErrorf("write key required to save snapshot")
 	}
 
-	snapshotSharingEnabled := snaputil.IsChunkedSnapshotSharingEnabled()
-	memSnapshotPath := filepath.Join(c.getChroot(), snapshotDetails.memSnapshotName)
-
 	vmd := c.getVMMetadata().CloneVT()
 	vmd.SavedSnapshotVersionNumber++
 	vmd.LastExecutedTask = c.getVMTask()
@@ -1407,19 +1475,15 @@ func (c *FirecrackerContainer) saveSnapshot(ctx context.Context, snapshotDetails
 		EligibleToWriteUniversalManifest: writeUniversalManifest,
 		GroupID:                          c.groupID,
 	}
-	if snapshotSharingEnabled {
-		if c.rootStore != nil {
-			opts.ChunkedFiles[rootDriveID] = c.rootStore
-		} else if !c.genericSnapshot {
-			opts.ContainerFSPath = filepath.Join(c.getChroot(), containerFSName)
-			opts.ChunkedFiles[scratchDriveID] = c.scratchStore
-		}
-		opts.ChunkedFiles[memoryChunkDirName] = c.memoryStore
-	} else {
+	if c.rootStore != nil {
+		opts.ChunkedFiles[rootDriveID] = c.rootStore
+	} else if !c.genericSnapshot {
 		opts.ContainerFSPath = filepath.Join(c.getChroot(), containerFSName)
-		opts.ScratchFSPath = filepath.Join(c.getChroot(), scratchFSName)
-		opts.MemSnapshotPath = memSnapshotPath
+		opts.ChunkedFiles[scratchDriveID] = c.scratchStore
+	} else if c.scratchStore != nil {
+		opts.ChunkedFiles[scratchDriveID] = c.scratchStore
 	}
+	opts.ChunkedFiles[memoryChunkDirName] = c.memoryStore
 
 	snaploaderStart := time.Now()
 	if err := c.loader.CacheSnapshot(c.genericSnapshotCtx(ctx), c.snapshotKeySet.GetWriteKey(), opts); err != nil {
@@ -1454,6 +1518,19 @@ func (c *FirecrackerContainer) getVMTask() *fcpb.VMMetadata_VMTask {
 	}
 }
 
+func checkSnapshotACWriteCapability(ctx context.Context, destination string) bool {
+	user, err := auth.UserFromTrustedJWT(ctx)
+	if err != nil {
+		log.CtxWarningf(ctx, "Skipping %s snapshot save: failed to read authenticated claims: %s", destination, err)
+		return false
+	}
+	if !user.HasCapability(cappb.Capability_CACHE_WRITE) {
+		log.CtxInfof(ctx, "Skipping %s snapshot save: missing AC write capability", destination)
+		return false
+	}
+	return true
+}
+
 func (c *FirecrackerContainer) shouldSaveRemoteSnapshot(ctx context.Context) bool {
 	if !c.supportsRemoteSnapshots || !c.recyclingEnabled {
 		return false
@@ -1463,10 +1540,19 @@ func (c *FirecrackerContainer) shouldSaveRemoteSnapshot(ctx context.Context) boo
 		return false
 	}
 
+	// Remote snapshot saves require an authenticated caller with AC write
+	// permission, since manifests are stored in the action cache.
+	if !checkSnapshotACWriteCapability(ctx, "remote") {
+		return false
+	}
+
 	remoteSavePolicy := platform.FindEffectiveValue(c.task, platform.SnapshotSavePolicyPropertyName)
 
 	if remoteSavePolicy == platform.AlwaysSaveSnapshot {
 		return true
+	}
+	if remoteSavePolicy == platform.NeverSaveSnapshot {
+		return false
 	}
 
 	// We want to more frequently save the default snapshot, because it is used as a fallback for
@@ -1502,7 +1588,7 @@ func (c *FirecrackerContainer) shouldSaveRemoteSnapshot(ctx context.Context) boo
 }
 
 func (c *FirecrackerContainer) shouldSaveLocalSnapshot(ctx context.Context) bool {
-	if !*snaputil.EnableLocalSnapshotSharing || !c.recyclingEnabled {
+	if !c.recyclingEnabled {
 		return false
 	}
 	if platform.FindEffectiveValue(c.task, platform.SkipLocalSnapshotSavePropertyName) == "true" {
@@ -1514,6 +1600,9 @@ func (c *FirecrackerContainer) shouldSaveLocalSnapshot(ctx context.Context) bool
 	if c.createFromSnapshot && !platform.AllowsRemoteSnapshots(c.task.GetCommand(), taskPlatform, c.task.GetPlatformOverrides()) {
 		return false
 	}
+	if *requireACWriteForLocalSnapshots && !checkSnapshotACWriteCapability(ctx, "local") {
+		return false
+	}
 
 	// We don't have a separate platform property for local snapshot save policy, so we use the remote snapshot save policy,
 	// as it should be a good proxy for the user's intent on snapshot behavior.
@@ -1521,6 +1610,9 @@ func (c *FirecrackerContainer) shouldSaveLocalSnapshot(ctx context.Context) bool
 
 	if savePolicy == platform.AlwaysSaveSnapshot {
 		return true
+	}
+	if savePolicy == platform.NeverSaveSnapshot {
+		return false
 	}
 
 	// We want to more frequently save the default snapshot, because it is used as a fallback for
@@ -1631,6 +1723,7 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 	if err != nil {
 		return status.WrapError(err, "get jailer config")
 	}
+	useTHP := c.genericSnapshot && c.useTransparentHugePages()
 	cfg := fcclient.Config{
 		SocketPath:        firecrackerSocketPath,
 		NetNS:             netnsPath,
@@ -1638,10 +1731,17 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 		DisableValidation: true,
 		JailerCfg:         jailerCfg,
 		Snapshot: fcclient.SnapshotConfig{
-			EnableDiffSnapshots: true,
-			ResumeVM:            true,
+			// Generic VMs are never snapshotted again, so they don't need
+			// dirty page tracking.
+			EnableDiffSnapshots: !c.genericSnapshot,
+			// With THP, keep the VM paused until UFFD prep (hole unregistration
+			// and PMD seeding) finishes, then resume below.
+			ResumeVM: !useTHP,
 		},
 		ForwardSignals: make([]os.Signal, 0),
+	}
+	if useTHP {
+		cfg.Snapshot.HugePages = "Transparent"
 	}
 	if c.vmConfig.GetEnablePci() {
 		cfg.FirecrackerArgs = []string{"--enable-pci"}
@@ -1651,20 +1751,11 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 		return err
 	}
 
-	snapshotSharingEnabled := snaputil.IsChunkedSnapshotSharingEnabled()
-	var snapOpt fcclient.Opt
-	if snapshotSharingEnabled {
-		uffdType := fcclient.WithMemoryBackend(fcmodels.MemoryBackendBackendTypeUffd, uffdSockName)
-		snapOpt = fcclient.WithSnapshot("" /*=memFilePath*/, vmStateSnapshotName, uffdType)
-	} else {
-		snapOpt = fcclient.WithSnapshot(fullMemSnapshotName, vmStateSnapshotName)
-	}
+	uffdType := fcclient.WithMemoryBackend(fcmodels.MemoryBackendBackendTypeUffd, uffdSockName)
 	machineOpts := []fcclient.Opt{
 		fcclient.WithLogger(getLogrusLogger()),
-		snapOpt,
+		fcclient.WithSnapshot("" /*=memFilePath*/, vmStateSnapshotName, uffdType),
 	}
-
-	log.CtxDebugf(ctx, "fullMemSnapshotName: %s, vmStateSnapshotName %s", fullMemSnapshotName, vmStateSnapshotName)
 
 	machine, err := newMachine(vmCtx, cfg, machineOpts...)
 	if err != nil {
@@ -1707,9 +1798,6 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 	if err != nil {
 		return status.WrapError(err, "failed to unpack snapshot")
 	}
-	if len(unpacked.ChunkedFiles) > 0 && !snapshotSharingEnabled {
-		return status.InternalError("copy_on_write support is disabled but snapshot contains chunked files")
-	}
 	for name, cow := range unpacked.ChunkedFiles {
 		switch name {
 		case rootDriveID:
@@ -1750,6 +1838,15 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 	}
 	c.machine = machine
 
+	if useTHP && c.uffdHandler != nil {
+		if err := c.uffdHandler.WaitReady(ctx); err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return status.WrapError(err, "wait for uffd handler")
+		}
+	}
+
 	if err := c.machine.ResumeVM(ctx); err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			return cause
@@ -1761,18 +1858,34 @@ func (c *FirecrackerContainer) loadSnapshot(ctx context.Context, snap *snaploade
 	return nil
 }
 
-// initScratchImage creates the empty scratch ext4 disk for the VM.
-func (c *FirecrackerContainer) initScratchImage(ctx context.Context, path string) error {
-	scratchDiskSizeBytes := ext4.MinDiskImageSizeBytes + minScratchDiskSizeBytes + c.vmConfig.ScratchDiskSizeMb*1e6
-	scratchDiskSizeBytes = alignToMultiple(scratchDiskSizeBytes, int64(os.Getpagesize()))
-	if err := ext4.MakeEmptyImage(ctx, path, scratchDiskSizeBytes); err != nil {
+// erofsRoot reports whether the VM's container root is a read-only EROFS image
+// with writes going to the scratch disk.
+func (c *FirecrackerContainer) erofsRoot() bool {
+	return erofsRoot(c.genericSnapshot)
+}
+
+func erofsRoot(genericSnapshot bool) bool {
+	return genericSnapshot && *genericErofsRoot
+}
+
+// imageFormat is the disk image format of the VM's container root.
+func (c *FirecrackerContainer) imageFormat() diskimage.Format {
+	if c.erofsRoot() {
+		return diskimage.Erofs
+	}
+	return diskimage.Ext4
+}
+
+// initErofsScratchDisk creates the sparse ext4 scratch disk that holds root
+// filesystem writes in VMs with an EROFS root.
+func (c *FirecrackerContainer) initErofsScratchDisk(ctx context.Context) error {
+	path := filepath.Join(c.getChroot(), scratchFSName)
+	// The overlay is mounted volatile, so a journal buys nothing. Don't
+	// reserve blocks for root, which nonroot tasks couldn't use.
+	if err := ext4.MakeEmptyImage(ctx, path, genericScratchDiskSizeBytes, "-O", "^has_journal", "-m", "0"); err != nil {
 		return err
 	}
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
-	chunkDir := filepath.Join(filepath.Dir(path), scratchDriveID)
-	cow, err := c.convertToCOW(ctx, path, chunkDir, snaputil.ConvertToCOWConcurrency)
+	cow, err := c.convertToCOW(ctx, path, filepath.Join(c.getChroot(), scratchDriveID), snaputil.ConvertToCOWConcurrency)
 	if err != nil {
 		return err
 	}
@@ -1791,11 +1904,8 @@ func (c *FirecrackerContainer) imageInstanceName() string {
 
 // cachedContainerfs returns the snapshot for the container image.
 func (c *FirecrackerContainer) cachedContainerfs(ctx context.Context) *snaploader.Snapshot {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
 	c.containerfsSnapshotOnce.Do(func() {
-		snap, err := snaploader.GetCachedContainerImage(ctx, c.loader, c.imageInstanceName(), c.containerImage, c.remoteContainerImageAccess.RemoteReadsEnabled)
+		snap, err := snaploader.GetCachedContainerImage(ctx, c.loader, c.imageInstanceName(), c.containerImage, c.imageFormat(), c.remoteContainerImageAccess.RemoteReadsEnabled)
 		if err != nil {
 			if !status.IsNotFoundError(err) {
 				log.CtxWarningf(ctx, "Failed to look up cached containerfs for image %q: %s", c.containerImage, err)
@@ -1819,16 +1929,19 @@ func (c *FirecrackerContainer) initRootfsStore(ctx context.Context) error {
 		// If a chunked containerfs snapshot is in the cache, unpack it directly.
 		cf, err = snaploader.UnpackContainerImageSnapshot(c.vmCtx, c.loader, snap, cowChunkDir)
 	} else {
-		// If a chunked containerfs is not cached, we need to convert the ext4 image into chunks.
-		containerExt4Path := filepath.Join(c.getChroot(), containerFSName)
-		cf, err = snaploader.UnpackContainerImage(c.vmCtx, c.loader, c.imageInstanceName(), c.containerImage, containerExt4Path, cowChunkDir, cowChunkSizeBytes(), c.remoteContainerImageAccess)
+		// If a chunked containerfs is not cached, we need to convert the disk image into chunks.
+		containerFSPath := filepath.Join(c.getChroot(), containerFSName)
+		cf, err = snaploader.UnpackContainerImage(c.vmCtx, c.loader, c.imageInstanceName(), c.containerImage, c.imageFormat(), containerFSPath, cowChunkDir, cowChunkSizeBytes(), c.remoteContainerImageAccess)
 	}
 	if err != nil {
 		return status.WrapError(err, "unpack container image")
 	}
-	if err := c.resizeRootfs(ctx, cf); err != nil {
-		cf.Close()
-		return err
+	// An EROFS root is read-only; its writes go to the scratch disk.
+	if !c.erofsRoot() {
+		if err := c.resizeRootfs(ctx, cf); err != nil {
+			cf.Close()
+			return err
+		}
 	}
 	c.rootStore = cf
 	return nil
@@ -1879,6 +1992,141 @@ func (c *FirecrackerContainer) createWorkspaceImage(ctx context.Context, workspa
 		return status.WrapError(err, "failed to convert workspace dir to ext4 image")
 	}
 	return nil
+}
+
+// createVEXT4WorkspaceImage creates a VEXT4 image from the action working dir
+// and adds it as a file on the root VBD mount. The image file at imagePath only contains metadata.
+// File contents are served from workspaceDir when the guest reads them.
+// Returns the image size in bytes.
+//
+// If the task has lazy inputs, createVEXT4WorkspaceImage creates the image
+// from the input tree instead, and ignores workspaceDir.
+func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, workspaceDir, imagePath string) (int64, error) {
+	ctx, span := tracing.StartSpan(ctx)
+	defer span.End()
+
+	// The image is served from the root VBD mount, which every VM has.
+	if c.rootVBD == nil {
+		return 0, status.FailedPreconditionError("root VBD is not mounted")
+	}
+
+	start := time.Now()
+	defer func() {
+		c.observeStageDuration("create_workspace_image", time.Since(start))
+	}()
+
+	// The previous workspace is normally detached in Pause. But if Exec is
+	// called twice in a row, it's still attached, so detach it now.
+	if err := c.detachVEXT4Workspace(ctx); err != nil {
+		return 0, status.WrapError(err, "detach previous workspace")
+	}
+	if err := os.RemoveAll(imagePath); err != nil {
+		return 0, status.WrapError(err, "delete existing workspace disk image")
+	}
+	c.lazyInputOpener = nil
+	var store *vext4.Store
+	var opener *vfs_server.InputFileOpener
+	if c.vext4Layout != nil {
+		s, o, err := c.inputTreeToImage(ctx, imagePath)
+		if err != nil {
+			return 0, status.WrapError(err, "convert input tree to VEXT4 image")
+		}
+		store, opener = s, o
+	} else {
+		s, err := vext4.DirectoryToImage(ctx, workspaceDir, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+		if err != nil {
+			return 0, status.WrapError(err, "convert workspace dir to VEXT4 image")
+		}
+		store = s
+	}
+	if err := c.rootVBD.AddFile(ctx, workspaceDriveID, store); err != nil {
+		store.Close()
+		return 0, status.WrapError(err, "add workspace to root VBD")
+	}
+	c.workspaceStore = store
+	c.lazyInputOpener = opener
+	return store.SizeBytes()
+}
+
+// workspaceVBDPath is the chroot-relative path of the VEXT4 workspace image.
+func workspaceVBDPath() string {
+	return filepath.Join(rootDriveID+vbdMountDirSuffix, workspaceDriveID)
+}
+
+// inputTreeToImage creates a VEXT4 image from the input tree for the current
+// task, with the output directories added. The returned Store opens each input
+// file from the file cache when the guest reads the file, downloading the file
+// first if the file cache doesn't have it. The Store opens files with the
+// returned InputFileOpener, which keeps the first download error for the task.
+func (c *FirecrackerContainer) inputTreeToImage(ctx context.Context, imagePath string) (*vext4.Store, *vfs_server.InputFileOpener, error) {
+	layout := c.vext4Layout
+	// For a regular workspace, the runner creates the parent directory of each
+	// output path, and each output directory, before the task runs. This image
+	// is created from the input tree and not from the workspace directory, so
+	// add those directories here.
+	outputPaths := layout.OutputPaths
+	if len(outputPaths) == 0 {
+		outputPaths = slices.Concat(layout.OutputFiles, layout.OutputDirectories)
+	}
+	var dirs []string
+	for _, outputPath := range outputPaths {
+		dirs = append(dirs, filepath.Dir(filepath.Join(layout.WorkingDirectory, outputPath)))
+	}
+	for _, outputDirectory := range layout.OutputDirectories {
+		dirs = append(dirs, filepath.Join(layout.WorkingDirectory, outputDirectory))
+	}
+	opener := vfs_server.NewInputFileOpener(c.env, layout.RemoteInstanceName, layout.DigestFunction, layout.InputFetcher)
+	// Use vmCtx for fetching inputs since IO may be done outside of the task
+	// ctx, for example when Exec copies an output that the command never read.
+	vmCtx := c.vmCtx
+	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+		return opener.OpenForTask(vmCtx, path, node)
+	}
+	store, err := vext4.InputTreeToImage(ctx, layout.Inputs, layout.DigestFunction, dirs, openFile, imagePath, *workspaceDiskSlackSpaceMB*1e6)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, opener, nil
+}
+
+// detachVEXT4Workspace points the workspace drive at an empty file, then
+// removes the workspace image from the root VBD. It's a no-op if the workspace
+// isn't VEXT4 or is already detached.
+//
+// The VM must be running, and the guest should have already unmounted the
+// workspace.
+func (c *FirecrackerContainer) detachVEXT4Workspace(ctx context.Context) error {
+	if c.workspaceStore == nil {
+		return nil
+	}
+	start := time.Now()
+	defer func() {
+		log.CtxDebugf(ctx, "Detached VEXT4 workspace image in %s", time.Since(start))
+	}()
+	// Firecracker has the image open while it's the workspace drive, so point
+	// the drive at the empty file before closing the image.
+	if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
+		return err
+	}
+	c.removeVEXT4Workspace(ctx)
+	return nil
+}
+
+// removeVEXT4Workspace removes the workspace image from the root VBD and
+// closes it. It's a no-op if there is no VEXT4 workspace.
+//
+// The VM must not have the image open.
+func (c *FirecrackerContainer) removeVEXT4Workspace(ctx context.Context) {
+	if c.workspaceStore == nil {
+		return
+	}
+	if c.rootVBD != nil {
+		c.rootVBD.RemoveFile(workspaceDriveID)
+	}
+	if err := c.workspaceStore.Close(); err != nil {
+		log.CtxWarningf(ctx, "Failed to close VEXT4 workspace image: %s", err)
+	}
+	c.workspaceStore = nil
 }
 
 func (c *FirecrackerContainer) convertToCOW(ctx context.Context, filePath, chunkDir string, concurrency int) (*copy_on_write.COWStore, error) {
@@ -1956,8 +2204,27 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	}
 
 	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
-	if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
-		return status.WrapError(err, "failed to create workspace image")
+	// chrootRelativeImagePath is the file that backs the workspace drive.
+	chrootRelativeImagePath := workspaceFSName
+	var imageSizeBytes int64
+	if c.vext4Layout != nil || execution_experiments.FirecrackerVEXT4Enabled.Get(ctx) {
+		sizeBytes, err := c.createVEXT4WorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path)
+		if err != nil {
+			return status.WrapError(err, "failed to create workspace image")
+		}
+		imageSizeBytes = sizeBytes
+		// The VM has to read the image through VBD, since the image file
+		// doesn't contain any file data.
+		chrootRelativeImagePath = workspaceVBDPath()
+	} else {
+		if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
+			return status.WrapError(err, "failed to create workspace image")
+		}
+		info, err := os.Stat(workspaceExt4Path)
+		if err != nil {
+			return status.UnavailableErrorf("stat workspace image: %s", err)
+		}
+		imageSizeBytes = info.Size()
 	}
 
 	conn, err := c.vmExecConn(ctx)
@@ -1970,16 +2237,11 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 	// The only way to tell if the VM booted seems to be monitoring its stdout.
 	// Instead we'll just wait for the vm exec server to start above, which
 	// happens after boot.
-	chrootRelativeImagePath := workspaceFSName
 	if err := c.machine.UpdateGuestDrive(ctx, workspaceDriveID, chrootRelativeImagePath); err != nil {
 		return status.UnavailableErrorf("error updating workspace drive attached to snapshot: %s", err)
 	}
 
-	info, err := os.Stat(workspaceExt4Path)
-	if err != nil {
-		return status.UnavailableErrorf("stat workspace image: %s", err)
-	}
-	if err := c.mountWorkspace(ctx, execClient, info.Size()); err != nil {
+	if err := c.mountWorkspace(ctx, execClient, imageSizeBytes); err != nil {
 		// Translate deadline-exceeded to unavailable so the caller retries.
 		if status.IsDeadlineExceededError(err) {
 			return status.UnavailableErrorf("failed to remount workspace after update: %v", err)
@@ -2029,7 +2291,7 @@ func (c *FirecrackerContainer) getChroot() string {
 	return filepath.Join(c.jailerRoot, "firecracker", c.id, "root")
 }
 
-func getBootArgs(vmConfig *fcpb.VMConfiguration, deferRootfsMount bool) string {
+func getBootArgs(vmConfig *fcpb.VMConfiguration, genericSnapshot bool) string {
 	kernelArgs := []string{
 		"ro",
 		"console=ttyS0",
@@ -2082,17 +2344,20 @@ func getBootArgs(vmConfig *fcpb.VMConfiguration, deferRootfsMount bool) string {
 	if networkingEnabled(vmConfig.NetworkMode) {
 		initArgs = append(initArgs, "-set_default_route")
 	}
-	if vmConfig.InitDockerd {
-		initArgs = append(initArgs, "-init_dockerd")
+	if !genericSnapshot {
+		if vmConfig.InitDockerd {
+			initArgs = append(initArgs, "-init_dockerd")
+		}
+		if vmConfig.EnableDockerdTcp {
+			initArgs = append(initArgs, "-enable_dockerd_tcp")
+		}
 	}
-	if vmConfig.EnableDockerdTcp {
-		initArgs = append(initArgs, "-enable_dockerd_tcp")
-	}
-	if snaputil.IsChunkedSnapshotSharingEnabled() {
-		initArgs = append(initArgs, "-enable_rootfs")
-	}
-	if deferRootfsMount {
+	initArgs = append(initArgs, "-enable_rootfs")
+	if genericSnapshot {
 		initArgs = append(initArgs, "-defer_rootfs_mount")
+	}
+	if erofsRoot(genericSnapshot) {
+		initArgs = append(initArgs, "-scratch_ext4")
 	}
 	if vmConfig.EnableVfs {
 		initArgs = append(initArgs, "-enable_vfs")
@@ -2104,12 +2369,12 @@ func getBootArgs(vmConfig *fcpb.VMConfiguration, deferRootfsMount bool) string {
 // filesystem image paths. The image paths are not expected to be in the chroot;
 // they will be hardlinked to the chroot when starting the machine (see
 // NaiveChrootStrategy).
-func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, containerFS, scratchFS, workspaceFS string) (*fcclient.Config, error) {
+func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, scratchFS, workspaceFS string) (*fcclient.Config, error) {
 	var netnsPath string
 	if c.network != nil {
 		netnsPath = c.network.NamespacePath()
 	}
-	bootArgs := getBootArgs(c.vmConfig, c.genericSnapshot /*=deferRootfsMount*/)
+	bootArgs := getBootArgs(c.vmConfig, c.genericSnapshot)
 	guestKernelPath := c.executorConfig.GuestKernelImagePath
 	if c.shouldUpgradeGuestKernel() {
 		guestKernelPath = c.executorConfig.GuestKernelImagePath6_18
@@ -2129,7 +2394,20 @@ func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, containerF
 		Seccomp:         fcclient.SeccompConfig{Enabled: true},
 		// Note: ordering in this list determines the device lettering
 		// (/dev/vda, /dev/vdb, /dev/vdc, ...)
-		Drives: []fcmodels.Drive{},
+		Drives: []fcmodels.Drive{
+			{
+				DriveID:      new(rootDriveID),
+				PathOnHost:   &rootFS,
+				IsRootDevice: new(false),
+				IsReadOnly:   new(false),
+			},
+			{
+				DriveID:      new(workspaceDriveID),
+				PathOnHost:   &workspaceFS,
+				IsRootDevice: new(false),
+				IsReadOnly:   new(false),
+			},
+		},
 		VsockDevices: []fcclient.VsockDevice{
 			{Path: firecrackerVSockPath},
 		},
@@ -2138,39 +2416,21 @@ func (c *FirecrackerContainer) getConfig(ctx context.Context, rootFS, containerF
 			VcpuCount:       new(c.vmConfig.NumCpus),
 			MemSizeMib:      new(c.vmConfig.MemSizeMb),
 			Smt:             new(false),
-			TrackDirtyPages: new(true),
+			TrackDirtyPages: new(c.recyclingEnabled || c.buildingGenericSnapshot),
 		},
 	}
-	if snaputil.IsChunkedSnapshotSharingEnabled() {
+	if c.useTransparentHugePages() {
+		cfg.MachineCfg.HugePages = "Transparent"
+	}
+	// The EROFS root's scratch disk is /dev/vdc.
+	if c.erofsRoot() {
 		cfg.Drives = append(cfg.Drives, fcmodels.Drive{
-			DriveID:      new(rootDriveID),
-			PathOnHost:   &rootFS,
-			IsRootDevice: new(false),
-			IsReadOnly:   new(false),
-		})
-	} else {
-		cfg.Drives = append(cfg.Drives, fcmodels.Drive{
-			DriveID:      new(containerDriveID),
-			PathOnHost:   &containerFS,
-			IsRootDevice: new(false),
-			IsReadOnly:   new(true),
-		}, fcmodels.Drive{
 			DriveID:      new(scratchDriveID),
 			PathOnHost:   &scratchFS,
 			IsRootDevice: new(false),
 			IsReadOnly:   new(false),
 		})
 	}
-	// Workspace drive will be /dev/vdb if merged rootfs is enabled, /dev/vdc
-	// otherwise.
-	cfg.Drives = append(cfg.Drives, []fcmodels.Drive{
-		{
-			DriveID:      new(workspaceDriveID),
-			PathOnHost:   &workspaceFS,
-			IsRootDevice: new(false),
-			IsReadOnly:   new(false),
-		},
-	}...)
 
 	if networkingEnabled(c.vmConfig.NetworkMode) {
 		cfg.NetworkInterfaces = []fcclient.NetworkInterface{
@@ -2249,16 +2509,11 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 
-	workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
-
 	start := time.Now()
 	defer func() {
 		log.CtxDebugf(ctx, "copyOutputsToWorkspace took %s", time.Since(start))
 		c.observeStageDuration("copy_outputs", time.Since(start))
 	}()
-	if exists, err := disk.FileExists(ctx, workspaceExt4Path); err != nil || !exists {
-		return status.FailedPreconditionErrorf("workspacefs path %q not found", workspaceExt4Path)
-	}
 	if exists, err := disk.FileExists(ctx, c.actionWorkingDir); err != nil || !exists {
 		return status.FailedPreconditionErrorf("actionWorkingDir path %q not found", c.actionWorkingDir)
 	}
@@ -2270,8 +2525,27 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 	defer os.RemoveAll(wsDir) // clean up
 
 	outputPaths := workspacePathsToExtract(c.task)
-	if err := ext4.ImageToDirectory(ctx, workspaceExt4Path, wsDir, outputPaths); err != nil {
-		return err
+	if c.workspaceStore != nil && ext4.GoExtractorEnabled() {
+		size, err := c.workspaceStore.SizeBytes()
+		if err != nil {
+			return err
+		}
+		if err := ext4.ImageReaderToDirectory(ctx, c.workspaceStore, size, wsDir, outputPaths); err != nil {
+			return err
+		}
+	} else {
+		workspaceExt4Path := filepath.Join(c.getChroot(), workspaceFSName)
+		if c.workspaceStore != nil {
+			// The workspace is VEXT4, so read the image through VBD. The image
+			// file is missing any file data that the guest didn't write.
+			workspaceExt4Path = filepath.Join(c.getChroot(), workspaceVBDPath())
+		}
+		if exists, err := disk.FileExists(ctx, workspaceExt4Path); err != nil || !exists {
+			return status.FailedPreconditionErrorf("workspacefs path %q not found", workspaceExt4Path)
+		}
+		if err := ext4.ImageToDirectory(ctx, workspaceExt4Path, wsDir, outputPaths); err != nil {
+			return err
+		}
 	}
 
 	root, err := os.OpenRoot(c.actionWorkingDir)
@@ -2363,7 +2637,12 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 	if c.uffdHandler != nil {
 		return status.InternalErrorf("uffd handler is already running")
 	}
-	h, err := uffd.NewHandler(execution_experiments.FirecrackerFaultCopyWindowBytes.Get(ctx))
+	var numaNode *int32
+	if *uffdNUMABinding {
+		numaNode = c.cgroupSettings.NumaNode
+	}
+	useTHP := c.genericSnapshot && c.useTransparentHugePages()
+	h, err := uffd.NewHandler(numaNode, useTHP)
 	if err != nil {
 		return status.WrapError(err, "create uffd handler")
 	}
@@ -2382,10 +2661,6 @@ func (c *FirecrackerContainer) setupUFFDHandler(ctx context.Context) error {
 }
 
 func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
-
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 	start := time.Now()
@@ -2393,7 +2668,15 @@ func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
 		log.CtxDebugf(ctx, "Set up VBD mounts in %s", time.Since(start))
 	}()
 
-	setup := func(driveID string, store *copy_on_write.COWStore) (*vbd.FS, error) {
+	// Generic VMs call this again after attaching the container root, when
+	// the scratch disk is already mounted.
+	setup := func(driveID string, store *copy_on_write.COWStore, mounted *vbd.FS) (*vbd.FS, error) {
+		if mounted != nil {
+			if mounted.File() != vbd.BlockDevice(store) {
+				return nil, status.InternalErrorf("%s VBD is mounted from a different store", driveID)
+			}
+			return mounted, nil
+		}
 		if store == nil {
 			return nil, nil
 		}
@@ -2409,12 +2692,12 @@ func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
 		return d, nil
 	}
 
-	if d, err := setup(rootDriveID, c.rootStore); err != nil {
+	if d, err := setup(rootDriveID, c.rootStore, c.rootVBD); err != nil {
 		return err
 	} else {
 		c.rootVBD = d
 	}
-	if d, err := setup(scratchDriveID, c.scratchStore); err != nil {
+	if d, err := setup(scratchDriveID, c.scratchStore, c.scratchVBD); err != nil {
 		return err
 	} else {
 		c.scratchVBD = d
@@ -2423,7 +2706,7 @@ func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
 }
 
 func (c *FirecrackerContainer) setupVFSServer(ctx context.Context) error {
-	if c.fsLayout == nil {
+	if c.vfsLayout == nil {
 		return nil
 	}
 	if c.vfsServer != nil {
@@ -2547,18 +2830,26 @@ func (c *FirecrackerContainer) cleanupNetworking(ctx context.Context) error {
 }
 
 func (c *FirecrackerContainer) SetTaskFileSystemLayout(fsLayout *container.FileSystemLayout) {
-	c.fsLayout = fsLayout
+	if c.vmConfig.GetEnableVfs() {
+		c.vfsLayout = fsLayout
+		return
+	}
+	c.vext4Layout = fsLayout
 }
 
 func (c *FirecrackerContainer) IsolationType() string {
 	return "firecracker"
 }
 
-// Run the given command within the container and remove the container after
-// it is done executing.
-//
-// It is approximately the same as calling PullImageIfNecessary, Create,
-// Exec, then Remove.
+// ExecutionWritesHostWorkspace returns false because commands write to the
+// guest's workspace. The executor copies their outputs to the host workspace
+// after they finish.
+func (c *FirecrackerContainer) ExecutionWritesHostWorkspace() bool {
+	return false
+}
+
+// Run creates the VM if needed and runs the command in it. The caller must call
+// Remove afterwards.
 func (c *FirecrackerContainer) Run(ctx context.Context, command *repb.Command, actionWorkingDir string, creds oci.Credentials) *interfaces.CommandResult {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
@@ -2582,21 +2873,7 @@ func (c *FirecrackerContainer) Run(ctx context.Context, command *repb.Command, a
 		}
 	}
 
-	// TODO(bduffany): Remove in the background so that we don't unnecessarily
-	// block the client on container removal. Need a way to explicitly wait for
-	// the removal result so that we can ensure the removal is complete during
-	// executor shutdown and test cleanup.
-	defer func() {
-		log.CtxInfof(ctx, "Removing VM.")
-		ctx, cancel := background.ExtendContextForFinalization(ctx, finalizationTimeout)
-		defer cancel()
-		if err := c.Remove(ctx); err != nil {
-			log.CtxErrorf(ctx, "Failed to remove firecracker VM: %s", err)
-		}
-	}()
-
-	cmdResult := c.Exec(ctx, command, &interfaces.Stdio{})
-	return cmdResult
+	return c.Exec(ctx, command, &interfaces.Stdio{})
 }
 
 // Create creates a new VM and starts a top-level process inside it listening
@@ -2632,6 +2909,13 @@ func (c *FirecrackerContainer) Create(ctx context.Context, actionWorkingDir stri
 // Generic VMs with other configurations boot from scratch.
 var genericSnapshots sync.Map
 
+// useTransparentHugePages reports whether the VM should back guest memory with
+// transparent huge pages. Firecracker requires an even MiB memory size and
+// cannot combine THP with dirty page tracking.
+func (c *FirecrackerContainer) useTransparentHugePages() bool {
+	return *enableTransparentHugePages && !c.recyclingEnabled && !c.buildingGenericSnapshot && c.vmConfig.GetMemSizeMb()%2 == 0
+}
+
 // BuildGenericSnapshot boots a VM with opts' generic configuration and no
 // container root, and saves it as the snapshot that VMs with that
 // configuration start from.
@@ -2643,6 +2927,7 @@ func BuildGenericSnapshot(ctx context.Context, env environment.Env, experiments 
 	if err != nil {
 		return err
 	}
+	c.buildingGenericSnapshot = true
 	defer func() {
 		ctx, cancel := background.ExtendContextForFinalization(ctx, finalizationTimeout)
 		defer cancel()
@@ -2679,8 +2964,11 @@ func (c *FirecrackerContainer) createFromGenericSnapshot(ctx context.Context) (r
 			}
 		}
 	}()
-	restored := false
-	if c.hasGenericSnapshot() {
+	restored, err := c.adoptPooledVM(ctx)
+	if err != nil {
+		return err
+	}
+	if !restored && c.hasGenericSnapshot() {
 		if err := c.restoreGenericSnapshot(ctx); err != nil {
 			if ctx.Err() != nil {
 				return err
@@ -2703,6 +2991,358 @@ func (c *FirecrackerContainer) createFromGenericSnapshot(ctx context.Context) (r
 		}
 	}
 	return c.attachContainerRoot(ctx)
+}
+
+// genericVMPools maps each generic snapshot's configuration hash to its
+// *genericVMPool.
+var genericVMPools sync.Map
+
+// genericVMPoolDecay is how quickly a pool's target size falls after a burst.
+const genericVMPoolDecay = 5 * time.Minute
+
+// genericVMRestoreSlots limits concurrent pooled VM restores across shapes.
+var genericVMRestoreSlots = sync.OnceValue(func() chan struct{} {
+	return make(chan struct{}, max(1, *genericVMPoolMaxRestores))
+})
+
+// vmDemand estimates how many VMs a pool needs: the most takes seen within
+// one restore time, so a burst is covered while its replacements restore.
+// The estimate rises immediately and decays exponentially.
+type vmDemand struct {
+	restore time.Duration // moving average, including waits for a slot
+	takes   []time.Time   // takes within the last restore time
+	peak    float64
+	peakAt  time.Time
+}
+
+func (d *vmDemand) take(now time.Time) {
+	d.takes = append(d.takes, now)
+	i := 0
+	for now.Sub(d.takes[i]) > d.restore {
+		i++
+	}
+	d.takes = d.takes[i:]
+	d.peak = max(d.decayedPeak(now), float64(len(d.takes)))
+	d.peakAt = now
+}
+
+func (d *vmDemand) restored(dur time.Duration) {
+	d.restore += (dur - d.restore) / 10
+}
+
+func (d *vmDemand) decayedPeak(now time.Time) float64 {
+	return d.peak * math.Exp(-now.Sub(d.peakAt).Seconds()/genericVMPoolDecay.Seconds())
+}
+
+// target returns how many VMs the pool should hold, idle or restoring.
+func (d *vmDemand) target(now time.Time, maxSize int) int {
+	return min(int(math.Floor(d.decayedPeak(now)))+1, maxSize)
+}
+
+type genericVMPool struct {
+	mu        sync.Mutex
+	idle      []idleVM // oldest first
+	restoring int
+	failures  int       // consecutive failed restores
+	retryAt   time.Time // no restores start before this, after a failure
+	gen       int       // incremented when the generic snapshot is rebuilt
+	demand    vmDemand
+	wake      chan struct{}
+}
+
+type idleVM struct {
+	vm         *FirecrackerContainer
+	restoredAt time.Time
+}
+
+func (v idleVM) expired(now time.Time) bool {
+	return v.vm.vmCtx.Err() != nil || now.Sub(v.restoredAt) >= *genericVMPoolIdleTTL
+}
+
+// take removes the newest unexpired idle VM from the pool, or returns nil if
+// there is none. resize removes expired VMs.
+func (p *genericVMPool) take() *FirecrackerContainer {
+	p.mu.Lock()
+	// Read the time under the lock, so takes are recorded in order.
+	now := time.Now()
+	p.demand.take(now)
+	var v *FirecrackerContainer
+	for i, idle := range slices.Backward(p.idle) {
+		if !idle.expired(now) {
+			v = idle.vm
+			p.idle = slices.Delete(p.idle, i, i+1)
+			break
+		}
+	}
+	p.mu.Unlock()
+	p.signal()
+	return v
+}
+
+// drain removes the idle VMs and discards restores in progress, after the
+// generic snapshot is rebuilt.
+func (p *genericVMPool) drain() {
+	p.mu.Lock()
+	p.gen++
+	p.failures = 0
+	p.retryAt = time.Time{}
+	idle := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	removePooledVMs(idle)
+	p.signal()
+}
+
+func recordGenericVMPoolTake(hit bool) {
+	result := metrics.MissStatusLabel
+	if hit {
+		result = metrics.HitStatusLabel
+	}
+	metrics.FirecrackerGenericVMPoolTakes.With(prometheus.Labels{metrics.CacheHitMissStatus: result}).Inc()
+}
+
+func (p *genericVMPool) signal() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+// resize restores or removes VMs to match the pool's target size, until ctx is
+// done.
+func (p *genericVMPool) resize(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) {
+	for ctx.Err() == nil {
+		p.mu.Lock()
+		now := time.Now()
+		var extra []idleVM
+		p.idle = slices.DeleteFunc(p.idle, func(v idleVM) bool {
+			if v.expired(now) {
+				extra = append(extra, v)
+				return true
+			}
+			return false
+		})
+		target := p.demand.target(now, *genericVMPoolMaxSize)
+		n := min(max(len(p.idle)+p.restoring-target, 0), len(p.idle))
+		extra = append(extra, p.idle[:n]...)
+		p.idle = slices.Clone(p.idle[n:])
+		need := 0
+		if !now.Before(p.retryAt) {
+			need = max(target-len(p.idle)-p.restoring, 0)
+		}
+		p.restoring += need
+		p.mu.Unlock()
+		removePooledVMs(extra)
+		for range need {
+			go p.restore(ctx, env, experiments, opts)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.wake:
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (p *genericVMPool) restore(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) {
+	start := time.Now()
+	p.mu.Lock()
+	gen := p.gen
+	p.mu.Unlock()
+	v, err := func() (*FirecrackerContainer, error) {
+		select {
+		case genericVMRestoreSlots() <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		defer func() { <-genericVMRestoreSlots() }()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return newPooledGenericVM(ctx, env, experiments, opts)
+	}()
+	if err != nil && ctx.Err() == nil && !status.IsNotFoundError(err) {
+		log.CtxWarningf(ctx, "Failed to restore pooled generic VM: %s", err)
+	}
+	// After ctx is done, the shutdown loop removes idle VMs.
+	p.mu.Lock()
+	if v != nil && gen != p.gen {
+		// Restored from the snapshot that was rebuilt. Remove it before
+		// decrementing restoring, so stop waits for it.
+		p.mu.Unlock()
+		v.Remove(context.Background())
+		v = nil
+		p.mu.Lock()
+	}
+	p.restoring--
+	if err != nil && gen == p.gen {
+		p.failures++
+		p.retryAt = time.Now().Add(min(time.Second<<min(p.failures-1, 6), time.Minute))
+	} else if v != nil {
+		p.failures = 0
+		p.retryAt = time.Time{}
+		p.idle = append(p.idle, idleVM{vm: v, restoredAt: time.Now()})
+		p.demand.restored(time.Since(start))
+		metrics.FirecrackerGenericVMPoolRestoreDurationUsec.Observe(float64(time.Since(start).Microseconds()))
+	}
+	p.mu.Unlock()
+	p.signal()
+}
+
+func removePooledVMs(vms []idleVM) {
+	for _, v := range vms {
+		v.vm.Remove(context.Background())
+	}
+}
+
+// StartGenericVMPool keeps VMs restored from the generic snapshot for
+// experiments and opts until ctx is done or stop is called, sized by recent
+// demand up to executor.firecracker_generic_vm_pool_max_size. stop returns
+// after the pooled VMs are removed.
+func StartGenericVMPool(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) (stop func()) {
+	if *genericVMPoolMaxSize <= 0 {
+		return func() {}
+	}
+	opts.GenericSnapshot = true
+	// NewContainer computes the snapshot key without starting a VM.
+	v, err := NewContainer(ctx, env, &repb.ExecutionTask{Experiments: experiments}, opts)
+	if err != nil {
+		log.CtxWarningf(ctx, "Failed to start generic VM pool: %s", err)
+		return func() {}
+	}
+	hash := v.snapshotKeySet.GetWriteKey().GetConfigurationHash()
+	v.Remove(ctx)
+	p := &genericVMPool{
+		demand: vmDemand{restore: 100 * time.Millisecond},
+		wake:   make(chan struct{}, 1),
+	}
+	if existing, loaded := genericVMPools.LoadOrStore(hash, p); loaded {
+		existing.(*genericVMPool).drain()
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.resize(ctx, env, experiments, opts)
+		genericVMPools.CompareAndDelete(hash, p)
+		for {
+			p.mu.Lock()
+			idle, restoring := p.idle, p.restoring
+			p.idle = nil
+			p.mu.Unlock()
+			removePooledVMs(idle)
+			if restoring == 0 {
+				return
+			}
+			<-p.wake
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// newPooledGenericVM restores a VM from the generic snapshot for experiments
+// and opts, and waits until vmexec is ready.
+func newPooledGenericVM(ctx context.Context, env environment.Env, experiments []string, opts ContainerOpts) (*FirecrackerContainer, error) {
+	v, err := NewContainer(ctx, env, &repb.ExecutionTask{Experiments: experiments}, opts)
+	if err != nil {
+		return nil, err
+	}
+	if !v.hasGenericSnapshot() {
+		v.Remove(context.WithoutCancel(ctx))
+		return nil, status.NotFoundError("generic snapshot not built")
+	}
+	if err := v.restoreGenericSnapshot(ctx); err != nil {
+		v.Remove(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	if _, err := v.vmExecConn(ctx); err != nil {
+		v.Remove(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	// Link every chunk, so the VM survives cache eviction while pooled.
+	start := time.Now()
+	for _, s := range []*copy_on_write.COWStore{v.memoryStore, v.rootStore, v.scratchStore} {
+		if s == nil {
+			continue
+		}
+		if err := s.FetchAll(); err != nil {
+			v.Remove(context.WithoutCancel(ctx))
+			return nil, status.WrapError(err, "fetch snapshot chunks")
+		}
+	}
+	log.CtxDebugf(ctx, "Fetched pooled VM snapshot chunks in %s", time.Since(start))
+	// Idle VMs use no CPU, so don't count them as load. Adoption leases CPUs on
+	// the same NUMA node.
+	v.releaseCPUs()
+	v.releaseCPUs = nil
+	return v, nil
+}
+
+// adoptPooledVM takes over a pooled VM restored from c's generic snapshot, if
+// one is available, and reports whether it did. The VM's chroot takes the
+// container image pulled into c's chroot.
+func (c *FirecrackerContainer) adoptPooledVM(ctx context.Context) (bool, error) {
+	p, ok := genericVMPools.Load(c.snapshotKeySet.GetWriteKey().GetConfigurationHash())
+	if !ok {
+		return false, nil
+	}
+	adopted := false
+	defer func() { recordGenericVMPoolTake(adopted) }()
+	v := p.(*genericVMPool).take()
+	if v == nil {
+		return false, nil
+	}
+	if err := os.Rename(filepath.Join(c.getChroot(), containerFSName), filepath.Join(v.getChroot(), containerFSName)); err != nil && !os.IsNotExist(err) {
+		log.CtxWarningf(ctx, "Failed to move container image into pooled VM chroot: %s", err)
+		v.Remove(context.Background())
+		return false, nil
+	}
+	if err := os.RemoveAll(filepath.Dir(c.getChroot())); err != nil {
+		log.CtxWarningf(ctx, "Failed to remove chroot: %s", err)
+	}
+	c.id, c.snapshotID, c.vmIdx, c.rmOnce, c.rmErr = v.id, v.snapshotID, v.vmIdx, v.rmOnce, nil
+	c.vmLog, c.network, c.machine, c.snapshot = v.vmLog, v.network, v.machine, v.snapshot
+	// New image I/O needs task credentials, but must retain the VM's lifetime.
+	vmCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(v.vmCtx, func() { cancel(context.Cause(v.vmCtx)) })
+	c.vmCtx = vmCtx
+	c.cancelVmCtx = func(cause error) {
+		v.cancelVmCtx(cause)
+		cancel(context.Cause(v.vmCtx))
+		stop()
+	}
+	c.uffdHandler, c.memoryStore = v.uffdHandler, v.memoryStore
+	c.rootStore, c.rootVBD, c.scratchStore, c.scratchVBD = v.rootStore, v.rootVBD, v.scratchStore, v.scratchVBD
+	// The task didn't dial vmexec, so it reports no dial stats.
+	c.vmExec.conn, c.vmExec.ready = v.vmExec.conn, v.vmExec.ready
+	c.vmConfig.GuestKernelVersion = v.vmConfig.GuestKernelVersion
+	c.postCompletionStats = nil
+	c.network.(*usernet.Network).SetExternalNetworking(externalNetworkingEnabled(c.vmConfig.NetworkMode))
+	// Keep the restored VM's NUMA node, so its memory isn't migrated.
+	numaNode, cpus, release := c.env.GetCPULeaser().Acquire(c.vmConfig.NumCpus*1000, uuid.New(), cpuset.WithNoOverhead(), cpuset.WithNumaNode(int(v.cgroupSettings.GetNumaNode())))
+	c.releaseCPUs = release
+	c.cgroupSettings.CpusetCpus = toInt32s(cpus)
+	c.cgroupSettings.NumaNode = new(int32(numaNode))
+	if !*debugDisableCgroup {
+		if err := os.MkdirAll(c.cgroupPath(), 0755); err != nil {
+			log.CtxWarningf(ctx, "Failed to create cgroup for pooled VM: %s", err)
+			return false, c.resetFailedRestore(ctx)
+		}
+		settings := c.cgroupSettings.CloneVT()
+		settings.NumaNode = nil
+		if err := cgroup.Setup(ctx, c.cgroupPath(), settings, c.blockDevice); err != nil {
+			log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
+			return false, c.resetFailedRestore(ctx)
+		}
+	}
+	c.createFromSnapshot = true
+	adopted = true
+	return true, nil
 }
 
 func (c *FirecrackerContainer) hasGenericSnapshot() bool {
@@ -2728,7 +3368,7 @@ func (c *FirecrackerContainer) resetFailedRestore(ctx context.Context) error {
 	if err := os.MkdirAll(c.getChroot(), 0755); err != nil {
 		return status.UnavailableErrorf("create chroot dir: %s", err)
 	}
-	if err := os.Rename(savedImage, image); err != nil && !os.IsNotExist(err) {
+	if err := os.Rename(savedImage, filepath.Join(c.getChroot(), containerFSName)); err != nil && !os.IsNotExist(err) {
 		return status.UnavailableErrorf("restore container image: %s", err)
 	}
 	return nil
@@ -2760,7 +3400,7 @@ func (c *FirecrackerContainer) attachContainerRoot(ctx context.Context) error {
 	if exists, err := disk.FileExists(ctx, containerFSPath); err != nil {
 		return status.UnavailableErrorf("check containerfs exists: %s", err)
 	} else if !exists && c.cachedContainerfs(ctx) == nil {
-		if err := ociconv.LinkCachedImage(ctx, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage, containerFSPath); err != nil {
+		if err := ociconv.LinkCachedImage(ctx, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage, c.imageFormat(), containerFSPath); err != nil {
 			return status.UnavailableErrorf("link cached image: %s", err)
 		}
 	}
@@ -2785,18 +3425,38 @@ func (c *FirecrackerContainer) attachContainerRoot(ctx context.Context) error {
 	if _, err := crand.Read(entropy); err != nil {
 		return err
 	}
-	mountCtx, cancel := context.WithTimeout(ctx, mountTimeout)
+	timeout := mountTimeout
+	if c.vmConfig.InitDockerd {
+		timeout += dockerdInitTimeout
+	}
+	mountCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var dockerd *vmxpb.Dockerd
+	if c.vmConfig.InitDockerd {
+		dockerDaemonConfig, err := getDockerDaemonConfig()
+		if err != nil {
+			return status.UnavailableErrorf("get Docker daemon config: %s", err)
+		}
+		dockerd = &vmxpb.Dockerd{
+			DaemonJson: dockerDaemonConfig,
+			EnableTcp:  c.vmConfig.EnableDockerdTcp,
+		}
+	}
 	rsp, err := vmxpb.NewExecClient(conn).Initialize(mountCtx, &vmxpb.InitializeRequest{
 		Entropy:                  entropy,
 		MountContainerRoot:       true,
 		ContainerRootSizeBytes:   rootSizeBytes,
+		OverlayContainerRoot:     c.erofsRoot(),
 		MemoryLimitBytes:         c.guestMemoryLimitBytes,
 		ClearArpCache:            true,
 		UnixTimestampNanoseconds: time.Now().UnixNano(),
+		Dockerd:                  dockerd,
 	})
 	if err != nil {
 		if status.IsDeadlineExceededError(err) && ctx.Err() == nil {
+			if strings.Contains(err.Error(), "docker") {
+				return status.UnavailableErrorf("init dockerd: %s", err)
+			}
 			return status.UnavailableErrorf("mount container root: %s", err)
 		}
 		return err
@@ -2832,7 +3492,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 	log.CtxInfof(ctx, "Created chroot dir %q", c.getChroot())
 
 	containerFSPath := filepath.Join(c.getChroot(), containerFSName)
-	rootFSPath := filepath.Join(c.getChroot(), rootFSName)
+	var rootFSPath string
 	scratchFSPath := filepath.Join(c.getChroot(), scratchFSName)
 	workspacePlaceholderPath := filepath.Join(c.getChroot(), emptyFileName)
 
@@ -2847,7 +3507,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 		if exists, err := disk.FileExists(ctx, containerFSPath); err != nil {
 			return status.UnavailableErrorf("check containerfs exists: %s", err)
 		} else if !exists {
-			err := ociconv.LinkCachedImage(ctx, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage, containerFSPath)
+			err := ociconv.LinkCachedImage(ctx, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage, c.imageFormat(), containerFSPath)
 			if err != nil {
 				return status.UnavailableErrorf("link cached image: %s", err)
 			}
@@ -2856,15 +3516,17 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 
 	if c.genericSnapshot {
 		rootFSPath = workspacePlaceholderPath
-	} else if snaputil.IsChunkedSnapshotSharingEnabled() {
+		if c.erofsRoot() {
+			if err := c.initErofsScratchDisk(ctx); err != nil {
+				return status.WrapError(err, "create scratch disk")
+			}
+			scratchFSPath = filepath.Join(c.getChroot(), scratchDriveID+vbdMountDirSuffix, vbd.FileName)
+		}
+	} else {
 		rootFSPath = filepath.Join(c.getChroot(), rootDriveID+vbdMountDirSuffix, vbd.FileName)
 		scratchFSPath = filepath.Join(c.getChroot(), scratchDriveID+vbdMountDirSuffix, vbd.FileName)
 		if err := c.initRootfsStore(ctx); err != nil {
 			return status.WrapError(err, "create root image")
-		}
-	} else {
-		if err := c.initScratchImage(ctx, scratchFSPath); err != nil {
-			return status.WrapError(err, "create initial scratch image")
 		}
 	}
 
@@ -2881,7 +3543,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 		return err
 	}
 
-	fcCfg, err := c.getConfig(ctx, rootFSPath, containerFSPath, scratchFSPath, workspacePlaceholderPath)
+	fcCfg, err := c.getConfig(ctx, rootFSPath, scratchFSPath, workspacePlaceholderPath)
 	if err != nil {
 		return err
 	}
@@ -2912,7 +3574,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 	// configuration. goinit will fall back to default nameservers if unavailable.
 	metadata["resolv_conf"] = c.hostResolvConf
 
-	if c.vmConfig.InitDockerd {
+	if c.vmConfig.InitDockerd && !c.genericSnapshot {
 		dockerDaemonConfig, err := getDockerDaemonConfig()
 		if err != nil {
 			return status.UnavailableErrorf("get Docker daemon config: %s", err)
@@ -3169,10 +3831,10 @@ func (c *FirecrackerContainer) SendPrepareFileSystemRequestToGuest(ctx context.C
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 
-	if c.vfsServer == nil || c.fsLayout == nil {
+	if c.vfsServer == nil || c.vfsLayout == nil {
 		return nil, status.FailedPreconditionError("Firecracker VFS server is not configured")
 	}
-	if _, err := c.vfsServer.Prepare(ctx, c.fsLayout, c.fsLayout.InputFetcher); err != nil {
+	if _, err := c.vfsServer.Prepare(ctx, c.vfsLayout, c.vfsLayout.InputFetcher); err != nil {
 		return nil, status.WrapError(err, "prepare host VFS server")
 	}
 
@@ -3234,7 +3896,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 
 	stage := "init"
 	result := &interfaces.CommandResult{ExitCode: commandutil.NoExitCode, DoNotRecycle: c.genericSnapshot}
-	if c.fsLayout != nil {
+	if c.vfsLayout != nil {
 		// Recycling is not supported for firecracker + fuse yet.
 		result.DoNotRecycle = true
 	}
@@ -3248,12 +3910,20 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetrics.VmExecTransportDialDurationUsec = c.vmExec.transportDialDuration.Microseconds()
 		result.VMMetrics.VmExecDialAttempts = c.vmExec.dialAttempts
 		result.VMMetrics.VmExecReadySignalReceived = c.vmExec.readySignalReceived
+		result.VMMetrics.GuestKernelImageHash = c.vmConfig.GetGuestKernelVersion()
 
-		// If a VFS (FUSE) download failed, always return that as the command
-		// error so that the task can be retried (even if the task ignored the
-		// FS error and succeeded, it may have produced an incorrect result).
-		if c.fsLayout != nil && c.vfsServer != nil {
+		// If a VFS (FUSE) or lazy input download failed, always return that as
+		// the command error so that the task can be retried (even if the task
+		// ignored the FS error and succeeded, it may have produced an incorrect
+		// result).
+		if c.vfsLayout != nil && c.vfsServer != nil {
 			if err := c.vfsServer.TaskError(); err != nil {
+				result.Error = err
+				result.ExitCode = commandutil.NoExitCode
+			}
+		}
+		if c.lazyInputOpener != nil {
+			if err := c.lazyInputOpener.TaskError(); err != nil {
 				result.Error = err
 				result.ExitCode = commandutil.NoExitCode
 			}
@@ -3265,11 +3935,13 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		result.VMMetadata.SavedLocalSnapshot = c.shouldSaveLocalSnapshot(ctx)
 		result.VMMetadata.SavedRemoteSnapshot = c.shouldSaveRemoteSnapshot(ctx)
 
-		// Attach VM logs to the result
-		if result.AuxiliaryLogs == nil {
-			result.AuxiliaryLogs = map[string][]byte{}
+		logTail := c.vmLog.Tail()
+		if *uploadVMLogsOnSuccess || result.Error != nil || result.ExitCode != 0 {
+			if result.AuxiliaryLogs == nil {
+				result.AuxiliaryLogs = map[string][]byte{}
+			}
+			result.AuxiliaryLogs[vmLogTailFileName] = logTail
 		}
-		result.AuxiliaryLogs[vmLogTailFileName] = c.vmLog.Tail()
 
 		execDuration := time.Since(start)
 		log.CtxDebugf(ctx, "Exec took %s", execDuration)
@@ -3278,10 +3950,10 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		c.observeStageDuration("task_lifecycle", timeSinceContainerInit)
 		c.observeStageDuration("exec", execDuration)
 		c.emitCOWAndUFFDMetrics(stage) // Emit metrics for the current stage, even if it failed.
-		c.emitFirecrackerErrorMetric(result, string(result.AuxiliaryLogs[vmLogTailFileName]))
+		c.emitFirecrackerErrorMetric(result, string(logTail))
 	}()
 
-	if c.fsLayout == nil {
+	if c.vfsLayout == nil {
 		if err := c.createAndAttachWorkspace(ctx); err != nil {
 			result.Error = status.WrapError(err, "failed to sync workspace")
 			return result
@@ -3304,7 +3976,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 	}
 
 	guestWorkspaceMountDir := "/workspace/"
-	if c.fsLayout != nil {
+	if c.vfsLayout != nil {
 		guestWorkspaceMountDir = guestVFSMountDir
 	}
 
@@ -3360,16 +4032,16 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 	stage = "exec"
 	result, vmHealthy := c.sendExecRequestToGuest(ctx, conn, cmd, filepath.Join(guestWorkspaceMountDir, cmd.GetWorkingDirectory()), stdio)
 	// Recycling is not supported for firecracker + fuse or generic snapshots yet.
-	if c.fsLayout != nil || c.genericSnapshot {
+	if c.vfsLayout != nil || c.genericSnapshot {
 		result.DoNotRecycle = true
 	}
 
 	ctx, cancel = background.ExtendContextForFinalization(ctx, finalizationTimeout)
 	defer cancel()
 
-	if c.fsLayout != nil {
+	if c.vfsLayout != nil {
 		stage = "materialize_vfs_outputs"
-		if err := c.vfsServer.MaterializeOutputs(ctx, c.fsLayout, c.actionWorkingDir); err != nil {
+		if err := c.vfsServer.MaterializeOutputs(ctx, c.vfsLayout, c.actionWorkingDir); err != nil {
 			result.Error = status.WrapError(err, "materialize VFS outputs")
 			return result
 		}
@@ -3460,7 +4132,7 @@ func (c *FirecrackerContainer) IsImageCached(ctx context.Context) (bool, error) 
 	defer span.End()
 
 	// Checking for the EXT4 image on local disk is cheap, so do it first.
-	cached, err := ociconv.IsImageCached(ctx, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage)
+	cached, err := ociconv.IsImageCached(ctx, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage, c.imageFormat())
 	if err != nil || cached {
 		return cached, err
 	}
@@ -3523,7 +4195,7 @@ func (c *FirecrackerContainer) PullImage(ctx context.Context, creds oci.Credenti
 	if err := os.MkdirAll(c.getChroot(), 0755); err != nil {
 		return status.UnavailableErrorf("create chroot dir: %s", err)
 	}
-	err = ociconv.CreateDiskImage(ctx, c.resolver, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage, creds, c.useOCIFetcher, containerFSPath)
+	err = ociconv.CreateDiskImage(ctx, c.resolver, c.env.GetFileCache(), c.executorConfig.CacheRoot, c.containerImage, c.imageFormat(), creds, c.useOCIFetcher, containerFSPath)
 	if err != nil {
 		return err
 	}
@@ -3675,6 +4347,7 @@ func (c *FirecrackerContainer) unmountAllVBDs(ctx context.Context, fromRemove bo
 			log.CtxWarningf(ctx, format, name, err)
 		}
 	}
+	c.removeVEXT4Workspace(ctx)
 	if c.scratchVBD != nil {
 		if err := c.scratchVBD.Unmount(ctx); err != nil {
 			logErr("scratch", err)
@@ -3794,7 +4467,16 @@ func (c *FirecrackerContainer) pauseWithSnapshotDetails(ctx context.Context, sna
 
 	// Before taking a snapshot, set the workspace drive to point to an empty
 	// file, so that we don't have to persist the workspace contents.
-	if shouldSaveSnapshot {
+	//
+	// If the workspace is VEXT4, detach it here either way. We don't detach in
+	// Exec because that would delay the task result. It's fine if the
+	// workspace files were already cleaned up, since the guest unmounted the
+	// workspace during Exec and won't read from it again.
+	if c.workspaceStore != nil {
+		if err := c.detachVEXT4Workspace(ctx); err != nil {
+			return status.WrapError(err, "detach workspace")
+		}
+	} else if shouldSaveSnapshot {
 		if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
 			return status.WrapError(err, "update workspace drive to empty file")
 		}
@@ -3857,10 +4539,6 @@ func (c *FirecrackerContainer) pauseWithSnapshotDetails(ctx context.Context, sna
 }
 
 func (c *FirecrackerContainer) emitChunkedSnapshotMetrics(ctx context.Context, isDiff bool) error {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return nil
-	}
-
 	chunkedStores := make(map[string]*copy_on_write.COWStore, 0)
 	if c.rootStore != nil {
 		chunkedStores[rootDriveID] = c.rootStore

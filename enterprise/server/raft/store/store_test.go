@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,18 +19,20 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/rbuilder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/replica"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/testutil"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
+	"github.com/hashicorp/serf/serf"
 	"github.com/jonboulle/clockwork"
 	"github.com/lni/dragonboat/v4"
 	"github.com/stretchr/testify/require"
 
 	_ "github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/logger"
+	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	rfpb "github.com/buildbuddy-io/buildbuddy/proto/raft"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
 )
@@ -78,6 +81,66 @@ func addNode(t *testing.T, ts *testutil.TestingStore, ctx context.Context, range
 	require.NoError(t, err)
 }
 
+// metaRangeQueryOnlyGossip wraps a gossip service so the store can only learn
+// the meta range from a gossip query: it drops meta range user events, counts
+// meta range queries, and shortens their timeout.
+type metaRangeQueryOnlyGossip struct {
+	interfaces.GossipService
+	queryTimeout time.Duration
+	queries      atomic.Int32
+}
+
+func (g *metaRangeQueryOnlyGossip) AddListener(l interfaces.GossipListener) {
+	g.GossipService.AddListener(&dropMetaRangeEvents{l})
+}
+
+func (g *metaRangeQueryOnlyGossip) Query(name string, payload []byte, params *serf.QueryParam) (*serf.QueryResponse, error) {
+	if name == constants.MetaRangeTag {
+		g.queries.Add(1)
+		params = &serf.QueryParam{Timeout: g.queryTimeout}
+	}
+	return g.GossipService.Query(name, payload, params)
+}
+
+type dropMetaRangeEvents struct {
+	interfaces.GossipListener
+}
+
+func (l *dropMetaRangeEvents) OnEvent(eventType serf.EventType, event serf.Event) {
+	if userEvent, ok := event.(serf.UserEvent); ok && userEvent.Name == constants.MetaRangeTag {
+		return
+	}
+	l.GossipListener.OnEvent(eventType, event)
+}
+
+func TestQueryForMetarange_RetriesAfterQueryTimeout(t *testing.T) {
+	sf := testutil.NewStoreFactory(t)
+	g := &metaRangeQueryOnlyGossip{queryTimeout: 500 * time.Millisecond}
+	s1 := sf.NewStore(t, testutil.StoreOptions{
+		WrapGossip: func(gs interfaces.GossipService) interfaces.GossipService {
+			g.GossipService = gs
+			return g
+		},
+	})
+
+	// s1 is the only gossip member and has no meta range, so its first query
+	// times out with no responders. A second query means it retried.
+	require.Eventually(t, func() bool {
+		return g.queries.Load() >= 2
+	}, 10*time.Second, 50*time.Millisecond)
+	require.Nil(t, s1.Sender().GetMetaRangeDescriptor())
+
+	// Start the meta range on s2 only. s1 drops the meta range user event,
+	// so it can only learn the meta range from a retried query.
+	s2 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	sf.InitializeShardsForMetaRange(t, ctx, s2)
+
+	require.Eventually(t, func() bool {
+		return s1.Sender().GetMetaRangeDescriptor() != nil
+	}, 30*time.Second, 100*time.Millisecond)
+}
+
 func TestConfiguredClusters(t *testing.T) {
 	sf := testutil.NewStoreFactory(t)
 	s1 := sf.NewStore(t, testutil.StoreOptions{})
@@ -89,6 +152,8 @@ func TestConfiguredClusters(t *testing.T) {
 }
 
 func TestAutoRatchetPebbleFormat(t *testing.T) {
+	// Create the store with auto ratchet disabled so it starts at an old format.
+	flags.Set(t, "cache.raft.enable_auto_ratchet", false)
 	sf := testutil.NewStoreFactory(t)
 	s1 := sf.NewStore(t, testutil.StoreOptions{})
 	key := []byte("auto-ratchet-test-key")
@@ -96,7 +161,7 @@ func TestAutoRatchetPebbleFormat(t *testing.T) {
 	// Each DB handle is a lease; release it before Stop, which waits for
 	// all leases.
 	db := s1.DB()
-	require.Less(t, db.FormatMajorVersion(), pebble.FormatNewest)
+	require.Less(t, db.FormatMajorVersion(), pebble.FormatVirtualSSTables)
 	require.NoError(t, db.Set(key, []byte("value"), pebble.Sync))
 	require.NoError(t, db.Close())
 	s1.Stop()
@@ -105,7 +170,7 @@ func TestAutoRatchetPebbleFormat(t *testing.T) {
 	flags.Set(t, "cache.raft.enable_auto_ratchet", true)
 	sf.RecreateStore(t, s1)
 	db = s1.DB()
-	require.Equal(t, pebble.FormatNewest, db.FormatMajorVersion())
+	require.Equal(t, pebble.FormatVirtualSSTables, db.FormatMajorVersion())
 	requireValue(t, db, key, "value")
 	require.NoError(t, db.Close())
 	s1.Stop()
@@ -114,7 +179,7 @@ func TestAutoRatchetPebbleFormat(t *testing.T) {
 	flags.Set(t, "cache.raft.enable_auto_ratchet", false)
 	sf.RecreateStore(t, s1)
 	db = s1.DB()
-	require.Equal(t, pebble.FormatNewest, db.FormatMajorVersion())
+	require.Equal(t, pebble.FormatVirtualSSTables, db.FormatMajorVersion())
 	requireValue(t, db, key, "value")
 	require.NoError(t, db.Close())
 }
@@ -269,7 +334,12 @@ func TestCleanupZombieReplicaNotInRangeDescriptor(t *testing.T) {
 	stores := []*testutil.TestingStore{s1, s2, s3}
 	sf.StartShard(t, ctx, stores...)
 
+	const numRecords = 10
+	writeNRecords(ctx, t, s1, numRecords)
+
 	s := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+	rd := s.GetRange(2)
+	start, end := rd.GetStart(), rd.GetEnd()
 
 	addNode(t, s, ctx, 2, 4, s4.NHID())
 
@@ -297,17 +367,27 @@ func TestCleanupZombieReplicaNotInRangeDescriptor(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	now = time.Now()
+	for len(scanKeys(t, s4, start, end)) < numRecords {
+		require.Less(t, time.Since(now), 30*time.Second, "timeout waiting for c2n4 to get the range data")
+		time.Sleep(50 * time.Millisecond)
+	}
+
 	log.Info("====test setup complete====")
 
+	// The janitor removes the replica and its range data, and leaves nothing
+	// in the range descriptor.
 	now = time.Now()
 	for {
 		clock.Advance(11 * time.Second)
-		list := s4.ListAllReplicasInHistoryForTest()
-		if len(list) == 0 {
+		numReplicas := len(s4.ListAllReplicasInHistoryForTest())
+		numKeys := len(scanKeys(t, s4, start, end))
+		numRemoved := len(s1.GetRange(2).GetRemoved())
+		if numReplicas == 0 && numKeys == 0 && numRemoved == 0 {
 			break
 		}
 		if time.Since(now) > 30*time.Second {
-			require.FailNow(t, "timeout waiting for zombie janitor clean up")
+			require.FailNowf(t, "timeout waiting for zombie janitor clean up", "s4 has %d replicas and %d keys of range 2; the range descriptor has %d removed replicas", numReplicas, numKeys, numRemoved)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -1639,6 +1719,84 @@ func TestAddRangeBack(t *testing.T) {
 	}
 }
 
+// A store must not wait for a removed replica at startup.
+func TestReplicasInitDone_RemovedReplica(t *testing.T) {
+	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	stores := []*testutil.TestingStore{s1}
+	sf.StartShard(t, ctx, stores...)
+	testutil.WaitForRangeLease(t, ctx, stores, 2)
+
+	replicaID := getReplica(t, s1, 2).ReplicaID()
+	_, err := s1.RemoveData(ctx, &rfpb.RemoveDataRequest{RangeId: 2, ReplicaId: replicaID})
+	require.NoError(t, err)
+	// This fails, but leaves a record of the replica on disk.
+	_, err = s1.StartShard(ctx, &rfpb.StartShardRequest{
+		RangeId:       2,
+		ReplicaId:     replicaID,
+		InitialMember: map[uint64]string{replicaID: s1.NHID()},
+	})
+	require.ErrorContains(t, err, dragonboat.ErrReplicaRemoved.Error())
+	require.True(t, s1.NodeHost().HasNodeInfo(2, replicaID))
+
+	s1.Stop()
+	sf.RecreateStore(t, s1)
+	require.Eventually(t, s1.ReplicasInitDone, 30*time.Second, 10*time.Millisecond)
+}
+
+// A replica that restarts without its store can still get the range lease.
+func TestRestartedReplicaAcquiresLease(t *testing.T) {
+	flags.Set(t, "cache.raft.enable_txn_cleanup", false)
+	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	s2 := sf.NewStore(t, testutil.StoreOptions{})
+	s3 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	stores := []*testutil.TestingStore{s1, s2, s3}
+	sf.StartShard(t, ctx, stores...)
+
+	leaseholder := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+	restarted := s1
+	if leaseholder == s1 {
+		restarted = s2
+	}
+	replicaID := getReplica(t, restarted, 2).ReplicaID()
+
+	require.NoError(t, restarted.NodeHost().StopReplica(2, replicaID))
+	// The replica closes in the background.
+	require.Eventually(t, func() bool {
+		_, err := restarted.GetReplica(2)
+		return err != nil
+	}, 30*time.Second, 10*time.Millisecond)
+	_, err := restarted.StartShard(ctx, &rfpb.StartShardRequest{RangeId: 2, ReplicaId: replicaID})
+	require.NoError(t, err)
+
+	leader, err := leaseholder.GetReplica(2)
+	require.NoError(t, err)
+	lastAppliedIndex, err := leader.LastAppliedIndex()
+	require.NoError(t, err)
+	waitForReplicaToCatchUp(t, ctx, getReplica(t, restarted, 2), lastAppliedIndex)
+
+	require.Eventually(t, func() bool {
+		// Transfer requests can be dropped, so retry.
+		_, err := leaseholder.TransferLeadership(ctx, &rfpb.TransferLeadershipRequest{
+			RangeId:         2,
+			TargetReplicaId: replicaID,
+		})
+		if err != nil {
+			log.Infof("TransferLeadership failed: %s", err)
+		}
+		return restarted.HaveLease(ctx, 2)
+	}, 30*time.Second, 500*time.Millisecond, "the restarted replica never got the lease")
+}
+
 func readRecord(ctx context.Context, t *testing.T, ts *testutil.TestingStore, fr *sgpb.FileRecord) {
 	fs := filestore.New()
 	fk := testutil.MetadataKey(t, fr)
@@ -1730,6 +1888,135 @@ func getReplica(t testing.TB, s *testutil.TestingStore, rangeID uint64) *replica
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestSplitRange_RejectsStagingOrRemovedReplicas(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		add  func(rd *rfpb.RangeDescriptor, repl *rfpb.ReplicaDescriptor)
+	}{
+		{
+			name: "staging",
+			add: func(rd *rfpb.RangeDescriptor, repl *rfpb.ReplicaDescriptor) {
+				rd.Staging = append(rd.Staging, repl)
+			},
+		},
+		{
+			name: "removed",
+			add: func(rd *rfpb.RangeDescriptor, repl *rfpb.ReplicaDescriptor) {
+				rd.Removed = append(rd.Removed, repl)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "cache.raft.enable_txn_cleanup", false)
+			flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+			flags.Set(t, "cache.raft.enable_driver", false)
+			flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+			// store_test is sensitive to cpu pressure stall on remote
+			// executor. Increase the single op timeout to make it less
+			// sensitive.
+			flags.Set(t, "cache.raft.op_timeout", 3*time.Second)
+			sf := testutil.NewStoreFactory(t)
+			s1 := sf.NewStore(t, testutil.StoreOptions{})
+			s2 := sf.NewStore(t, testutil.StoreOptions{})
+			s3 := sf.NewStore(t, testutil.StoreOptions{})
+			ctx := context.Background()
+
+			stores := []*testutil.TestingStore{s1, s2}
+			sf.StartShard(t, ctx, stores...)
+
+			s := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+			// Splitting an empty range always fails.
+			writeNRecords(ctx, t, s, 50)
+
+			rd := s.GetRange(2)
+			pendingRD := rd.CloneVT()
+			tc.add(pendingRD, &rfpb.ReplicaDescriptor{
+				RangeId:   2,
+				ReplicaId: 3,
+				Nhid:      proto.String(s3.NHID()),
+			})
+			pendingRD.Generation++
+			require.NoError(t, s.UpdateRangeDescriptor(ctx, rd, pendingRD))
+
+			// split retries while the lease moves or the leaseholder hasn't
+			// applied the latest descriptor yet.
+			split := func() error {
+				for {
+					s = testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+					rd := s.GetRange(2)
+					_, err := s.SplitRange(ctx, &rfpb.SplitRangeRequest{
+						Header: header.MakeLinearizableWithRangeValidation(rd, rd.GetReplicas()[0]),
+						Range:  rd,
+					})
+					msg := status.Message(err)
+					if status.IsOutOfRangeError(err) && (strings.HasPrefix(msg, constants.RangeLeaseInvalidMsg) || strings.HasPrefix(msg, constants.RangeNotCurrentMsg)) {
+						time.Sleep(10 * time.Millisecond)
+						continue
+					}
+					return err
+				}
+			}
+
+			err := split()
+			require.True(t, status.IsFailedPreconditionError(err), "expected FailedPrecondition, got %v", err)
+			s = testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
+			require.Equal(t, rd.GetEnd(), s.GetRange(2).GetEnd())
+
+			// Once the replica change is finished, the split goes through.
+			clearedRD := pendingRD.CloneVT()
+			clearedRD.Staging = nil
+			clearedRD.Removed = nil
+			clearedRD.Generation++
+			require.NoError(t, s.UpdateRangeDescriptor(ctx, pendingRD, clearedRD))
+			require.NoError(t, split())
+			testutil.WaitForRangeLease(t, ctx, stores, 3)
+		})
+	}
+}
+
+func TestBuildTxnForRangeSplit_NewRangeDescriptor(t *testing.T) {
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx := context.Background()
+	sf.StartShard(t, ctx, s1)
+
+	// Set every field on the left range; only the expected ones may carry
+	// over to the new range.
+	left := s1.GetRange(2).CloneVT()
+	left.PartitionId = "p1"
+	left.LastAddedReplicaId = proto.Uint64(4)
+	left.LastReplicaAddedAtUsec = proto.Int64(1234)
+	left.Staging = []*rfpb.ReplicaDescriptor{{RangeId: 2, ReplicaId: 5, Nhid: proto.String("staging-nhid")}}
+	left.Removed = []*rfpb.ReplicaDescriptor{{RangeId: 2, ReplicaId: 6, Nhid: proto.String("removed-nhid")}}
+	left.Deleted = true
+	require.Len(t, left.GetReplicas(), 1)
+
+	splitKey := []byte("a")
+	res, err := s1.BuildTxnForRangeSplit(left, 3, splitKey, []uint64{7})
+	require.NoError(t, err)
+
+	expectedRight := &rfpb.RangeDescriptor{
+		Start:       splitKey,
+		End:         left.GetEnd(),
+		PartitionId: "p1",
+		RangeId:     3,
+		Generation:  left.GetGeneration() + 1,
+		Replicas: []*rfpb.ReplicaDescriptor{{
+			RangeId:   3,
+			ReplicaId: 7,
+			Nhid:      proto.String(left.GetReplicas()[0].GetNhid()),
+		}},
+	}
+	require.True(t, proto.Equal(expectedRight, res.NewRightRange), "want %v, got %v", expectedRight, res.NewRightRange)
+
+	expectedLeft := left.CloneVT()
+	expectedLeft.End = splitKey
+	expectedLeft.Generation++
+	require.True(t, proto.Equal(expectedLeft, res.UpdatedLeftRange), "want %v, got %v", expectedLeft, res.UpdatedLeftRange)
 }
 
 func TestSplitNonMetaRange(t *testing.T) {
@@ -2132,10 +2419,7 @@ func TestSplitAcrossClusters(t *testing.T) {
 	testutil.WaitForRangeLease(t, ctx, stores, 1)
 
 	// Only start ranges from default partition on s2.
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 1,
-	}
+	partition := disk.Partition{ID: "default"}
 	sf.InitializeShardsForPartition(t, ctx, partition, s2)
 
 	s := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
@@ -2567,15 +2851,16 @@ func TestRebalance(t *testing.T) {
 	s4 := sf.NewStore(t, testutil.StoreOptions{})
 	ctx := context.Background()
 
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 5,
-	}
+	// A partition starts with one range, so use several partitions to give
+	// the stores enough replicas to rebalance.
+	partitionIDs := []string{"default", "p1", "p2", "p3", "p4"}
 	// start shards for s1, s2, s3
 	log.Infof("==== start 3 shards====")
 	stores := []*testutil.TestingStore{s1, s2, s3}
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
-	sf.InitializeShardsForPartition(t, ctx, partition, stores...)
+	for _, id := range partitionIDs {
+		sf.InitializeShardsForPartition(t, ctx, disk.Partition{ID: id}, stores...)
+	}
 
 	{ // Verify that there are 3 replicas for range 2
 		log.Infof("==== verify range 2 has 3 replicas ====")
@@ -2586,7 +2871,7 @@ func TestRebalance(t *testing.T) {
 		require.Equal(t, 3, len(rd.GetReplicas()))
 	}
 
-	size := 1 + partition.NumRanges
+	size := 1 + len(partitionIDs)
 	for {
 		// advance the clock to trigger scan replicas
 		clock.Advance(61 * time.Second)
@@ -2630,10 +2915,7 @@ func TestZoneAwareRebalance(t *testing.T) {
 	s5 := sf.NewStore(t, testutil.StoreOptions{Zone: "zone-c"})
 	ctx := context.Background()
 
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 1,
-	}
+	partition := disk.Partition{ID: "default"}
 
 	// Initialize on s1, s2, s3 — all in zone-a.
 	stores := []*testutil.TestingStore{s1, s2, s3}
@@ -2658,53 +2940,6 @@ func TestZoneAwareRebalance(t *testing.T) {
 		30*time.Second, 10*time.Millisecond, "timed out waiting for zone-aware rebalancing")
 }
 
-func TestBringupSetRanges(t *testing.T) {
-	flags.Set(t, "cache.raft.entries_between_usage_checks", 1)
-	flags.Set(t, "cache.raft.target_range_size_bytes", 8000)
-	flags.Set(t, "cache.raft.min_replicas_per_range", 1)
-	flags.Set(t, "cache.raft.min_meta_range_replicas", 1)
-	flags.Set(t, "cache.raft.enable_txn_cleanup", false)
-	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
-
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 4,
-	}
-
-	clock := clockwork.NewFakeClock()
-	sf := testutil.NewStoreFactoryWithClock(t, clock)
-	s1 := sf.NewStore(t, testutil.StoreOptions{})
-	ctx := context.Background()
-
-	stores := []*testutil.TestingStore{s1}
-	sf.InitializeShardsForMetaRange(t, ctx, stores...)
-	sf.InitializeShardsForPartition(t, ctx, partition, stores...)
-
-	testutil.WaitForRangeLease(t, ctx, stores, 1) // metarange
-	testutil.WaitForRangeLease(t, ctx, stores, 2) // start -> 1st split
-	testutil.WaitForRangeLease(t, ctx, stores, 3) // 1st split -> 2nd split
-	testutil.WaitForRangeLease(t, ctx, stores, 4) // 2nd split -> 3rd split
-	testutil.WaitForRangeLease(t, ctx, stores, 5) // 3rd split -> end
-
-	writeNRecordsAndFlush(ctx, t, s1, 20, 1) // each write is 1000 bytes
-
-	ranges, err := s1.Sender().LookupRangeDescriptorsByIDs(ctx, []uint64{2, 3, 4, 5})
-	require.NoError(t, err)
-
-	require.Len(t, ranges, 4)
-	require.Equal(t, "PTdefault/", string(ranges[0].GetStart()))
-	require.Equal(t, "PTdefault/3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[0].GetEnd()))
-
-	require.Equal(t, "PTdefault/3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[1].GetStart()))
-	require.Equal(t, "PTdefault/7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe", string(ranges[1].GetEnd()))
-
-	require.Equal(t, "PTdefault/7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe", string(ranges[2].GetStart()))
-	require.Equal(t, "PTdefault/bffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd", string(ranges[2].GetEnd()))
-
-	require.Equal(t, "PTdefault/bffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd", string(ranges[3].GetStart()))
-	require.Equal(t, "PTdefault/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[3].GetEnd()))
-}
-
 func TestSetupNewPartitions(t *testing.T) {
 	flags.Set(t, "cache.raft.target_range_size_bytes", 0) // disable auto splitting
 	// disable txn cleanup and zombie scan, because advance the fake clock can
@@ -2720,17 +2955,14 @@ func TestSetupNewPartitions(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 		{
 			ID:           "foo",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    2,
 		},
 		{
 			ID:           "zoo",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    3,
 		},
 	}
 	sf.SetPartitions(partitions)
@@ -2755,12 +2987,12 @@ func TestSetupNewPartitions(t *testing.T) {
 		clock.Advance(2 * time.Second)
 
 		replicas := s1.ListOpenReplicasForTest()
-		if len(replicas) < 7 {
+		if len(replicas) < 4 {
 			log.Infof("====num of replicas on %s: %d", s1.NHID(), len(replicas))
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		log.Info("====7 shards all started")
+		log.Info("====4 shards all started")
 
 		s := testutil.GetStoreWithRangeLease(t, ctx, stores, 1)
 
@@ -2776,16 +3008,13 @@ func TestSetupNewPartitions(t *testing.T) {
 
 		pd1 := partitionDescriptors[0]
 		require.Equal(t, "default", pd1.GetId())
-		require.Equal(t, int64(1), pd1.GetInitialNumRanges())
 		require.Equal(t, uint64(2), pd1.GetFirstRangeId())
 
 		pd2 := partitionDescriptors[1]
 		require.Equal(t, "foo", pd2.GetId())
-		require.Equal(t, int64(2), pd2.GetInitialNumRanges())
 
 		pd3 := partitionDescriptors[2]
 		require.Equal(t, "zoo", pd3.GetId())
-		require.Equal(t, int64(3), pd3.GetInitialNumRanges())
 
 		if pd2.GetState() == rfpb.PartitionDescriptor_INITIALIZING || pd3.GetState() == rfpb.PartitionDescriptor_INITIALIZING {
 			log.Infof("partitions are still initializing: %+v, %+v", pd2, pd3)
@@ -2805,28 +3034,19 @@ func TestSetupNewPartitions(t *testing.T) {
 		{
 			ranges, err := s.Sender().LookupRangeDescriptorsForPartition(ctx, "foo")
 			require.NoError(t, err)
-			require.Len(t, ranges, 2)
+			require.Len(t, ranges, 1)
 			require.Equal(t, ranges[0].GetRangeId(), pd2.GetFirstRangeId())
 			require.Equal(t, "PTfoo/", string(ranges[0].GetStart()))
-			require.Equal(t, "PTfoo/7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[0].GetEnd()))
-
-			require.Equal(t, "PTfoo/7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[1].GetStart()))
-			require.Equal(t, "PTfoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[1].GetEnd()))
+			require.Equal(t, "PTfoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[0].GetEnd()))
 		}
 
 		{
 			ranges, err := s.Sender().LookupRangeDescriptorsForPartition(ctx, "zoo")
 			require.NoError(t, err)
-			require.Len(t, ranges, 3)
+			require.Len(t, ranges, 1)
 			require.Equal(t, ranges[0].GetRangeId(), pd3.GetFirstRangeId())
 			require.Equal(t, "PTzoo/", string(ranges[0].GetStart()))
-			require.Equal(t, "PTzoo/5555555555555555555555555555555555555555555555555555555555555555", string(ranges[0].GetEnd()))
-
-			require.Equal(t, "PTzoo/5555555555555555555555555555555555555555555555555555555555555555", string(ranges[1].GetStart()))
-			require.Equal(t, "PTzoo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", string(ranges[1].GetEnd()))
-
-			require.Equal(t, "PTzoo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", string(ranges[2].GetStart()))
-			require.Equal(t, "PTzoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[2].GetEnd()))
+			require.Equal(t, "PTzoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[0].GetEnd()))
 		}
 		break
 	}
@@ -2846,12 +3066,10 @@ func TestSoftDeletePartitions(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 		{
 			ID:           "foo",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 			SoftDeleted:  true,
 		},
 	}
@@ -2867,18 +3085,18 @@ func TestSoftDeletePartitions(t *testing.T) {
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
 
 	sf.InitializeShardsForPartition(t, ctx, partitions[0], stores...)
-	// Set up 2 ranges for partition "foo" instead of 1 to test that both ranges
-	// will be stopped after soft-deletion.
 	sf.InitializeShardsForPartition(t, ctx, disk.Partition{
 		ID:           "foo",
 		MaxSizeBytes: int64(1_000_000_000), // 1G
-		NumRanges:    2,
 	}, stores...)
 
-	for i := 1; i <= 4; i++ {
-		testutil.WaitForRangeLease(t, ctx, stores, uint64(i)) // metarange
+	for i := 1; i <= 3; i++ {
+		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 		log.Infof("==== got range lease for range %d", i)
 	}
+	// Split foo's range, to test that both ranges are stopped after
+	// soft-deletion.
+	testutil.SplitRange(t, ctx, stores, 3)
 
 	require.Len(t, s1.ListOpenReplicasForTest(), 4)
 	require.Len(t, s2.ListOpenReplicasForTest(), 4)
@@ -2933,7 +3151,6 @@ func TestHardDeletePartitions(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 	}
 	sf.SetPartitions(partitions)
@@ -2948,18 +3165,19 @@ func TestHardDeletePartitions(t *testing.T) {
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
 
 	sf.InitializeShardsForPartition(t, ctx, partitions[0], stores...)
-	// Set up 2 ranges for partition "foo" instead of 1. We don't set SoftDeleted
-	// to true here, otherwise, the ranges will not be set up
+	// We don't set SoftDeleted to true here, otherwise, the ranges will not be
+	// set up
 	sf.InitializeShardsForPartition(t, ctx, disk.Partition{
 		ID:           "foo",
 		MaxSizeBytes: int64(1_000_000_000), // 1G
-		NumRanges:    2,
 	}, stores...)
 
-	for i := 1; i <= 4; i++ {
-		testutil.WaitForRangeLease(t, ctx, stores, uint64(i)) // metarange
+	for i := 1; i <= 3; i++ {
+		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 		log.Infof("==== got range lease for range %d", i)
 	}
+	// Split foo's range, to test that both ranges are deleted.
+	testutil.SplitRange(t, ctx, stores, 3)
 
 	s := testutil.GetStoreWithRangeLease(t, ctx, stores, 1)
 	log.Infof("==== set foo partition descriptor to be soft deleted")
@@ -3032,7 +3250,6 @@ func TestNonSoftDeletedPartitionsNotDeleted(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 	}
 	sf.SetPartitions(partitions)
@@ -3047,16 +3264,13 @@ func TestNonSoftDeletedPartitionsNotDeleted(t *testing.T) {
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
 
 	sf.InitializeShardsForPartition(t, ctx, partitions[0], stores...)
-	// Set up 2 ranges for partition "foo" instead of 1. We don't set SoftDeleted
-	// to true here, otherwise, the ranges will not be set up
 	sf.InitializeShardsForPartition(t, ctx, disk.Partition{
 		ID:           "foo",
 		MaxSizeBytes: int64(1_000_000_000), // 1G
-		NumRanges:    2,
 	}, stores...)
 
-	for i := 1; i <= 4; i++ {
-		testutil.WaitForRangeLease(t, ctx, stores, uint64(i)) // metarange
+	for i := 1; i <= 3; i++ {
+		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 		log.Infof("==== got range lease for range %d", i)
 	}
 

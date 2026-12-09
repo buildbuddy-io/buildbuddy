@@ -40,13 +40,21 @@ var NoSync = pebble.NoSync
 var Sync = pebble.Sync
 var ErrNotFound = pebble.ErrNotFound
 
-var FormatNewest = pebble.FormatNewest
 var NewCache = pebble.NewCache
+var NewCacheWithShards = pebble.NewCacheWithShards
 var WithFlushedWAL = pebble.WithFlushedWAL
 var Peek = pebble.Peek
 var DefaultFS = vfs.Default
 
+const (
+	FormatMostCompatible  = pebble.FormatMostCompatible
+	FormatVirtualSSTables = pebble.FormatVirtualSSTables
+	FormatNewest          = pebble.FormatNewest
+)
+
 type FormatMajorVersion = pebble.FormatMajorVersion
+type Cache = pebble.Cache
+type ClockProStats = pebble.ClockProStats
 type Options = pebble.Options
 type WriteOptions = pebble.WriteOptions
 type IterOptions = pebble.IterOptions
@@ -788,4 +796,34 @@ func (mc *MetricsCollector) UpdateMetrics(m *Metrics, om Metrics, cacheName stri
 	metrics.PebbleCacheZombieTableSizeBytes.With(nameLabel).Set(float64(m.Table.ZombieSize))
 
 	return nil
+}
+
+// UpdateBlockCacheMetrics exports the block cache's CLOCK-Pro state. s and old
+// are the current and previous snapshots.
+func UpdateBlockCacheMetrics(cacheName string, s, old ClockProStats) {
+	nameLabel := prometheus.Labels{metrics.CacheNameLabel: cacheName}
+	for hand, steps := range map[string]int64{
+		"cold": s.StepsCold - old.StepsCold,
+		"hot":  s.StepsHot - old.StepsHot,
+		"test": s.StepsTest - old.StepsTest,
+	} {
+		metrics.PebbleCachePebbleBlockCacheClockStepsCount.With(prometheus.Labels{
+			metrics.CacheNameLabel:           cacheName,
+			metrics.BlockCacheClockHandLabel: hand,
+		}).Add(float64(steps))
+	}
+	metrics.PebbleCachePebbleBlockCacheClockColdEvictionsCount.With(nameLabel).Add(float64(s.ColdEvictions - old.ColdEvictions))
+	for pageType, v := range map[string][2]int64{
+		"hot":  {s.SizeHot, s.CountHot},
+		"cold": {s.SizeCold, s.CountCold},
+		"test": {s.SizeTest, s.CountTest},
+	} {
+		lbls := prometheus.Labels{
+			metrics.CacheNameLabel:          cacheName,
+			metrics.BlockCachePageTypeLabel: pageType,
+		}
+		metrics.PebbleCachePebbleBlockCacheClockSizeBytes.With(lbls).Set(float64(v[0]))
+		metrics.PebbleCachePebbleBlockCacheClockEntries.With(lbls).Set(float64(v[1]))
+	}
+	metrics.PebbleCachePebbleBlockCacheClockColdTargetBytes.With(nameLabel).Set(float64(s.ColdTarget))
 }

@@ -14,6 +14,7 @@ go_library(
     deps = [
         "//enterprise/server/remote_execution/cgroup",
         "//enterprise/server/remote_execution/commandutil",
+        "//enterprise/server/util/diskimage",
         "//enterprise/server/util/vsock",
         "//proto:remote_execution_go_proto",
         "//proto:scheduler_go_proto",
@@ -56,5 +57,6 @@ go_test(
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@org_golang_google_grpc//:grpc",
+        "@org_golang_x_sys//unix",
     ],
 )

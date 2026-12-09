@@ -19,7 +19,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/constants"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/events"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/keys"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lib/set"
@@ -33,6 +32,7 @@ import (
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 
+	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	rfpb "github.com/buildbuddy-io/buildbuddy/proto/raft"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
 	dbsm "github.com/lni/dragonboat/v4/statemachine"
@@ -203,10 +203,15 @@ func (sm *Replica) Usage() (*rfpb.ReplicaUsage, error) {
 		return nil, err
 	}
 	ru.EstimatedDiskBytesUsed = int64(sizeBytes)
-	ru.ReadQps = int64(sm.readQPS.Get())
-	ru.RaftProposeQps = int64(sm.raftProposeQPS.Get())
+	ru.ReadQps, ru.RaftProposeQps = sm.QPS()
 
 	return ru, nil
+}
+
+// QPS returns the replica's rates of read requests and of applied raft
+// entries.
+func (sm *Replica) QPS() (read, raftPropose int64) {
+	return int64(sm.readQPS.Get()), int64(sm.raftProposeQPS.Get())
 }
 
 func (sm *Replica) name() string {
@@ -303,12 +308,19 @@ func (sm *Replica) rangeCheckedSet(wb pebble.Batch, key, val []byte) error {
 		return fatal(wb.Set(key, val, nil /*ignored write options*/))
 	}
 
-	sm.rangeMu.RLock()
-	containsKey := sm.mappedRange != nil && sm.mappedRange.Contains(key)
-	sm.rangeMu.RUnlock()
+	if err := sm.checkKeyInRange(key); err != nil {
+		return err
+	}
+	return fatal(wb.Set(key, val, nil /*ignored write options*/))
+}
 
-	if containsKey {
-		return fatal(wb.Set(key, val, nil /*ignored write options*/))
+// checkKeyInRange returns an OutOfRange error if the replica's range doesn't
+// contain key, which must not be a local key.
+func (sm *Replica) checkKeyInRange(key []byte) error {
+	sm.rangeMu.RLock()
+	defer sm.rangeMu.RUnlock()
+	if sm.mappedRange != nil && sm.mappedRange.Contains(key) {
+		return nil
 	}
 	return status.OutOfRangeErrorf("%s: [%s] range %s does not contain key %q", constants.RangeNotCurrentMsg, sm.name(), sm.mappedRange, string(key))
 }
@@ -473,7 +485,9 @@ func (sm *Replica) installPreparedTransaction(txid []byte, txn pebble.Batch, loc
 	sm.acquireLocks(txn, txid)
 
 	if lockMappedRange {
-		sm.mappedRangeLockingTXID = txid
+		// Copy: txid may alias a pebble iterator's key buffer, which is reused
+		// after the iterator moves.
+		sm.mappedRangeLockingTXID = bytes.Clone(txid)
 	}
 
 	sm.prepared[string(txid)] = txn
@@ -708,24 +722,22 @@ func (sm *Replica) clearInMemoryReplicaState() {
 	sm.rangeLease = nil
 	sm.leaseMu.Unlock()
 
+	for _, txn := range sm.prepared {
+		txn.Close()
+	}
 	sm.prepared = make(map[string]pebble.Batch)
 	sm.lockedKeys = make(map[string][]byte)
+	sm.mappedRangeLockingTXID = nil
 	sm.lastAppliedIndex = 0
 }
 
-// clearRangeData clears data in range [start, end).
-func (sm *Replica) clearRangeData(db ReplicaWriter, rd *rfpb.RangeDescriptor) error {
-	wb := db.NewBatch()
-	defer wb.Close()
-	if rd.GetStart() != nil && rd.GetEnd() != nil {
-		if err := wb.DeleteRange(rd.GetStart(), rd.GetEnd(), nil /*ignored write options*/); err != nil {
-			return err
-		}
+// clearRangeData clears data in range [start, end), along with the cleared
+// records' atime-index entries.
+func (sm *Replica) clearRangeData(db pebble.IPebbleDB, rd *rfpb.RangeDescriptor) error {
+	if rd.GetStart() == nil || rd.GetEnd() == nil {
+		return nil
 	}
-	if err := wb.Commit(pebble.Sync); err != nil {
-		return err
-	}
-	return nil
+	return DeleteRangeDataAndAtimeIndexEntries(db, rd.GetStart(), rd.GetEnd(), pebble.Sync)
 }
 
 // clearReplica clears in-memory replica state, and local range data on the disk.
@@ -795,8 +807,8 @@ func (sm *Replica) Open(stopc <-chan struct{}) (uint64, error) {
 
 // checkNotFileRecordKey refuses generic KV writes to file-record keys. File
 // records must be written through SetRequest (and mutated via UpdateAtime /
-// Delete): those paths validate the key and value, and state derived from
-// record writes relies on them being the only writers of record keyspace.
+// Delete): those paths validate the key and value, and the atime index relies
+// on them being the only writers of record keyspace.
 func (sm *Replica) checkNotFileRecordKey(key []byte) error {
 	if keys.PartitionIDFromRangeStart(key) != "" {
 		return status.InvalidArgumentErrorf("[%s] cannot direct write file-record key %q; use SetRequest instead", sm.name(), key)
@@ -933,14 +945,17 @@ func absInt(i int64) int64 {
 	return i
 }
 
+// findSplitPoint returns the key to split the range at: the record's key
+// closest to the middle of the range, among those that leave each side with
+// more than 20% of the range's size.
 func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 	sm.rangeMu.Lock()
-	rangeDescriptor := sm.rangeDescriptor
+	rd := sm.rangeDescriptor
 	sm.rangeMu.Unlock()
 
-	iterOpts := &pebble.IterOptions{
-		LowerBound: rangeDescriptor.GetStart(),
-		UpperBound: rangeDescriptor.GetEnd(),
+	// The meta range, and anything else before the data ranges, is not split.
+	if bytes.Compare(rd.GetStart(), []byte{constants.UnsplittableMaxByte}) < 0 {
+		return nil, status.FailedPreconditionErrorf("[%s] cannot split a range that starts at %q", sm.name(), rd.GetStart())
 	}
 
 	db, err := sm.leaser.DB()
@@ -949,114 +964,54 @@ func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 	}
 	defer db.Close()
 
-	iter, err := db.NewIter(iterOpts)
+	iter, err := db.NewIter(&pebble.IterOptions{
+		LowerBound: rd.GetStart(),
+		UpperBound: rd.GetEnd(),
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer iter.Close()
 
 	totalSize := int64(0)
-	totalRows := 0
 	for iter.First(); iter.Valid(); iter.Next() {
-		sizeBytes, err := sizeOf(iter.Key(), iter.Value())
+		size, err := sizeOf(iter.Key(), iter.Value())
 		if err != nil {
 			return nil, err
 		}
-		totalSize += sizeBytes
-		totalRows += 1
+		totalSize += size
 	}
 
-	optimalSplitSize := totalSize / 2
-	minSplitSize := totalSize / 5
-	maxSplitSize := totalSize - minSplitSize
-
-	leftSize := int64(0)
-	leftRows := 0
-	var lastKey []byte
-
-	splitSize := int64(0)
-	splitRows := 0
+	// The candidate closest to the middle of the range.
 	var splitKey []byte
-
+	// How far from the middle of the range is the candidate, in bytes.
+	var splitDistance int64
+	// The size of the left range, if the range is split at the current key.
+	leftSize := int64(0)
 	for iter.First(); iter.Valid(); iter.Next() {
-		if canSplitKeys(lastKey, iter.Key()) {
-			splitDistance := absInt(optimalSplitSize - leftSize)
-			bestSplitDistance := absInt(optimalSplitSize - splitSize)
-			if leftRows > 2 && leftSize > minSplitSize && leftSize < maxSplitSize && splitDistance < bestSplitDistance {
-				if len(splitKey) != len(lastKey) {
-					splitKey = make([]byte, len(lastKey))
-				}
-				copy(splitKey, lastKey)
-				splitSize = leftSize
-				splitRows = leftRows
+		key := iter.Key()
+		if leftSize > totalSize/5 && leftSize < totalSize-totalSize/5 {
+			distance := absInt(totalSize/2 - leftSize)
+			if splitKey == nil || distance < splitDistance {
+				splitKey, splitDistance = append(splitKey[:0], key...), distance
 			}
 		}
-		size, err := sizeOf(iter.Key(), iter.Value())
+		if leftSize >= totalSize/2 {
+			// Every later key is farther from the middle.
+			break
+		}
+
+		size, err := sizeOf(key, iter.Value())
 		if err != nil {
 			return nil, err
 		}
 		leftSize += size
-		leftRows += 1
-		if len(lastKey) != len(iter.Key()) {
-			lastKey = make([]byte, len(iter.Key()))
-		}
-		copy(lastKey, iter.Key())
 	}
 
 	if splitKey == nil {
-		sm.printRange(db, iterOpts, "unsplittable range")
-		return nil, status.NotFoundErrorf("[%s] Could not find split point. (Total size: %d, start split size: %d", sm.name(), totalSize, leftSize)
+		return nil, status.NotFoundErrorf("[%s] Could not find split point. (Total size: %d)", sm.name(), totalSize)
 	}
-	sm.log.Debugf("Cluster %d found split @ %q start rows: %d, size: %d, end rows: %d, size: %d", sm.rangeID, splitKey, splitRows, splitSize, totalRows-splitRows, totalSize-splitSize)
-	return &rfpb.FindSplitPointResponse{
-		SplitKey: splitKey,
-	}, nil
-}
-
-func canSplitKeys(startKey, endKey []byte) bool {
-	if len(startKey) == 0 || len(endKey) == 0 {
-		return false
-	}
-	// Disallow splitting the metarange, or any range before '\x04'.
-	splitStart := []byte{constants.UnsplittableMaxByte}
-	if bytes.Compare(endKey, splitStart) <= 0 {
-		// start-end is before splitStart
-		return false
-	}
-	if bytes.Compare(startKey, splitStart) <= 0 && bytes.Compare(endKey, splitStart) > 0 {
-		// start-end crosses splitStart boundary
-		return false
-	}
-
-	// Disallow splitting pebble file-metadata from stored-file-data.
-	// File mdata will have a key like /foo/bar/baz
-	// File data will have a key like /foo/bar/baz-{1..n}
-	if bytes.HasPrefix(endKey, startKey) {
-		log.Debugf("can't split between %q and %q, prefix match", startKey, endKey)
-		return false
-	}
-
-	return true
-}
-
-func (sm *Replica) printRange(r pebble.Reader, iterOpts *pebble.IterOptions, tag string) {
-	iter, err := r.NewIter(iterOpts)
-	if err != nil {
-		sm.log.Errorf("Error creating pebble iter: %s", err)
-		return
-	}
-	defer iter.Close()
-
-	totalSize := int64(0)
-	for iter.First(); iter.Valid(); iter.Next() {
-		size, err := sizeOf(iter.Key(), iter.Value())
-		if err != nil {
-			sm.log.Errorf("Error computing size of %s: %s", iter.Key(), err)
-			continue
-		}
-		totalSize += size
-		sm.log.Infof("%q: key: %q (%d)", tag, iter.Key(), totalSize)
-	}
+	return &rfpb.FindSplitPointResponse{SplitKey: splitKey}, nil
 }
 
 func (sm *Replica) fetchRanges(db ReplicaReader, req *rfpb.FetchRangesRequest) (*rfpb.FetchRangesResponse, error) {
@@ -1158,9 +1113,8 @@ func (sm *Replica) scan(db ReplicaReader, req *rfpb.ScanRequest) (*rfpb.ScanResp
 }
 
 func (sm *Replica) get(db ReplicaReader, req *rfpb.GetRequest) (*rfpb.GetResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
@@ -1182,10 +1136,89 @@ func (sm *Replica) get(db ReplicaReader, req *rfpb.GetRequest) (*rfpb.GetRespons
 	}, nil
 }
 
+func addAtimeIndex(wb pebble.Batch, fileKey []byte, atimeUsec int64) error {
+	partID := keys.PartitionIDFromRangeStart(fileKey)
+	if partID == "" {
+		return nil
+	}
+	return fatal(wb.Set(keys.AtimeIndexKey(partID, atimeUsec, fileKey), nil, nil /*ignored write options*/))
+}
+
+func deleteAtimeIndex(wb pebble.Batch, fileKey []byte, atimeUsec int64) error {
+	partID := keys.PartitionIDFromRangeStart(fileKey)
+	if partID == "" {
+		return nil
+	}
+	return fatal(wb.Delete(keys.AtimeIndexKey(partID, atimeUsec, fileKey), nil /*ignored write options*/))
+}
+
+// recordAtimeUsec returns the atime of a serialized FileMetadata.
+func recordAtimeUsec(buf []byte) (int64, error) {
+	var md sgpb.FileMetadataRaftFindView
+	if err := md.UnmarshalWire(buf); err != nil {
+		return 0, err
+	}
+	return md.LastAccessUsec, nil
+}
+
+// atimeIndexCleanupCommitSizeBytes bounds the batches of
+// DeleteRangeDataAndAtimeIndexEntries. Var so tests can force several chunks.
+var atimeIndexCleanupCommitSizeBytes = 4 * 1024 * 1024
+
+// DeleteRangeDataAndAtimeIndexEntries deletes the records in [start, end) and
+// their atime-index entries. Nothing may write to the span while it runs.
+func DeleteRangeDataAndAtimeIndexEntries(db pebble.IPebbleDB, start, end []byte, opts *pebble.WriteOptions) error {
+	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: start, UpperBound: end})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+	wb := db.NewBatch()
+	defer wb.Close()
+
+	chunkStart := start
+	commitChunk := func(chunkEnd []byte) error {
+		if err := wb.DeleteRange(chunkStart, chunkEnd, nil /*ignored write options*/); err != nil {
+			return err
+		}
+		if err := wb.Commit(opts); err != nil {
+			return err
+		}
+		wb.Reset()
+		chunkStart = chunkEnd
+		return nil
+	}
+
+	for iter.First(); iter.Valid(); iter.Next() {
+		// Keys outside a partition (e.g. the meta range) have no index entry.
+		partID := keys.PartitionIDFromRangeStart(iter.Key())
+		if partID == "" {
+			continue
+		}
+		atimeUsec, err := recordAtimeUsec(iter.Value())
+		if err != nil {
+			log.Warningf("skipping atime index cleanup for non-FileMetadata key %q: %s", iter.Key(), err)
+			continue
+		}
+		if err := wb.Delete(keys.AtimeIndexKey(partID, atimeUsec, iter.Key()), nil /*ignored write options*/); err != nil {
+			return err
+		}
+		if wb.Len() >= atimeIndexCleanupCommitSizeBytes {
+			if err := commitChunk(keys.Key(iter.Key()).Next()); err != nil {
+				return err
+			}
+		}
+	}
+	// Don't delete the rest of the span if the scan was cut short.
+	if err := iter.Error(); err != nil {
+		return err
+	}
+	return commitChunk(end)
+}
+
 func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 	// Check that value is non-nil.
@@ -1195,6 +1228,27 @@ func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse
 	if req.GetFileMetadata().GetFileRecord() == nil {
 		log.Warningf("incoming FileMetadata has no FileRecord for key %q: %+v", req.GetKey(), req.GetFileMetadata())
 	}
+	// Read the atime of the record being overwritten, if any, to move its
+	// index entry. wb is an indexed batch, so this sees earlier writes in the
+	// same batch.
+	hasPrev := false
+	var prevAtimeUsec int64
+	prevBuf, closer, err := wb.Get(req.GetKey())
+	if err == nil {
+		// found a previous record, decode its atime for index cleanup.
+		prevAtimeUsec, err = recordAtimeUsec(prevBuf)
+		closer.Close()
+		if err != nil {
+			// Assume the index didn't exist. It if it, we will clean it up
+			// later.
+			log.Warningf("[%s] failed to decode stored FileMetadata for key %q: %v", sm.name(), req.GetKey(), err)
+		} else {
+			hasPrev = true
+		}
+	} else if err != pebble.ErrNotFound {
+		return nil, fatal(err)
+	}
+
 	buf, err := proto.Marshal(req.GetFileMetadata())
 	if err != nil {
 		return nil, err
@@ -1202,13 +1256,24 @@ func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse
 	if err := sm.rangeCheckedSet(wb, req.GetKey(), buf); err != nil {
 		return nil, err
 	}
+	newAtimeUsec := req.GetFileMetadata().GetLastAccessUsec()
+	if hasPrev && prevAtimeUsec != newAtimeUsec {
+		if err := deleteAtimeIndex(wb, req.GetKey(), prevAtimeUsec); err != nil {
+			return nil, err
+		}
+	}
+	if err := addAtimeIndex(wb, req.GetKey(), newAtimeUsec); err != nil {
+		return nil, err
+	}
 	return &rfpb.SetResponse{}, nil
 }
 
 func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.DeleteResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
+		return nil, err
+	}
+	if err := sm.checkKeyInRange(req.GetKey()); err != nil {
 		return nil, err
 	}
 	iter, err := wb.NewIter(nil /*default iter options*/)
@@ -1220,7 +1285,7 @@ func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.Delet
 	fileMetadata, err := lookupFileMetadata(iter, req.GetKey())
 	if err != nil {
 		if status.IsNotFoundError(err) {
-			return &rfpb.DeleteResponse{}, nil
+			return &rfpb.DeleteResponse{Missing: true}, nil
 		}
 		return nil, err
 	}
@@ -1230,13 +1295,15 @@ func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.Delet
 	if err := wb.Delete(req.GetKey(), nil /*ignored write options*/); err != nil {
 		return nil, fatal(err)
 	}
+	if err := deleteAtimeIndex(wb, req.GetKey(), fileMetadata.GetLastAccessUsec()); err != nil {
+		return nil, err
+	}
 	return &rfpb.DeleteResponse{}, nil
 }
 
 func (sm *Replica) find(db ReplicaReader, req *rfpb.FindRequest) (*rfpb.FindResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
@@ -1274,9 +1341,8 @@ func (sm *Replica) find(db ReplicaReader, req *rfpb.FindRequest) (*rfpb.FindResp
 }
 
 func (sm *Replica) updateAtime(wb pebble.Batch, req *rfpb.UpdateAtimeRequest) (*rfpb.UpdateAtimeResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
@@ -1292,6 +1358,7 @@ func (sm *Replica) updateAtime(wb pebble.Batch, req *rfpb.UpdateAtimeRequest) (*
 		return nil, status.InternalErrorf("[%s] failed to decode stored FileMetadata for key %q: %w", sm.name(), req.GetKey(), err)
 	}
 	updated := false
+	prevAtimeUsec := fileMetadata.GetLastAccessUsec()
 
 	// Atime should always move forward. If the new one is behind, or is the same
 	// value a retry already applied, don't attempt to add it.
@@ -1320,6 +1387,15 @@ func (sm *Replica) updateAtime(wb pebble.Batch, req *rfpb.UpdateAtimeRequest) (*
 	}
 	if err := sm.rangeCheckedSet(wb, req.GetKey(), buf); err != nil {
 		return nil, err
+	}
+	// Move the index entry, unless only the custom time changed.
+	if newAtimeUsec := fileMetadata.GetLastAccessUsec(); newAtimeUsec != prevAtimeUsec {
+		if err := deleteAtimeIndex(wb, req.GetKey(), prevAtimeUsec); err != nil {
+			return nil, err
+		}
+		if err := addAtimeIndex(wb, req.GetKey(), newAtimeUsec); err != nil {
+			return nil, err
+		}
 	}
 	return &rfpb.UpdateAtimeResponse{}, nil
 }
@@ -2057,11 +2133,35 @@ func readDataFromReader(r *bufio.Reader) (io.Reader, int64, error) {
 	return io.LimitReader(r, count), count, nil
 }
 
-func (sm *Replica) saveRangeData(w io.Writer, snap *pebble.Snapshot) error {
-	sm.rangeMu.RLock()
-	rd := sm.rangeDescriptor
-	sm.rangeMu.RUnlock()
+// rangeDescriptorFromSnapshot reads the range descriptor stored in snap. It
+// returns nil if the descriptor is not set.
+func (sm *Replica) rangeDescriptorFromSnapshot(snap *pebble.Snapshot) (*rfpb.RangeDescriptor, error) {
+	buf, closer, err := snap.Get(sm.replicaLocalKey(constants.LocalRangeKey))
+	if err == pebble.ErrNotFound {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+	if len(buf) == 0 {
+		return nil, nil
+	}
+	rd := &rfpb.RangeDescriptor{}
+	if err := proto.Unmarshal(buf, rd); err != nil {
+		return nil, status.InternalErrorf("[%s] failed to unmarshal range descriptor from snapshot: %s", sm.name(), err)
+	}
+	return rd, nil
+}
 
+// saveRangeData writes the data in the range descriptor stored in snap. It
+// doesn't use the in-memory descriptor, which can change after snap is taken
+// because SaveSnapshot runs concurrently with Update.
+func (sm *Replica) saveRangeData(w io.Writer, snap *pebble.Snapshot) error {
+	rd, err := sm.rangeDescriptorFromSnapshot(snap)
+	if err != nil {
+		return err
+	}
 	if rd == nil {
 		sm.log.Warningf("No range descriptor set; not snapshotting range data")
 		return nil
@@ -2122,7 +2222,7 @@ func flushBatch(wb pebble.Batch) error {
 
 // applySnapshotFromReader restores a snapshot in bounded batches. It writes
 // the applied index last so a crash triggers snapshot reapplication.
-func (sm *Replica) applySnapshotFromReader(r io.Reader, db ReplicaWriter) error {
+func (sm *Replica) applySnapshotFromReader(r io.Reader, db pebble.IPebbleDB) error {
 	wb := db.NewBatch()
 	defer wb.Close()
 
@@ -2179,6 +2279,15 @@ func (sm *Replica) applySnapshotFromReader(r io.Reader, db ReplicaWriter) error 
 		}
 		if err := wb.Set(kv.Key, kv.Value, nil); err != nil {
 			return err
+		}
+		// The atime index is not part of the snapshot, so create and write it.
+		if keys.PartitionIDFromRangeStart(kv.Key) != "" {
+			atimeUsec, err := recordAtimeUsec(kv.Value)
+			if err != nil {
+				sm.log.Warningf("snapshot KV %q is not a FileMetadata, skipping its atime index entry: %s", kv.Key, err)
+			} else if err := addAtimeIndex(wb, kv.Key, atimeUsec); err != nil {
+				return err
+			}
 		}
 		if wb.Len() > snapshotBatchSizeBytes {
 			sm.log.Debugf("applySnapshotFromReader: flushed batch of size %s", units.BytesSize(float64(wb.Len())))
@@ -2317,6 +2426,14 @@ func (sm *Replica) TestingDB() (pebble.IPebbleDB, error) {
 func TestingSetSnapshotBatchSizeBytes(n int) int {
 	prev := snapshotBatchSizeBytes
 	snapshotBatchSizeBytes = n
+	return prev
+}
+
+// TestingSetAtimeIndexCleanupCommitSizeBytes overrides the batch size of
+// DeleteRangeDataAndAtimeIndexEntries.
+func TestingSetAtimeIndexCleanupCommitSizeBytes(n int) int {
+	prev := atimeIndexCleanupCommitSizeBytes
+	atimeIndexCleanupCommitSizeBytes = n
 	return prev
 }
 

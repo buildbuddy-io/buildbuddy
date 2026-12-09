@@ -1,18 +1,31 @@
-// Internal test, unlike metadata_test.go: calls the GCS TTL/atime helpers
-// directly rather than standing up a cluster through New().
+// Internal test, unlike metadata_test.go: builds a Server directly rather than
+// standing up a cluster through New().
 
 package metadata
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/filestore"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/constants"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/testutil"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/mockgcs"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
+	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
+	mdpb "github.com/buildbuddy-io/buildbuddy/proto/metadata"
+	rfpb "github.com/buildbuddy-io/buildbuddy/proto/raft"
+	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
+	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
 )
 
@@ -187,4 +200,129 @@ func TestGCSObjectMayBeExpired_InlineRecord(t *testing.T) {
 	f := newGCSAtimeFixture(t, 7 /*=ttlDays*/, 0 /*=threshold*/)
 
 	require.False(t, f.server.gcsObjectMayBeExpired(nil))
+}
+
+// newSingleStoreServer returns a Server backed by one store that holds every
+// range.
+func newSingleStoreServer(t *testing.T, grpcServerConfig grpc_server.GRPCServerConfig) *Server {
+	t.Helper()
+	ctx := context.Background()
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStoreWithGRPCServerConfig(t, grpcServerConfig)
+	sf.StartShard(t, ctx, s1)
+	testutil.WaitForRangeLease(t, ctx, []*testutil.TestingStore{s1}, 1)
+	testutil.WaitForRangeLease(t, ctx, []*testutil.TestingStore{s1}, 2)
+
+	return &Server{
+		env:        testenv.GetTestEnv(t),
+		store:      s1.Store,
+		fileStorer: filestore.New(),
+		clock:      clockwork.NewRealClock(),
+		accesses:   make(chan *accessTimeUpdate, 10),
+	}
+}
+
+func testFileRecord() *sgpb.FileRecord {
+	return &sgpb.FileRecord{
+		Isolation: &sgpb.Isolation{
+			CacheType:   rspb.CacheType_CAS,
+			PartitionId: constants.DefaultPartitionID,
+			GroupId:     interfaces.AuthAnonymousUser,
+		},
+		Digest:         &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1},
+		DigestFunction: repb.DigestFunction_SHA256,
+	}
+}
+
+// Updates that are batched but not yet written when the server stops must
+// still be written.
+func TestAtimeUpdatesFlushedOnShutdown(t *testing.T) {
+	ctx := context.Background()
+	clock := clockwork.NewFakeClock()
+	server := newSingleStoreServer(t, grpc_server.GRPCServerConfig{})
+	server.clock = clock
+	// Unbuffered, so a send returns only once the update loop has taken it.
+	server.accesses = make(chan *accessTimeUpdate)
+	fr := testFileRecord()
+
+	_, err := server.Set(ctx, &mdpb.SetRequest{
+		SetOperations: []*mdpb.SetRequest_SetOperation{{FileMetadata: &sgpb.FileMetadata{FileRecord: fr}}},
+	})
+	require.NoError(t, err)
+
+	atimeCtx, atimeCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	// The batch never fills, so only stopping the loop can flush it.
+	go func() { done <- server.processAccessTimeUpdates(atimeCtx, 100 /*=atimeWriteBatchSize*/) }()
+	key, err := filestore.RaftKey(fr)
+	require.NoError(t, err)
+	clock.Advance(time.Hour)
+	server.accesses <- &accessTimeUpdate{key: key}
+	atimeCancel()
+	require.NoError(t, <-done)
+
+	rsp, err := server.Get(ctx, &mdpb.GetRequest{FileRecords: []*sgpb.FileRecord{fr}})
+	require.NoError(t, err)
+	require.Equal(t, clock.Now().UnixMicro(), rsp.GetFileMetadatas()[0].GetLastAccessUsec())
+}
+
+// Writes must set the header on the batch, not only on the request. Otherwise
+// the replica doesn't notice if the range changes before it applies the batch.
+func TestWritesSetBatchHeader(t *testing.T) {
+	// The last request the store received for each kind of write.
+	var mu sync.Mutex
+	var setReq, atimeReq, deleteReq *rfpb.SyncProposeRequest
+	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if r, ok := req.(*rfpb.SyncProposeRequest); ok && len(r.GetBatch().GetUnion()) > 0 {
+			mu.Lock()
+			switch r.GetBatch().GetUnion()[0].GetValue().(type) {
+			case *rfpb.RequestUnion_Set:
+				setReq = r.CloneVT()
+			case *rfpb.RequestUnion_UpdateAtime:
+				atimeReq = r.CloneVT()
+			case *rfpb.RequestUnion_Delete:
+				deleteReq = r.CloneVT()
+			}
+			mu.Unlock()
+		}
+		return handler(ctx, req)
+	}
+
+	ctx := context.Background()
+	server := newSingleStoreServer(t, grpc_server.GRPCServerConfig{
+		ExtraChainedUnaryInterceptors: []grpc.UnaryServerInterceptor{interceptor},
+	})
+	fr := testFileRecord()
+
+	_, err := server.Set(ctx, &mdpb.SetRequest{
+		SetOperations: []*mdpb.SetRequest_SetOperation{{FileMetadata: &sgpb.FileMetadata{FileRecord: fr}}},
+	})
+	require.NoError(t, err)
+
+	atimeCtx, atimeCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- server.processAccessTimeUpdates(atimeCtx, 1 /*=atimeWriteBatchSize*/) }()
+	key, err := filestore.RaftKey(fr)
+	require.NoError(t, err)
+	server.sendAccessTimeUpdate(atimeUpdateData{key: key})
+	server.TestingFlushAtimeUpdates()
+	atimeCancel()
+	require.NoError(t, <-done)
+
+	_, err = server.Delete(ctx, &mdpb.DeleteRequest{
+		DeleteOperations: []*mdpb.DeleteRequest_DeleteOperation{{FileRecord: fr}},
+	})
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	for name, req := range map[string]*rfpb.SyncProposeRequest{
+		"Set":         setReq,
+		"UpdateAtime": atimeReq,
+		"Delete":      deleteReq,
+	} {
+		require.NotNil(t, req, "%s: no request", name)
+		require.NotZero(t, req.GetBatch().GetHeader().GetGeneration(), "%s: no generation on the batch", name)
+		require.True(t, proto.Equal(req.GetHeader(), req.GetBatch().GetHeader()), "%s: batch header %v, want %v", name, req.GetBatch().GetHeader(), req.GetHeader())
+	}
 }

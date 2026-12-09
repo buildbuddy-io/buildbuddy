@@ -203,6 +203,11 @@ message VMMetrics {
   // Whether the executor received a guest-triggered vmexec readiness signal
   // before dialing.
   bool vm_exec_ready_signal_received = 7;
+
+  // SHA256 hash of the kernel image that the guest is running. A VM resumed
+  // from a snapshot keeps running the kernel it was first booted with, so this
+  // can differ from the kernel that the executor uses to boot new VMs.
+  string guest_kernel_image_hash = 8;
 }
 
 // Stats about work done after the COMPLETED operation is streamed back to the
@@ -222,6 +227,9 @@ message PostCompletionStats {
   // VM-based runners. Measured off the task's critical path, so it does not add
   // latency to task completion.
   int64 buildroot_disk_usage_bytes = 3;
+
+  // The digest of the TreeMask representing used input paths.
+  build.bazel.remote.execution.v2.Digest used_inputs_digest = 4;
 }
 
 message FirecrackerPostExecStats {

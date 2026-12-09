@@ -521,11 +521,17 @@ type CommandContainer interface {
 	// Returns the isolation type of this container.
 	IsolationType() string
 
-	// Run the given command within the container and remove the container after
-	// it is done executing.
+	// ExecutionWritesHostWorkspace returns whether command execution may
+	// actively write to the host workspace. It returns false for containers
+	// that run commands against a separate copy of the workspace, such as VMs.
 	//
-	// It is approximately the same as calling PullImageIfNecessary, Create,
-	// Exec, then Remove.
+	// Containers that allow host workspace writes during execution are paused
+	// before outputs are uploaded.
+	ExecutionWritesHostWorkspace() bool
+
+	// Run the given command within the container. It is approximately the same
+	// as calling PullImageIfNecessary, Create, then Exec. Some implementations
+	// also remove the container, but callers must still call Remove.
 	Run(ctx context.Context, command *repb.Command, workingDir string, creds oci.Credentials) *interfaces.CommandResult
 
 	// IsImageCached returns whether the configured image is cached locally.
@@ -572,6 +578,8 @@ type CommandContainer interface {
 	Unpause(ctx context.Context) error
 
 	// Pause freezes a container so that it no longer consumes CPU resources.
+	// Implementations must wait until all execution in the container has
+	// stopped before returning.
 	Pause(ctx context.Context) error
 
 	// Remove kills any processes currently running inside the container and
@@ -605,7 +613,9 @@ type StatsRecorder interface {
 // Firecracker). This just exists to avoid depending on the Firecracker package
 // on non-linux/amd64 platforms.
 type VM interface {
-	// SetTaskFileSystemLayout sets the VFS layout for use inside the guest.
+	// SetTaskFileSystemLayout sets the input tree layout for the next task.
+	// This is needed for isolation types that support lazy fetching, which
+	// currently is only Firecracker.
 	SetTaskFileSystemLayout(layout *FileSystemLayout)
 
 	// SnapshotDebugString returns a string representing the cache key used for
@@ -880,6 +890,10 @@ type TracedCommandContainer struct {
 
 func (t *TracedCommandContainer) IsolationType() string {
 	return t.Delegate.IsolationType()
+}
+
+func (t *TracedCommandContainer) ExecutionWritesHostWorkspace() bool {
+	return t.Delegate.ExecutionWritesHostWorkspace()
 }
 
 func (t *TracedCommandContainer) Run(ctx context.Context, command *repb.Command, workingDir string, creds oci.Credentials) *interfaces.CommandResult {

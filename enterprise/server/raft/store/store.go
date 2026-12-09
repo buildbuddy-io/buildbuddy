@@ -40,7 +40,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/sender"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/txn"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/usagetracker"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
@@ -69,6 +68,7 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	raftConfig "github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/config"
+	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	rfpb "github.com/buildbuddy-io/buildbuddy/proto/raft"
 	rfspb "github.com/buildbuddy-io/buildbuddy/proto/raft_service"
 	dbConfig "github.com/lni/dragonboat/v4/config"
@@ -83,7 +83,8 @@ var (
 	enableDriver                  = flag.Bool("cache.raft.enable_driver", true, "If true, enable placement driver")
 	enableTxnCleanup              = flag.Bool("cache.raft.enable_txn_cleanup", true, "If true, clean up stuck transactions periodically")
 	enableRegistryPreload         = flag.Bool("cache.raft.enable_registry_preload", false, "If true, preload the registry on start-up")
-	enableAutoRatchet             = flag.Bool("cache.raft.enable_auto_ratchet", false, "If true, automatically upgrade on-disk format to latest version.")
+	enableAutoRatchet             = flag.Bool("cache.raft.enable_auto_ratchet", true, "If true, automatically upgrade on-disk format to the version set by cache.raft.auto_ratchet_format_major_version.")
+	autoRatchetFormatMajorVersion = flag.Uint64("cache.raft.auto_ratchet_format_major_version", uint64(pebble.FormatVirtualSSTables), "The pebble format major version to upgrade to when cache.raft.enable_auto_ratchet is set. The default, 16 (FormatVirtualSSTables), is the newest format pebble v1 can open. Upgrades cannot be undone, and versions above 16 prevent rolling back to a pebble v1 binary.")
 	blockCacheSizeBytes           = flag.Int64("cache.raft.block_cache_size_bytes", 1e9, "How much ram to give the block cache")
 	dragonboatBlockCacheSizeBytes = flag.Uint64("cache.raft.dragonboat_block_cache_size_bytes", 1e9, "How much ram to give the block cache in dragonboat")
 )
@@ -312,6 +313,10 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	if !*enableDriver && raftConfig.TargetRangeSizeBytes() > 0 {
 		return nil, status.FailedPreconditionError("misconfigured: enable_driver is false but target_range_size_bytes is set; splitting requires the driver to be enabled")
 	}
+	ratchetFormat := pebble.FormatMajorVersion(*autoRatchetFormatMajorVersion)
+	if *enableAutoRatchet && (ratchetFormat < pebble.FormatMinSupported || ratchetFormat > pebble.FormatNewest) {
+		return nil, status.InvalidArgumentErrorf("misconfigured: auto_ratchet_format_major_version %d is outside the supported range [%s, %s]", *autoRatchetFormatMajorVersion, pebble.FormatMinSupported, pebble.FormatNewest)
+	}
 
 	raftListener := listener.NewRaftListener()
 
@@ -332,7 +337,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 		defer pebbleOpts.Cache.Unref()
 	}
 	if *enableAutoRatchet {
-		pebbleOpts.FormatMajorVersion = pebble.FormatNewest
+		pebbleOpts.FormatMajorVersion = ratchetFormat
 		fs := pebbleOpts.FS
 		if fs == nil {
 			fs = pebble.DefaultFS
@@ -422,7 +427,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	txnCoordinator := txn.NewCoordinator(s, apiClient, clock)
 	s.txnCoordinator = txnCoordinator
 
-	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer)
+	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer, s.hasLocalRange)
 
 	if *enableDriver {
 		s.driverQueue = driver.NewQueue(s, s.sender, cfg.GossipManager, nhLog, apiClient, clock, env.GetExperimentFlagProvider())
@@ -454,14 +459,14 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	// StartOnDiskReplica can be blocked when the the buffered leaderChangeListener channel is full.
 	s.leaseKeeper.Start()
 
-	s.updateTagsWorker.Start()
-
 	ctx, cancelFunc := context.WithCancel(context.Background())
 	s.egCancel = cancelFunc
 
 	eg, gctx := errgroup.WithContext(ctx)
 	s.eg = eg
 	s.egCtx = gctx
+	// The worker uses egCtx, so start it after that is set.
+	s.updateTagsWorker.Start()
 	eg.Go(func() error {
 		s.queryForMetarange(gctx)
 		return nil
@@ -488,6 +493,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 			if err := nodeHost.StartOnDiskReplica(nil, false /*=join*/, s.ReplicaFactoryFn, rc); err != nil {
 				if errors.Is(err, dragonboat.ErrReplicaRemoved) {
 					s.log.Debugf("Replica c%dn%d was removed in the past, skipping.", logInfo.ShardID, logInfo.ReplicaID)
+					s.replicaInitStatusWaiter.StopWaiting(logInfo.ShardID, logInfo.ReplicaID)
 					return nil
 				}
 				return status.InternalErrorf("failed to start c%dn%d: %w", logInfo.ShardID, logInfo.ReplicaID, err)
@@ -605,22 +611,67 @@ func (s *Store) setMetaRangeBuf(buf []byte) {
 	s.sender.UpdateRange(new)
 }
 
+// queryForMetarange queries gossip for the meta range descriptor and retries
+// with backoff until the meta range is set, either by a query response, a
+// gossip user event, or a local meta range replica.
 func (s *Store) queryForMetarange(ctx context.Context) {
 	start := time.Now()
-	stream, err := s.gossipManager.Query(constants.MetaRangeTag, nil, nil)
-	if err != nil {
-		s.log.Errorf("Error querying for metarange: %s", err)
-	}
-	for {
-		select {
-		case p := <-stream.ResponseCh():
-			s.setMetaRangeBuf(p.Payload)
-			stream.Close()
+	r := retry.New(ctx, &retry.Options{
+		InitialBackoff: 100 * time.Millisecond,
+		MaxBackoff:     5 * time.Second,
+		Multiplier:     2,
+		MaxRetries:     math.MaxInt,
+	})
+	for r.Next() {
+		if len(s.getMetaRangeBuf()) > 0 {
 			s.log.Infof("Discovered metarange in %s", time.Since(start))
 			return
-		case <-ctx.Done():
-			stream.Close()
+		}
+		found, err := s.queryForMetarangeOnce(ctx)
+		if ctx.Err() != nil {
 			return
+		}
+		if err != nil {
+			s.log.Warningf("Error querying for metarange: %s", err)
+			continue
+		}
+		if found {
+			s.log.Infof("Discovered metarange in %s", time.Since(start))
+			return
+		}
+		if n := r.AttemptNumber(); n%10 == 0 {
+			s.log.Infof("Still waiting for metarange after %d queries (%s)", n, time.Since(start))
+		} else {
+			s.log.Debugf("No metarange in gossip query response; retrying")
+		}
+	}
+}
+
+// queryForMetarangeOnce sends one gossip query for the meta range and
+// returns true if a response set the meta range before the query timed out.
+func (s *Store) queryForMetarangeOnce(ctx context.Context) (bool, error) {
+	stream, err := s.gossipManager.Query(constants.MetaRangeTag, nil, nil)
+	if err != nil {
+		return false, err
+	}
+	defer stream.Close()
+	for {
+		select {
+		case p, ok := <-stream.ResponseCh():
+			if !ok {
+				// The query timed out.
+				return false, nil
+			}
+			if len(p.Payload) == 0 {
+				continue
+			}
+			// setMetaRangeBuf ignores payloads that fail to unmarshal.
+			s.setMetaRangeBuf(p.Payload)
+			if len(s.getMetaRangeBuf()) > 0 {
+				return true, nil
+			}
+		case <-ctx.Done():
+			return false, ctx.Err()
 		}
 	}
 }
@@ -798,7 +849,7 @@ func (s *Store) Statusz(ctx context.Context) string {
 	buf.WriteString("<pre>")
 	buf.WriteString(s.liveness.String() + "\n")
 
-	su := s.Usage()
+	su := s.usage(ctx)
 	buf.WriteString(fmt.Sprintf("%36s | Replicas: %4d | Leases: %7d | QPS (R): %5d | (W): %5d | Size: %d MB\n",
 		su.GetNode().GetNhid(),
 		su.GetReplicaCount(),
@@ -820,11 +871,7 @@ func (s *Store) Statusz(ctx context.Context) string {
 	})
 	for _, r := range replicas {
 		replicaName := fmt.Sprintf("  Shard: %5d   Replica: %5d", r.RangeID(), r.ReplicaID())
-		ru, err := r.Usage()
-		if err != nil {
-			buf.WriteString(fmt.Sprintf("%s error: %s\n", replicaName, err))
-			continue
-		}
+		readQPS, raftProposeQPS := r.QPS()
 		haveLease := 0
 		isLeader := 0
 		if s.isLeader(r.RangeID(), r.ReplicaID()) {
@@ -844,8 +891,8 @@ func (s *Store) Statusz(ctx context.Context) string {
 			replicaName,
 			isLeader,
 			haveLease,
-			ru.GetReadQps(),
-			ru.GetRaftProposeQps(),
+			readQPS,
+			raftProposeQPS,
 			numStaging,
 			numRemoving,
 			s.replicaInitStatusWaiter.InitStatus(r.RangeID(), r.ReplicaID()),
@@ -1291,6 +1338,15 @@ func (s *Store) GetRange(rangeID uint64) *rfpb.RangeDescriptor {
 		alert.UnexpectedEvent("range_missing_partition_id", "range %d descriptor is missing partition_id (derivable as %q from start key)", rangeID, keys.PartitionIDFromRangeStart(rd.GetStart()))
 	}
 	return rd
+}
+
+// hasLocalRange reports whether this store has an open replica of the range
+// that contains key.
+func (s *Store) hasLocalRange(key []byte) bool {
+	s.rangeMu.RLock()
+	defer s.rangeMu.RUnlock()
+	_, found := s.rangeMap.Lookup(key)
+	return found
 }
 
 func (s *Store) UpdateRange(rd *rfpb.RangeDescriptor, r *replica.Replica) {
@@ -1881,7 +1937,7 @@ func (s *Store) RemoveData(ctx context.Context, req *rfpb.RemoveDataRequest) (*r
 		// the replica is cleared from the removed list below, neither Raft
 		// replay, RemoveData retries, nor the zombie janitor will redo these
 		// deletes, so lost deletes leave orphaned keys.
-		if err = db.DeleteRange(remoteRD.GetStart(), remoteRD.GetEnd(), pebble.Sync); err != nil {
+		if err := replica.DeleteRangeDataAndAtimeIndexEntries(db, remoteRD.GetStart(), remoteRD.GetEnd(), pebble.Sync); err != nil {
 			return nil, status.InternalErrorf("failed to delete data of c%dn%d from pebble: %w", req.GetRange().GetRangeId(), req.GetReplicaId(), err)
 		}
 
@@ -2335,13 +2391,11 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 		return
 	}
 
-	// Skip range ids in a partition that's in the progress of initialization
+	// Skip the range of a partition that's in the progress of initialization
 	softDeletedPartitions := []*rfpb.PartitionDescriptor{}
 	for _, p := range partitions {
 		if p.GetState() == rfpb.PartitionDescriptor_INITIALIZING {
-			for i := 0; i < int(p.GetInitialNumRanges()); i++ {
-				rangeIDsToSkip.Add(p.GetFirstRangeId() + uint64(i))
-			}
+			rangeIDsToSkip.Add(p.GetFirstRangeId())
 		} else if p.GetState() == rfpb.PartitionDescriptor_SOFT_DELETED {
 			softDeletedPartitions = append(softDeletedPartitions, p)
 		}
@@ -2506,7 +2560,9 @@ func (j *replicaJanitor) removeZombie(ctx context.Context, task zombieCleanupTas
 		} else {
 			rd, err = j.store.validatedRangeAgainstMetaRange(ctx, task.rd)
 			if err != nil {
-				return zombieCleanupRemoveReplica, status.WrapErrorf(err, "failed to fetch up-to-date range descriptor from meta range")
+				// Drop the task: a retry would use the same, possibly stale,
+				// descriptor. The next scan makes a new task.
+				return zombieCleanupNoAction, status.WrapErrorf(err, "failed to fetch up-to-date range descriptor from meta range")
 			}
 
 			if j.store.isLeader(task.rangeID, task.replicaID) && !rangeDescriptorHasReplica(rd, task.replicaID) {
@@ -2537,6 +2593,18 @@ func (j *replicaJanitor) removeZombie(ctx context.Context, task zombieCleanupTas
 					return zombieCleanupRemoveReplica, err
 				}
 			}
+		}
+
+		if removeDataReq.GetRange() != nil {
+			// RemoveData only deletes the range data of a replica that is
+			// marked as removed.
+			rd, err = j.store.markZombieForRemoval(ctx, task.replicaID, rd)
+			if err != nil {
+				// Drop the task: the descriptor may have changed, and a
+				// retry would use the old one. The next scan makes a new task.
+				return zombieCleanupNoAction, status.WrapErrorf(err, "failed to mark zombie c%dn%d for removal", task.rangeID, task.replicaID)
+			}
+			removeDataReq.Range = rd
 		}
 	}
 
@@ -2610,7 +2678,7 @@ func (s *Store) updateStoreUsageTag(ctx context.Context) {
 	}
 }
 
-func (s *Store) Usage() *rfpb.StoreUsage {
+func (s *Store) usage(ctx context.Context) *rfpb.StoreUsage {
 	su := &rfpb.StoreUsage{
 		Node: s.NodeDescriptor(),
 	}
@@ -2619,15 +2687,12 @@ func (s *Store) Usage() *rfpb.StoreUsage {
 	su.ReplicaCount = int64(len(s.openRanges))
 	s.rangeMu.RUnlock()
 
-	su.LeaseCount = s.leaseKeeper.LeaseCount(context.TODO())
+	su.LeaseCount = s.leaseKeeper.LeaseCount(ctx)
 	s.replicas.Range(func(key, value any) bool {
 		r, _ := value.(*replica.Replica)
-		ru, err := r.Usage()
-		if err != nil {
-			return true // keep going
-		}
-		su.ReadQps += ru.GetReadQps()
-		su.RaftProposeQps += ru.GetRaftProposeQps()
+		readQPS, raftProposeQPS := r.QPS()
+		su.ReadQps += readQPS
+		su.RaftProposeQps += raftProposeQPS
 		return true
 	})
 
@@ -2662,17 +2727,19 @@ type replicaStatusWaiter struct {
 	mu         sync.RWMutex // protects allReady
 	allReady   bool
 
-	log       log.Logger
-	listener  *listener.RaftListener
-	nodeReady <-chan raftio.NodeInfo
-	quitChan  chan struct{}
+	log          log.Logger
+	listener     *listener.RaftListener
+	nodeReady    <-chan raftio.NodeInfo
+	nodeUnloaded <-chan raftio.NodeInfo
+	quitChan     chan struct{}
 }
 
 func newReplicaStatusWaiter(listener *listener.RaftListener, log log.Logger) *replicaStatusWaiter {
 	return &replicaStatusWaiter{
-		log:       log,
-		listener:  listener,
-		nodeReady: listener.AddNodeReadyListener(listenerID),
+		log:          log,
+		listener:     listener,
+		nodeReady:    listener.AddNodeReadyListener(listenerID),
+		nodeUnloaded: listener.AddNodeUnloadedListener(listenerID),
 	}
 }
 
@@ -2685,6 +2752,11 @@ func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
 
 	w.initStates.Store(key, replicaInitStatusStarted)
 	return nil
+}
+
+// StopWaiting stops waiting for a replica that was removed or unloaded.
+func (w *replicaStatusWaiter) StopWaiting(rangeID, replicaID uint64) {
+	w.initStates.Delete(replicaKey(rangeID, replicaID))
 }
 
 func (w *replicaStatusWaiter) InitStatus(rangeID, replicaID uint64) string {
@@ -2716,8 +2788,15 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 			if ok {
 				w.initStates.Store(key, replicaInitStatusCompleted)
 			}
+		case info, ok := <-w.nodeUnloaded:
+			if !ok {
+				// channel was closed and drained
+				continue
+			}
+			w.StopWaiting(info.ShardID, info.ReplicaID)
 		case <-ctx.Done():
 			w.listener.RemoveNodeReadyListener(listenerID)
+			w.listener.RemoveNodeUnloadedListener(listenerID)
 			return
 		}
 	}
@@ -2856,7 +2935,7 @@ func (w *updateTagsWorker) updateTags() error {
 
 	storeTags[constants.GRPCAddressTag] = w.store.grpcAddr
 
-	su := w.store.Usage()
+	su := w.store.usage(w.store.egCtx)
 	buf, err := proto.Marshal(su)
 	if err != nil {
 		return err
@@ -3025,14 +3104,14 @@ func (s *Store) BuildTxnForRangeSplit(leftRange *rfpb.RangeDescriptor, newRangeI
 		initialMembers[replicaID] = r.GetNhid()
 	}
 
-	// Assemble new range descriptor.
-	newRightRange := proto.Clone(leftRange).(*rfpb.RangeDescriptor)
-	newRightRange.Start = splitKey
-	newRightRange.RangeId = newRangeID
-	newRightRange.Generation += 1
-	newRightRange.Replicas = replicas
-	newRightRange.LastAddedReplicaId = nil
-	newRightRange.LastReplicaAddedAtUsec = nil
+	newRightRange := &rfpb.RangeDescriptor{
+		Start:       splitKey,
+		End:         bytes.Clone(leftRange.GetEnd()),
+		PartitionId: leftRange.GetPartitionId(),
+		RangeId:     newRangeID,
+		Replicas:    replicas,
+		Generation:  leftRange.GetGeneration() + 1,
+	}
 
 	updatedLeftRange := proto.Clone(leftRange).(*rfpb.RangeDescriptor)
 	updatedLeftRange.End = splitKey
@@ -3142,6 +3221,11 @@ func (s *Store) SplitRange(ctx context.Context, req *rfpb.SplitRangeRequest) (*r
 	remoteRD, err := s.validatedRangeAgainstMetaRange(ctx, req.GetRange())
 	if err != nil {
 		return nil, err
+	}
+
+	// Don't split while replicas are being added or removed.
+	if len(remoteRD.GetStaging()) > 0 || len(remoteRD.GetRemoved()) > 0 {
+		return nil, status.FailedPreconditionErrorf("range %d has %d staging and %d removed replicas; finish the replica changes before splitting", remoteRD.GetRangeId(), len(remoteRD.GetStaging()), len(remoteRD.GetRemoved()))
 	}
 
 	leftRange := remoteRD
@@ -3779,7 +3863,7 @@ func (s *Store) updateMetaRangeDescriptor(ctx context.Context, old, new *rfpb.Ra
 	}
 	rsp, err := s.sender.SyncPropose(ctx, constants.MetaRangePrefix, batchProto)
 	if err != nil {
-		return nil
+		return err
 	}
 
 	return rbuilder.NewBatchResponseFromProto(rsp).AnyError()
@@ -3892,6 +3976,36 @@ func (s *Store) markReplicaForRemovalFromRangeDescriptor(ctx context.Context, ra
 		newDescriptor.LastAddedReplicaId = nil
 		newDescriptor.LastReplicaAddedAtUsec = nil
 	}
+	if err := s.UpdateRangeDescriptor(ctx, oldDescriptor, newDescriptor); err != nil {
+		return nil, err
+	}
+	return newDescriptor, nil
+}
+
+// markZombieForRemoval adds a replica on this node that is not in the range
+// descriptor to its removed list. That makes RemoveData delete the replica's
+// range data, and keeps the range from being added to this node until then.
+//
+// It does nothing if the descriptor has another replica on this node, because
+// the range data is then that replica's.
+func (s *Store) markZombieForRemoval(ctx context.Context, replicaID uint64, oldDescriptor *rfpb.RangeDescriptor) (*rfpb.RangeDescriptor, error) {
+	onThisNode := func(repl *rfpb.ReplicaDescriptor) bool {
+		return repl.GetNhid() == s.NHID()
+	}
+	// A deleted range has no replicas left to apply a descriptor update.
+	if oldDescriptor.GetDeleted() ||
+		rangeDescriptorHasReplica(oldDescriptor, replicaID) ||
+		slices.ContainsFunc(oldDescriptor.GetReplicas(), onThisNode) ||
+		slices.ContainsFunc(oldDescriptor.GetStaging(), onThisNode) {
+		return oldDescriptor, nil
+	}
+	newDescriptor := proto.Clone(oldDescriptor).(*rfpb.RangeDescriptor)
+	newDescriptor.Removed = append(newDescriptor.Removed, &rfpb.ReplicaDescriptor{
+		RangeId:   oldDescriptor.GetRangeId(),
+		ReplicaId: replicaID,
+		Nhid:      proto.String(s.NHID()),
+	})
+	newDescriptor.Generation = oldDescriptor.GetGeneration() + 1
 	if err := s.UpdateRangeDescriptor(ctx, oldDescriptor, newDescriptor); err != nil {
 		return nil, err
 	}

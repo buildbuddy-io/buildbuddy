@@ -18,6 +18,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/container"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/diskimage"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
@@ -166,20 +167,15 @@ func (l *FileCacheLoader) currentSnapshotVersion(ctx context.Context, key *fcpb.
 }
 
 func gitRefs(task *repb.ExecutionTask) (branchRef string, fallbackRefs []string) {
-	if !snaputil.IsChunkedSnapshotSharingEnabled() {
-		return "", nil
-	}
-
 	// NOTE: keep these names in sync with workflow service
 	branchRef = getEnv(task, "GIT_BRANCH")
-	if branchRef == "" {
-		// Workflow actions should always have GIT_BRANCH set, so if we don't
-		// see this env var then assume we're not dealing with a workflow, and
-		// so we shouldn't respect fallback refs.
+	baseBranch := getEnv(task, "GIT_BASE_BRANCH")
+	defaultBranch := getEnv(task, "GIT_REPO_DEFAULT_BRANCH")
+	if branchRef == "" && baseBranch == "" && defaultBranch == "" {
+		// If there is no git branch metadata, don't allow falling back to a universal snapshot.
 		return "", nil
 	}
-	for _, fallback := range []string{"GIT_BASE_BRANCH", "GIT_REPO_DEFAULT_BRANCH"} {
-		v := getEnv(task, fallback)
+	for _, v := range []string{baseBranch, defaultBranch} {
 		if v != "" && v != branchRef && !slices.Contains(fallbackRefs, v) {
 			fallbackRefs = append(fallbackRefs, v)
 		}
@@ -399,9 +395,8 @@ type CacheSnapshotOptions struct {
 	InitrdImagePath     string
 	MemSnapshotPath     string
 
-	// TODO: remove these in favor of a single rootfs.
+	// TODO: remove this in favor of a single rootfs.
 	ContainerFSPath string
-	ScratchFSPath   string
 
 	// Labeled map of chunked artifacts backed by copy_on_write.COWStore storage.
 	ChunkedFiles map[string]*copy_on_write.COWStore
@@ -444,7 +439,6 @@ func enumerateFiles(snapOpts *CacheSnapshotOptions) []string {
 		snapOpts.InitrdImagePath,
 		snapOpts.MemSnapshotPath,
 		snapOpts.ContainerFSPath,
-		snapOpts.ScratchFSPath,
 	} {
 		if p != "" {
 			out = append(out, p)
@@ -519,25 +513,21 @@ func (l *FileCacheLoader) getSnapshot(ctx context.Context, key *fcpb.SnapshotKey
 	// will point to a more updated snapshot than the remote manifest.
 	// Note that if platform.SnapshotReadPolicy=newest, the master snapshot is
 	// never cached locally.
-	if *snaputil.EnableLocalSnapshotSharing {
-		supportsRemoteFallback := opts.SupportsRemoteChunks && *snaputil.EnableRemoteSnapshotSharing
-		manifest, err := l.GetLocalManifest(ctx, key, supportsRemoteFallback)
-		if err == nil {
-			if l.ValidateSnapshot(ctx, manifest, key, opts, false /*isRemote*/, isFallback) {
-				log.CtxInfof(ctx, "Using local manifest for key %s", key)
-				return manifest, snaputil.ChunkSourceLocalFilecache, nil
-			}
-		} else {
-			log.CtxInfof(ctx, "Failed to get local manifest for key %s: %s", key, err)
-			if !opts.SupportsRemoteManifest || !*snaputil.EnableRemoteSnapshotSharing {
-				return nil, snaputil.ChunkSourceUnmapped, err
-			}
+	supportsRemoteFallback := opts.SupportsRemoteChunks && *snaputil.EnableRemoteSnapshotSharing
+	manifest, err := l.GetLocalManifest(ctx, key, supportsRemoteFallback)
+	if err == nil {
+		if l.ValidateSnapshot(ctx, manifest, key, opts, false /*isRemote*/, isFallback) {
+			log.CtxInfof(ctx, "Using local manifest for key %s", key)
+			return manifest, snaputil.ChunkSourceLocalFilecache, nil
 		}
-		// If local snapshot is not valid or couldn't be found, fallback to
-		// fetching a remote snapshot.
-	} else if !opts.SupportsRemoteManifest {
-		return nil, snaputil.ChunkSourceUnmapped, status.InternalErrorf("invalid state: EnableLocalSnapshotSharing=false and SupportsRemoteManifest=false")
+	} else {
+		log.CtxInfof(ctx, "Failed to get local manifest for key %s: %s", key, err)
+		if !opts.SupportsRemoteManifest || !*snaputil.EnableRemoteSnapshotSharing {
+			return nil, snaputil.ChunkSourceUnmapped, err
+		}
 	}
+	// If local snapshot is not valid or couldn't be found, fallback to
+	// fetching a remote snapshot.
 
 	if opts.ReadPolicy == platform.ReadLocalSnapshotOnly {
 		return nil, snaputil.ChunkSourceUnmapped, status.NotFoundErrorf("local manifest not found")
@@ -908,30 +898,9 @@ func (l *FileCacheLoader) CacheSnapshot(ctx context.Context, key *fcpb.SnapshotK
 			ctx := egCtx
 			// This should be the name of the file - i.e. "initrd.cpio", "vmstate.snap", "vmlinux"
 			fileType := filepath.Base(filePath)
-			var d *repb.Digest
-			if snaputil.IsChunkedSnapshotSharingEnabled() {
-				var err error
-				d, err = fileDigest(filePath)
-				if err != nil {
-					return err
-				}
-			} else {
-				// If snapshot sharing is disabled, don't compute the digest for the
-				// file because it is costly. Because the runner ID is in the key
-				// when snapshot sharing is disabled,  we don't need to worry about
-				// multiple runners trying to access the same key simultaneously
-				gid, err := getCacheNamespace(ctx, l.env)
-				if err != nil {
-					return err
-				}
-				info, err := os.Stat(filePath)
-				if err != nil {
-					return err
-				}
-				d = &repb.Digest{
-					Hash:      hashStrings(gid, key.InstanceName, key.PlatformHash, key.ConfigurationHash, key.RunnerId, fileType),
-					SizeBytes: info.Size(),
-				}
+			d, err := fileDigest(filePath)
+			if err != nil {
+				return err
 			}
 			out.Digest = d
 			if _, err := snaputil.Cache(ctx, l.env.GetFileCache(), l.env.GetByteStreamClient(), opts.CacheSnapshotRemotely, opts.CacheSnapshotLocally, d, key.InstanceName, filePath, fileType, opts.GroupID); err != nil {
@@ -1604,10 +1573,15 @@ func getCacheNamespace(ctx context.Context, env environment.Env) (string, error)
 
 // containerImageSnapshotKey returns the key under which the chunked
 // containerfs for the given container image is cached.
-func containerImageSnapshotKey(instanceName, imageRef string) *fcpb.SnapshotKeySet {
+func containerImageSnapshotKey(instanceName, imageRef string, format diskimage.Format) *fcpb.SnapshotKeySet {
+	parts := []string{"__UnpackContainerImage", runtime.GOOS, runtime.GOARCH, imageRef}
+	// ext4 keys predate the format.
+	if format != diskimage.Ext4 {
+		parts = append(parts, string(format))
+	}
 	return &fcpb.SnapshotKeySet{BranchKey: &fcpb.SnapshotKey{
 		InstanceName:      instanceName,
-		ConfigurationHash: hashStrings("__UnpackContainerImage", runtime.GOOS, runtime.GOARCH, imageRef),
+		ConfigurationHash: hashStrings(parts...),
 	}}
 }
 
@@ -1655,11 +1629,11 @@ func GetRemoteContainerImageAccessOptions(ctx context.Context, task *repb.Execut
 
 // GetCachedContainerImage returns the cached snapshot for the given
 // container image.
-func GetCachedContainerImage(ctx context.Context, l *FileCacheLoader, instanceName, imageRef string, remoteEnabled bool) (*Snapshot, error) {
+func GetCachedContainerImage(ctx context.Context, l *FileCacheLoader, instanceName, imageRef string, format diskimage.Format, remoteEnabled bool) (*Snapshot, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 
-	snap, err := l.GetSnapshot(ctx, containerImageSnapshotKey(instanceName, imageRef), &GetSnapshotOptions{
+	snap, err := l.GetSnapshot(ctx, containerImageSnapshotKey(instanceName, imageRef, format), &GetSnapshotOptions{
 		SupportsRemoteManifest: remoteEnabled,
 		SupportsRemoteChunks:   remoteEnabled,
 		// A chunked container image is immutable for a given image ref, so
@@ -1703,9 +1677,9 @@ func resetContainerImageOutputDir(outDir string) error {
 // UnpackContainerImage returns a ChunkedFile representing the given container
 // image. The chunk dir is stored as a child directory of the given outDir.
 //
-// If the image is not cached, this func will split up the given ext4 image
+// If the image is not cached, this func will split up the given disk image
 // file and create a new ChunkedFile from it, then add that to cache.
-func UnpackContainerImage(ctx context.Context, l *FileCacheLoader, instanceName, imageRef, imageExt4Path string, outDir string, chunkSize int64, imageOpts RemoteContainerImageAccessOptions) (*copy_on_write.COWStore, error) {
+func UnpackContainerImage(ctx context.Context, l *FileCacheLoader, instanceName, imageRef string, format diskimage.Format, imagePath string, outDir string, chunkSize int64, imageOpts RemoteContainerImageAccessOptions) (*copy_on_write.COWStore, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 
@@ -1716,7 +1690,7 @@ func UnpackContainerImage(ctx context.Context, l *FileCacheLoader, instanceName,
 	}
 
 	// First check if all chunks for the image are available from the cache.
-	snap, err := GetCachedContainerImage(ctx, l, instanceName, imageRef, imageOpts.RemoteReadsEnabled)
+	snap, err := GetCachedContainerImage(ctx, l, instanceName, imageRef, format, imageOpts.RemoteReadsEnabled)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx)
@@ -1740,10 +1714,10 @@ func UnpackContainerImage(ctx context.Context, l *FileCacheLoader, instanceName,
 		}
 		log.CtxWarningf(ctx, "Failed to unpack cached container image %q; converting the pulled image instead: %s", imageRef, err)
 	}
-	// containerfs is not available in cache; convert the EXT4 image to a
+	// containerfs is not available in cache; convert the disk image to a
 	// ChunkedFile then add it to cache.
 	start := time.Now()
-	cow, err := copy_on_write.ConvertFileToCOW(ctx, l.env, imageExt4Path, chunkSize, outDir, instanceName, imageOpts.RemoteReadsEnabled, snaputil.ConvertToCOWConcurrency)
+	cow, err := copy_on_write.ConvertFileToCOW(ctx, l.env, imagePath, chunkSize, outDir, instanceName, imageOpts.RemoteReadsEnabled, snaputil.ConvertToCOWConcurrency)
 	if err != nil {
 		return nil, status.WrapError(err, "convert image to COW")
 	}
@@ -1757,7 +1731,7 @@ func UnpackContainerImage(ctx context.Context, l *FileCacheLoader, instanceName,
 		// cached chunks and fetch missing immutable chunks from the remote cache.
 		WriteManifestLocally: true,
 	}
-	key := containerImageSnapshotKey(instanceName, imageRef)
+	key := containerImageSnapshotKey(instanceName, imageRef, format)
 	if err := l.CacheSnapshot(ctx, key.GetBranchKey(), opts); err != nil {
 		if ctx.Err() != nil {
 			if closeErr := cow.Close(); closeErr != nil {

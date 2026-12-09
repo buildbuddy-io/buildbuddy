@@ -549,6 +549,7 @@ func (s *ExecutionServer) updateExecution(ctx context.Context, executionID strin
 				executionProto.VmDnsWaitDurationUsec = vmMetrics.GetVmDnsWaitDurationUsec()
 				executionProto.VmExecInitDurationUsec = vmMetrics.GetVmExecInitDurationUsec()
 				executionProto.VmExecDialDurationUsec = vmMetrics.GetVmExecDialDurationUsec()
+				executionProto.GuestKernelImageHash = vmMetrics.GetGuestKernelImageHash()
 			}
 
 			if properties != nil {
@@ -663,6 +664,21 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 		executionProto.CreatedAtUsec = executionProto.GetQueuedTimestampUsec()
 	}
 
+	if isTeedTaskID(executionID) {
+		if olapDB, scheduler := s.env.GetOLAPDBHandle(), s.env.GetSchedulerService(); olapDB != nil && scheduler != nil {
+			if sharedGroupID := scheduler.GetSharedExecutorPoolGroupID(); sharedGroupID != "" {
+				teedExecution := executionProto.CloneVT()
+				teedExecution.GroupId = sharedGroupID
+				teedExecution.UserId = ""
+				teedExecution.InvocationUuid = strings.ReplaceAll(bazel_request.GetRequestMetadata(ctx).GetToolInvocationId(), "-", "")
+				if err := olapDB.FlushExecutionStats(ctx, nil, []*repb.StoredExecution{teedExecution}); err != nil {
+					log.CtxErrorf(ctx, "failed to flush teed execution %q to clickhouse: %s", executionID, err)
+				}
+			}
+		}
+		return executionProto, nil
+	}
+
 	links, err = s.executionCollector.GetExecutionInvocationLinks(ctx, executionID)
 	if err != nil {
 		return nil, status.InternalErrorf("failed to get invocations for execution %q: %s", executionID, err)
@@ -700,14 +716,29 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 	return executionProto, nil
 }
 
-func (s *ExecutionServer) flushAndRecordUsage(ctx context.Context, taskID string) {
+func isTeedInstanceName(instanceName string) bool {
+	return *teeInstanceNamePrefix != "" && strings.HasPrefix(instanceName, *teeInstanceNamePrefix)
+}
+
+func isTeedTaskID(taskID string) bool {
+	if *teeInstanceNamePrefix == "" {
+		return false
+	}
+	rn, err := digest.ParseUploadResourceName(taskID)
+	if err != nil {
+		return false
+	}
+	return isTeedInstanceName(rn.GetInstanceName())
+}
+
+func (s *ExecutionServer) flushAndRecordUsage(ctx context.Context, taskID string, cmd *repb.Command) {
 	execution, err := s.flushExecutionToOLAP(ctx, taskID)
 	if err != nil {
 		log.CtxErrorf(ctx, "failed to flush execution %q to clickhouse: %s", taskID, err)
 	}
-	if execution != nil {
+	if execution != nil && !isTeedTaskID(taskID) {
 		// TODO(vanja) should this be done when the executor got a cache hit?
-		if err := s.updateUsageFromStoredExecution(ctx, execution); err != nil {
+		if err := s.updateUsageAndQuotaFromStoredExecution(ctx, execution, cmd); err != nil {
 			log.CtxWarningf(ctx, "Failed to update usage for execution %q: %s", taskID, err)
 		}
 	}
@@ -817,10 +848,10 @@ func (s *ExecutionServer) teeExecution(ctx context.Context, originalExecutionID 
 		if !ok {
 			return
 		}
-		md["x-buildbuddy-platform.pool"] = []string{teePool}
+		md.Append(platform.OverrideHeader, "pool="+teePool)
 		ctx = metadata.NewIncomingContext(ctx, md)
 
-		r := digest.NewCASResourceName(req.GetActionDigest(), req.GetInstanceName(), req.GetDigestFunction())
+		r := digest.NewCASResourceName(teeReq.GetActionDigest(), teeReq.GetInstanceName(), teeReq.GetDigestFunction())
 		newExecutionID := r.NewUploadString()
 
 		if _, err := s.dispatch(ctx, teeReq, action, newExecutionID, &dispatchOpts{teedRequest: true}); err != nil {
@@ -924,8 +955,17 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 		executionTask.Jwt = jwt
 	}
 
+	overrides, err := platform.RemoteHeaderOverrides(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
+		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+			return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
+		}
+	}
 	executionTask.PlatformOverrides = &repb.Platform{
-		Properties: platform.RemoteHeaderOverrides(ctx),
+		Properties: overrides,
 	}
 	s.applySnapshotSaveQuota(ctx, command, executionTask.PlatformOverrides)
 
@@ -952,6 +992,24 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	if !opts.teedRequest {
 		if err := s.insertInvocationLink(ctx, executionID, invocationID, sipb.StoredInvocationLink_NEW); err != nil {
 			return nil, status.UnavailableErrorf("link execution to invocation: %s", err)
+		}
+	}
+
+	// Check quota *after* insertExecution and insertInvocationLink so that we can mark the execution failed and
+	// surface the quota error in the UI.
+	if !pool.IsSelfHosted {
+		if qm := s.env.GetQuotaManager(); qm != nil {
+			// Usage isn't known until completion, so check without consuming
+			// quota here and record actual usage afterwards.
+			if platform.IsCIRunnerCommand(command) {
+				if err := qm.Allow(ctx, quota.RemoteRunnerComputeNamespace, 0, enableWorkflowsQuota.Get(ctx)); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := qm.Allow(ctx, quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos), 0, false /* force */); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
@@ -1274,16 +1332,6 @@ func (s *ExecutionServer) execute(req *repb.ExecuteRequest, stream streamLike) e
 	executionID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s.env.GetSchedulerService(), adInstanceDigest, action.DoNotCache)
 	if op == action_merger.New {
 		log.CtxDebugf(ctx, "Scheduling new execution %s for %q for invocation %q", executionID, downloadString, invocationID)
-
-		// Check CPU time quota before dispatching execution. Usage isn't known
-		// until the execution completes, so do a read-only check here and
-		// record the actual usage afterwards.
-		if qm := s.env.GetQuotaManager(); qm != nil {
-			namespace := quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)
-			if err := qm.Allow(ctx, namespace, 0, false /* force */); err != nil {
-				return err
-			}
-		}
 
 		if err := s.Dispatch(ctx, req, action, executionID); err != nil {
 			log.CtxWarningf(ctx, "Error dispatching execution for %q: %s", downloadString, err)
@@ -1657,7 +1705,7 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 		op, err := stream.Recv()
 		if err == io.EOF {
 			if flushExecutionsOnEOF {
-				s.flushAndRecordUsage(ctx, taskID)
+				s.flushAndRecordUsage(ctx, taskID, cmd)
 			}
 			return stream.SendAndClose(&repb.PublishOperationResponse{})
 		}
@@ -1668,6 +1716,9 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 		if !authorized {
 			if err := s.env.GetSchedulerService().AuthorizeTaskWrites(ctx, op.GetName()); err != nil {
 				return err
+			}
+			if s.shouldGrantRBECacheWrite(ctx) {
+				ctx = claims.WithCapability(ctx, capability.Capability_CACHE_WRITE)
 			}
 			authorized = true
 			authorizedName = op.GetName()
@@ -1683,7 +1734,9 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			if err != nil {
 				log.CtxWarningf(ctx, "Failed to parse PostCompletionStats: %s", err)
 			} else if ok {
-				s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
+				if !isTeedTaskID(op.GetName()) {
+					s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
+				}
 				if flushExecutionsOnEOF {
 					if err := s.updateExecutionPostCompletion(ctx, taskID, stats); err != nil {
 						log.CtxErrorf(ctx, "PublishOperation: error updating PostCompletionStats: %s", err)
@@ -1827,6 +1880,34 @@ func recordResponseMetrics(rsp *repb.ExecuteResponse, auxMD *espb.ExecutionAuxil
 	}
 }
 
+// shouldGrantRBECacheWrite reports whether the task's API key relies on
+// RBE_CACHE_WRITE and the PublishOperation caller presents a valid
+// REGISTER_EXECUTOR API key for the task's group or the shared executor pool.
+func (s *ExecutionServer) shouldGrantRBECacheWrite(ctx context.Context) bool {
+	c, err := claims.ClaimsFromContext(ctx)
+	if err != nil || c.HasCapability(capability.Capability_CACHE_WRITE) || !c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+		return false
+	}
+	vals := metadata.ValueFromIncomingContext(ctx, authutil.ExecutorAPIKeyHeader)
+	auth := s.env.GetAuthenticator()
+	if auth == nil || len(vals) != 1 || vals[0] == "" {
+		return false
+	}
+	execUser, err := auth.AuthenticatedUser(auth.AuthContextFromAPIKey(ctx, vals[0]))
+	if err != nil || !execUser.HasCapability(capability.Capability_REGISTER_EXECUTOR) {
+		return false
+	}
+	execGroup := execUser.GetGroupID()
+	if execGroup == "" {
+		return false
+	}
+	if execGroup == c.GetGroupID() {
+		return true
+	}
+	ss := s.env.GetSchedulerService()
+	return ss != nil && execGroup == ss.GetSharedExecutorPoolGroupID()
+}
+
 // cacheExecuteResponse caches the ExecuteResponse so that the client can see
 // the exact response that was originally returned to Bazel.
 func (s *ExecutionServer) cacheExecuteResponse(ctx context.Context, taskID string, response *repb.ExecuteResponse) error {
@@ -1882,7 +1963,7 @@ func (s *ExecutionServer) markTaskComplete(ctx context.Context, actionResourceNa
 	}
 
 	// Skip sizer and usage updates for teed work.
-	if *teeInstanceNamePrefix != "" && strings.HasPrefix(actionResourceName.GetInstanceName(), *teeInstanceNamePrefix) {
+	if isTeedInstanceName(actionResourceName.GetInstanceName()) {
 		return nil
 	}
 
@@ -1994,14 +2075,11 @@ func (s *ExecutionServer) updateUsage(ctx context.Context, executeResponse *repb
 	return lastErr
 }
 
-// updateUsageFromStoredExecution records usage counters from a merged
+// updateUsageAndQuotaFromStoredExecution records usage and quota from a merged
 // StoredExecution read out of Redis by flushExecutionToOLAP.
-func (s *ExecutionServer) updateUsageFromStoredExecution(ctx context.Context, execution *repb.StoredExecution) error {
-	ut := s.env.GetUsageTracker()
-	if ut == nil {
-		return nil
-	}
-	dur, err := executionDurationFromStored(execution)
+// If cmd is unavailable on a retried stream, quota recording is skipped.
+func (s *ExecutionServer) updateUsageAndQuotaFromStoredExecution(ctx context.Context, execution *repb.StoredExecution, cmd *repb.Command) error {
+	executionDuration, err := executionDurationFromStored(execution)
 	if err != nil {
 		// If the task encountered an error, it's somewhat expected that the
 		// execution duration will be unset, so don't return an error. For
@@ -2016,20 +2094,38 @@ func (s *ExecutionServer) updateUsageFromStoredExecution(ctx context.Context, ex
 	}
 
 	counts := &tables.UsageCounts{}
-	setExecutionDuration(counts, dur, execution.GetSelfHosted(), execution.GetOs())
-	if !execution.GetSelfHosted() && execution.GetCpuNanos() > 0 {
-		counts.CPUNanos = execution.GetCpuNanos()
+	setExecutionDuration(counts, executionDuration, execution.GetSelfHosted(), execution.GetOs())
+	if !execution.GetSelfHosted() {
+		if execution.GetCpuNanos() > 0 {
+			counts.CPUNanos = execution.GetCpuNanos()
+		}
 
 		// If quota is exceeded, the next execution will be blocked.
 		if qm := s.env.GetQuotaManager(); qm != nil {
 			namespace := quota.GetSKUKey(sku.RemoteExecutionExecuteWorkerCPUNanos)
-			withinQuota, err := qm.RecordUsage(ctx, namespace, counts.CPUNanos, false /* force */)
-			if err != nil {
-				log.CtxWarningf(ctx, "Failed to record CPU time quota usage: %s", err)
-			} else if !withinQuota {
-				log.CtxInfof(ctx, "CPU time quota exhausted after execution")
+			quantity := counts.CPUNanos
+			force := false
+			if platform.IsCIRunnerCommand(cmd) {
+				// The merged StoredExecution includes snapshot saving, so charge execution
+				// and pause time together.
+				totalDuration := executionDuration + time.Duration(max(execution.GetPauseDurationUsec(), 0))*time.Microsecond
+				namespace = quota.RemoteRunnerComputeNamespace
+				quantity = int64(fixedComputeUnits(execution) * float64(totalDuration.Nanoseconds()))
+				force = enableWorkflowsQuota.Get(ctx)
+			}
+			if quantity > 0 {
+				withinQuota, err := qm.RecordUsage(ctx, namespace, quantity, force)
+				if err != nil {
+					log.CtxWarningf(ctx, "Failed to record execution quota usage for %q: %s", namespace, err)
+				} else if !withinQuota {
+					log.CtxInfof(ctx, "Execution quota %q exhausted after execution", namespace)
+				}
 			}
 		}
+	}
+	ut := s.env.GetUsageTracker()
+	if ut == nil {
+		return nil
 	}
 	labels, olapLabels, err := usageutil.LabelsForUsageRecording(ctx, usageutil.ServerName())
 	if err != nil {
@@ -2040,7 +2136,7 @@ func (s *ExecutionServer) updateUsageFromStoredExecution(ctx context.Context, ex
 		log.CtxWarningf(ctx, "Failed to increment usage: %s", err)
 		lastErr = err
 	}
-	if err := incrementOLAPExecutionUsage(ctx, ut, olapLabels, execution, dur); err != nil {
+	if err := incrementOLAPExecutionUsage(ctx, ut, olapLabels, execution, executionDuration); err != nil {
 		log.CtxWarningf(ctx, "Failed to increment OLAP usage: %s", err)
 		lastErr = err
 	}
@@ -2063,12 +2159,7 @@ func incrementOLAPExecutionUsage(ctx context.Context, ut interfaces.UsageTracker
 	}
 	if isolationLabel == string(platform.FirecrackerContainerType) || execution.GetRequestedComputeUnits() > 0 {
 		// Fixed compute
-		computeUnits := max(
-			execution.GetRequestedComputeUnits(),
-			tasksize.CpuComputeUnits(execution.GetRequestedMilliCpu()),
-			tasksize.MemoryComputeUnits(execution.GetRequestedMemoryBytes()),
-			tasksize.DiskComputeUnits(execution.GetRequestedFreeDiskBytes()),
-		)
+		computeUnits := fixedComputeUnits(execution)
 		executionCounts[sku.RemoteExecutionExecuteFixedComputeNanos] = int64(computeUnits * float64(duration.Nanoseconds()))
 	} else {
 		// Flexible compute
@@ -2087,6 +2178,15 @@ func incrementOLAPExecutionUsage(ctx context.Context, ut interfaces.UsageTracker
 		executionCounts[sku.RemoteExecutionExecuteLocalSnapshotSavedBytes] = execution.GetSnapshotSavedBytes()
 	}
 	return ut.IncrementOLAP(ctx, executionLabels, executionCounts)
+}
+
+func fixedComputeUnits(execution *repb.StoredExecution) float64 {
+	return max(
+		execution.GetRequestedComputeUnits(),
+		tasksize.CpuComputeUnits(execution.GetRequestedMilliCpu()),
+		tasksize.MemoryComputeUnits(execution.GetRequestedMemoryBytes()),
+		tasksize.DiskComputeUnits(execution.GetRequestedFreeDiskBytes()),
+	)
 }
 
 func (s *ExecutionServer) fetchAction(ctx context.Context, actionResourceName *digest.CASResourceName) (*repb.Action, error) {

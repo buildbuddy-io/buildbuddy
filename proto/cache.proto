@@ -270,6 +270,22 @@ message TreeCache {
   repeated resource.ResourceName tree_cache_children = 2;
 }
 
+// A pointer to a tree cache digest, stored in the AC.
+message TreeCachePointer {
+  // The digest of the TreeCache (in the CAS)
+  build.bazel.remote.execution.v2.Digest tree_cache_digest = 1;
+
+  // Number of directories a read of this entry returns. This is a count of
+  // all direct & transitive sub-directories.
+  int64 dir_count = 2;
+
+  // The tree_cache_children of the pointed-to TreeCache blob (see the comment
+  // there for details on which directories qualify for this list).
+  // It is stored separately here so readers of the pointer can check for
+  // existence without reading the entire TreeCache blob, which may be large.
+  repeated resource.ResourceName tree_cache_children = 3;
+}
+
 // Fetch a directory tree from the CAS.
 message GetTreeRequest {
   context.RequestContext request_context = 1;

@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,7 +17,6 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/backends/redis_execution_collector"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/githubapp"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
@@ -32,6 +32,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testcache"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testleak"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
@@ -44,6 +45,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/buildbuddy-io/buildbuddy/server/util/upgrade"
 	"github.com/go-redis/redis/v8"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/jonboulle/clockwork"
@@ -110,11 +112,34 @@ func (f *fakeTaskRouter) MarkSucceeded(ctx context.Context, action *repb.Action,
 func (f *fakeTaskRouter) MarkFailed(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName, executorInstanceID string) {
 }
 
+type fakeGitHubAppService struct {
+	interfaces.GitHubAppService
+	app *fakeGitHubApp
+}
+
+func (s *fakeGitHubAppService) GetGitHubAppForAuthenticatedUser(ctx context.Context) (interfaces.GitHubApp, error) {
+	return s.app, nil
+}
+
+type fakeGitHubApp struct {
+	interfaces.GitHubApp
+	token string
+	err   error
+}
+
+func (a *fakeGitHubApp) GetRepositoryInstallationToken(ctx context.Context, groupID, repoURL string) (string, error) {
+	if a.err != nil {
+		return "", a.err
+	}
+	return a.token, nil
+}
+
 type schedulerOpts struct {
 	options            Options
 	userOwnedEnabled   bool
 	groupOwnedEnabled  bool
 	preferredExecutors []string
+	clientIdentity     bool
 }
 
 func getEnv(t *testing.T, opts *schedulerOpts, user string) (*testenv.TestEnv, context.Context) {
@@ -125,6 +150,9 @@ func getEnv(t *testing.T, opts *schedulerOpts, user string) (*testenv.TestEnv, c
 	})
 	if opts.options.Clock != nil {
 		env.SetClock(opts.options.Clock)
+	}
+	if opts.clientIdentity {
+		enterprise_testenv.AddClientIdentity(t, env, interfaces.ClientIdentityApp)
 	}
 
 	testUsers := make(map[string]interfaces.UserInfo, 0)
@@ -889,6 +917,27 @@ func scheduleTask(ctx context.Context, t *testing.T, env environment.Env, props 
 	return req.GetTaskId()
 }
 
+// scheduleCIRunnerTask schedules a CI runner task for the given group, with
+// apiKey as its BUILDBUDDY_API_KEY env override.
+func scheduleCIRunnerTask(ctx context.Context, t *testing.T, env environment.Env, groupID, apiKey string, props map[string]string) string {
+	req := newScheduleRequest(ctx, t, env, scheduleOpts{props: props})
+	task := &repb.ExecutionTask{}
+	err := proto.Unmarshal(req.GetSerializedTask(), task)
+	require.NoError(t, err)
+	task.Command.Arguments = []string{"./" + ci_runner_util.ExecutableName, "--pushed_repo_url=https://github.com/acme-inc/repo"}
+	task.PlatformOverrides = &repb.Platform{
+		Properties: []*repb.Platform_Property{
+			{Name: platform.EnvOverridesPropertyName, Value: ci_runner_env.BuildBuddyAPIKeyEnvVarName + "=" + apiKey},
+		},
+	}
+	req.SerializedTask, err = proto.Marshal(task)
+	require.NoError(t, err)
+	req.Metadata.TaskGroupId = groupID
+	_, err = env.GetSchedulerService().ScheduleTask(ctx, req)
+	require.NoError(t, err)
+	return req.GetTaskId()
+}
+
 func enqueueTaskReservation(ctx context.Context, t *testing.T, env environment.Env, delay time.Duration) string {
 	id, err := uuid.NewRandom()
 	require.NoError(t, err)
@@ -1177,6 +1226,51 @@ func TestExecutorReEnqueue_ReservationCarriesTaskOwnerJWT(t *testing.T) {
 	lease := executor.Claim(taskID)
 	require.NoError(t, lease.ReEnqueue())
 	require.Equal(t, "group1", reservationGroupID(t, nextReservation(t, executor, taskID)))
+}
+
+func TestScheduleTask_SignReservationJWTsWithES256(t *testing.T) {
+	keyPair := testkeys.GenerateES256KeyPair(t)
+	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
+	require.NoError(t, claims.Init())
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			flags.Set(t, "remote_execution.sign_reservation_jwts_with_es256", enabled)
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			callerJWT := ctx.Value(authutil.ContextTokenStringKey).(string)
+			executor := newFakeExecutor(authenticatedContext(t, env, "user2"), t, env.GetSchedulerClient())
+			executor.Register()
+
+			taskID1 := scheduleTask(ctx, t, env, map[string]string{})
+			reservation1 := nextReservation(t, executor, taskID1)
+			taskID2 := scheduleTask(ctx, t, env, map[string]string{})
+			reservation2 := nextReservation(t, executor, taskID2)
+			lease := executor.Claim(taskID1)
+			require.NoError(t, lease.ReEnqueue())
+			reEnqueued := nextReservation(t, executor, taskID1)
+
+			// Reservations for the same caller should carry the same JWT, as
+			// they do with HS256, so that caches keyed by JWT keep working.
+			// That includes re-enqueued ones, which are built from the JWT
+			// stored with the task.
+			reservationJWT := reservation1.GetJwt()
+			require.Equal(t, reservationJWT, reservation2.GetJwt())
+			require.Equal(t, reservationJWT, reEnqueued.GetJwt())
+			if !enabled {
+				require.Equal(t, callerJWT, reservationJWT)
+				return
+			}
+			reservationClaims := &claims.Claims{}
+			parser := &jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}}
+			_, err := parser.ParseWithClaims(reservationJWT, reservationClaims, func(*jwt.Token) (any, error) {
+				return jwt.ParseECPublicKeyFromPEM([]byte(keyPair.PublicKeyPEM))
+			})
+			require.NoError(t, err)
+			callerClaims := &claims.Claims{}
+			_, _, err = new(jwt.Parser).ParseUnverified(callerJWT, callerClaims)
+			require.NoError(t, err)
+			require.Equal(t, callerClaims, reservationClaims)
+		})
+	}
 }
 
 func TestExecutorShutdown_ReturnedReservationDoesNotAllowConcurrentClaim(t *testing.T) {
@@ -1614,16 +1708,14 @@ func scheduleTaskForGroup(ctx context.Context, t *testing.T, env environment.Env
 	return req.GetTaskId()
 }
 
-// configureLeaseTaskGroupCheck configures the task access check enforcement
-// experiment for the given env: enforcement is on or off by default, with a
-// targeting rule that turns it off for the excluded task owner groups.
-func configureLeaseTaskGroupCheck(t *testing.T, env *testenv.TestEnv, enforce bool, excludedGroupIDs []string) {
+// configureLeaseTaskGroupCheck installs an experiment that can exempt task owner groups.
+func configureLeaseTaskGroupCheck(t *testing.T, enforce bool, excludedGroupIDs []string) {
 	defaultVariant := "off"
 	if enforce {
 		defaultVariant = "on"
 	}
 	fp := newTestFlagProvider(t, map[string]memprovider.InMemoryFlag{
-		checkTaskAccessExperiment: {
+		taskAccessCheck.Name(): {
 			State:          memprovider.Enabled,
 			DefaultVariant: defaultVariant,
 			Variants:       map[string]any{"on": true, "off": false},
@@ -1635,7 +1727,8 @@ func configureLeaseTaskGroupCheck(t *testing.T, env *testenv.TestEnv, enforce bo
 			}),
 		},
 	})
-	env.SetExperimentFlagProvider(fp)
+	expflag.SetFlagProvider(fp)
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
 }
 
 func TestLeaseTask_GroupCheck(t *testing.T) {
@@ -1646,7 +1739,8 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// Experiment config, or nil if the experiment is not configured.
-		experiment *experiment
+		experiment     *experiment
+		disableViaFlag bool
 		// User the executor authenticates as, or "" for an unauthenticated
 		// executor.
 		executorUser string
@@ -1662,16 +1756,24 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 			name:         "not configured: caller is a different group",
 			executorUser: "user2",
 			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
 			name:         "not configured: caller is unauthenticated",
 			executorUser: "",
 			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
 			name:         "not configured: anonymous task is not checked",
 			executorUser: "user2",
 			taskGroupID:  interfaces.AuthAnonymousUser,
+		},
+		{
+			name:           "disabled via server flag without flagd",
+			disableViaFlag: true,
+			executorUser:   "user2",
+			taskGroupID:    "group1",
 		},
 		{
 			name:         "not enforced: caller is a different group",
@@ -1720,10 +1822,13 @@ func TestLeaseTask_GroupCheck(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
-			if test.experiment != nil {
-				configureLeaseTaskGroupCheck(t, env, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			if test.disableViaFlag {
+				flags.Set(t, "remote_execution.task_access_check", false)
 			}
+			if test.experiment != nil {
+				configureLeaseTaskGroupCheck(t, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			}
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 			executorCtx := context.Background()
 			if test.executorUser != "" {
 				executorCtx = authenticatedContext(t, env, test.executorUser)
@@ -1761,7 +1866,8 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// Experiment config, or nil if the experiment is not configured.
-		experiment *experiment
+		experiment     *experiment
+		disableViaFlag bool
 		// User the re-enqueue request authenticates as, or "" for an
 		// unauthenticated request.
 		callerUser   string
@@ -1769,14 +1875,22 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 		wantRejected bool
 	}{
 		{
-			name:        "not configured: caller is a different group",
-			callerUser:  "user2",
-			taskGroupID: "group1",
+			name:         "not configured: caller is a different group",
+			callerUser:   "user2",
+			taskGroupID:  "group1",
+			wantRejected: true,
 		},
 		{
-			name:        "not configured: caller is unauthenticated",
-			callerUser:  "",
-			taskGroupID: "group1",
+			name:         "not configured: caller is unauthenticated",
+			callerUser:   "",
+			taskGroupID:  "group1",
+			wantRejected: true,
+		},
+		{
+			name:           "disabled via server flag without flagd",
+			disableViaFlag: true,
+			callerUser:     "user2",
+			taskGroupID:    "group1",
 		},
 		{
 			name:        "enforced: caller matches task owner",
@@ -1812,10 +1926,13 @@ func TestReEnqueueTask_GroupCheck(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
-			if test.experiment != nil {
-				configureLeaseTaskGroupCheck(t, env, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			if test.disableViaFlag {
+				flags.Set(t, "remote_execution.task_access_check", false)
 			}
+			if test.experiment != nil {
+				configureLeaseTaskGroupCheck(t, test.experiment.enforce, test.experiment.excludedGroupIDs)
+			}
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 			callerCtx := context.Background()
 			if test.callerUser != "" {
 				callerCtx = authenticatedContext(t, env, test.callerUser)
@@ -1864,60 +1981,109 @@ func TestPerKeyLogLimiter(t *testing.T) {
 	require.False(t, limiter.allow("group1"))
 }
 
-func TestLeaseTask_RefreshToken_FailureDoesNotFailLease(t *testing.T) {
+func TestLeaseTask_RefreshToken(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// Error returned for the GitHub token request.
+		tokenErr         error
+		wantEnvOverrides []string
+	}{
+		{
+			name:             "token set",
+			wantEnvOverrides: []string{ci_runner_env.BuildBuddyAPIKeyEnvVarName + "=user1", "REPO_TOKEN=fresh-token"},
+		},
+		{
+			name:             "GitHub app not linked",
+			tokenErr:         status.NotFoundError("GitHub app installation not found"),
+			wantEnvOverrides: []string{ci_runner_env.BuildBuddyAPIKeyEnvVarName + "=user1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := newTestFlagProvider(t, map[string]memprovider.InMemoryFlag{})
+			expflag.SetFlagProvider(fp)
+			t.Cleanup(func() { expflag.SetFlagProvider(nil) })
+
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			env.SetExperimentFlagProvider(fp)
+			env.SetGitHubAppService(&fakeGitHubAppService{app: &fakeGitHubApp{token: "fresh-token", err: tc.tokenErr}})
+			fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+			fe.supportsExperimentFlags = true
+			fe.Register()
+			taskID := scheduleCIRunnerTask(ctx, t, env, "group1", "user1" /*=apiKey*/, map[string]string{})
+			fe.WaitForTask(taskID)
+
+			lease := fe.Claim(taskID)
+			defer lease.Finalize()
+
+			envOverrides := strings.Split(lease.task.GetPlatformOverrides().GetProperties()[0].GetValue(), ",")
+			require.ElementsMatch(t, tc.wantEnvOverrides, envOverrides)
+			// The task should get experiment flags whether or not it gets a
+			// token.
+			require.NotEmpty(t, lease.task.GetExperimentFlags())
+		})
+	}
+}
+
+func TestLeaseTask_RefreshToken_FailureFailsLease(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		props           map[string]string
+		wantTaskDeleted bool
+	}{
+		{
+			name:  "retries enabled",
+			props: map[string]string{},
+		},
+		{
+			name:            "retries disabled",
+			props:           map[string]string{platform.RetryPropertyName: "false"},
+			wantTaskDeleted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			s := env.GetSchedulerService().(*SchedulerServer)
+			env.SetGitHubAppService(&fakeGitHubAppService{app: &fakeGitHubApp{err: status.InternalError("GitHub is down")}})
+			fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+			fe.Register()
+			taskID := scheduleCIRunnerTask(ctx, t, env, "group1", "user1" /*=apiKey*/, tc.props)
+			fe.WaitForTask(taskID)
+			fe.ResetTasks()
+
+			_, err := fe.leaseTask(taskID, "" /*=reconnectToken*/)
+			require.True(t, status.IsUnavailableError(err), "unexpected lease error: %v", err)
+
+			// The scheduler treats the failed lease as a failed attempt, so
+			// it deletes the task if retries are disabled and offers it to
+			// executors again otherwise.
+			_, err = s.readTask(ctx, taskID)
+			if tc.wantTaskDeleted {
+				require.True(t, status.IsNotFoundError(err), "unexpected read error: %v", err)
+				return
+			}
+			require.NoError(t, err)
+			fe.WaitForTask(taskID)
+		})
+	}
+}
+
+func TestLeaseReconnect_SkipsTokenRefresh(t *testing.T) {
 	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+	app := &fakeGitHubApp{token: "fresh-token"}
+	env.SetGitHubAppService(&fakeGitHubAppService{app: app})
 	fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
 	fe.Register()
+	taskID := scheduleCIRunnerTask(ctx, t, env, "group1", "user1" /*=apiKey*/, map[string]string{})
+	fe.WaitForTask(taskID)
+	lease := fe.Claim(taskID)
 
-	gh, err := githubapp.NewAppService(env, nil, nil)
+	// The executor is already running the task, so it should keep its lease
+	// across a reconnect even while token requests fail.
+	app.err = status.InternalError("GitHub is down")
+	reconnectedLease, err := fe.Reconnect(taskID, lease.leaseID)
 	require.NoError(t, err)
-	env.SetGitHubAppService(gh)
-
-	// Simulate an auth error for token refresh.
-	env.GetAuthenticator().(*testauth.TestAuthenticator).APIKeyProvider = func(ctx context.Context, apiKey string) (interfaces.UserInfo, error) {
-		return nil, status.UnauthenticatedError("invalid API key")
-	}
-
-	overrides := ci_runner_env.BuildBuddyAPIKeyEnvVarName + "=INVALID_API_KEY"
-	task := &repb.ExecutionTask{
-		ExecutionId: "task1",
-		Command: &repb.Command{
-			Arguments: []string{"./" + ci_runner_util.ExecutableName, "--pushed_repo_url=https://github.com/acme-inc/repo"},
-		},
-		PlatformOverrides: &repb.Platform{
-			Properties: []*repb.Platform_Property{
-				{
-					Name:  platform.EnvOverridesPropertyName,
-					Value: overrides,
-				},
-			},
-		},
-	}
-	taskBytes, err := proto.Marshal(task)
+	err = reconnectedLease.Finalize()
 	require.NoError(t, err)
-
-	req := &scpb.ScheduleTaskRequest{
-		TaskId:         "task1",
-		SerializedTask: taskBytes,
-		Metadata: &scpb.SchedulingMetadata{
-			Os:          defaultOS,
-			Arch:        defaultArch,
-			TaskGroupId: "group1",
-			TaskSize: &scpb.TaskSize{
-				EstimatedMemoryBytes:   100,
-				EstimatedMilliCpu:      100,
-				EstimatedFreeDiskBytes: 100,
-			},
-		},
-	}
-
-	_, err = env.GetSchedulerService().ScheduleTask(ctx, req)
-	require.NoError(t, err)
-	fe.WaitForTask(req.GetTaskId())
-	lease := fe.Claim(req.GetTaskId())
-	defer lease.Finalize()
-
-	require.Equal(t, task, lease.task)
 }
 
 func TestSchedulingDelay_NoDelay(t *testing.T) {
@@ -2154,20 +2320,29 @@ func TestEnqueueTaskReservation_Exists(t *testing.T) {
 
 func TestAuthorizeTaskWrites(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		taskGroupID string
-		caller      string
-		unknownTask bool
-		wantErr     func(error) bool
+		name           string
+		taskGroupID    string
+		caller         string
+		clientIdentity bool
+		callerClient   string
+		unknownTask    bool
+		wantErr        func(error) bool
 	}{
 		{name: "same group", taskGroupID: "group1", caller: "user1"},
 		{name: "other group", taskGroupID: "group1", caller: "user2", wantErr: status.IsPermissionDeniedError},
 		{name: "unauthenticated", taskGroupID: "group1", wantErr: status.IsPermissionDeniedError},
 		{name: "anonymous task", caller: "user2"},
 		{name: "unknown task", caller: "user1", unknownTask: true, wantErr: status.IsNotFoundError},
+		{name: "anonymous task from executor", clientIdentity: true, callerClient: interfaces.ClientIdentityExecutor},
+		{name: "anonymous task from workflow", clientIdentity: true, callerClient: interfaces.ClientIdentityWorkflow, wantErr: status.IsPermissionDeniedError},
+		{name: "anonymous task from group", clientIdentity: true, caller: "user2", wantErr: status.IsPermissionDeniedError},
+		{name: "group task with client identity", taskGroupID: "group1", clientIdentity: true, caller: "user1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			if tc.clientIdentity {
+				enterprise_testenv.AddClientIdentity(t, env, interfaces.ClientIdentityApp)
+			}
 			fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
 			fe.Register()
 
@@ -2179,6 +2354,17 @@ func TestAuthorizeTaskWrites(t *testing.T) {
 			callerCtx := context.Background()
 			if tc.caller != "" {
 				callerCtx, err = env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(callerCtx, tc.caller)
+				require.NoError(t, err)
+			}
+			if tc.callerClient != "" {
+				identityService := env.GetClientIdentityService()
+				header, err := identityService.NewIdentityHeader(&interfaces.ClientIdentity{
+					Origin: interfaces.ClientIdentityInternalOrigin,
+					Client: tc.callerClient,
+				}, time.Minute)
+				require.NoError(t, err)
+				incomingCtx := metadata.NewIncomingContext(callerCtx, metadata.Pairs(authutil.ClientIdentityHeaderName, header))
+				callerCtx, err = identityService.ValidateIncomingIdentity(incomingCtx)
 				require.NoError(t, err)
 			}
 			taskID := req.GetTaskId()
@@ -2197,28 +2383,37 @@ func TestAuthorizeTaskWrites(t *testing.T) {
 
 func TestPublishOperation_TaskOwnership(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		publisher  string
-		cancelTask bool
-		wantErr    func(error) bool
+		name            string
+		anonymousTask   bool
+		publisher       string
+		publisherClient string
+		cancelTask      bool
+		wantErr         func(error) bool
 	}{
 		{name: "task JWT"},
 		{name: "other group", publisher: "user2", wantErr: status.IsPermissionDeniedError},
 		{name: "cancelled task", cancelTask: true, wantErr: status.IsNotFoundError},
+		{name: "anonymous task from executor", anonymousTask: true, publisherClient: interfaces.ClientIdentityExecutor},
+		{name: "anonymous task from workflow", anonymousTask: true, publisherClient: interfaces.ClientIdentityWorkflow, wantErr: status.IsPermissionDeniedError},
+		{name: "anonymous task from group", anonymousTask: true, publisher: "user2", wantErr: status.IsPermissionDeniedError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+			env, ctx := getEnv(t, &schedulerOpts{clientIdentity: tc.anonymousTask}, "user1")
 			fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
 			fe.node.Pool = "defaultPoolName"
 			fe.Register()
+			taskCtx := ctx
+			if tc.anonymousTask {
+				taskCtx = context.Background()
+			}
 
-			cacheCtx, err := prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+			cacheCtx, err := prefix.AttachUserPrefixToContext(taskCtx, env.GetAuthenticator())
 			require.NoError(t, err)
 			cd, err := cachetools.UploadProtoToCAS(cacheCtx, env.GetCache(), "", repb.DigestFunction_SHA256, &repb.Command{Arguments: []string{"test"}})
 			require.NoError(t, err)
 			ad, err := cachetools.UploadProtoToCAS(cacheCtx, env.GetCache(), "", repb.DigestFunction_SHA256, &repb.Action{CommandDigest: cd})
 			require.NoError(t, err)
-			executeStream, err := env.GetRemoteExecutionClient().Execute(ctx, &repb.ExecuteRequest{ActionDigest: ad, DigestFunction: repb.DigestFunction_SHA256})
+			executeStream, err := env.GetRemoteExecutionClient().Execute(taskCtx, &repb.ExecuteRequest{ActionDigest: ad, DigestFunction: repb.DigestFunction_SHA256})
 			require.NoError(t, err)
 			op, err := executeStream.Recv()
 			require.NoError(t, err)
@@ -2226,9 +2421,20 @@ func TestPublishOperation_TaskOwnership(t *testing.T) {
 			fe.WaitForTask(taskID)
 			lease := fe.Claim(taskID)
 
-			publishCtx := metadata.AppendToOutgoingContext(context.Background(), authutil.ContextTokenStringKey, lease.task.GetJwt())
+			publishCtx := context.Background()
+			if jwt := lease.task.GetJwt(); jwt != "" {
+				publishCtx = metadata.AppendToOutgoingContext(publishCtx, authutil.ContextTokenStringKey, jwt)
+			}
 			if tc.publisher != "" {
 				publishCtx = authenticatedContext(t, env, tc.publisher)
+			}
+			if tc.publisherClient != "" {
+				header, err := env.GetClientIdentityService().NewIdentityHeader(&interfaces.ClientIdentity{
+					Origin: interfaces.ClientIdentityInternalOrigin,
+					Client: tc.publisherClient,
+				}, time.Minute)
+				require.NoError(t, err)
+				publishCtx = metadata.AppendToOutgoingContext(publishCtx, authutil.ClientIdentityHeaderName, header)
 			}
 			if tc.cancelTask {
 				_, err := env.GetSchedulerService().CancelTask(ctx, taskID)

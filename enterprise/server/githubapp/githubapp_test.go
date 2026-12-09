@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testenv"
@@ -86,6 +88,68 @@ func setupEnv(t *testing.T) (*testenv.TestEnv, context.Context) {
 	ctx, err := auth.WithAuthenticatedUser(context.Background(), testUserID)
 	require.NoError(t, err)
 	return te, ctx
+}
+
+func TestNormalizeTemplateURL(t *testing.T) {
+	testCases := []struct {
+		name    string
+		url     string
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "GitHub URL",
+			url:  "https://github.com/acme/template.git",
+			want: "https://github.com/acme/template",
+		},
+		{
+			name: "GitHub shorthand",
+			url:  "acme/template",
+			want: "https://github.com/acme/template",
+		},
+		{
+			name:    "non-GitHub host",
+			url:     "https://git.example/acme/template.git",
+			wantErr: true,
+		},
+		{
+			name:    "GitHub lookalike host",
+			url:     "https://github.com.example/acme/template.git",
+			wantErr: true,
+		},
+		{
+			name:    "GitHub in userinfo",
+			url:     "https://github.com@git.example/acme/template.git",
+			wantErr: true,
+		},
+		{
+			name:    "file URL",
+			url:     "file:///tmp/template.git",
+			wantErr: true,
+		},
+		{
+			name:    "localhost",
+			url:     "http://localhost/acme/template.git",
+			wantErr: true,
+		},
+		{
+			name:    "custom port",
+			url:     "https://github.com:443/acme/template.git",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizeTemplateURL(tc.url)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func insertInstallation(t *testing.T, te *testenv.TestEnv, ctx context.Context) {
@@ -230,6 +294,43 @@ func TestGetInstallationTokenForInternalUseOnly(t *testing.T) {
 		WHERE group_id = ?
 	`, testGroupID).Take(gitRepository)
 	require.Error(t, err)
+}
+
+func TestReplaceRejectsSymlink(t *testing.T) {
+	templateDir := t.TempDir()
+	targetDir := t.TempDir()
+	targetPath := filepath.Join(targetDir, "target.txt")
+	require.NoError(t, os.WriteFile(targetPath, []byte("before"), 0644))
+	require.NoError(t, os.Symlink(targetPath, filepath.Join(templateDir, "link.txt")))
+
+	err := replace(templateDir, map[string]string{"before": "after"})
+	require.ErrorContains(t, err, "template cannot contain symlinks")
+
+	contents, err := os.ReadFile(targetPath)
+	require.NoError(t, err)
+	require.Equal(t, "before", string(contents))
+}
+
+func TestTemplateDirectoryRejectsIntermediateSymlink(t *testing.T) {
+	templateDir := t.TempDir()
+	targetDir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(targetDir, "subdir"), 0755))
+	require.NoError(t, os.Symlink(targetDir, filepath.Join(templateDir, "link")))
+
+	path := filepath.Join(templateDir, "link/subdir")
+	require.False(t, isDirectoryWithinRoot(templateDir, path))
+}
+
+func TestRemoveGitHubWorkflowsDoesNotFollowSymlink(t *testing.T) {
+	templateDir := t.TempDir()
+	targetDir := t.TempDir()
+	workflowsDir := filepath.Join(targetDir, "workflows")
+	require.NoError(t, os.Mkdir(workflowsDir, 0755))
+	require.NoError(t, os.Symlink(targetDir, filepath.Join(templateDir, ".github")))
+
+	require.Error(t, removeGitHubWorkflows(templateDir))
+	_, err := os.Stat(workflowsDir)
+	require.NoError(t, err)
 }
 
 func TestUnlinkGitHubRepo_DeletesScheduledRuns(t *testing.T) {

@@ -5,6 +5,7 @@ package xcode
 /*
 #cgo LDFLAGS: -framework CoreServices
 #import <CoreServices/CoreServices.h>
+#include <limits.h>
 */
 import "C"
 
@@ -32,7 +33,6 @@ import (
 const xcodeBundleID = "com.apple.dt.Xcode"
 const versionPlistPath = "Contents/version.plist"
 const developerDirectoryPath = "Contents/Developer"
-const filePrefix = "file://"
 const defaultXcodeVersion = "default-xcode-version"
 
 var desiredXcodeVersions = flag.Slice("executor.desired_xcode_versions", []string{}, "List of Xcode versions desired on the host system. If any of the provided Xcode versions cannot be found on the host, the executor will log a warning message.")
@@ -100,6 +100,7 @@ func (x *xcodeLocator) Versions() []string {
 
 // Finds the Xcode that matches the given Xcode version.
 // Returns the developer directory for that Xcode and the SDK root for the given SDK.
+// An empty SDK selector returns only the developer directory.
 func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (string, string, error) {
 	if xcodeVersion == "" {
 		xcodeVersion = defaultXcodeVersion
@@ -115,6 +116,9 @@ func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (s
 		}
 		return "", "", err
 	}
+	if sdk == "" {
+		return xv.developerDirPath, "", nil
+	}
 	sdkPath, ok := xv.sdks[sdk]
 	if !ok {
 		return "", "", status.FailedPreconditionErrorf("SDK %s not available for Xcode %s. Available SDKs are %s", sdk, xcodeVersion, sdksString(xv.sdks))
@@ -126,67 +130,86 @@ func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (s
 // Locates all Xcode versions installed on the host machine.
 // Very losely based on https://github.com/bazelbuild/bazel/blob/master/tools/osx/xcode_locator.m
 func (x *xcodeLocator) locate() {
-	x.versions = versionMap(urlRefs(xcodeBundleID))
+	x.versions = versionMap(applicationPaths(xcodeBundleID), xcodeSelectDeveloperDir())
 }
 
-func urlRefs(bundleID string) []C.CFURLRef {
+func applicationPaths(bundleID string) []string {
 	cfBundleID := stringToCFString(bundleID)
 	defer C.CFRelease(C.CFTypeRef(cfBundleID))
 
-	urlsPointer := C.LSCopyApplicationURLsForBundleIdentifier(cfBundleID, nil)
-
-	if urlsPointer == C.CFArrayRef(unsafe.Pointer(nil)) {
-		return []C.CFURLRef{}
+	urls := C.LSCopyApplicationURLsForBundleIdentifier(cfBundleID, nil)
+	if urls == 0 {
+		return nil
 	}
-	defer C.CFRelease(C.CFTypeRef(urlsPointer))
+	defer C.CFRelease(C.CFTypeRef(urls))
 
-	urlsArrayRef := C.CFArrayRef(urlsPointer)
-	n := C.CFArrayGetCount(urlsArrayRef)
-
-	refs := make([]C.CFURLRef, n)
-	C.CFArrayGetValues(urlsArrayRef, C.CFRange{0, n}, (*unsafe.Pointer)(unsafe.Pointer(&refs[0])))
-
-	return refs
+	// Copy each filesystem path into Go memory while its URL is still alive.
+	n := C.CFArrayGetCount(urls)
+	paths := make([]string, 0, n)
+	var path [C.PATH_MAX]C.UInt8
+	for i := range n {
+		url := C.CFURLRef(uintptr(C.CFArrayGetValueAtIndex(urls, i)))
+		if C.CFURLGetFileSystemRepresentation(url, 1, &path[0], C.CFIndex(len(path))) == 0 {
+			log.Warningf("Could not get filesystem path for application URL %d for %s", i, bundleID)
+			continue
+		}
+		paths = append(paths, C.GoString((*C.char)(unsafe.Pointer(&path[0]))))
+	}
+	return paths
 }
 
-func versionMap(urlRefs []C.CFURLRef) map[string]*xcodeVersion {
-	defaultDeveloperDir := xcodeSelectDeveloperDir()
+func versionMap(paths []string, defaultDeveloperDir string) map[string]*xcodeVersion {
 	versionMap := make(map[string]*xcodeVersion)
-	for _, urlRef := range urlRefs {
-		path := strings.TrimPrefix(stringFromCFString(C.CFURLGetString(C.CFURLRef(urlRef))), filePrefix)
-		xcodePlist, err := xcodePlistForPath(path + versionPlistPath)
+	var defaultInfo fs.FileInfo
+	if defaultDeveloperDir != "" {
+		defaultInfo, _ = os.Stat(defaultDeveloperDir)
+	}
+
+	addBundle := func(path string, selectedFallback bool) {
+		xcodePlist, err := xcodePlistForPath(filepath.Join(path, versionPlistPath))
 		if err != nil {
 			log.Warningf("Error reading plist for Xcode: %s", err.Error())
-			continue
+			return
 		}
-		developerDirPath := path + developerDirectoryPath
-		sdkPaths, err := fs.Glob(os.DirFS(developerDirPath), "Platforms/*.platform/Developer/SDKs/*")
-		if err != nil {
-			log.Warningf("Error reading Xcode SDKs from %s: %s", path, err.Error())
-			continue
+		developerDirPath := filepath.Join(path, developerDirectoryPath)
+		info, err := os.Stat(developerDirPath)
+		if err != nil || !info.IsDir() {
+			log.Warningf("Skipping Xcode bundle without a developer directory: %s", path)
+			return
 		}
-		sdks := make(map[string]string)
-		for _, sdkPath := range sdkPaths {
-			sdks[strings.TrimSuffix(filepath.Base(sdkPath), ".sdk")] = sdkPath
-		}
+		sdks := installedSDKs(developerDirPath, "Platforms/*.platform/Developer/SDKs/*.sdk")
 		log.Infof("Found Xcode version %s (%s) at path %s", xcodePlist.CFBundleShortVersionString, xcodePlist.ProductBuildVersion, path)
 		versions := expandXcodeVersions(xcodePlist.CFBundleShortVersionString, xcodePlist.ProductBuildVersion)
 		mostPreciseVersion := versions[len(versions)-1]
+		xv := &xcodeVersion{
+			version:          mostPreciseVersion,
+			developerDirPath: developerDirPath,
+			sdks:             sdks,
+		}
 		for _, version := range versions {
 			existingXcode, ok := versionMap[version]
-			if ok && mostPreciseVersion < existingXcode.version {
+			// An unregistered default should not shadow a registered
+			// copy of the same build in an explicit version lookup.
+			if ok && (mostPreciseVersion < existingXcode.version ||
+				(selectedFallback && mostPreciseVersion == existingXcode.version)) {
 				continue
 			}
 			log.Debugf("Mapped Xcode Version %s=>%s with SDKs %+v", version, developerDirPath, sdks)
-			xv := &xcodeVersion{
-				version:          mostPreciseVersion,
-				developerDirPath: developerDirPath,
-				sdks:             sdks,
-			}
 			versionMap[version] = xv
-			if defaultDeveloperDir == developerDirPath {
-				versionMap[defaultXcodeVersion] = xv
-			}
+		}
+		// A selected path can refer to the same installation through a symlink.
+		if defaultDeveloperDir == developerDirPath ||
+			(versionMap[defaultXcodeVersion] == nil && defaultInfo != nil && os.SameFile(defaultInfo, info)) {
+			versionMap[defaultXcodeVersion] = xv
+		}
+	}
+	for _, path := range paths {
+		addBundle(path, false)
+	}
+	// A manually installed Xcode can be selected before Launch Services lists it.
+	if versionMap[defaultXcodeVersion] == nil && defaultInfo != nil && defaultInfo.IsDir() {
+		if bundle, ok := strings.CutSuffix(defaultDeveloperDir, "/"+developerDirectoryPath); ok && filepath.IsAbs(bundle) {
+			addBundle(bundle, true)
 		}
 	}
 
@@ -217,6 +240,7 @@ func xcodePlistForPath(path string) (*xcodePlist, error) {
 	if err != nil {
 		return nil, status.InternalErrorf("Failed to open %s: %s", path, err.Error())
 	}
+	defer versionFileReader.Close()
 	if err := plist.NewXMLDecoder(versionFileReader).Decode(&xcodePlist); err != nil {
 		return nil, status.InternalErrorf("Failed to decode %s: %s", path, err.Error())
 	}
@@ -224,20 +248,32 @@ func xcodePlistForPath(path string) (*xcodePlist, error) {
 }
 
 func commandLineToolsVersion(developerDir string) *xcodeVersion {
-	sdkPaths, err := fs.Glob(os.DirFS(developerDir), "SDKs/*")
-	if err != nil {
-		log.Warningf("Error reading CommandLineTools SDKs from %s: %s", developerDir, err.Error())
+	if info, err := os.Stat(developerDir); err != nil || !info.IsDir() {
+		log.Warningf("Command Line Tools developer directory is missing: %s", developerDir)
 		return nil
-	}
-	sdks := make(map[string]string)
-	for _, sdkPath := range sdkPaths {
-		sdks[strings.TrimSuffix(filepath.Base(sdkPath), ".sdk")] = sdkPath
 	}
 	return &xcodeVersion{
 		version:          defaultXcodeVersion,
 		developerDirPath: developerDir,
-		sdks:             sdks,
+		sdks:             installedSDKs(developerDir, "SDKs/*.sdk"),
 	}
+}
+
+func installedSDKs(developerDir, pattern string) map[string]string {
+	developerFS := os.DirFS(developerDir)
+	sdkPaths, err := fs.Glob(developerFS, pattern)
+	if err != nil {
+		log.Warningf("Error reading SDKs from %s: %s", developerDir, err.Error())
+		return nil
+	}
+	sdks := make(map[string]string)
+	for _, sdkPath := range sdkPaths {
+		// Stat follows the aliases Xcode ships, such as MacOSX.sdk.
+		if info, err := fs.Stat(developerFS, sdkPath); err == nil && info.IsDir() {
+			sdks[strings.TrimSuffix(filepath.Base(sdkPath), ".sdk")] = sdkPath
+		}
+	}
+	return sdks
 }
 
 // Returns the version of the Xcode Command Line Tools, or "unknown" if it
@@ -296,11 +332,6 @@ func stringToCFString(gostr string) C.CFStringRef {
 	defer C.free(unsafe.Pointer(cstr))
 
 	return C.CFStringCreateWithCString(0, cstr, C.kCFStringEncodingUTF8)
-}
-
-// Converts a CFStringRef into a go string.
-func stringFromCFString(cfStr C.CFStringRef) string {
-	return C.GoString(C.CFStringGetCStringPtr(cfStr, C.kCFStringEncodingUTF8))
 }
 
 func sdksString(sdks map[string]string) string {
