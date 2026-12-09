@@ -16,6 +16,8 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
 	tpb "github.com/buildbuddy-io/buildbuddy/proto/trace"
 )
 
@@ -111,9 +113,103 @@ func TestExtractProtoTraceMetadataBypassesGate(t *testing.T) {
 	require.Equal(t, externalTraceID, sc.TraceID().String())
 }
 
+func parentContext(sampled, remote bool) context.Context {
+	cfg := trace.SpanContextConfig{
+		TraceID: trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:  trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		Remote:  remote,
+	}
+	if sampled {
+		cfg.TraceFlags = trace.FlagsSampled
+	}
+	return trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(cfg))
+}
+
+func TestChildOfLocalUnsampledParentIsParent(t *testing.T) {
+	setupTracing(t, nil)
+	ctx := parentContext(false, false)
+	parent := trace.SpanFromContext(ctx)
+
+	childCtx, child := tracing.StartNamedSpan(ctx, "child")
+	defer child.End()
+	require.False(t, child.IsRecording())
+	require.Equal(t, parent.SpanContext(), child.SpanContext())
+	require.Equal(t, ctx, childCtx)
+}
+
+func TestChildOfLocalSampledParentIsRecorded(t *testing.T) {
+	setupTracing(t, nil)
+	ctx := parentContext(true, false)
+	parent := trace.SpanFromContext(ctx)
+
+	_, child := tracing.StartNamedSpan(ctx, "child")
+	defer child.End()
+	require.True(t, child.IsRecording())
+	require.Equal(t, parent.SpanContext().TraceID(), child.SpanContext().TraceID())
+	require.NotEqual(t, parent.SpanContext().SpanID(), child.SpanContext().SpanID())
+}
+
+func TestChildOfRemoteUnsampledParentIsResampled(t *testing.T) {
+	flags.Set(t, "app.trace_fraction_overrides", []string{"forced_name=1"})
+	setupTracing(t, nil)
+
+	_, child := tracing.StartNamedSpan(parentContext(false, true), "forced_name")
+	defer child.End()
+	require.True(t, child.IsRecording())
+	require.True(t, child.SpanContext().IsSampled())
+}
+
+func TestNewRootUnderLocalUnsampledParentIsResampled(t *testing.T) {
+	setupTracing(t, nil)
+	ctx := parentContext(false, false)
+	parent := trace.SpanFromContext(ctx)
+
+	_, child := tracing.StartNamedSpan(ctx, "root", trace.WithNewRoot())
+	defer child.End()
+	require.True(t, child.IsRecording())
+	require.NotEqual(t, parent.SpanContext().TraceID(), child.SpanContext().TraceID())
+}
+
+func TestUnsampledChildPropagatesTraceContext(t *testing.T) {
+	setupTracing(t, nil)
+	ctx := parentContext(false, false)
+	traceID := trace.SpanContextFromContext(ctx).TraceID()
+
+	ctx, span := tracing.StartNamedSpan(ctx, "client_call")
+	defer span.End()
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+
+	extracted := trace.SpanContextFromContext(otel.GetTextMapPropagator().Extract(context.Background(), carrier))
+	require.True(t, extracted.IsValid())
+	require.Equal(t, traceID, extracted.TraceID())
+	require.False(t, extracted.IsSampled())
+}
+
 func setupBench(b *testing.B) {
 	flags.Set(b, "app.trace_fraction", 0.01)
 	require.NoError(b, tracing.ConfigureWithNoopExporter(testenv.GetTestEnv(b)))
+}
+
+// Raw SDK baseline for BenchmarkStartNamedSpanLocalUnsampledParent.
+func BenchmarkSDKStartLocalUnsampledParent(b *testing.B) {
+	sampler := sdktrace.TraceIDRatioBased(0.01)
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.ParentBased(sampler, sdktrace.WithRemoteParentNotSampled(sampler))))
+	tr := tp.Tracer("bench")
+	ctx := parentContext(false, false)
+	for b.Loop() {
+		_, span := tr.Start(ctx, "child")
+		span.End()
+	}
+}
+
+func BenchmarkStartNamedSpanLocalUnsampledParent(b *testing.B) {
+	setupBench(b)
+	ctx := parentContext(false, false)
+	for b.Loop() {
+		_, span := tracing.StartNamedSpan(ctx, "child")
+		span.End()
+	}
 }
 
 func BenchmarkStartSpan(b *testing.B) {
