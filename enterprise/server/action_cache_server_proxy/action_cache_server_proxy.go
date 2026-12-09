@@ -12,6 +12,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/action_cache_server"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
 	remote_cache_config "github.com/buildbuddy-io/buildbuddy/server/remote_cache/config"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
@@ -228,6 +229,14 @@ func (s *ActionCacheServerProxy) recordLocalACHit(ctx context.Context, req *repb
 // send a hash of the last value we received to avoid transferring data on
 // unmodified actions.
 func (s *ActionCacheServerProxy) GetActionResult(ctx context.Context, req *repb.GetActionResultRequest) (*repb.ActionResult, error) {
+	rsp, err := s.getActionResult(ctx, req)
+	if err == nil {
+		action_cache_server.MaybeCompressInlinedOutputs(ctx, rsp)
+	}
+	return rsp, err
+}
+
+func (s *ActionCacheServerProxy) getActionResult(ctx context.Context, req *repb.GetActionResultRequest) (*repb.ActionResult, error) {
 	if remote_cache_config.BlackholeAnonymousRequests() && authutil.IsAnonymousRequest(ctx, s.authenticator) {
 		return s.localACServer.GetActionResult(ctx, req)
 	}

@@ -517,7 +517,6 @@ message Header {
 
 message PartitionDescriptor {
   string id = 1;
-  int64 initial_num_ranges = 2;
   uint64 first_range_id = 3;
 
   enum State {
@@ -533,6 +532,7 @@ message PartitionDescriptor {
 
   uint64 generation = 5;
 }
+
 message RangeSet {
   repeated RangeDescriptor ranges = 1;
 }

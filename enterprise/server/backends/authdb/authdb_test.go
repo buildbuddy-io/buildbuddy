@@ -1432,6 +1432,25 @@ func TestAPIKeyVisibility(t *testing.T) {
 	developerKey.VisibleToDevelopers = false
 	require.NoError(t, adb.UpdateAPIKey(adminCtx, developerKey))
 	require.Equal(t, adminsOnly, readVisibility(developerKey.APIKeyID))
+
+	// The post-migration step backfills rows whose visibility was never
+	// written, and leaves explicitly-written visibilities and impersonation
+	// keys alone.
+	setVisibility := func(apiKeyID string, visibility int32) {
+		err := env.GetDBHandle().NewQuery(ctx, "set_visibility").Raw(
+			`UPDATE "APIKeys" SET visibility = ? WHERE api_key_id = ?`, visibility, apiKeyID).Exec().Error
+		require.NoError(t, err)
+	}
+	setVisibility(groupKey.APIKeyID, 0)                  // visible to developers, never written
+	setVisibility(developerKey.APIKeyID, 0)              // admins only, never written
+	setVisibility(noAuthKey.APIKeyID, adminsOnly)        // visible to developers, explicitly written
+	setVisibility(userKey.APIKeyID, adminsAndDevelopers) // admins only, explicitly written
+	require.NoError(t, tables.PostAutoMigrate(env.GetDBHandle().GORM(ctx, "post_auto_migrate")))
+	require.Equal(t, adminsAndDevelopers, readVisibility(groupKey.APIKeyID))
+	require.Equal(t, adminsOnly, readVisibility(developerKey.APIKeyID))
+	require.Equal(t, adminsOnly, readVisibility(noAuthKey.APIKeyID))
+	require.Equal(t, adminsAndDevelopers, readVisibility(userKey.APIKeyID))
+	require.Equal(t, int32(akpb.Visibility_UNKNOWN_VISIBILITY), readVisibility(impersonationKey.APIKeyID))
 }
 
 func setupEnv(t *testing.T) *testenv.TestEnv {

@@ -493,6 +493,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 			if err := nodeHost.StartOnDiskReplica(nil, false /*=join*/, s.ReplicaFactoryFn, rc); err != nil {
 				if errors.Is(err, dragonboat.ErrReplicaRemoved) {
 					s.log.Debugf("Replica c%dn%d was removed in the past, skipping.", logInfo.ShardID, logInfo.ReplicaID)
+					s.replicaInitStatusWaiter.StopWaiting(logInfo.ShardID, logInfo.ReplicaID)
 					return nil
 				}
 				return status.InternalErrorf("failed to start c%dn%d: %w", logInfo.ShardID, logInfo.ReplicaID, err)
@@ -870,11 +871,7 @@ func (s *Store) Statusz(ctx context.Context) string {
 	})
 	for _, r := range replicas {
 		replicaName := fmt.Sprintf("  Shard: %5d   Replica: %5d", r.RangeID(), r.ReplicaID())
-		ru, err := r.Usage()
-		if err != nil {
-			buf.WriteString(fmt.Sprintf("%s error: %s\n", replicaName, err))
-			continue
-		}
+		readQPS, raftProposeQPS := r.QPS()
 		haveLease := 0
 		isLeader := 0
 		if s.isLeader(r.RangeID(), r.ReplicaID()) {
@@ -894,8 +891,8 @@ func (s *Store) Statusz(ctx context.Context) string {
 			replicaName,
 			isLeader,
 			haveLease,
-			ru.GetReadQps(),
-			ru.GetRaftProposeQps(),
+			readQPS,
+			raftProposeQPS,
 			numStaging,
 			numRemoving,
 			s.replicaInitStatusWaiter.InitStatus(r.RangeID(), r.ReplicaID()),
@@ -2394,13 +2391,11 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 		return
 	}
 
-	// Skip range ids in a partition that's in the progress of initialization
+	// Skip the range of a partition that's in the progress of initialization
 	softDeletedPartitions := []*rfpb.PartitionDescriptor{}
 	for _, p := range partitions {
 		if p.GetState() == rfpb.PartitionDescriptor_INITIALIZING {
-			for i := 0; i < int(p.GetInitialNumRanges()); i++ {
-				rangeIDsToSkip.Add(p.GetFirstRangeId() + uint64(i))
-			}
+			rangeIDsToSkip.Add(p.GetFirstRangeId())
 		} else if p.GetState() == rfpb.PartitionDescriptor_SOFT_DELETED {
 			softDeletedPartitions = append(softDeletedPartitions, p)
 		}
@@ -2695,12 +2690,9 @@ func (s *Store) usage(ctx context.Context) *rfpb.StoreUsage {
 	su.LeaseCount = s.leaseKeeper.LeaseCount(ctx)
 	s.replicas.Range(func(key, value any) bool {
 		r, _ := value.(*replica.Replica)
-		ru, err := r.Usage()
-		if err != nil {
-			return true // keep going
-		}
-		su.ReadQps += ru.GetReadQps()
-		su.RaftProposeQps += ru.GetRaftProposeQps()
+		readQPS, raftProposeQPS := r.QPS()
+		su.ReadQps += readQPS
+		su.RaftProposeQps += raftProposeQPS
 		return true
 	})
 
@@ -2735,17 +2727,19 @@ type replicaStatusWaiter struct {
 	mu         sync.RWMutex // protects allReady
 	allReady   bool
 
-	log       log.Logger
-	listener  *listener.RaftListener
-	nodeReady <-chan raftio.NodeInfo
-	quitChan  chan struct{}
+	log          log.Logger
+	listener     *listener.RaftListener
+	nodeReady    <-chan raftio.NodeInfo
+	nodeUnloaded <-chan raftio.NodeInfo
+	quitChan     chan struct{}
 }
 
 func newReplicaStatusWaiter(listener *listener.RaftListener, log log.Logger) *replicaStatusWaiter {
 	return &replicaStatusWaiter{
-		log:       log,
-		listener:  listener,
-		nodeReady: listener.AddNodeReadyListener(listenerID),
+		log:          log,
+		listener:     listener,
+		nodeReady:    listener.AddNodeReadyListener(listenerID),
+		nodeUnloaded: listener.AddNodeUnloadedListener(listenerID),
 	}
 }
 
@@ -2758,6 +2752,11 @@ func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
 
 	w.initStates.Store(key, replicaInitStatusStarted)
 	return nil
+}
+
+// StopWaiting stops waiting for a replica that was removed or unloaded.
+func (w *replicaStatusWaiter) StopWaiting(rangeID, replicaID uint64) {
+	w.initStates.Delete(replicaKey(rangeID, replicaID))
 }
 
 func (w *replicaStatusWaiter) InitStatus(rangeID, replicaID uint64) string {
@@ -2789,8 +2788,15 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 			if ok {
 				w.initStates.Store(key, replicaInitStatusCompleted)
 			}
+		case info, ok := <-w.nodeUnloaded:
+			if !ok {
+				// channel was closed and drained
+				continue
+			}
+			w.StopWaiting(info.ShardID, info.ReplicaID)
 		case <-ctx.Done():
 			w.listener.RemoveNodeReadyListener(listenerID)
+			w.listener.RemoveNodeUnloadedListener(listenerID)
 			return
 		}
 	}

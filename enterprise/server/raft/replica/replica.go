@@ -203,10 +203,15 @@ func (sm *Replica) Usage() (*rfpb.ReplicaUsage, error) {
 		return nil, err
 	}
 	ru.EstimatedDiskBytesUsed = int64(sizeBytes)
-	ru.ReadQps = int64(sm.readQPS.Get())
-	ru.RaftProposeQps = int64(sm.raftProposeQPS.Get())
+	ru.ReadQps, ru.RaftProposeQps = sm.QPS()
 
 	return ru, nil
+}
+
+// QPS returns the replica's rates of read requests and of applied raft
+// entries.
+func (sm *Replica) QPS() (read, raftPropose int64) {
+	return int64(sm.readQPS.Get()), int64(sm.raftProposeQPS.Get())
 }
 
 func (sm *Replica) name() string {

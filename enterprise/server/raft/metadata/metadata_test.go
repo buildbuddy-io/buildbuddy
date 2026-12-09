@@ -86,7 +86,6 @@ func getCacheConfig(t testing.TB) *config.ServerConfig {
 			{
 				ID:           constants.DefaultPartitionID,
 				MaxSizeBytes: 10_000_000_000, /* 10 GB */
-				NumRanges:    1,
 			}},
 	}
 }
@@ -571,7 +570,6 @@ func TestLRU(t *testing.T) {
 			{
 				ID:           "default",
 				MaxSizeBytes: maxSizeBytes,
-				NumRanges:    1,
 			},
 		}
 	}
