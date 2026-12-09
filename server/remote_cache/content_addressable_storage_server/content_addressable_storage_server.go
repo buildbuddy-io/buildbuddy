@@ -67,7 +67,7 @@ var (
 	treeCacheSeed                      = flag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
 	getTreeSkipCachedSubtreeFetch      = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
 	treeCacheLegacyRewriteProb         = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
-	treeCacheAdmitOnSecondWalk         = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within about an hour), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
+	treeCacheAdmitOnSecondWalk         = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within 30 to 90 minutes), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
 	treeCacheDedupeEntries             = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
 	treeCachePointerNearestReplicaOnly = expflag.Bool("cache.tree_cache_pointer_nearest_replica_only", false, "If true, tree cache pointer lookups ask only the nearest replica, so a pointer held only by a farther replica reads as a miss.")
 

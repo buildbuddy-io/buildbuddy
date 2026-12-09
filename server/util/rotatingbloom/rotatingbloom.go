@@ -1,5 +1,5 @@
 // Package rotatingbloom remembers recently added keys in a bounded amount of
-// memory, forgetting them after one to two rotation periods.
+// memory, forgetting them after one to three rotation periods.
 package rotatingbloom
 
 import (
@@ -15,8 +15,8 @@ type Options struct {
 	Bits   uint
 	Hashes uint
 
-	// Rotation is how long a key is remembered: at least one and at most two
-	// rotation periods.
+	// Rotation sets how long a key is remembered: at least one rotation period
+	// and less than three, since rotation only happens on a call.
 	Rotation time.Duration
 
 	// Capacity is the number of new keys after which the filter rotates
@@ -47,7 +47,8 @@ func New(clock clockwork.Clock, opts Options) *Filter {
 }
 
 // TestAndAdd reports whether key was added recently, then adds it.
-// False positives are possible, false negatives are not.
+// False positives are possible. False negatives are not, except for keys
+// added while the filter rotates after going two periods without rotating.
 func (f *Filter) TestAndAdd(key []byte) bool {
 	now := f.clock.Now()
 	f.mu.Lock()
