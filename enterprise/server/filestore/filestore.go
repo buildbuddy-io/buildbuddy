@@ -4,7 +4,6 @@ package filestore
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -36,10 +35,6 @@ const (
 	// eviction to work correctly. This value should not ever need to
 	// change, but there is little harm in changing it.
 	AnonGroupID = "GR74042147050500190371"
-)
-
-var (
-	ErrMissingKeyInfo = errors.New("missing group ID or hash")
 )
 
 // returns partitionID, groupID, isolation, remote_instance_name, hash
@@ -111,10 +106,6 @@ const (
 	// name, groupID, and digest.
 	Version5
 
-	// Version6 encodes both AC and CAS keys under a synthetic digest made from
-	// their remote isntance name, groupID, and digest.
-	Version6
-
 	// MaxKeyVersion is always 1 more than the highest defined version, which
 	// allows for tests to iterate across all versions from UndefinedKeyVersion
 	// to MaxKeyVersion and check cross compatibility.
@@ -134,9 +125,8 @@ type PebbleKey struct {
 	// fields as part of the keys. This is a *lossy* procedure. This means it's
 	// impossible to take a raw key and back out the groupID or other
 	// information. For that reason, when a v5+ key is parsed, the synthetic hash
-	// and the key version are preserved here so that the key can be re-serialized.
-	syntheticHash        string
-	syntheticHashVersion PebbleKeyVersion
+	// is preserved here so that the key can be re-serialized.
+	syntheticHash string
 }
 
 func (pmk PebbleKey) EncryptionKeyID() string {
@@ -210,7 +200,7 @@ func trimFixedWidthGroupID(groupID string) string {
 
 func (pmk *PebbleKey) createSyntheticHash() (string, error) {
 	if pmk.groupID == "" || pmk.hash == "" {
-		return "", status.FailedPreconditionErrorf("cannot create synthetic hash: %w", ErrMissingKeyInfo)
+		return "", status.FailedPreconditionError("cannot create synthetic hash: missing group ID or hash")
 	}
 	hashExtra := remapANONToFixedGroupID(pmk.groupID)
 	rih := pmk.remoteInstanceHash
@@ -277,16 +267,10 @@ func (pmk *PebbleKey) Bytes(version PebbleKeyVersion) ([]byte, error) {
 		filePath = filepath.Join(partDir, filePath, "v4")
 		return []byte(filePath), nil
 	case Version5:
-		hashStr := ""
-		if pmk.syntheticHash != "" {
-			if pmk.syntheticHashVersion == Version5 {
-				// syntheticHash is only set with AC entries in V5; therefore,
-				// we don't need to check the cache type.
-				hashStr = pmk.syntheticHash
-			} else {
-				return nil, status.FailedPreconditionErrorf("unexpected syntehtic hash version %d", pmk.syntheticHashVersion)
-			}
-		} else {
+		// syntheticHash is only set with AC entries in V5; therefore, we
+		// don't need to check the cache type.
+		hashStr := pmk.syntheticHash
+		if hashStr == "" {
 			hashStr = pmk.hash
 			if pmk.isolation == "ac" {
 				var err error
@@ -298,23 +282,6 @@ func (pmk *PebbleKey) Bytes(version PebbleKeyVersion) ([]byte, error) {
 		}
 		filePath := filepath.Join(hashStr, strconv.Itoa(int(pmk.digestFunction)), pmk.isolation, pmk.encryptionKeyID)
 		return []byte(PartitionDirectoryPrefix + pmk.partID + "/" + filePath + "/v5"), nil
-	case Version6:
-		hashStr := ""
-		if pmk.syntheticHash != "" {
-			if pmk.syntheticHashVersion == Version6 || pmk.syntheticHashVersion == Version5 {
-				hashStr = pmk.syntheticHash
-			} else {
-				return nil, status.FailedPreconditionErrorf("unexpected synthetic hash version %d", pmk.syntheticHashVersion)
-			}
-		} else {
-			var err error
-			hashStr, err = pmk.createSyntheticHash()
-			if err != nil {
-				return nil, err
-			}
-		}
-		filePath := filepath.Join(hashStr, strconv.Itoa(int(pmk.digestFunction)), pmk.isolation, pmk.encryptionKeyID)
-		return []byte(PartitionDirectoryPrefix + pmk.partID + "/" + filePath + "/v6"), nil
 	default:
 		return nil, status.FailedPreconditionErrorf("Unknown key version: %v", version)
 	}
@@ -467,38 +434,7 @@ func (pmk *PebbleKey) parseVersion5(parts [][]byte) error {
 		pmk.hash = hashString
 	} else if pmk.CacheType() == rspb.CacheType_AC {
 		pmk.syntheticHash = hashString
-		pmk.syntheticHashVersion = Version5
 	}
-
-	// Parse hash type string back into a digestFunction enum.
-	intDigestFunction, err := strconv.Atoi(digestFunctionString)
-	if err != nil || intDigestFunction == 0 {
-		// It is an error for a v5 key to have a 0 digestFunction value.
-		return parseError(parts)
-	}
-	pmk.digestFunction = repb.DigestFunction_Value(intDigestFunction)
-	pmk.partID = strings.TrimPrefix(pmk.partID, PartitionDirectoryPrefix)
-	return nil
-}
-
-func (pmk *PebbleKey) parseVersion6(parts [][]byte) error {
-	digestFunctionString := ""
-	hashString := ""
-	switch len(parts) {
-	//"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/1/cas/v5",
-	//"PTFOO/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/9/ac/v5",
-	case 5:
-		pmk.partID, hashString, digestFunctionString, pmk.isolation = string(parts[0]), string(parts[1]), string(parts[2]), string(parts[3])
-	//"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/9/cas/EK123/v5",
-	//"PTFOO/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/1/ac/EK123/v5",
-	case 6:
-		pmk.partID, hashString, digestFunctionString, pmk.isolation, pmk.encryptionKeyID = string(parts[0]), string(parts[1]), string(parts[2]), string(parts[3]), string(parts[4])
-	default:
-		return parseError(parts)
-	}
-
-	pmk.syntheticHash = hashString
-	pmk.syntheticHashVersion = Version6
 
 	// Parse hash type string back into a digestFunction enum.
 	intDigestFunction, err := strconv.Atoi(digestFunctionString)
@@ -552,8 +488,6 @@ func (pmk *PebbleKey) FromBytes(in []byte) (PebbleKeyVersion, error) {
 		return Version4, pmk.parseVersion4(parts)
 	case Version5:
 		return Version5, pmk.parseVersion5(parts)
-	case Version6:
-		return Version6, pmk.parseVersion6(parts)
 	default:
 		return -1, status.InvalidArgumentErrorf("Unable to parse %q to pebble key", in)
 	}

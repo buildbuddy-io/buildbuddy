@@ -2159,14 +2159,14 @@ func TestUnspecifiedActiveKeyVersion_NewDatabase(t *testing.T) {
 	options := &pebble_cache.Options{RootDirectory: rootDir, MaxSizeBytes: maxSizeBytes}
 
 	// Confirm that a newly-created pebble database with an unspecified key
-	// version is written at version 5.
+	// version is written at the highest available key version.
 	activeKeyVersion := int64(filestore.UnspecifiedKeyVersion)
 	options.ActiveKeyVersion = &activeKeyVersion
 	pc := openPebbleCache(ctx, t, te, options, []string{"remote-instance-name-1"})
 	versionMetadata, err := pc.DatabaseVersionMetadata()
 	require.NoError(t, err)
-	require.Equal(t, int64(filestore.Version5), versionMetadata.MinVersion)
-	require.Equal(t, int64(filestore.Version5), versionMetadata.MaxVersion)
+	require.Equal(t, int64(filestore.MaxKeyVersion)-1, versionMetadata.MinVersion)
+	require.Equal(t, int64(filestore.MaxKeyVersion)-1, versionMetadata.MaxVersion)
 
 	require.NoError(t, pc.Stop())
 }
