@@ -1647,10 +1647,6 @@ func parseArgs(commandLineArgs []string) ([]string, []string, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse bazel args: %w", err)
 	}
-	if err := login.ConfigureAPIKey(bazelArgsStruct); err != nil {
-		return nil, nil, fmt.Errorf("configure api key: %w", err)
-	}
-
 	// Ensure all bazel remote runs use the remote cache.
 	// The goal is to keep remote workloads close to our servers, so use the same
 	// app backend as the remote runner.
