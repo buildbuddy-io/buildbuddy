@@ -1782,6 +1782,28 @@ type treeCacheSpy struct {
 	pointerRNs   []*rspb.ResourceName
 	blobWrites   []*capb.TreeCache
 	blobWriteRNs []*rspb.ResourceName
+	// Tree cache blob reads by digest hash fail with this error.
+	readErrs map[string]error
+}
+
+func (c *treeCacheSpy) failReads(rn *rspb.ResourceName, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.readErrs == nil {
+		c.readErrs = map[string]error{}
+	}
+	c.readErrs[rn.GetDigest().GetHash()] = err
+}
+
+// countBlobRead counts a read of a tree cache blob and returns any injected error.
+func (c *treeCacheSpy) countBlobRead(rn *rspb.ResourceName) error {
+	if !isTreeCacheRN(rn) || rn.GetCacheType() != rspb.CacheType_CAS {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.blobGets++
+	return c.readErrs[rn.GetDigest().GetHash()]
 }
 
 func isTreeCacheRN(rn *rspb.ResourceName) bool {
@@ -1789,20 +1811,16 @@ func isTreeCacheRN(rn *rspb.ResourceName) bool {
 }
 
 func (c *treeCacheSpy) Get(ctx context.Context, rn *rspb.ResourceName) ([]byte, error) {
-	if isTreeCacheRN(rn) && rn.GetCacheType() == rspb.CacheType_CAS {
-		c.mu.Lock()
-		c.blobGets++
-		c.mu.Unlock()
+	if err := c.countBlobRead(rn); err != nil {
+		return nil, err
 	}
 	return c.Cache.Get(ctx, rn)
 }
 
 // Big TreeCaches are read with Reader instead of Get.
 func (c *treeCacheSpy) Reader(ctx context.Context, rn *rspb.ResourceName, uncompressedOffset, limit int64) (io.ReadCloser, error) {
-	if isTreeCacheRN(rn) && rn.GetCacheType() == rspb.CacheType_CAS {
-		c.mu.Lock()
-		c.blobGets++
-		c.mu.Unlock()
+	if err := c.countBlobRead(rn); err != nil {
+		return nil, err
 	}
 	return c.Cache.Reader(ctx, rn, uncompressedOffset, limit)
 }
@@ -2062,6 +2080,24 @@ func TestGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk(t *testi
 	require.NoError(t, f.cache.Delete(f.ctx, f.splitChildBlob))
 	got = getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	assert.NotContains(t, got.subtrees, f.splitRootBlob.GetDigest().GetHash())
+	f.assertCompleteTree(t, f.rootDigest2, got)
+}
+
+func TestGetTreeSplitChildReadErrorIsFailureNotMiss(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
+	f := setupSplitSkipFetch(t)
+	f.spy.failReads(f.splitChildBlob, status.UnavailableError("injected"))
+
+	splitLookups := func(s string) float64 {
+		return testmetrics.CounterValueForLabels(t, metrics.TreeCacheSplitLookupCount, prometheus.Labels{
+			metrics.TreeCacheSplitLookupStatus: s,
+		})
+	}
+	failures, misses := splitLookups("failure"), splitLookups("miss")
+	// Without subtree digests, the cached entry and its split child are read.
+	got := getTree(f.ctx, t, f.casClient, f.rootDigest2, false)
+	assert.Positive(t, splitLookups("failure")-failures)
+	assert.Zero(t, splitLookups("miss")-misses)
 	f.assertCompleteTree(t, f.rootDigest2, got)
 }
 
