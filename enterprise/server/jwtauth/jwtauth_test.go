@@ -255,20 +255,20 @@ func TestRegister(t *testing.T) {
 	}
 }
 
-func TestTaskJWTOneCredentialOnePrincipal(t *testing.T) {
+func TestTaskJWT_ValidCredentialsReturnOneClaimsValue(t *testing.T) {
 	e := setupTaskJWT(t)
 
-	t.Run("valid token yields exactly its principal", func(t *testing.T) {
+	t.Run("valid token yields exactly one Claims value", func(t *testing.T) {
 		want := groupClaims("GR1", e.inAnHour)
 
 		ctx, err := e.a.AuthContextFromJWT(t.Context(), appJWT(t, want))
 
 		require.NoError(t, err)
-		requirePrincipal(t, ctx, want)
+		requireClaims(t, ctx, want)
 	})
 }
 
-func TestTaskJWTCheckedAndCurrent(t *testing.T) {
+func TestTaskJWT_InvalidCredentialsRejected(t *testing.T) {
 	e := setupTaskJWT(t)
 
 	t.Run("token signed by an unknown key is rejected", func(t *testing.T) {
@@ -310,7 +310,7 @@ func TestTaskJWTCheckedAndCurrent(t *testing.T) {
 		// Request 1: valid JWT
 		ctx, err := e.a.AuthContextFromJWT(t.Context(), tokenString)
 		require.NoError(t, err)
-		requirePrincipal(t, ctx, c)
+		requireClaims(t, ctx, c)
 
 		// Request 2 (sent to same server): same JWT but expired - should fail auth.
 		// This is worth testing because the server carries some
@@ -318,14 +318,6 @@ func TestTaskJWTCheckedAndCurrent(t *testing.T) {
 		jwt.TimeFunc = savedTimeFunc
 		ctx, err = e.a.AuthContextFromJWT(t.Context(), tokenString)
 		requireRejected(t, ctx, err)
-	})
-
-	t.Run("empty token is anonymous", func(t *testing.T) {
-		ctx, err := newTestAuthenticator(t).AuthContextFromJWT(t.Context(), "")
-
-		require.NoError(t, err)
-		_, err = claims.ClaimsFromContext(ctx)
-		require.True(t, authutil.IsAnonymousUserError(err), "expected anonymous user error, got %v", err)
 	})
 
 	t.Run("token is rejected when the app's keys are malformed", func(t *testing.T) {
@@ -338,6 +330,16 @@ func TestTaskJWTCheckedAndCurrent(t *testing.T) {
 		require.ErrorContains(t, err, "verify JWT:")
 		require.ErrorContains(t, err, jwt.ErrKeyMustBePEMEncoded.Error())
 	})
+}
+
+func TestTaskJWT_MissingCredentialsReturnsAnonymousUserError(t *testing.T) {
+	setupTaskJWT(t)
+
+	ctx, err := newTestAuthenticator(t).AuthContextFromJWT(t.Context(), "")
+
+	require.NoError(t, err)
+	_, err = claims.ClaimsFromContext(ctx)
+	require.True(t, authutil.IsAnonymousUserError(err), "expected anonymous user error, got %v", err)
 }
 
 type taskJWTEnv struct {
@@ -400,7 +402,7 @@ func newAppKeysAuthenticator(t *testing.T, client authpb.AuthServiceClient) (*Au
 	return a, refreshErr
 }
 
-func requirePrincipal(t *testing.T, ctx context.Context, want *claims.Claims) {
+func requireClaims(t *testing.T, ctx context.Context, want *claims.Claims) {
 	flags.Set(t, "auth.reparse_jwts", false)
 	verified, err := claims.ClaimsFromContext(ctx)
 	require.NoError(t, err)
