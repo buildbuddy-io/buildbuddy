@@ -774,3 +774,112 @@ func BenchmarkServer(b *testing.B) {
 		})
 	}
 }
+
+// End-to-end acceptance tests: server tracking, phases, client linkage, log
+// mirroring and the page together.
+
+func TestAcceptanceStuckUnaryRPCIsFoundWithItsLocation(t *testing.T) {
+	tracker := rpcz.New(nil)
+	childGate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(childGate) }) }
+	t.Cleanup(release)
+
+	childAddr := serve(t, tracker, &grpc.ServiceDesc{
+		ServiceName: "test.Child",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{unaryMethod("Wait", func(ctx context.Context) error {
+			select {
+			case <-childGate:
+			case <-ctx.Done():
+			}
+			return nil
+		})},
+	})
+	childConn, err := grpc.NewClient(childAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(tracker.ClientStatsHandler()))
+	require.NoError(t, err)
+	t.Cleanup(func() { childConn.Close() })
+
+	const parentMethod = "/test.Parent/Stuck"
+	const childMethod = "/test.Child/Wait"
+	parentAddr := serve(t, tracker, &grpc.ServiceDesc{
+		ServiceName: "test.Parent",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{unaryMethod("Stuck", func(ctx context.Context) error {
+			log.CtxInfof(ctx, "about to block")
+			rpcz.SetPhase(ctx, "test: waiting on gate")
+			return childConn.Invoke(ctx, childMethod, &pspb.PingRequest{}, &pspb.PingResponse{})
+		})},
+	})
+	parentConn, err := grpc.NewClient(parentAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { parentConn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), pollTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- parentConn.Invoke(ctx, parentMethod, &pspb.PingRequest{}, &pspb.PingResponse{})
+	}()
+
+	require.Eventually(t, func() bool {
+		for _, in := range tracker.Snapshot() {
+			if in.Side == rpcz.SideClient && in.Method == childMethod {
+				return true
+			}
+		}
+		return false
+	}, pollTimeout, pollTick)
+
+	rec := httptest.NewRecorder()
+	tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+parentMethod, nil))
+	require.Equal(t, 200, rec.Code)
+	body := rec.Body.String()
+	require.Contains(t, body, "test: waiting on gate")
+	require.Contains(t, body, "about to block")
+	require.Contains(t, body, childMethod+" -&gt; "+childAddr)
+	require.Contains(t, body, "/debug/pprof/goroutine?debug=2")
+
+	release()
+	require.NoError(t, <-done)
+	require.Eventually(t, func() bool {
+		for _, in := range tracker.Snapshot() {
+			if in.Method == parentMethod {
+				return false
+			}
+		}
+		return true
+	}, pollTimeout, pollTick)
+}
+
+func TestAcceptanceIdleStreamIsNotStalledButWedgedStreamIs(t *testing.T) {
+	s := startServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	a := s.openStream(t, ctx, "BackgroundRecv", bgRecvMethod)
+	require.NoError(t, a.RecvMsg(&pspb.PingResponse{}))
+	b := s.openStream(t, ctx, "OneThenBlock", oneThenMethod)
+	require.NoError(t, b.SendMsg(&pspb.PingRequest{}))
+
+	s.waitFor(t, bgRecvMethod, func(i []rpcz.Info) bool {
+		return len(i) == 1 && i[0].MsgsOut == 1 && i[0].Phase == rpcz.PhaseWaitingOnClient
+	})
+	s.waitFor(t, oneThenMethod, func(i []rpcz.Info) bool {
+		return len(i) == 1 && i[0].MsgsIn == 1 && i[0].Phase == rpcz.PhaseRunning
+	})
+	s.clock.Advance(10 * time.Minute)
+
+	idle := s.infos(bgRecvMethod)[0]
+	require.Equal(t, rpcz.PhaseWaitingOnClient, idle.Phase)
+	require.Equal(t, time.Duration(0), idle.Stalled)
+	require.Equal(t, 10*time.Minute, s.infos(oneThenMethod)[0].Stalled)
+
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(s.tracker))
+	v := gaugeValues(t, reg)
+	require.Equal(t, 600.0, v["buildbuddy_rpc_inflight_max_stalled_seconds/OneThenBlock"])
+	require.Equal(t, 0.0, v["buildbuddy_rpc_inflight_max_stalled_seconds/BackgroundRecv"])
+}
