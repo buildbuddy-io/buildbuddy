@@ -304,11 +304,11 @@ func (s *trackedStream) SendMsg(m any) error {
 
 // Info is a point-in-time copy of an in-flight RPC.
 type Info struct {
-	ID       uint64
-	Method   string
-	Side     Side
-	Age      time.Duration
-	Stalled  time.Duration
+	ID      uint64
+	Method  string
+	Side    Side
+	Age     time.Duration
+	Stalled time.Duration
 	// Phase is "sending (flow control)" or "waiting on client" while a stream
 	// call is blocked, and the handler-set phase otherwise.
 	Phase string
@@ -350,18 +350,18 @@ func (r *Record) info(now time.Time) Info {
 	phase, since := r.phase, r.phaseSince
 	r.mu.Unlock()
 	in := Info{
-		ID:       r.id,
-		Method:   r.method,
-		Side:     r.side,
-		Age:      time.Duration(n - r.start),
-		Stalled:  r.stalled(n),
-		Phase:    phase,
+		ID:           r.id,
+		Method:       r.method,
+		Side:         r.side,
+		Age:          time.Duration(n - r.start),
+		Stalled:      r.stalled(n),
+		Phase:        phase,
 		HandlerPhase: phase,
-		PhaseAge: time.Duration(n - since),
-		Deadline: r.deadline,
-		MsgsIn:   r.msgsIn.Load(),
-		MsgsOut:  r.msgsOut.Load(),
-		Fields:   r.fields.Load(),
+		PhaseAge:     time.Duration(n - since),
+		Deadline:     r.deadline,
+		MsgsIn:       r.msgsIn.Load(),
+		MsgsOut:      r.msgsOut.Load(),
+		Fields:       r.fields.Load(),
 	}
 	if r.sendBlocked.Load() > 0 {
 		in.Phase = PhaseSending

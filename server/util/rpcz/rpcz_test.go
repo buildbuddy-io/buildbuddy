@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -445,12 +447,17 @@ func BenchmarkServer(b *testing.B) {
 			grpc.EnableTracing = v.tracing
 			b.Cleanup(func() { grpc.EnableTracing = false })
 			lis := bufconn.Listen(1 << 20)
-			srv := grpc.NewServer(append(append([]grpc.ServerOption{}, deepInterceptors...), v.opts()...)...)
+			// Production servers always have the otelgrpc handler, so every
+			// variant includes it; it's gRPC's per-message stats cost that rpcz
+			// shares.
+			serverOpts := append([]grpc.ServerOption{grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithMeterProvider(rpcutil.MeterProvider())))}, deepInterceptors...)
+			srv := grpc.NewServer(append(serverOpts, v.opts()...)...)
 			srv.RegisterService(&benchService, struct{}{})
 			go srv.Serve(lis)
 			b.Cleanup(srv.Stop)
 			conn, err := grpc.NewClient("passthrough:///bufnet",
 				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+				grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithMeterProvider(rpcutil.MeterProvider()))),
 				grpc.WithTransportCredentials(insecure.NewCredentials()))
 			require.NoError(b, err)
 			b.Cleanup(func() { conn.Close() })
