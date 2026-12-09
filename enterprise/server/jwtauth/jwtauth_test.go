@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth_service"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remoteauth/publickeys"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
@@ -13,10 +16,12 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	authpb "github.com/buildbuddy-io/buildbuddy/proto/auth"
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 )
 
 const (
@@ -250,16 +255,161 @@ func TestRegister(t *testing.T) {
 	}
 }
 
-func TestAuthContextFromJWT_EmptyJWTIsAnonymous(t *testing.T) {
-	// Anonymous users have no JWT to verify, so they are allowed even if
-	// verification is required.
-	flags.Set(t, "executor.require_verified_jwts", true)
-	a := newTestAuthenticator(t)
+func TestTaskJWT_ValidCredentialsReturnOneClaimsValue(t *testing.T) {
+	e := setupTaskJWT(t)
+	want := groupClaims("GR1", e.inAnHour)
 
-	ctx, err := a.AuthContextFromJWT(t.Context(), "")
+	ctx, err := e.a.AuthContextFromJWT(t.Context(), appJWT(t, want))
+
+	require.NoError(t, err)
+	requireClaims(t, ctx, want)
+}
+
+func TestTaskJWT_InvalidCredentialsRejected(t *testing.T) {
+	e := setupTaskJWT(t)
+
+	t.Run("token signed by an unknown key is rejected", func(t *testing.T) {
+		ctx, err := e.a.AuthContextFromJWT(t.Context(), es256JWT(t, testkeys.GenerateES256KeyPair(t)))
+
+		requireRejected(t, ctx, err)
+	})
+
+	t.Run("HS256 token signed with the app's public key is rejected", func(t *testing.T) {
+		flags.Set(t, "auth.jwt_key", appHS256Key)
+
+		ctx, err := e.a.AuthContextFromJWT(t.Context(), hs256JWT(t, e.appPublicKey, e.inAnHour))
+
+		requireRejected(t, ctx, err)
+		require.ErrorContains(t, err, "incorrect key signing method: HS256")
+	})
+
+	t.Run("unsigned token is rejected", func(t *testing.T) {
+		tokenString, err := jwt.NewWithClaims(jwt.SigningMethodNone, testClaims(e.inAnHour)).SignedString(jwt.UnsafeAllowNoneSignatureType)
+		require.NoError(t, err)
+
+		ctx, err := e.a.AuthContextFromJWT(t.Context(), tokenString)
+
+		requireRejected(t, ctx, err)
+	})
+
+	t.Run("expired token is rejected", func(t *testing.T) {
+		ctx, err := e.a.AuthContextFromJWT(t.Context(), appJWT(t, testClaims(time.Now().Add(-time.Minute))))
+
+		requireRejected(t, ctx, err)
+	})
+
+	t.Run("token accepted once is rejected after it expires", func(t *testing.T) {
+		c := testClaims(time.Now().Add(-time.Minute))
+		tokenString := appJWT(t, c)
+		savedTimeFunc := jwt.TimeFunc
+		t.Cleanup(func() { jwt.TimeFunc = savedTimeFunc })
+		jwt.TimeFunc = func() time.Time { return time.Now().Add(-time.Hour) }
+		// Request 1: valid JWT
+		ctx, err := e.a.AuthContextFromJWT(t.Context(), tokenString)
+		require.NoError(t, err)
+		requireClaims(t, ctx, c)
+
+		// Request 2 (sent to same server): same JWT but expired - should fail auth.
+		// This is worth testing because the server carries some
+		// state between the requests, such as the claims cache.
+		jwt.TimeFunc = savedTimeFunc
+		ctx, err = e.a.AuthContextFromJWT(t.Context(), tokenString)
+		requireRejected(t, ctx, err)
+	})
+
+	t.Run("token is rejected when the app's keys are malformed", func(t *testing.T) {
+		a, err := newAppKeysAuthenticator(t, &fakeAuthServiceClient{publicKeys: []string{"not a public key"}})
+		require.NoError(t, err)
+
+		ctx, err := a.AuthContextFromJWT(t.Context(), appJWT(t, testClaims(e.inAnHour)))
+
+		requireRejected(t, ctx, err)
+		require.ErrorContains(t, err, "verify JWT:")
+		require.ErrorContains(t, err, jwt.ErrKeyMustBePEMEncoded.Error())
+	})
+}
+
+func TestTaskJWT_MissingCredentialsReturnsAnonymousUserError(t *testing.T) {
+	e := setupTaskJWT(t)
+
+	ctx, err := e.a.AuthContextFromJWT(t.Context(), "")
 
 	require.NoError(t, err)
 	_, err = claims.ClaimsFromContext(ctx)
-	isAnonymous := authutil.IsAnonymousUserError(err)
-	require.True(t, isAnonymous, "expected anonymous user error, got %v", err)
+	require.True(t, authutil.IsAnonymousUserError(err), "expected anonymous user error, got %v", err)
+}
+
+type taskJWTEnv struct {
+	a            *Authenticator
+	appPublicKey string
+	inAnHour     time.Time
+}
+
+func setupTaskJWT(t *testing.T) *taskJWTEnv {
+	flags.Set(t, "executor.require_verified_jwts", true)
+	t.Cleanup(func() { require.NoError(t, claims.Init()) })
+	flags.Set(t, "auth.jwt_es256_private_key", testkeys.GenerateES256KeyPair(t).PrivateKeyPEM)
+	require.NoError(t, claims.Init())
+	a, err := newAppKeysAuthenticator(t, appAuthServiceClient{})
+	require.NoError(t, err)
+	return &taskJWTEnv{
+		a:            a,
+		appPublicKey: claims.GetES256PublicKeys()[0],
+		inAnHour:     time.Now().Add(time.Hour),
+	}
+}
+
+// appAuthServiceClient serves the keys that the app's AuthService serves.
+type appAuthServiceClient struct {
+	authpb.AuthServiceClient
+}
+
+func (appAuthServiceClient) GetPublicKeys(ctx context.Context, req *authpb.GetPublicKeysRequest, opts ...grpc.CallOption) (*authpb.GetPublicKeysResponse, error) {
+	return auth_service.New(nil).GetPublicKeys(ctx, req)
+}
+
+func appJWT(t *testing.T, c *claims.Claims) string {
+	tokenString, err := claims.AssembleJWT(c, jwt.SigningMethodES256)
+	require.NoError(t, err)
+	return tokenString
+}
+
+func groupClaims(groupID string, expiresAt time.Time) *claims.Claims {
+	caps := []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability_CAS_WRITE}
+	c := &claims.Claims{
+		APIKeyID:           "AK-" + groupID,
+		GroupID:            groupID,
+		APIKeyOwnerGroupID: groupID,
+		AllowedGroups:      []string{groupID},
+		GroupMemberships:   []*interfaces.GroupMembership{{GroupID: groupID, Capabilities: caps}},
+		Capabilities:       caps,
+	}
+	c.ExpiresAt = expiresAt.Unix()
+	return c
+}
+
+// newAppKeysAuthenticator returns an authenticator that, like Register's, gets
+// its ES256 keys from the app through client, and the error from fetching
+// them.
+func newAppKeysAuthenticator(t *testing.T, client authpb.AuthServiceClient) (*Authenticator, error) {
+	provider := publickeys.NewProvider(t.Context(), client, clockwork.NewRealClock())
+	refreshErr := provider.Refresh()
+	a, err := newAuthenticator(provider.Keys)
+	require.NoError(t, err)
+	return a, refreshErr
+}
+
+func requireClaims(t *testing.T, ctx context.Context, want *claims.Claims) {
+	flags.Set(t, "auth.reparse_jwts", false)
+	verified, err := claims.ClaimsFromContext(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, verified)
+	user, err := auth.UserFromTrustedJWT(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, user)
+}
+
+func requireRejected(t *testing.T, ctx context.Context, err error) {
+	require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated error, got %v", err)
+	require.Nil(t, ctx)
 }
