@@ -135,6 +135,21 @@ func ParseRaftKey(key []byte) (RaftKeyFields, error) {
 	}, nil
 }
 
+// RaftKeyGroupPrefix returns the prefix that key shares with every key of its
+// partition and group, or nil if key has no group ID. It does not check that
+// key is a valid raft key.
+func RaftKeyGroupPrefix(key []byte) []byte {
+	i := bytes.IndexByte(key, '/')
+	if i < 0 {
+		return nil
+	}
+	j := bytes.IndexByte(key[i+1:], '/')
+	if j < 0 {
+		return nil
+	}
+	return key[:i+j+2]
+}
+
 // appendFixedWidthGroupID appends FixedWidthGroupID(groupID) to dst.
 func appendFixedWidthGroupID(dst []byte, groupID string) []byte {
 	digits, ok := strings.CutPrefix(groupID, GroupIDPrefix)

@@ -2227,6 +2227,66 @@ func TestUsage(t *testing.T) {
 	}
 }
 
+func TestFindSplitPoint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The number of records in each group, in key order. All records are
+		// the same size.
+		groupSizes []int
+		// The range should be split before this record: at the start of its
+		// group if wantGroupStart is set, and otherwise at its key.
+		wantRecord     int
+		wantGroupStart bool
+		wantErr        bool
+	}{
+		{name: "group start closest to the middle", groupSizes: []int{30, 30, 40}, wantRecord: 60, wantGroupStart: true},
+		{name: "group start far from the middle", groupSizes: []int{10, 85, 5}, wantRecord: 10, wantGroupStart: true},
+		{name: "group start after one record", groupSizes: []int{1, 99}, wantRecord: 1, wantGroupStart: true},
+		{name: "one group", groupSizes: []int{10}, wantRecord: 5},
+		{name: "one record", groupSizes: []int{1}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repl, em := openTestReplica(t)
+			var recordKeys [][]byte
+			var reqs []proto.Message
+			for g, n := range tc.groupSizes {
+				for i := range n {
+					fr := &sgpb.FileRecord{
+						Isolation: &sgpb.Isolation{
+							CacheType:   rspb.CacheType_CAS,
+							PartitionId: defaultPartition,
+							GroupId:     fmt.Sprintf("GR%d", g+1),
+						},
+						Digest:         &repb.Digest{Hash: fmt.Sprintf("%064x", i+1), SizeBytes: inlinePayloadSize},
+						DigestFunction: repb.DigestFunction_SHA256,
+					}
+					key, err := filestore.RaftKey(fr)
+					require.NoError(t, err)
+					recordKeys = append(recordKeys, key)
+					reqs = append(reqs, setRequest(fr, key, 1 /*=atimeUsec*/))
+				}
+			}
+			applyRequests(t, em, repl, reqs...)
+
+			buf, err := rbuilder.NewBatchBuilder().Add(&rfpb.FindSplitPointRequest{}).ToBuf()
+			require.NoError(t, err)
+			rspBuf, err := repl.Lookup(buf)
+			require.NoError(t, err)
+			rsp, err := rbuilder.NewBatchResponse(rspBuf).FindSplitPointResponse(0)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			want := recordKeys[tc.wantRecord]
+			if tc.wantGroupStart {
+				want = filestore.RaftKeyGroupPrefix(want)
+			}
+			require.Equal(t, string(want), string(rsp.GetSplitKey()))
+		})
+	}
+}
+
 // applyTransaction exercises the same persistence and memory publication path
 // as Raft, rather than committing transaction helper batches directly.
 func applyTransaction(t *testing.T, em *entryMaker, repl *replica.Replica, txid []byte, req *rfpb.BatchCmdRequest) error {
