@@ -306,6 +306,7 @@ export default class GitHubAppImport extends React.Component<GitHubAppImportProp
         </div>
         <OutlinedButton className="big-button" onClick={this.onClickInstallApp.bind(this)}>
           Configure new installation on GitHub
+          <ExternalLink className="install-app-icon" size={16} aria-hidden="true" />
         </OutlinedButton>
       </Banner>
     );
