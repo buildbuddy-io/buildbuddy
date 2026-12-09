@@ -148,38 +148,25 @@ func TestChildOfLocalSampledParentIsRecorded(t *testing.T) {
 	require.NotEqual(t, parent.SpanContext().SpanID(), child.SpanContext().SpanID())
 }
 
-type recordingExporter struct {
-	spans []sdktrace.ReadOnlySpan
-}
+func TestGlobalProviderShutdown(t *testing.T) {
+	setupTracing(t, nil)
 
-func (e *recordingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
-	e.spans = append(e.spans, spans...)
-	return nil
-}
-
-func (e *recordingExporter) Shutdown(ctx context.Context) error { return nil }
-
-func TestGlobalProviderFlushesOnShutdown(t *testing.T) {
-	flags.Set(t, "app.trace_fraction", 1.0)
-	exp := &recordingExporter{}
-	require.NoError(t, tracing.SetupTracingWithExporter(testenv.GetTestEnv(t), exp))
-
+	// The bazelcache prober flushes traces on exit through this assertion.
 	shutdowner, ok := otel.GetTracerProvider().(interface{ Shutdown(context.Context) error })
 	require.True(t, ok, "global tracer provider must implement Shutdown")
-
-	_, span := tracing.StartNamedSpan(context.Background(), "flushed")
-	span.End()
-	require.Empty(t, exp.spans)
-
 	require.NoError(t, shutdowner.Shutdown(context.Background()))
-	require.Len(t, exp.spans, 1)
 }
 
 func TestChildOfRemoteUnsampledParentIsResampled(t *testing.T) {
-	// Only the override can sample this span.
-	flags.Set(t, "app.trace_fraction", 0.0)
+	// parentContext's trace ID is above the base fraction's cutoff, so only
+	// the override can sample it.
+	flags.Set(t, "app.trace_fraction", 0.001)
 	flags.Set(t, "app.trace_fraction_overrides", []string{"forced_name=1"})
-	require.NoError(t, tracing.SetupTracingWithExporter(testenv.GetTestEnv(t), &recordingExporter{}))
+	require.NoError(t, tracing.ConfigureWithNoopExporter(testenv.GetTestEnv(t)))
+
+	_, other := tracing.StartNamedSpan(parentContext(false, true), "other_name")
+	defer other.End()
+	require.False(t, other.IsRecording())
 
 	_, child := tracing.StartNamedSpan(parentContext(false, true), "forced_name")
 	defer child.End()

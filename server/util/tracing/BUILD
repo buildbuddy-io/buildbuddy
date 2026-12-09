@@ -33,12 +33,9 @@ go_library(
 
 go_test(
     name = "tracing_test",
-    srcs = [
-        "export_test.go",
-        "tracing_test.go",
-    ],
-    embed = [":tracing"],
+    srcs = ["tracing_test.go"],
     deps = [
+        ":tracing",
         "//proto:trace_go_proto",
         "//server/interfaces",
         "//server/testutil/testenv",
