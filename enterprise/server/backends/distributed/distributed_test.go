@@ -95,9 +95,6 @@ func waitForShutdown(c *Cache) {
 }
 
 func startNewDCache(t *testing.T, te environment.Env, config Options, baseCache interfaces.Cache) *Cache {
-	if config.LookasideCacheSizeBytes > 0 && config.LookasideCacheShards == 0 {
-		config.LookasideCacheShards = 1
-	}
 	c, err := NewDistributedCache(te, baseCache, config, te.GetHealthChecker())
 	if err != nil {
 		t.Fatal(err)

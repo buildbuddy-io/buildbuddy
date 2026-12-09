@@ -89,7 +89,7 @@ type Options struct {
 	ReplicationFactor            int
 	ClusterSize                  int
 	LookasideCacheSizeBytes      int64
-	LookasideCacheShards         int
+	LookasideCacheShards         int // 0 means 1.
 	EnableLocalWrites            bool
 	EnableLocalCompressionLookup bool
 	ReadThroughLocalCache        bool
@@ -149,6 +149,9 @@ func Register(env *real_environment.RealEnv) error {
 	}
 	if env.GetCache() == nil {
 		return status.FailedPreconditionErrorf("Distributed Cache requires a base cache but one was not configured: please also enable a base cache")
+	}
+	if *lookasideCacheShards <= 0 {
+		return status.InvalidArgumentErrorf("cache.distributed_cache.lookaside_cache_shards must be positive, got %d", *lookasideCacheShards)
 	}
 	options := Options{
 		ListenAddr:                   *listenAddr,
@@ -274,7 +277,7 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 		// With one shard, use a plain LRU so the default path skips the
 		// sharding overhead (key hashing and an extra indirection).
 		var err error
-		if opts.LookasideCacheShards == 1 {
+		if opts.LookasideCacheShards == 0 || opts.LookasideCacheShards == 1 {
 			dc.lookaside, err = lru.New(cfg)
 		} else {
 			dc.lookaside, err = shardedlru.New(opts.LookasideCacheShards, cfg)
