@@ -51,6 +51,7 @@ go_library(
         "//third_party/singleflight",
         "@com_github_google_go_containerregistry//pkg/v1:pkg",
         "@com_github_opencontainers_runtime_spec//specs-go",
+        "@com_github_opencontainers_runtime_spec//specs-go/features",
         "@io_bazel_rules_go//go/runfiles",
         "@io_cncf_tags_container_device_interface//pkg/cdi",
         "@org_golang_x_sync//errgroup",
