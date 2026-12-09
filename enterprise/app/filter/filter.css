@@ -140,7 +140,7 @@
   position: relative;
 }
 
-.global-filter .filter-menu-popup-wrapper {
+.global-filter .popup-wrapper:has(> .filter-menu-button) {
   flex: 1 1 min(320px, 100% - var(--row-height) - 8px);
   max-width: max-content;
   min-width: 0;
@@ -172,8 +172,6 @@
   border-radius: 20px;
   padding: 2px 8px;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   flex: 1 1 0;
   max-width: max-content;
   min-width: 64px;
