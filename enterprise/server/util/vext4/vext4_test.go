@@ -487,8 +487,8 @@ func TestInputTreeToImage_EdgeCases(t *testing.T) {
 		},
 		{
 			name: "ExtraDirUnderSymlinkChain",
-			// link2 points to a directory that the tree doesn't have, through
-			// the parent of a directory that the tree does have.
+			// The target of link2 goes up from "real" with "..", and ends at
+			// "other", which the tree doesn't have yet.
 			root: &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "real", Digest: emptyDigest}}, Symlinks: []*repb.SymlinkNode{
 				{Name: "link1", Target: "link2"},
 				{Name: "link2", Target: "real/../other"},
@@ -521,7 +521,7 @@ func TestInputTreeToImage_EdgeCases(t *testing.T) {
 			extraDirs:      []string{"link/out"},
 			freeBytes:      0,
 			want:           nil,
-			wantErr:        "symlink link points outside the tree",
+			wantErr:        "a symlink points outside the tree",
 		},
 		{
 			name:           "ExtraDirUnderSymlinkLoop",

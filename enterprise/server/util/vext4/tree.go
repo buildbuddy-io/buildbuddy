@@ -500,10 +500,11 @@ func (w *inputTreeWalker) addFile(path string, f *repb.FileNode) *inode {
 // path relative to the root directory.
 //
 // If a component of the path is a symlink in the tree, mkdirAll follows the
-// symlink, as the guest does when it resolves the path, and as the executor
-// does when it creates output directories in a workspace on the host. The
-// directories are then added where the symlink points. It's an error if a
-// symlink points outside the tree.
+// symlink and adds the directories where the symlink points. The guest
+// resolves the path in the same way, and so does the executor when it creates
+// output directories in a workspace on the host. It's an error if a symlink
+// points outside the tree, or if the path takes more than maxSymlinksFollowed
+// symlinks to resolve, as a symlink loop does.
 func (w *inputTreeWalker) mkdirAll(dirPath string) error {
 	cleanPath := filepath.Clean(dirPath)
 	if cleanPath == "." {
@@ -536,14 +537,15 @@ func (w *inputTreeWalker) mkdirAll(dirPath string) error {
 			if err := validateName(name); err != nil {
 				return fmt.Errorf("directory %q: %w", dirPath, err)
 			}
-			child = w.addDir(in, name, inputTreeDirPerms)
+			in = w.addDir(in, name, inputTreeDirPerms)
+			continue
 		}
 		switch child.kind {
 		case kindDir:
 			in = child
 		case kindSymlink:
 			if filepath.IsAbs(child.target) {
-				return fmt.Errorf("directory %q: symlink %s points outside the tree", dirPath, name)
+				return fmt.Errorf("directory %q: a symlink points outside the tree", dirPath)
 			}
 			symlinksFollowed++
 			if symlinksFollowed > maxSymlinksFollowed {

@@ -899,13 +899,15 @@ func TestFirecrackerExec_LazyInputsVMRecycled_GuestSeesNewInputs(t *testing.T) {
 		res := c.Exec(ctx, cmd, nil /*=stdio*/)
 
 		require.NoError(t, res.Error)
-		// The snapshot version is 1 if the VM was resumed from the first
-		// task's snapshot.
+		// The snapshot version is 0 for a new VM, and 1 for a VM that was
+		// resumed from the first task's snapshot.
 		require.Equal(t, int64(i), res.VMMetadata.GetSavedSnapshotVersionNumber())
 		require.Equal(t, "", string(res.Stderr))
 		require.Equal(t, inputContents, res.Stdout)
 		outputExists := testfs.Exists(t, workDir, "output.txt")
 		require.True(t, outputExists)
+
+		// Save the snapshot that the next task resumes from.
 		err = c.Pause(ctx)
 		require.NoError(t, err)
 	}
