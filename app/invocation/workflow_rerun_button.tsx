@@ -201,7 +201,7 @@ export default class WorkflowRerunButton extends React.Component<WorkflowRerunBu
       return;
     }
 
-    rpcService.service.invalidateSnapshot(
+    await rpcService.service.invalidateSnapshot(
       new workflow.InvalidateSnapshotRequest({
         snapshotKey: snapshotKey,
       })
