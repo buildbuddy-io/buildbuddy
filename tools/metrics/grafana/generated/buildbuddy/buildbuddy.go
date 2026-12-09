@@ -713,7 +713,7 @@ func executorPoolRow() *dashboard.RowBuilder {
 			WithTarget(dash.PromQuery(`kube_horizontalpodautoscaler_status_desired_replicas{region="${region}", horizontalpodautoscaler="${pool}-autoscaler"}`, "Autoscaler target").RefId("F")).
 			WithTarget(dash.PromQuery(`sum(buildbuddy_remote_execution_tasks_executing{region="${region}", job="${pool}"})`, "Tasks running").RefId("G"))).
 		WithPanel(ts("Action stage durations (quantile=${quantile})", dash.UnitMicroseconds).
-			Description("Stages come from the executed action metadata timestamps. The RPC lines are client-side stream durations measured on the executor, so they include app latency: the OK LeaseTask stream spans claim, execution, PublishOperation close, and lease close; the NotFound LeaseTask line is the round trip for a claim that lost to another executor; the OK PublishOperation stream spans execution plus the app finalizing the operation. RPC buckets are coarse (5ms, 25ms, 100ms, 500ms, 1s, 5s, 10s, 30s), so those quantiles snap to bucket edges.").
+			Description("Stages come from the executed action metadata timestamps. The RPC lines are client-side stream durations measured on the executor, so they include app latency: the OK LeaseTask stream spans claim, execution, PublishOperation close, and lease close; the NotFound LeaseTask line is the round trip for a claim that lost to another executor; the OK PublishOperation stream spans execution plus the app finalizing the operation. RPC buckets are coarse (5ms, 25ms, 100ms, 500ms, 1s, 5s, 10s, 30s), so those quantiles snap to bucket edges. The buildroot disk usage measurement line is the time spent walking the workspace after the action finishes, for tasks with executor.workspace.measure_disk_usage enabled; it is not part of any stage.").
 			Tooltip(multiTooltip()).
 			WithTarget(dash.PromQuery(`histogram_quantile(
   ${quantile},
@@ -730,7 +730,11 @@ func executorPoolRow() *dashboard.RowBuilder {
 			WithTarget(dash.PromQuery(`histogram_quantile(
   ${quantile},
   sum by (le) (rate(rpc_client_call_duration_seconds_bucket{region="${region}", job="${pool}", rpc_method="build.bazel.remote.execution.v2.Execution/PublishOperation", rpc_response_status_code="OK"}[${window}]))
-) * 1e6`, "PublishOperation stream (OK)").RefId("D"))).
+) * 1e6`, "PublishOperation stream (OK)").RefId("D")).
+			WithTarget(dash.PromQuery(`histogram_quantile(
+  ${quantile},
+  sum by (le) (rate(buildbuddy_remote_execution_buildroot_disk_usage_measurement_duration_usec_bucket{region="${region}", job="${pool}"}[${window}]))
+)`, "buildroot disk usage measurement").RefId("E"))).
 		WithPanel(ts("Actions executed per second", dash.UnitOps).
 			Min(0).
 			FillOpacity(10).
