@@ -25,8 +25,7 @@ func TestKeyVersionDefinitions(t *testing.T) {
 	assert.Equal(t, 3, int(filestore.Version3))
 	assert.Equal(t, 4, int(filestore.Version4))
 	assert.Equal(t, 5, int(filestore.Version5))
-	assert.Equal(t, 6, int(filestore.Version6))
-	assert.Equal(t, 7, int(filestore.MaxKeyVersion))
+	assert.Equal(t, 6, int(filestore.MaxKeyVersion))
 }
 
 func toFileRecord(r *rspb.ResourceName) *sgpb.FileRecord {
@@ -59,34 +58,20 @@ func TestKeyVersionCrossCompatibility(t *testing.T) {
 		fromVersion filestore.PebbleKeyVersion
 		toVersion   filestore.PebbleKeyVersion
 		cacheType   rspb.CacheType
-		wantErr     error
 	}
 
-	// generate test cases:
-	// A key with an earlier version can be re-read and written as a higher
-	// version key, up to v5.
-	// AC entries can be converted to v6 from an earlier version.
-	// CAS entries cannot be converted to v6 from an earlier version because
-	// group ID info is lost.
-	//
+	// What we are testing here is that for every version a key can be
+	// written at, it can also be re-read and rewritten at every *later*
+	// version.
 	testCases := []testCase{}
 	for i := range filestore.MaxKeyVersion {
 		for _, cacheType := range []rspb.CacheType{rspb.CacheType_AC, rspb.CacheType_CAS} {
-			maxCASMigratableVersion := filestore.Version5
-			if i >= filestore.Version6 {
-				maxCASMigratableVersion = filestore.MaxKeyVersion - 1
-			}
 			for j := i; j < filestore.MaxKeyVersion; j++ {
-				tc := testCase{
+				testCases = append(testCases, testCase{
 					fromVersion: i,
 					toVersion:   j,
 					cacheType:   cacheType,
-					wantErr:     nil,
-				}
-				if j > maxCASMigratableVersion && cacheType == rspb.CacheType_CAS {
-					tc.wantErr = filestore.ErrMissingKeyInfo
-				}
-				testCases = append(testCases, tc)
+				})
 			}
 		}
 	}
@@ -105,16 +90,12 @@ func TestKeyVersionCrossCompatibility(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, tc.fromVersion, parsedVersion)
 			parsedKeyBytes, err := parsedKey.Bytes(tc.toVersion)
-			if tc.wantErr == nil {
-				require.NoError(t, err)
-				expectedKeyBytes, err := sourceKey.Bytes(tc.toVersion)
-				require.NoError(t, err)
+			require.NoError(t, err)
+			expectedKeyBytes, err := sourceKey.Bytes(tc.toVersion)
+			require.NoError(t, err)
 
-				// The same file record should be parsed to the same key.
-				assert.True(t, bytes.Equal(expectedKeyBytes, parsedKeyBytes), "expected %q, actual: %q", expectedKeyBytes, parsedKeyBytes)
-			} else {
-				assert.ErrorIs(t, err, tc.wantErr, "expected: %s, actual: %s", tc.wantErr, err)
-			}
+			// The same file record should be parsed to the same key.
+			assert.True(t, bytes.Equal(expectedKeyBytes, parsedKeyBytes), "expected %q, actual: %q", expectedKeyBytes, parsedKeyBytes)
 		})
 	}
 }
@@ -157,12 +138,6 @@ func TestKnownVersions(t *testing.T) {
 			"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/9/ac/v5",
 			"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/9/ac/EK123/v5",
 		},
-		filestore.Version6: {
-			"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/9/cas/v6",
-			"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/9/cas/EK123/v6",
-			"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/9/ac/v6",
-			"PTFOO/9c1385f58c3caf4a21a2626217c86303a9d157603d95eb6799811abb12ebce6b/9/ac/EK123/v6",
-		},
 	}
 
 	for version := range filestore.MaxKeyVersion {
@@ -184,46 +159,38 @@ func TestKnownVersions(t *testing.T) {
 
 // Tests that keys have the expected format when being represented at different versions.
 func TestMigration(t *testing.T) {
-	type result struct {
-		key     string
-		wantErr error
-	}
-	cases := []map[filestore.PebbleKeyVersion]result{
+	cases := []map[filestore.PebbleKeyVersion]string{
 		{
-			filestore.UndefinedKeyVersion: {key: "PTFOO/cas/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2"},
-			filestore.Version1:            {key: "PTFOO/cas/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/v1"},
-			filestore.Version2:            {key: "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/cas/v2"},
-			filestore.Version3:            {key: "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/cas/v3"},
-			filestore.Version4:            {key: "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/1/cas/v4"},
-			filestore.Version5:            {key: "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/1/cas/v5"},
-			filestore.Version6:            {wantErr: filestore.ErrMissingKeyInfo},
+			filestore.UndefinedKeyVersion: "PTFOO/cas/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2",
+			filestore.Version1:            "PTFOO/cas/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/v1",
+			filestore.Version2:            "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/cas/v2",
+			filestore.Version3:            "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/cas/v3",
+			filestore.Version4:            "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/1/cas/v4",
+			filestore.Version5:            "PTFOO/baec85817b2bf76db939f38e33f1acccdfeb5683885d014717918bbc0c1996d2/1/cas/v5",
 		},
 		{
-			filestore.UndefinedKeyVersion: {key: "PTFOO/GR7890/ac/2364854541/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309"},
-			filestore.Version1:            {key: "PTFOO/GR7890/ac/2364854541/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/v1"},
-			filestore.Version2:            {key: "PTFOO/GR00000000000000007890/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/ac/2364854541/v2"},
-			filestore.Version3:            {key: "PTFOO/GR00000000000000007890/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/ac/2364854541/v3"},
-			filestore.Version4:            {key: "PTFOO/GR00000000000000007890/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/1/ac/2364854541/v4"},
-			filestore.Version5:            {key: "PTFOO/8d35507f8943fa0242206a2077054c0ead9c71ba9f5d01c6b7f3578c6d4ba464/1/ac/v5"},
-			filestore.Version6:            {key: "PTFOO/8d35507f8943fa0242206a2077054c0ead9c71ba9f5d01c6b7f3578c6d4ba464/1/ac/v6"},
+			filestore.UndefinedKeyVersion: "PTFOO/GR7890/ac/2364854541/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309",
+			filestore.Version1:            "PTFOO/GR7890/ac/2364854541/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/v1",
+			filestore.Version2:            "PTFOO/GR00000000000000007890/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/ac/2364854541/v2",
+			filestore.Version3:            "PTFOO/GR00000000000000007890/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/ac/2364854541/v3",
+			filestore.Version4:            "PTFOO/GR00000000000000007890/647c5961cba680d5deeba0169a64c8913d6b5b77495a1ee21c808ac6a514f309/1/ac/2364854541/v4",
+			filestore.Version5:            "PTFOO/8d35507f8943fa0242206a2077054c0ead9c71ba9f5d01c6b7f3578c6d4ba464/1/ac/v5",
 		},
 		{
-			filestore.UndefinedKeyVersion: {key: "PTdefault/GR7890/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f"},
-			filestore.Version1:            {key: "PTdefault/GR7890/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/v1"},
-			filestore.Version2:            {key: "PTdefault/GR00000000000000007890/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/v2"},
-			filestore.Version3:            {key: "PTdefault/GR00000000000000007890/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/0/v3"},
-			filestore.Version4:            {key: "PTdefault/GR00000000000000007890/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/1/ac/0/v4"},
-			filestore.Version5:            {key: "PTdefault/1e664dcc33e701dc7d59472f93f110159ca128b5e52e4e849d6eefeb4bda7f72/1/ac/v5"},
-			filestore.Version6:            {key: "PTdefault/1e664dcc33e701dc7d59472f93f110159ca128b5e52e4e849d6eefeb4bda7f72/1/ac/v6"},
+			filestore.UndefinedKeyVersion: "PTdefault/GR7890/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f",
+			filestore.Version1:            "PTdefault/GR7890/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/v1",
+			filestore.Version2:            "PTdefault/GR00000000000000007890/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/v2",
+			filestore.Version3:            "PTdefault/GR00000000000000007890/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/0/v3",
+			filestore.Version4:            "PTdefault/GR00000000000000007890/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/1/ac/0/v4",
+			filestore.Version5:            "PTdefault/1e664dcc33e701dc7d59472f93f110159ca128b5e52e4e849d6eefeb4bda7f72/1/ac/v5",
 		},
 		{
-			filestore.UndefinedKeyVersion: {key: "PTdefault/ANON/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f"},
-			filestore.Version1:            {key: "PTdefault/ANON/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/v1"},
-			filestore.Version2:            {key: "PTdefault/ANON/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/v2"},
-			filestore.Version3:            {key: "PTdefault/ANON/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/0/v3"},
-			filestore.Version4:            {key: "PTdefault/GR74042147050500190371/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/1/ac/0/v4"},
-			filestore.Version5:            {key: "PTdefault/4929cde6f4c93cd5ab0ffde947e7e5da09bdb0677057c2ae7ea75b083c67feaa/1/ac/v5"},
-			filestore.Version6:            {key: "PTdefault/4929cde6f4c93cd5ab0ffde947e7e5da09bdb0677057c2ae7ea75b083c67feaa/1/ac/v6"},
+			filestore.UndefinedKeyVersion: "PTdefault/ANON/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f",
+			filestore.Version1:            "PTdefault/ANON/ac/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/v1",
+			filestore.Version2:            "PTdefault/ANON/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/v2",
+			filestore.Version3:            "PTdefault/ANON/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/ac/0/v3",
+			filestore.Version4:            "PTdefault/GR74042147050500190371/ffb4ed9aea57f797c92a1a8ea784dde745becc35ca60315cb14f3a3db772939f/1/ac/0/v4",
+			filestore.Version5:            "PTdefault/4929cde6f4c93cd5ab0ffde947e7e5da09bdb0677057c2ae7ea75b083c67feaa/1/ac/v5",
 		},
 	}
 
@@ -234,10 +201,7 @@ func TestMigration(t *testing.T) {
 				t.Fatalf("Please add test exemplars for pebble key version: %d", startingVersion)
 			}
 			var parsedKey filestore.PebbleKey
-			if testCase.key == "" {
-				continue
-			}
-			_, err := parsedKey.FromBytes([]byte(testCase.key))
+			_, err := parsedKey.FromBytes([]byte(testCase))
 			require.NoError(t, err)
 
 			for version := startingVersion; version < filestore.MaxKeyVersion; version++ {
@@ -247,11 +211,8 @@ func TestMigration(t *testing.T) {
 						t.Fatalf("Please add test exemplars for pebble key version: %d", version)
 					}
 					versionedKey, err := parsedKey.Bytes(version)
-					if expected.wantErr == nil {
-						require.Equal(t, expected.key, string(versionedKey))
-					} else {
-						require.ErrorIs(t, err, expected.wantErr)
-					}
+					require.NoError(t, err)
+					require.Equal(t, expected, string(versionedKey))
 				})
 			}
 		}

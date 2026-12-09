@@ -202,6 +202,70 @@ func TestGCSObjectMayBeExpired_InlineRecord(t *testing.T) {
 	require.False(t, f.server.gcsObjectMayBeExpired(nil))
 }
 
+// newSingleStoreServer returns a Server backed by one store that holds every
+// range.
+func newSingleStoreServer(t *testing.T, grpcServerConfig grpc_server.GRPCServerConfig) *Server {
+	t.Helper()
+	ctx := context.Background()
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStoreWithGRPCServerConfig(t, grpcServerConfig)
+	sf.StartShard(t, ctx, s1)
+	testutil.WaitForRangeLease(t, ctx, []*testutil.TestingStore{s1}, 1)
+	testutil.WaitForRangeLease(t, ctx, []*testutil.TestingStore{s1}, 2)
+
+	return &Server{
+		env:        testenv.GetTestEnv(t),
+		store:      s1.Store,
+		fileStorer: filestore.New(),
+		clock:      clockwork.NewRealClock(),
+		accesses:   make(chan *accessTimeUpdate, 10),
+	}
+}
+
+func testFileRecord() *sgpb.FileRecord {
+	return &sgpb.FileRecord{
+		Isolation: &sgpb.Isolation{
+			CacheType:   rspb.CacheType_CAS,
+			PartitionId: constants.DefaultPartitionID,
+			GroupId:     interfaces.AuthAnonymousUser,
+		},
+		Digest:         &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1},
+		DigestFunction: repb.DigestFunction_SHA256,
+	}
+}
+
+// Updates that are batched but not yet written when the server stops must
+// still be written.
+func TestAtimeUpdatesFlushedOnShutdown(t *testing.T) {
+	ctx := context.Background()
+	clock := clockwork.NewFakeClock()
+	server := newSingleStoreServer(t, grpc_server.GRPCServerConfig{})
+	server.clock = clock
+	// Unbuffered, so a send returns only once the update loop has taken it.
+	server.accesses = make(chan *accessTimeUpdate)
+	fr := testFileRecord()
+
+	_, err := server.Set(ctx, &mdpb.SetRequest{
+		SetOperations: []*mdpb.SetRequest_SetOperation{{FileMetadata: &sgpb.FileMetadata{FileRecord: fr}}},
+	})
+	require.NoError(t, err)
+
+	atimeCtx, atimeCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	// The batch never fills, so only stopping the loop can flush it.
+	go func() { done <- server.processAccessTimeUpdates(atimeCtx, 100 /*=atimeWriteBatchSize*/) }()
+	key, err := filestore.RaftKey(fr)
+	require.NoError(t, err)
+	clock.Advance(time.Hour)
+	server.accesses <- &accessTimeUpdate{key: key}
+	atimeCancel()
+	require.NoError(t, <-done)
+
+	rsp, err := server.Get(ctx, &mdpb.GetRequest{FileRecords: []*sgpb.FileRecord{fr}})
+	require.NoError(t, err)
+	require.Equal(t, clock.Now().UnixMicro(), rsp.GetFileMetadatas()[0].GetLastAccessUsec())
+}
+
 // Writes must set the header on the batch, not only on the request. Otherwise
 // the replica doesn't notice if the range changes before it applies the batch.
 func TestWritesSetBatchHeader(t *testing.T) {
@@ -225,44 +289,24 @@ func TestWritesSetBatchHeader(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	sf := testutil.NewStoreFactory(t)
-	s1 := sf.NewStoreWithGRPCServerConfig(t, grpc_server.GRPCServerConfig{
+	server := newSingleStoreServer(t, grpc_server.GRPCServerConfig{
 		ExtraChainedUnaryInterceptors: []grpc.UnaryServerInterceptor{interceptor},
 	})
-	sf.StartShard(t, ctx, s1)
-	testutil.WaitForRangeLease(t, ctx, []*testutil.TestingStore{s1}, 1)
-	testutil.WaitForRangeLease(t, ctx, []*testutil.TestingStore{s1}, 2)
-
-	server := &Server{
-		env:        testenv.GetTestEnv(t),
-		store:      s1.Store,
-		fileStorer: filestore.New(),
-		clock:      clockwork.NewRealClock(),
-		accesses:   make(chan *accessTimeUpdate, 10),
-	}
-	fr := &sgpb.FileRecord{
-		Isolation: &sgpb.Isolation{
-			CacheType:   rspb.CacheType_CAS,
-			PartitionId: constants.DefaultPartitionID,
-			GroupId:     interfaces.AuthAnonymousUser,
-		},
-		Digest:         &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1},
-		DigestFunction: repb.DigestFunction_SHA256,
-	}
+	fr := testFileRecord()
 
 	_, err := server.Set(ctx, &mdpb.SetRequest{
 		SetOperations: []*mdpb.SetRequest_SetOperation{{FileMetadata: &sgpb.FileMetadata{FileRecord: fr}}},
 	})
 	require.NoError(t, err)
 
-	quit := make(chan struct{})
+	atimeCtx, atimeCancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- server.processAccessTimeUpdates(ctx, quit, 1 /*=atimeWriteBatchSize*/) }()
-	key, err := server.fileMetadataKey(fr)
+	go func() { done <- server.processAccessTimeUpdates(atimeCtx, 1 /*=atimeWriteBatchSize*/) }()
+	key, err := filestore.RaftKey(fr)
 	require.NoError(t, err)
 	server.sendAccessTimeUpdate(atimeUpdateData{key: key})
 	server.TestingFlushAtimeUpdates()
-	close(quit)
+	atimeCancel()
 	require.NoError(t, <-done)
 
 	_, err = server.Delete(ctx, &mdpb.DeleteRequest{

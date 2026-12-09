@@ -89,14 +89,14 @@ type Server struct {
 	store          *store.Store
 	clusterStarter *bringup.ClusterStarter
 
-	shutdown     chan struct{}
 	shutdownOnce *sync.Once
+	eg           *errgroup.Group
+	stopCtx      context.Context
+	stopFunc     context.CancelFunc
 
 	fileStorer filestore.Store
 
 	accesses chan *accessTimeUpdate
-	eg       *errgroup.Group
-	egCancel context.CancelFunc
 
 	clock clockwork.Clock
 
@@ -136,17 +136,10 @@ func NewFromFlags(env *real_environment.RealEnv) (*Server, error) {
 	partitionSet := make(set.Set[string])
 
 	haveDefault := false
-	for i, p := range ps {
-		if p.NumRanges == 0 {
-			ps[i].NumRanges = 1
-		}
-		if p.NumRanges > 10 {
-			return nil, status.FailedPreconditionErrorf("NumRanges is set to %d (>10) for partition %s", p.NumRanges, p.ID)
-		}
+	for _, p := range ps {
 		partitionSet.Add(p.ID)
 		if p.ID == constants.DefaultPartitionID {
 			haveDefault = true
-			break
 		}
 	}
 	if !haveDefault {
@@ -154,7 +147,6 @@ func NewFromFlags(env *real_environment.RealEnv) (*Server, error) {
 		ps = append(ps, disk.Partition{
 			ID:           constants.DefaultPartitionID,
 			MaxSizeBytes: oss_cache_config.MaxSizeBytes(),
-			NumRanges:    1,
 		})
 	}
 
@@ -248,7 +240,6 @@ func New(env environment.Env, conf *config.ServerConfig, opts ...Option) (*Serve
 	rc := &Server{
 		env:          env,
 		conf:         conf,
-		shutdown:     make(chan struct{}),
 		shutdownOnce: &sync.Once{},
 		accesses:     make(chan *accessTimeUpdate, *atimeBufferSize),
 		clock:        env.GetClock(),
@@ -287,24 +278,18 @@ func New(env environment.Env, conf *config.ServerConfig, opts ...Option) (*Serve
 		return nil, err
 	}
 
-	go func() {
-		for !rc.clusterStarter.Done() {
-			time.Sleep(100 * time.Millisecond)
+	rc.stopCtx, rc.stopFunc = context.WithCancel(env.GetServerContext())
+	rc.eg = &errgroup.Group{}
+	rc.eg.Go(func() error {
+		// Stopping the server before bringup completes ends the wait.
+		if rc.clusterStarter.WaitDone(rc.stopCtx) {
+			rc.store.StartReplicaJanitor()
 		}
-		rc.store.StartReplicaJanitor()
-	}()
-
-	env.GetHealthChecker().RegisterShutdownFunction(func(ctx context.Context) error {
-		return rc.Stop(ctx)
+		return nil
 	})
-
-	ctx, cancelFunc := context.WithCancel(env.GetServerContext())
-	eg, gctx := errgroup.WithContext(ctx)
-	rc.eg = eg
-	rc.egCancel = cancelFunc
 	atimeWriteBatchSize := *atimeWriteBatchSize
 	rc.eg.Go(func() error {
-		return rc.processAccessTimeUpdates(gctx, rc.shutdown, atimeWriteBatchSize)
+		return rc.processAccessTimeUpdates(rc.stopCtx, atimeWriteBatchSize)
 	})
 
 	return rc, nil
@@ -331,7 +316,7 @@ func (rc *Server) sender() *sender.Sender {
 // initial cluster setup time key/val which is stored in the Meta Range.
 func (rc *Server) Check(ctx context.Context) error {
 	select {
-	case <-rc.shutdown:
+	case <-rc.stopCtx.Done():
 		return status.FailedPreconditionError("node is shutdown")
 	default:
 		break
@@ -358,12 +343,8 @@ func (rc *Server) Check(ctx context.Context) error {
 
 func (rc *Server) Stop(ctx context.Context) error {
 	rc.shutdownOnce.Do(func() {
-		close(rc.shutdown)
-		if rc.egCancel != nil {
-			rc.egCancel()
-			rc.eg.Wait()
-			log.Infof("raft cache waitgroups finished")
-		}
+		rc.stopFunc()
+		log.Infof("raft cache waitgroups finished with: %v", rc.eg.Wait())
 		rc.store.Stop(ctx)
 		log.Infof("raft cache store stopped")
 		if rc.clusterStarter != nil {
@@ -374,14 +355,6 @@ func (rc *Server) Stop(ctx context.Context) error {
 
 	})
 	return nil
-}
-
-func (rc *Server) fileMetadataKey(fr *sgpb.FileRecord) ([]byte, error) {
-	pebbleKey, err := rc.fileStorer.PebbleKey(fr)
-	if err != nil {
-		return nil, err
-	}
-	return pebbleKey.Bytes(filestore.Version6)
 }
 
 // Key types for the sender's multi-key operations, one per meta type.
@@ -395,7 +368,7 @@ type (
 func (rc *Server) fileRecordsToKeyMetas(fileRecords []*sgpb.FileRecord) ([]*fileRecordKeyMeta, error) {
 	keys := make([]*fileRecordKeyMeta, 0, len(fileRecords))
 	for _, fileRecord := range fileRecords {
-		fileMetadataKey, err := rc.fileMetadataKey(fileRecord)
+		fileMetadataKey, err := filestore.RaftKey(fileRecord)
 		if err != nil {
 			return nil, err
 		}
@@ -478,11 +451,13 @@ func (rc *Server) maybeUpdateGCSAtime(ctx context.Context, gcsMetadata *sgpb.Sto
 	return newAtime.UnixMicro(), nil
 }
 
-func (rc *Server) processAccessTimeUpdates(ctx context.Context, quitChan chan struct{}, atimeWriteBatchSize int) error {
+func (rc *Server) processAccessTimeUpdates(ctx context.Context, atimeWriteBatchSize int) error {
 	var keys []*atimeKeyMeta
 	timer := time.NewTimer(atimeFlushPeriod)
 	defer timer.Stop()
-	ctx, cancel := background.ExtendContextForFinalization(ctx, 10*time.Second)
+	// ctx being done tells the loop to stop. The work itself runs on a context
+	// that outlives it, so in-flight updates and the final flush can still land.
+	extendedCtx, cancel := background.ExtendContextForFinalization(ctx, 10*time.Second)
 	defer cancel()
 
 	flush := func() {
@@ -504,7 +479,7 @@ func (rc *Server) processAccessTimeUpdates(ctx context.Context, quitChan chan st
 		// UpdateAtime is safe to send through RunMultiKey: retries may be
 		// re-executed on current state rather than replaying the original
 		// response, but the state-machine effect is monotonic/no-op on replay.
-		_, err := rc.sender().RunMultiKey(ctx, keys, func(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, keys []*atimeKeyMeta) (*rfpb.SyncProposeResponse, error) {
+		_, err := rc.sender().RunMultiKey(extendedCtx, keys, func(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, keys []*atimeKeyMeta) (*rfpb.SyncProposeResponse, error) {
 			batch := rbuilder.NewBatchBuilder().SetHeader(h)
 			for _, k := range keys {
 				batch.Add(&rfpb.UpdateAtimeRequest{
@@ -538,7 +513,7 @@ func (rc *Server) processAccessTimeUpdates(ctx context.Context, quitChan chan st
 				continue
 			}
 			key := accessTimeUpdate.key
-			customTimeUsec, err := rc.maybeUpdateGCSAtime(ctx, accessTimeUpdate.gcsMetadata)
+			customTimeUsec, err := rc.maybeUpdateGCSAtime(extendedCtx, accessTimeUpdate.gcsMetadata)
 			if err != nil || customTimeUsec > 0 {
 				// Only count updates that actually made a GCS call.
 				metrics.RaftAtimeUpdateGCSCount.With(prometheus.Labels{
@@ -559,7 +534,7 @@ func (rc *Server) processAccessTimeUpdates(ctx context.Context, quitChan chan st
 			}
 		case <-timer.C:
 			flush()
-		case <-quitChan:
+		case <-ctx.Done():
 			// Drain any updates in the queue before exiting.
 			log.Infof("drain updates in queue")
 			flush()
@@ -749,7 +724,7 @@ func (rc *Server) Find(ctx context.Context, req *mdpb.FindRequest) (*mdpb.FindRe
 func (rc *Server) setOperationsToKeyMetas(setOperations []*mdpb.SetRequest_SetOperation) ([]*setKeyMeta, error) {
 	keys := make([]*setKeyMeta, 0, len(setOperations))
 	for _, setOperation := range setOperations {
-		fileMetadataKey, err := rc.fileMetadataKey(setOperation.GetFileMetadata().GetFileRecord())
+		fileMetadataKey, err := filestore.RaftKey(setOperation.GetFileMetadata().GetFileRecord())
 		if err != nil {
 			return nil, err
 		}
@@ -814,7 +789,7 @@ func (rc *Server) Set(ctx context.Context, req *mdpb.SetRequest) (*mdpb.SetRespo
 func (rc *Server) deleteOperationsToKeyMetas(deleteOperations []*mdpb.DeleteRequest_DeleteOperation) ([]*deleteKeyMeta, error) {
 	var keys []*deleteKeyMeta
 	for _, deleteOperation := range deleteOperations {
-		fileMetadataKey, err := rc.fileMetadataKey(deleteOperation.GetFileRecord())
+		fileMetadataKey, err := filestore.RaftKey(deleteOperation.GetFileRecord())
 		if err != nil {
 			return nil, err
 		}

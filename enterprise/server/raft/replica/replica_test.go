@@ -112,9 +112,7 @@ func writeMetaRangeDescriptor(t *testing.T, em *entryMaker, r *replica.Replica, 
 func reader(t *testing.T, r *replica.Replica, h *rfpb.Header, fileRecord *sgpb.FileRecord) (io.ReadCloser, error) {
 	fs := filestore.New()
 
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	buf, err := rbuilder.NewBatchBuilder().Add(&rfpb.GetRequest{
@@ -136,9 +134,7 @@ func reader(t *testing.T, r *replica.Replica, h *rfpb.Header, fileRecord *sgpb.F
 
 func writer(t *testing.T, em *entryMaker, r *replica.Replica, h *rfpb.Header, fileRecord *sgpb.FileRecord) interfaces.CommittedWriteCloser {
 	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	writeCloserMetadata := fs.InlineWriter(context.TODO(), fileRecord.GetDigest().GetSizeBytes())
@@ -216,7 +212,6 @@ func openTestReplica(t testing.TB) (*testutil.TestingReplica, *entryMaker) {
 // testRecords returns n records with distinct digests, and their keys, in key
 // order.
 func testRecords(t testing.TB, n int) ([]*sgpb.FileRecord, [][]byte) {
-	fs := filestore.New()
 	records := make([]*sgpb.FileRecord, 0, n)
 	recordKeys := make([][]byte, 0, n)
 	for i := range n {
@@ -229,9 +224,7 @@ func testRecords(t testing.TB, n int) ([]*sgpb.FileRecord, [][]byte) {
 			Digest:         &repb.Digest{Hash: fmt.Sprintf("%064x", i+1), SizeBytes: inlinePayloadSize},
 			DigestFunction: repb.DigestFunction_SHA256,
 		}
-		pk, err := fs.PebbleKey(fr)
-		require.NoError(t, err)
-		kb, err := pk.Bytes(filestore.Version5)
+		kb, err := filestore.RaftKey(fr)
 		require.NoError(t, err)
 		records = append(records, fr)
 		recordKeys = append(recordKeys, kb)
@@ -298,11 +291,7 @@ func (wt *replicaTester) writeRandom(header *rfpb.Header, partition string, size
 }
 
 func (wt *replicaTester) delete(fileRecord *sgpb.FileRecord) {
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(wt.t, err)
-
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(wt.t, err)
 
 	entry := wt.em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{
@@ -377,10 +366,7 @@ func TestDirectWriteRefusesFileRecordKeys(t *testing.T) {
 		Digest:         r.GetDigest(),
 		DigestFunction: repb.DigestFunction_SHA256,
 	}
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
@@ -1818,7 +1804,6 @@ func TestRecoverFromSnapshotMappedRangeLock(t *testing.T) {
 }
 
 func TestReplicaFileWriteDelete(t *testing.T) {
-	fs := filestore.New()
 	repl := testutil.NewTestingReplica(t, 1, 1)
 	require.NotNil(t, repl)
 	t.Cleanup(func() {
@@ -1862,9 +1847,7 @@ func TestReplicaFileWriteDelete(t *testing.T) {
 	// Delete the file twice. The second delete finds nothing, and still
 	// succeeds.
 	for _, wantMissing := range []bool{false, true} {
-		key, err := fs.PebbleKey(fileRecord)
-		require.NoError(t, err)
-		fileMetadataKey, err := key.Bytes(filestore.Version5)
+		fileMetadataKey, err := filestore.RaftKey(fileRecord)
 		require.NoError(t, err)
 
 		entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{
@@ -1969,11 +1952,7 @@ func TestFileWriteAndFind(t *testing.T) {
 		LastAccessUsec:  now,
 	}
 
-	fs := filestore.New()
-
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	// Write the record.
@@ -2035,10 +2014,7 @@ func TestFileFindZeroLengthReportsAbsent(t *testing.T) {
 		LastAccessUsec:  time.Now().UnixMicro(),
 	}
 
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.SetRequest{
@@ -2075,11 +2051,8 @@ func TestFileFindMissingAndInline(t *testing.T) {
 	em := newEntryMaker(t)
 	writeDefaultRangeDescriptor(t, em, repl.Replica)
 
-	fs := filestore.New()
 	fileMetadataKey := func(fileRecord *sgpb.FileRecord) []byte {
-		key, err := fs.PebbleKey(fileRecord)
-		require.NoError(t, err)
-		keyBytes, err := key.Bytes(filestore.Version5)
+		keyBytes, err := filestore.RaftKey(fileRecord)
 		require.NoError(t, err)
 		return keyBytes
 	}
@@ -2159,7 +2132,6 @@ func benchmarkFind(b *testing.B, digestSizeBytes int64, gcs bool, present bool) 
 	em := newEntryMaker(b)
 	writeDefaultRangeDescriptor(b, em, repl.Replica)
 
-	fs := filestore.New()
 	now := time.Now().UnixMicro()
 	batch := rbuilder.NewBatchBuilder()
 	numRecords := 100
@@ -2174,9 +2146,7 @@ func benchmarkFind(b *testing.B, digestSizeBytes int64, gcs bool, present bool) 
 			Digest:         r.GetDigest(),
 			DigestFunction: repb.DigestFunction_SHA256,
 		}
-		key, err := fs.PebbleKey(fileRecord)
-		require.NoError(b, err)
-		fileMetadataKey, err := key.Bytes(filestore.Version5)
+		fileMetadataKey, err := filestore.RaftKey(fileRecord)
 		require.NoError(b, err)
 		batch.Add(&rfpb.FindRequest{Key: fileMetadataKey})
 		if !present {
@@ -3434,10 +3404,7 @@ func TestUpdateATime(t *testing.T) {
 		LastAccessUsec: initialATime,
 	}
 
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	// Write the initial file metadata
@@ -3535,10 +3502,7 @@ func TestUpdateATimeGCSCustomTime(t *testing.T) {
 		LastAccessUsec: int64(1_000_000),
 	}
 
-	fs := filestore.New()
-	key, err := fs.PebbleKey(fileRecord)
-	require.NoError(t, err)
-	fileMetadataKey, err := key.Bytes(filestore.Version5)
+	fileMetadataKey, err := filestore.RaftKey(fileRecord)
 	require.NoError(t, err)
 
 	entry := em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.SetRequest{

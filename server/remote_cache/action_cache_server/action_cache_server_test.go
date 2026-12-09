@@ -22,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgrpc"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
@@ -127,6 +128,32 @@ func TestInlineSingleFile(t *testing.T) {
 			metrics.UsageTracked:        "true",
 		},
 	)))
+}
+
+func TestInlineCompression(t *testing.T) {
+	ctx := context.Background()
+	te := testenv.GetTestEnv(t)
+	recorder := &testgrpc.EncodingRecorder{}
+	clientConn := runACServer(ctx, t, te, grpc.WithStatsHandler(recorder))
+	acClient := repb.NewActionCacheClient(clientConn)
+	bsClient := bspb.NewByteStreamClient(clientConn)
+
+	var outputs []*repb.OutputFile
+	for _, size := range []int{99, 100} {
+		d, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, bytes.Repeat([]byte("a"), size))
+		require.NoError(t, err)
+		outputs = append(outputs, &repb.OutputFile{Path: fmt.Sprint(size), Digest: d})
+	}
+	update(t, ctx, acClient, outputs)
+
+	getWithInlining(t, ctx, acClient, nil, nil)
+	assert.Equal(t, "", recorder.Encoding)
+
+	getWithInlining(t, ctx, acClient, []string{"99"}, nil)
+	assert.Equal(t, "", recorder.Encoding)
+
+	getWithInlining(t, ctx, acClient, []string{"100"}, nil)
+	assert.Equal(t, "zstd", recorder.Encoding)
 }
 
 func TestInlineSingleFileTooLarge(t *testing.T) {
@@ -734,7 +761,7 @@ func TestGetActionResult_EvictedStdoutOrStderr(t *testing.T) {
 	}
 }
 
-func runACServer(ctx context.Context, t *testing.T, env *testenv.TestEnv) *grpc.ClientConn {
+func runACServer(ctx context.Context, t *testing.T, env *testenv.TestEnv, opts ...grpc.DialOption) *grpc.ClientConn {
 	casServer, err := content_addressable_storage_server.NewContentAddressableStorageServer(env)
 	if err != nil {
 		t.Error(err)
@@ -754,7 +781,7 @@ func runACServer(ctx context.Context, t *testing.T, env *testenv.TestEnv) *grpc.
 	bspb.RegisterByteStreamServer(grpcServer, byteStreamServer)
 	go runFunc()
 
-	clientConn, err := testenv.LocalGRPCConn(t, ctx, lis)
+	clientConn, err := testenv.LocalGRPCConn(t, ctx, lis, opts...)
 	if err != nil {
 		t.Error(err)
 	}

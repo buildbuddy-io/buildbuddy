@@ -1727,6 +1727,7 @@ func TestLRU(t *testing.T) {
 		desc                   string
 		maxInlineFileSizeBytes int64
 		digestSize             int64
+		evictionLastWriteSlots int64
 	}{
 		{
 			desc:                   "inline",
@@ -1738,9 +1739,29 @@ func TestLRU(t *testing.T) {
 			maxInlineFileSizeBytes: 1,
 			digestSize:             100,
 		},
+		{
+			desc:                   "inline_eviction_last_writes",
+			maxInlineFileSizeBytes: 1024,
+			digestSize:             100,
+			evictionLastWriteSlots: 1 << 20,
+		},
+		{
+			desc:                   "disk_eviction_last_writes",
+			maxInlineFileSizeBytes: 1,
+			digestSize:             100,
+			evictionLastWriteSlots: 1 << 20,
+		},
+		{
+			// Every write lands in the only slot, so samples are looked up.
+			desc:                   "inline_eviction_last_writes_one_slot",
+			maxInlineFileSizeBytes: 1024,
+			digestSize:             100,
+			evictionLastWriteSlots: 1,
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
+			flags.Set(t, "cache.pebble.eviction_last_write_slots", tc.evictionLastWriteSlots)
 			te := testenv.GetTestEnv(t)
 			te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
 			ctx := getAnonContext(t, te)
@@ -1761,6 +1782,7 @@ func TestLRU(t *testing.T) {
 				SamplesPerBatch:             new(50),
 				SampleBufferSize:            new(10), // Don't allow filling the sample channel with many copies of the same key.
 			}
+			skippedLookups := testutil.ToFloat64(metrics.PebbleCacheEvictionLookups.WithLabelValues(pebble_cache.DefaultPartitionID, pebble_cache.DefaultName, "skipped"))
 			pc, err := pebble_cache.NewPebbleCache(te, opts)
 			require.NoError(t, err)
 			err = pc.Start()
@@ -1860,6 +1882,10 @@ func TestLRU(t *testing.T) {
 			}
 
 			require.Greater(t, evictedCount, 0)
+			if tc.evictionLastWriteSlots > 1 {
+				skipped := testutil.ToFloat64(metrics.PebbleCacheEvictionLookups.WithLabelValues(pebble_cache.DefaultPartitionID, pebble_cache.DefaultName, "skipped")) - skippedLookups
+				require.Positive(t, skipped, "evictions that used the sampled metadata")
+			}
 
 			avgEvictedAgeSeconds := evictedAgeTotal.Seconds() / float64(evictedCount)
 			avgKeptAgeSeconds := keptAgeTotal.Seconds() / float64(keptCount)
@@ -2133,14 +2159,14 @@ func TestUnspecifiedActiveKeyVersion_NewDatabase(t *testing.T) {
 	options := &pebble_cache.Options{RootDirectory: rootDir, MaxSizeBytes: maxSizeBytes}
 
 	// Confirm that a newly-created pebble database with an unspecified key
-	// version is written at version 5.
+	// version is written at the highest available key version.
 	activeKeyVersion := int64(filestore.UnspecifiedKeyVersion)
 	options.ActiveKeyVersion = &activeKeyVersion
 	pc := openPebbleCache(ctx, t, te, options, []string{"remote-instance-name-1"})
 	versionMetadata, err := pc.DatabaseVersionMetadata()
 	require.NoError(t, err)
-	require.Equal(t, int64(filestore.Version5), versionMetadata.MinVersion)
-	require.Equal(t, int64(filestore.Version5), versionMetadata.MaxVersion)
+	require.Equal(t, int64(filestore.MaxKeyVersion)-1, versionMetadata.MinVersion)
+	require.Equal(t, int64(filestore.MaxKeyVersion)-1, versionMetadata.MaxVersion)
 
 	require.NoError(t, pc.Stop())
 }

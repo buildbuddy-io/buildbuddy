@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,9 +13,11 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/mockgcs"
+	"github.com/buildbuddy-io/buildbuddy/server/util/approxlru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lockmap"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
+	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -313,4 +317,284 @@ func BenchmarkSampleGenerator(b *testing.B) {
 		for range e.samples {
 		}
 	})
+}
+
+// nowAfter returns the current time, once it is after t.
+func nowAfter(t time.Time) time.Time {
+	for {
+		if now := time.Now(); now.After(t) {
+			return now
+		}
+	}
+}
+
+// keyInOtherSlot returns a key whose slot in w differs from key's.
+func keyInOtherSlot(w *lastWriteTracker, key string) string {
+	for i := 0; ; i++ {
+		k := fmt.Sprintf("other-%d", i)
+		if w.slot(k) != w.slot(key) {
+			return k
+		}
+	}
+}
+
+func TestLastWrites(t *testing.T) {
+	w := newLastWriteTracker(1000)
+	t0 := nowAfter(w.base)
+	require.Equal(t, keyUntracked, w.check("a", t0), "before begin")
+	w.begin()
+	require.Equal(t, keyUntracked, w.check("a", t0), "before the horizon")
+	require.Equal(t, keyUntracked, w.check("a", time.Time{}))
+
+	t1 := nowAfter(time.Now())
+	require.Equal(t, keyUnchanged, w.check("a", t1))
+	w.add("a")
+	require.Equal(t, keyMayHaveChanged, w.check("a", t1))
+	require.Equal(t, keyUnchanged, w.check(keyInOtherSlot(w, "a"), t1))
+	// A write that finished before the sample's time is in the sample.
+	require.Equal(t, keyUnchanged, w.check("a", nowAfter(time.Now())))
+}
+
+func TestLastWritesStoreMax(t *testing.T) {
+	var s atomic.Int64
+	storeMax(&s, 5)
+	require.EqualValues(t, 5, s.Load())
+	storeMax(&s, 3)
+	require.EqualValues(t, 5, s.Load(), "an earlier time does not hide a later one")
+	storeMax(&s, 8)
+	require.EqualValues(t, 8, s.Load())
+}
+
+// TestLastWritesSharedSlots checks that keys never written look changed
+// about as often as the slots they share were written.
+func TestLastWritesSharedSlots(t *testing.T) {
+	const slots, writes, n = 1000, 100, 100_000
+	w := newLastWriteTracker(slots)
+	w.begin()
+	t0 := nowAfter(time.Now())
+	for i := range writes {
+		w.add(fmt.Sprintf("written%d", i))
+	}
+	changed := 0
+	for i := range n {
+		if w.check(fmt.Sprintf("never%d", i), t0) != keyUnchanged {
+			changed++
+		}
+	}
+	want := 1 - math.Exp(-float64(writes)/slots) // about 9.5%
+	require.InDelta(t, want, float64(changed)/n, 0.03)
+}
+
+func TestWriteRecordingLocker(t *testing.T) {
+	var writes atomic.Pointer[lastWriteTracker]
+	l := &writeRecordingLocker{Locker: lockmap.New[string](), lastWriteTracker: &writes}
+
+	// Without a table, the locker only locks.
+	unlock := l.Lock("before")
+	unlock()
+
+	w := newLastWriteTracker(1 << 20)
+	writes.Store(w)
+	w.begin()
+	t0 := nowAfter(time.Now())
+
+	unlock = l.RLock("read")
+	unlock()
+	require.Equal(t, keyUnchanged, w.check("read", t0), "a read lock records nothing")
+
+	unlock = l.Lock("write")
+	require.Equal(t, keyUnchanged, w.check("write", t0), "recorded on unlock")
+	unlock()
+	require.Equal(t, keyMayHaveChanged, w.check("write", t0))
+
+	// A write that holds the lock while recording stops is still released.
+	unlock = l.Lock("write")
+	writes.Store(nil)
+	unlock()
+	unlock = l.Lock("write")
+	unlock()
+}
+
+// TestRefreshEvictionLastWrites checks that the table follows
+// cache.pebble.eviction_last_write_slots.
+func TestRefreshEvictionLastWrites(t *testing.T) {
+	ctx := t.Context()
+	p := &PebbleCache{name: "refresh_test"}
+
+	p.refreshEvictionLastWrites(ctx)
+	require.Nil(t, p.lastWriteTracker.Load(), "off by default")
+
+	flags.Set(t, "cache.pebble.eviction_last_write_slots", int64(1000))
+	p.refreshEvictionLastWrites(ctx)
+	w := p.lastWriteTracker.Load()
+	require.NotNil(t, w)
+	require.Len(t, w.slots, 1000)
+	require.Equal(t, keyUnchanged, w.check("a", nowAfter(time.Now())), "started")
+	p.refreshEvictionLastWrites(ctx)
+	require.Same(t, w, p.lastWriteTracker.Load(), "kept while the setting is unchanged")
+
+	flags.Set(t, "cache.pebble.eviction_last_write_slots", int64(2000))
+	p.refreshEvictionLastWrites(ctx)
+	w2 := p.lastWriteTracker.Load()
+	require.NotSame(t, w, w2, "a new size starts a new table")
+	require.Len(t, w2.slots, 2000)
+
+	flags.Set(t, "cache.pebble.eviction_last_write_slots", int64(0))
+	p.refreshEvictionLastWrites(ctx)
+	require.Nil(t, p.lastWriteTracker.Load())
+
+	flags.Set(t, "cache.pebble.eviction_last_write_slots", int64(-1))
+	p.refreshEvictionLastWrites(ctx)
+	require.Nil(t, p.lastWriteTracker.Load(), "negative is off")
+}
+
+// TestSamplesKeepMetadataWhileRecording checks that samples carry the
+// metadata the sampler read only while last write times are recorded.
+func TestSamplesKeepMetadataWhileRecording(t *testing.T) {
+	db := newMemDB(t)
+	fileStorer := filestore.New()
+	e := newTestEvictor(t, fileStorer, db)
+	var writes atomic.Pointer[lastWriteTracker]
+	e.lastWritesTracker = &writes
+	_, keyBytes := writeFileMetadata(t, db, fileStorer, fileMetadata(1, true /*=eligible*/))
+
+	sampleFrom := func(validAsOf time.Time) *approxlru.Sample[*evictionKey] {
+		iter, err := db.NewIter(nil)
+		require.NoError(t, err)
+		defer iter.Close()
+		require.True(t, iter.SeekGE(keyBytes))
+		var view sgpb.FileMetadataEvictionView
+		require.NoError(t, view.UnmarshalWire(iter.Value()))
+		timer := e.clock.NewTimer(time.Hour)
+		defer timer.Stop()
+		e.maybeAddToSampleChan(iter, validAsOf, &view, make(chan struct{}), timer)
+		return <-e.samples
+	}
+
+	sample := sampleFrom(time.Now())
+	require.Equal(t, keyBytes, sample.Key.bytes)
+	require.Nil(t, sample.Key.value)
+	require.True(t, sample.Key.validAsOf.IsZero())
+
+	w := newLastWriteTracker(1000)
+	writes.Store(w)
+	w.begin()
+	validAsOf := time.Now()
+	sample = sampleFrom(validAsOf)
+	value, closer, err := db.Get(keyBytes)
+	require.NoError(t, err)
+	defer closer.Close()
+	require.Equal(t, value, sample.Key.value)
+	require.Equal(t, validAsOf, sample.Key.validAsOf)
+}
+
+// TestDoEvictSkipsLookupOfUnchangedKeys checks that doEvict uses the sampled
+// metadata of keys that no write touched since they were sampled, and looks
+// up the others.
+func TestDoEvictSkipsLookupOfUnchangedKeys(t *testing.T) {
+	db := newMemDB(t)
+	fileStorer := filestore.New()
+	e := newTestEvictor(t, fileStorer, db)
+	var writes atomic.Pointer[lastWriteTracker]
+	e.lastWritesTracker = &writes
+	e.locker = &writeRecordingLocker{Locker: e.locker, lastWriteTracker: &writes}
+	beforeTable := time.Now()
+	// Enough slots that the few keys here don't share one.
+	w := newLastWriteTracker(1 << 20)
+	writes.Store(w)
+	w.begin()
+
+	lookups := func(status string) float64 {
+		return testutil.ToFloat64(metrics.PebbleCacheEvictionLookups.WithLabelValues(benchPartitionID, "bench", status))
+	}
+	allLookups := func() []float64 {
+		return []float64{lookups("skipped"), lookups("changed"), lookups("untracked")}
+	}
+	evictions := func() float64 {
+		return testutil.ToFloat64(metrics.DiskCacheNumEvictions.WithLabelValues(benchPartitionID, "bench"))
+	}
+	exists := func(keyBytes []byte) bool {
+		_, closer, err := db.Get(keyBytes)
+		if err == cpebble.ErrNotFound {
+			return false
+		}
+		require.NoError(t, err)
+		closer.Close()
+		return true
+	}
+	// sampleOf reads the key's metadata as the sampler would.
+	sampleOf := func(keyBytes []byte) *approxlru.Sample[*evictionKey] {
+		validAsOf := nowAfter(time.Now())
+		value, closer, err := db.Get(keyBytes)
+		require.NoError(t, err)
+		defer closer.Close()
+		md := &sgpb.FileMetadata{}
+		require.NoError(t, md.UnmarshalVT(value))
+		return &approxlru.Sample[*evictionKey]{
+			Key:       &evictionKey{bytes: keyBytes, value: append([]byte(nil), value...), validAsOf: validAsOf},
+			SizeBytes: md.GetStoredSizeBytes(),
+			Timestamp: time.UnixMicro(md.GetLastAccessUsec()),
+		}
+	}
+
+	// An unchanged key is evicted without a lookup.
+	_, keyBytes := writeFileMetadata(t, db, fileStorer, fileMetadata(1, true /*=eligible*/)) // inline storage
+	sample := sampleOf(keyBytes)
+	skipped, evicted := lookups("skipped"), evictions()
+	e.doEvict(sample)
+	require.Equal(t, skipped+1, lookups("skipped"))
+	require.Equal(t, evicted+1, evictions())
+	require.False(t, exists(keyBytes))
+
+	// A duplicate sample of it is looked up, since the eviction wrote it,
+	// and not found.
+	changed, evicted := lookups("changed"), evictions()
+	e.doEvict(sample)
+	require.Equal(t, changed+1, lookups("changed"))
+	require.Equal(t, evicted, evictions())
+
+	// A key whose atime was updated after it was sampled is looked up and
+	// kept.
+	md := fileMetadata(4, true /*=eligible*/) // inline storage
+	key, keyBytes := writeFileMetadata(t, db, fileStorer, md)
+	sample = sampleOf(keyBytes)
+	unlock := e.locker.Lock(key.LockID())
+	md.LastAccessUsec += 1_000_000
+	writeFileMetadata(t, db, fileStorer, md)
+	unlock()
+	changed, evicted = lookups("changed"), evictions()
+	e.doEvict(sample)
+	require.Equal(t, changed+1, lookups("changed"))
+	require.Equal(t, evicted, evictions())
+	require.True(t, exists(keyBytes))
+
+	// A sample from before the table started is looked up.
+	_, keyBytes = writeFileMetadata(t, db, fileStorer, fileMetadata(7, true /*=eligible*/)) // inline storage
+	sample = sampleOf(keyBytes)
+	sample.Key.validAsOf = beforeTable
+	untracked, evicted := lookups("untracked"), evictions()
+	e.doEvict(sample)
+	require.Equal(t, untracked+1, lookups("untracked"))
+	require.Equal(t, evicted+1, evictions())
+	require.False(t, exists(keyBytes))
+
+	// So is one taken while nothing was recorded.
+	_, keyBytes = writeFileMetadata(t, db, fileStorer, fileMetadata(10, true /*=eligible*/)) // inline storage
+	sample = sampleOf(keyBytes)
+	sample.Key.value = nil
+	before, evicted := allLookups(), evictions()
+	e.doEvict(sample)
+	require.Equal(t, before, allLookups())
+	require.Equal(t, evicted+1, evictions())
+	require.False(t, exists(keyBytes))
+
+	// Once recording stops, every sample is looked up.
+	_, keyBytes = writeFileMetadata(t, db, fileStorer, fileMetadata(13, true /*=eligible*/)) // inline storage
+	sample = sampleOf(keyBytes)
+	writes.Store(nil)
+	before, evicted = allLookups(), evictions()
+	e.doEvict(sample)
+	require.Equal(t, before, allLookups())
+	require.Equal(t, evicted+1, evictions())
+	require.False(t, exists(keyBytes))
 }

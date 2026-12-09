@@ -48,13 +48,12 @@ func newTestRecord(t testing.TB) *testRecord {
 		Isolation: &sgpb.Isolation{
 			CacheType:   rspb.CacheType_CAS,
 			PartitionId: "default",
+			GroupId:     "GR123",
 		},
 		Digest:         r.GetDigest(),
 		DigestFunction: r.GetDigestFunction(),
 	}
-	pk, err := filestore.New().PebbleKey(fr)
-	require.NoError(t, err)
-	key, err := pk.Bytes(filestore.Version5)
+	key, err := filestore.RaftKey(fr)
 	require.NoError(t, err)
 	return &testRecord{key: key, fr: fr}
 }

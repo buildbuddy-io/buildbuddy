@@ -216,7 +216,7 @@ func Validate(d *repb.Digest, digestFunction repb.DigestFunction_Value) error {
 		return status.InvalidArgumentError("Invalid (zero-length) hash")
 	}
 	hash := d.GetHash()
-	if expected := hashLength(digestFunction); len(hash) != expected {
+	if expected := HashLength(digestFunction); len(hash) != expected {
 		return status.InvalidArgumentErrorf("Invalid length hash. Expected len %v for %s function. Got %v",
 			expected, digestFunction.String(), len(hash))
 	}
@@ -408,7 +408,9 @@ func IsEmptyHash(d *repb.Digest, digestFunction repb.DigestFunction_Value) bool 
 	}
 }
 
-func hashLength(digestFunction repb.DigestFunction_Value) int {
+// HashLength returns the length of digestFunction's hashes in hex, or -1 if
+// the function is not supported.
+func HashLength(digestFunction repb.DigestFunction_Value) int {
 	switch digestFunction {
 	case repb.DigestFunction_BLAKE3:
 		return 32 * 2
@@ -538,7 +540,7 @@ func parseResourceName(resourceName string, cacheType rspb.CacheType, resourceTy
 	default:
 		pieceIdx++
 	}
-	if len(hash) != hashLength(digestFunction) {
+	if len(hash) != HashLength(digestFunction) {
 		return nil, "", status.InvalidArgumentErrorf("Unparseable resource name, invalid hash (wrong length): %s", resourceName)
 	}
 	pieceIdx--
@@ -666,8 +668,8 @@ func ParseUserInputDownloadResourceName(s string, defaultDigestFunction repb.Dig
 			return nil, status.InvalidArgumentErrorf("cannot infer digest function from hash length in %q", s)
 		}
 	}
-	// hashLength only knows some functions (e.g. not VSO or SHA256TREE).
-	if want := hashLength(df); want != -1 && len(hash) != want {
+	// HashLength only knows some functions (e.g. not VSO or SHA256TREE).
+	if want := HashLength(df); want != -1 && len(hash) != want {
 		return nil, status.InvalidArgumentErrorf("invalid hash in digest %q: want length %d for %s, got %d", s, want, df, len(hash))
 	}
 	return NewCASResourceName(d, "", df), nil

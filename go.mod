@@ -1,6 +1,6 @@
 module github.com/buildbuddy-io/buildbuddy
 
-go 1.27.4
+go 1.27.5
 
 // Device Manager
 tool gitlab.com/arm-research/smarter/smarter-device-manager

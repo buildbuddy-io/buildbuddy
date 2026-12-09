@@ -2,13 +2,12 @@ package bringup
 
 import (
 	"context"
-	"encoding/hex"
 	"fmt"
 	"maps"
-	"math/big"
 	"net"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -217,15 +216,22 @@ func (cs *ClusterStarter) InitializeClusters() error {
 	return nil
 }
 
+func (cs *ClusterStarter) WaitDone(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-cs.doneSetup:
+		return true
+	}
+}
+
 func (cs *ClusterStarter) Done() bool {
-	done := false
 	select {
 	case <-cs.doneSetup:
-		done = true
+		return true
 	default:
-		done = false
+		return false
 	}
-	return done
 }
 
 // Runs one round of the algorithm that queries gossip for other bringup nodes
@@ -358,49 +364,16 @@ func startShard(ctx context.Context, store IStore, bootstrapInfo *ClusterBootstr
 	return eg.Wait()
 }
 
-var maxHashAsBigInt = big.NewInt(0).SetBytes([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
-
-var minHashAsBigInt = big.NewInt(0).SetBytes([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
-
-// evenlyDividePartitionIntoRanges takes a splitConfig (partition ID and number
-// of ranges) and returns a slice of range descriptors that completely cover that
-// partition:
-// [PT<partition_name>/,
-// PT<partition_name>/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff)
-func evenlyDividePartitionIntoRanges(partition disk.Partition) ([]*rfpb.RangeDescriptor, error) {
-	numRanges := partition.NumRanges
-	if numRanges <= 0 {
-		return nil, status.InvalidArgumentErrorf("NumRanges must be positive, got %d", numRanges)
-	}
-
-	delta := new(big.Int).Sub(maxHashAsBigInt, minHashAsBigInt)
-	interval := new(big.Int).Div(delta, big.NewInt(int64(numRanges)))
-	if interval.Sign() != 1 {
-		return nil, status.FailedPreconditionErrorf("delta (%s) < count (%d)", delta, numRanges)
-	}
-	ranges := make([]*rfpb.RangeDescriptor, 0)
-
-	l := minHashAsBigInt
-	// Append all ranges from start --> first split, first split -
-	// -> 2nd split... nth split.
-	for i := 0; i < numRanges-1; i++ {
-		r := new(big.Int).Add(l, interval)
-		ranges = append(ranges, &rfpb.RangeDescriptor{
-			Start:       []byte(filestore.PartitionDirectoryPrefix + partition.ID + "/" + hex.EncodeToString(l.Bytes())),
-			End:         []byte(filestore.PartitionDirectoryPrefix + partition.ID + "/" + hex.EncodeToString(r.Bytes())),
-			Generation:  1,
-			PartitionId: partition.ID,
-		})
-		l = r
-	}
-	// Append a final range from nth split --> end.
-	ranges = append(ranges, &rfpb.RangeDescriptor{
-		Start:       []byte(filestore.PartitionDirectoryPrefix + partition.ID + "/" + hex.EncodeToString(l.Bytes())),
-		End:         keys.MakeKey([]byte(filestore.PartitionDirectoryPrefix+partition.ID+"/"+hex.EncodeToString(maxHashAsBigInt.Bytes())), keys.MaxByte),
+// partitionRange returns the one range that a new partition starts with. Its
+// end sorts after every raft key of the partition.
+func partitionRange(partitionID string) *rfpb.RangeDescriptor {
+	start := filestore.PartitionDirectoryPrefix + partitionID + "/"
+	return &rfpb.RangeDescriptor{
+		Start:       []byte(start),
+		End:         keys.MakeKey([]byte(start+strings.Repeat("f", 64)), keys.MaxByte),
 		Generation:  1,
-		PartitionId: partition.ID,
-	})
-	return ranges, nil
+		PartitionId: partitionID,
+	}
 }
 
 // InitializeShardsForMetaRange starts the shards for meta range and also writes
@@ -461,11 +434,8 @@ func InitializeShardsForMetaRange(ctx context.Context, session *client.Session, 
 	return nil
 }
 
-// InitializeShardsForPartition starts the shards for a partition and also writes
-// the range descriptor into both local range and meta range.
-// Note: since we are writing the range descriptors in a transaction, it might
-// have performance issues when we try to initialize tons of range descriptors at
-// once.
+// InitializeShardsForPartition starts the shard for a partition's one range and
+// writes the range descriptor into both the local range and the meta range.
 func InitializeShardsForPartition(ctx context.Context, store IStore, nodeGrpcAddrs map[string]string, partition disk.Partition) (returnedErr error) {
 	defer func() {
 		metrics.RaftPartitionOperations.With(prometheus.Labels{
@@ -474,17 +444,8 @@ func InitializeShardsForPartition(ctx context.Context, store IStore, nodeGrpcAdd
 			metrics.StatusHumanReadableLabel: status.MetricsLabel(returnedErr),
 		}).Inc()
 	}()
-	if partition.NumRanges > 10 {
-		return status.FailedPreconditionErrorf("NumRanges is set to %d (>10) for partition %s", partition.NumRanges, partition.ID)
-	}
-	ranges, err := evenlyDividePartitionIntoRanges(partition)
-	if err != nil {
-		return err
-	}
-	log.Info("The following partitions will be configured:")
-	for i, rd := range ranges {
-		log.Infof("%d [%q, %q)", i, rd.GetStart(), rd.GetEnd())
-	}
+	rd := partitionRange(partition.ID)
+	log.Infof("Partition %q will be configured with the range [%q, %q)", partition.ID, rd.GetStart(), rd.GetEnd())
 
 	// Make sure the meta range is set up.
 	retrier := retry.DefaultWithContext(ctx)
@@ -512,16 +473,15 @@ func InitializeShardsForPartition(ctx context.Context, store IStore, nodeGrpcAdd
 	} else if !status.IsNotFoundError(err) {
 		return status.WrapErrorf(err, "failed to read partition %s from meta range", partition.ID)
 	} else {
-		rangeIDs, err := store.ReserveRangeIDs(ctx, len(ranges))
+		rangeIDs, err := store.ReserveRangeIDs(ctx, 1)
 		if err != nil {
 			return err
 		}
 		pd = &rfpb.PartitionDescriptor{
-			Id:               partition.ID,
-			InitialNumRanges: int64(partition.NumRanges),
-			FirstRangeId:     rangeIDs[0],
-			State:            rfpb.PartitionDescriptor_INITIALIZING,
-			Generation:       1,
+			Id:           partition.ID,
+			FirstRangeId: rangeIDs[0],
+			State:        rfpb.PartitionDescriptor_INITIALIZING,
+			Generation:   1,
 		}
 		shouldWritePD = true
 	}
@@ -538,7 +498,6 @@ func InitializeShardsForPartition(ctx context.Context, store IStore, nodeGrpcAdd
 		}
 	}
 
-	eg := &errgroup.Group{}
 	tx := rbuilder.NewTxn()
 	metaRangeBatch := rbuilder.NewBatchBuilder()
 
@@ -555,64 +514,55 @@ func InitializeShardsForPartition(ctx context.Context, store IStore, nodeGrpcAdd
 		},
 		ExpectedValue: pdBuf,
 	})
-	for i, rd := range ranges {
-		rangeID := pd.GetFirstRangeId() + uint64(i)
-		bootstrapInfo := MakeBootstrapInfo(rangeID, uint64(constants.InitialReplicaID), nodeGrpcAddrs)
-		rd.Replicas = bootstrapInfo.Replicas
-		rd.RangeId = rangeID
 
-		eg.Go(func() error {
-			if err := startShard(ctx, store, bootstrapInfo); err != nil {
-				return err
-			}
-			log.Debugf("Cluster %d started on: %+v", rangeID, bootstrapInfo)
-			return nil
-		})
-		rdBuf, err := proto.Marshal(rd)
-		if err != nil {
-			return err
-		}
-		batch := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
-			Kv: &rfpb.KV{
-				Key:   constants.LocalRangeKey,
-				Value: rdBuf,
-			},
-		})
-		batch = batch.Add(&rfpb.DirectWriteRequest{
-			Kv: &rfpb.KV{
-				Key:   constants.ClusterSetupTimeKey,
-				Value: []byte(fmt.Sprintf("%d", time.Now().UnixNano())),
-			},
-		})
-		stmt := tx.AddStatement()
-		stmt.SetRangeDescriptor(rd).SetBatch(batch)
-		// The range descriptor is a new one.
-		stmt.SetRangeValidationRequired(false)
-
-		metaRangeBatch = metaRangeBatch.Add(&rfpb.IncrementRequest{
-			Key:   keys.MakeKey(constants.LastReplicaIDKeyPrefix, []byte(fmt.Sprintf("%d", rangeID))),
-			Delta: uint64(len(bootstrapInfo.Replicas)),
-		})
-		metaRangeBatch = metaRangeBatch.Add(&rfpb.DirectWriteRequest{
-			Kv: &rfpb.KV{
-				Key:   keys.RangeMetaKey(rd.GetEnd()),
-				Value: rdBuf,
-			},
-		})
-	}
-	if err := eg.Wait(); err != nil {
+	rangeID := pd.GetFirstRangeId()
+	bootstrapInfo := MakeBootstrapInfo(rangeID, uint64(constants.InitialReplicaID), nodeGrpcAddrs)
+	rd.Replicas = bootstrapInfo.Replicas
+	rd.RangeId = rangeID
+	if err := startShard(ctx, store, bootstrapInfo); err != nil {
 		return err
 	}
+	log.Debugf("Cluster %d started on: %+v", rangeID, bootstrapInfo)
 
-	log.Debugf("Attempting to start %d cluster with starting range_id=%d on: %+v", len(ranges), pd.GetFirstRangeId(), nodeGrpcAddrs)
-
+	rdBuf, err := proto.Marshal(rd)
+	if err != nil {
+		return err
+	}
+	batch := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+		Kv: &rfpb.KV{
+			Key:   constants.LocalRangeKey,
+			Value: rdBuf,
+		},
+	})
+	batch = batch.Add(&rfpb.DirectWriteRequest{
+		Kv: &rfpb.KV{
+			Key:   constants.ClusterSetupTimeKey,
+			Value: []byte(fmt.Sprintf("%d", time.Now().UnixNano())),
+		},
+	})
 	stmt := tx.AddStatement()
+	stmt.SetRangeDescriptor(rd).SetBatch(batch)
+	// The range descriptor is a new one.
+	stmt.SetRangeValidationRequired(false)
+
+	metaRangeBatch = metaRangeBatch.Add(&rfpb.IncrementRequest{
+		Key:   keys.MakeKey(constants.LastReplicaIDKeyPrefix, []byte(fmt.Sprintf("%d", rangeID))),
+		Delta: uint64(len(bootstrapInfo.Replicas)),
+	})
+	metaRangeBatch = metaRangeBatch.Add(&rfpb.DirectWriteRequest{
+		Kv: &rfpb.KV{
+			Key:   keys.RangeMetaKey(rd.GetEnd()),
+			Value: rdBuf,
+		},
+	})
+
+	stmt = tx.AddStatement()
 	stmt.SetRangeDescriptor(mrd).SetBatch(metaRangeBatch)
 	stmt.SetRangeValidationRequired(true)
 
 	err = store.TxnCoordinator().RunTxn(ctx, tx)
 	if err != nil {
-		return status.WrapErrorf(err, "failed to run txn to start %d shards with starting range_id=%d", len(ranges), pd.GetFirstRangeId())
+		return status.WrapErrorf(err, "failed to run txn to start the shard with range_id=%d", rangeID)
 	}
 	return nil
 }

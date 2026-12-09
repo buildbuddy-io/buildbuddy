@@ -17,7 +17,9 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/rpc/interceptors"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgrpc"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testusage"
+	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/random"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
@@ -46,7 +48,7 @@ func runACServer(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticat
 	return repb.NewActionCacheClient(conn)
 }
 
-func runACProxy(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticator, client repb.ActionCacheClient) repb.ActionCacheClient {
+func runACProxy(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticator, client repb.ActionCacheClient, opts ...grpc.DialOption) repb.ActionCacheClient {
 	env := testenv.GetTestEnv(t)
 	env.SetAuthenticator(ta)
 	env.SetActionCacheClient(client)
@@ -57,7 +59,7 @@ func runACProxy(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticato
 	grpcServer, runFunc, lis := testenv.RegisterLocalGRPCServer(t, env)
 	repb.RegisterActionCacheServer(grpcServer, proxyServer)
 	go runFunc()
-	conn, err := testenv.LocalGRPCConn(t, ctx, lis)
+	conn, err := testenv.LocalGRPCConn(t, ctx, lis, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 	return repb.NewActionCacheClient(conn)
@@ -197,6 +199,53 @@ func get(ctx context.Context, client repb.ActionCacheClient, digest *repb.Digest
 	resp, err := client.GetActionResult(ctx, req)
 	require.NoError(t, err)
 	return resp
+}
+
+func TestActionCacheProxy_CompressesInlinedOutputs(t *testing.T) {
+	flags.Set(t, "cache_proxy.cache_action_results", false)
+	ctx := context.Background()
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers())
+
+	// Run the app and record the encoding of its responses to the proxy.
+	appEnv := testenv.GetTestEnv(t)
+	appEnv.SetAuthenticator(ta)
+	acServer, err := action_cache_server.NewActionCacheServer(appEnv)
+	require.NoError(t, err)
+	grpcServer, runFunc, lis := testenv.RegisterLocalGRPCServer(t, appEnv)
+	repb.RegisterActionCacheServer(grpcServer, acServer)
+	go runFunc()
+	fromApp := &testgrpc.EncodingRecorder{}
+	conn, err := testenv.LocalGRPCConn(t, ctx, lis, grpc.WithStatsHandler(fromApp))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+
+	fromProxy := &testgrpc.EncodingRecorder{}
+	proxy := runACProxy(ctx, t, ta, repb.NewActionCacheClient(conn), grpc.WithStatsHandler(fromProxy))
+
+	contents := bytes.Repeat([]byte("a"), 1000)
+	d, err := digest.Compute(bytes.NewReader(contents), repb.DigestFunction_SHA256)
+	require.NoError(t, err)
+	rn := digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256)
+	cacheCtx, err := prefix.AttachUserPrefixToContext(ctx, ta)
+	require.NoError(t, err)
+	require.NoError(t, appEnv.GetCache().Set(cacheCtx, rn.ToProto(), contents))
+	actionDigest := &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1024}
+	_, err = proxy.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{
+		ActionDigest:   actionDigest,
+		DigestFunction: repb.DigestFunction_SHA256,
+		ActionResult:   &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "out", Digest: d}}},
+	})
+	require.NoError(t, err)
+
+	rsp, err := proxy.GetActionResult(ctx, &repb.GetActionResultRequest{
+		ActionDigest:      actionDigest,
+		DigestFunction:    repb.DigestFunction_SHA256,
+		InlineOutputFiles: []string{"out"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, contents, rsp.GetOutputFiles()[0].GetContents())
+	require.Equal(t, "zstd", fromApp.Encoding)
+	require.Equal(t, "zstd", fromProxy.Encoding)
 }
 
 func TestActionCacheProxy(t *testing.T) {

@@ -208,10 +208,15 @@ func (sm *Replica) Usage() (*rfpb.ReplicaUsage, error) {
 		return nil, err
 	}
 	ru.EstimatedDiskBytesUsed = int64(sizeBytes)
-	ru.ReadQps = int64(sm.readQPS.Get())
-	ru.RaftProposeQps = int64(sm.raftProposeQPS.Get())
+	ru.ReadQps, ru.RaftProposeQps = sm.QPS()
 
 	return ru, nil
+}
+
+// QPS returns the replica's rates of read requests and of applied raft
+// entries.
+func (sm *Replica) QPS() (read, raftPropose int64) {
+	return int64(sm.readQPS.Get()), int64(sm.raftProposeQPS.Get())
 }
 
 func (sm *Replica) name() string {
@@ -1170,9 +1175,8 @@ func (sm *Replica) scan(db ReplicaReader, req *rfpb.ScanRequest) (*rfpb.ScanResp
 }
 
 func (sm *Replica) get(db ReplicaReader, req *rfpb.GetRequest) (*rfpb.GetResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
@@ -1275,9 +1279,8 @@ func DeleteRangeDataAndAtimeIndexEntries(db pebble.IPebbleDB, start, end []byte,
 }
 
 func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 	// Check that value is non-nil.
@@ -1328,9 +1331,8 @@ func (sm *Replica) set(wb pebble.Batch, req *rfpb.SetRequest) (*rfpb.SetResponse
 }
 
 func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.DeleteResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 	if err := sm.checkKeyInRange(req.GetKey()); err != nil {
@@ -1362,9 +1364,8 @@ func (sm *Replica) delete(wb pebble.Batch, req *rfpb.DeleteRequest) (*rfpb.Delet
 }
 
 func (sm *Replica) find(db ReplicaReader, req *rfpb.FindRequest) (*rfpb.FindResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
@@ -1402,9 +1403,8 @@ func (sm *Replica) find(db ReplicaReader, req *rfpb.FindRequest) (*rfpb.FindResp
 }
 
 func (sm *Replica) updateAtime(wb pebble.Batch, req *rfpb.UpdateAtimeRequest) (*rfpb.UpdateAtimeResponse, error) {
-	// Check that key is a valid PebbleKey.
-	var pk filestore.PebbleKey
-	if _, err := pk.FromBytes(req.GetKey()); err != nil {
+	// Check that key is a valid raft key.
+	if _, err := filestore.ParseRaftKey(req.GetKey()); err != nil {
 		return nil, err
 	}
 
