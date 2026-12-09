@@ -83,7 +83,7 @@ var (
 	enableDriver                  = flag.Bool("cache.raft.enable_driver", true, "If true, enable placement driver")
 	enableTxnCleanup              = flag.Bool("cache.raft.enable_txn_cleanup", true, "If true, clean up stuck transactions periodically")
 	enableRegistryPreload         = flag.Bool("cache.raft.enable_registry_preload", false, "If true, preload the registry on start-up")
-	enableAutoRatchet             = flag.Bool("cache.raft.enable_auto_ratchet", false, "If true, automatically upgrade on-disk format to the version set by cache.raft.auto_ratchet_format_major_version.")
+	enableAutoRatchet             = flag.Bool("cache.raft.enable_auto_ratchet", true, "If true, automatically upgrade on-disk format to the version set by cache.raft.auto_ratchet_format_major_version.")
 	autoRatchetFormatMajorVersion = flag.Uint64("cache.raft.auto_ratchet_format_major_version", uint64(pebble.FormatVirtualSSTables), "The pebble format major version to upgrade to when cache.raft.enable_auto_ratchet is set. The default, 16 (FormatVirtualSSTables), is the newest format pebble v1 can open. Upgrades cannot be undone, and versions above 16 prevent rolling back to a pebble v1 binary.")
 	blockCacheSizeBytes           = flag.Int64("cache.raft.block_cache_size_bytes", 1e9, "How much ram to give the block cache")
 	dragonboatBlockCacheSizeBytes = flag.Uint64("cache.raft.dragonboat_block_cache_size_bytes", 1e9, "How much ram to give the block cache in dragonboat")

@@ -27,6 +27,9 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
+	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/open-feature/go-sdk/openfeature/memprovider"
 	"github.com/stretchr/testify/require"
@@ -1739,6 +1742,53 @@ func TestValidateCacheConfig(t *testing.T) {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRegister_PebbleAutoRatchet(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		enableAutoRatchet *bool
+		wantRatcheted     bool
+	}{
+		{name: "unset", enableAutoRatchet: nil, wantRatcheted: true},
+		{name: "enabled", enableAutoRatchet: new(true), wantRatcheted: true},
+		{name: "disabled", enableAutoRatchet: new(false), wantRatcheted: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := getTestEnv(t, emptyUserMap)
+			srcDir := testfs.MakeTempDir(t)
+			destDir := testfs.MakeTempDir(t)
+			pebbleConfig := func(rootDir string) *cache_config.CacheConfig {
+				return &cache_config.CacheConfig{
+					PebbleConfig: &cache_config.PebbleCacheConfig{
+						RootDirectory:     rootDir,
+						MaxSizeBytes:      1_000_000_000,
+						EnableAutoRatchet: tc.enableAutoRatchet,
+					},
+				}
+			}
+			flags.Set(t, "cache.migration", cache_config.MigrationConfig{
+				Src:  pebbleConfig(srcDir),
+				Dest: pebbleConfig(destDir),
+			})
+
+			require.NoError(t, migration_cache.Register(te))
+			// Close the DBs before inspecting them.
+			te.GetHealthChecker().Shutdown()
+			te.GetHealthChecker().WaitForGracefulShutdown()
+
+			for _, dir := range []string{srcDir, destDir} {
+				desc, err := pebble.Peek(dir, vfs.Default)
+				require.NoError(t, err)
+				require.True(t, desc.Exists)
+				if tc.wantRatcheted {
+					require.Equal(t, pebble.FormatVirtualSSTables, desc.FormatMajorVersion)
+				} else {
+					require.Less(t, desc.FormatMajorVersion, pebble.FormatVirtualSSTables)
+				}
 			}
 		})
 	}
