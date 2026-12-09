@@ -2444,7 +2444,6 @@ func TestTimeout(t *testing.T) {
 }
 
 func TestBazelLock(t *testing.T) {
-	wsPath := testfs.MakeTempDir(t)
 	repoPath, _ := makeGitRepo(t, map[string]string{
 		"BUILD": `load("@rules_shell//shell:sh_test.bzl", "sh_test")
 sh_test(name = "sleep_test", srcs = ["sleep_test.sh"], tags = ["no-sandbox"])`,
@@ -2457,11 +2456,13 @@ actions:
           # Run bazel in the background so it hogs the workspace lock.
           bazel test :all --test_env=TEST_STARTED="$PWD/.test_started" &
           while ! [[ -e .test_started ]]; do sleep 0.01; done
+  - name: ReleaseBazelLock
+    steps:
+      - run: bazel info workspace
 `,
 	})
 	baselineRunnerFlags := []string{
 		"--workflow_id=test-workflow",
-		"--action_name=HogBazelLock",
 		"--trigger_event=manual_dispatch",
 		"--pushed_repo_url=file://" + repoPath,
 		"--pushed_branch=master",
@@ -2471,10 +2472,22 @@ actions:
 	app := buildbuddy.Run(t)
 	baselineRunnerFlags = append(baselineRunnerFlags, app.BESBazelFlags()...)
 
-	runnerFlags := baselineRunnerFlags
-
-	result := invokeRunner(t, runnerFlags, []string{}, wsPath)
-	assert.True(t, result.DoNotRecycle, "bazel should still hold workspace lock")
+	t.Run("busy lock skips Git cleanup", func(t *testing.T) {
+		runnerFlags := append([]string{"--action_name=HogBazelLock"}, baselineRunnerFlags...)
+		result := invokeRunner(t, runnerFlags, nil, testfs.MakeTempDir(t))
+		require.Zero(t, result.ExitCode)
+		assert.Contains(t, result.Output, "bazel workspace lock check failed")
+		assert.True(t, result.DoNotRecycle, "bazel should still hold workspace lock")
+		assert.NotContains(t, result.Output, " gc --auto")
+	})
+	t.Run("free lock allows Git cleanup", func(t *testing.T) {
+		runnerFlags := append([]string{"--action_name=ReleaseBazelLock"}, baselineRunnerFlags...)
+		result := invokeRunner(t, runnerFlags, nil, testfs.MakeTempDir(t))
+		checkRunnerResult(t, result)
+		assert.Contains(t, result.Output, "Checking Bazel workspace lock")
+		assert.Contains(t, result.Output, " gc --auto")
+		assert.Contains(t, result.Output, "Git maintenance cleaned")
+	})
 }
 
 func TestRedactsLogs(t *testing.T) {

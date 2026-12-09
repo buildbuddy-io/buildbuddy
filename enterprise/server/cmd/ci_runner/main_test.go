@@ -201,42 +201,37 @@ func requireGitPackCount(t *testing.T, repoDir string, want int) {
 	require.Len(t, packs, want)
 }
 
-func TestPrepareRunnerForNextInvocationSkipsGitGCWhenBazelIsBusy(t *testing.T) {
+func TestPrepareRunnerForNextInvocationRejectsInvalidBazelStartupOptions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Bazel lock probe fixture uses an executable shell script")
 	}
-	ws, repoDir := newGitMaintenanceTestWorkspace(t)
-	testshell.Run(t, repoDir, "git config --unset gc.auto")
+	rootDir := t.TempDir()
+	repoDir := filepath.Join(rootDir, repoDirName)
+	require.NoError(t, os.Mkdir(repoDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "MODULE.bazel"), nil, 0644))
+	require.NoError(t, os.Mkdir(filepath.Join(rootDir, outputBaseDirName), 0755))
+	t.Chdir(repoDir)
+
 	flags.Set(t, "serialized_action", base64.StdEncoding.EncodeToString([]byte("name: test")))
 	flags.Set(t, "skip_auto_checkout", false)
-	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "MODULE.bazel"), nil, 0644))
-	require.NoError(t, os.Mkdir(filepath.Join(ws.rootDir, outputBaseDirName), 0755))
-	bazelPath := filepath.Join(ws.rootDir, "bazel")
+	bazelPath := filepath.Join(rootDir, "bazel")
+	probe := "#!/bin/sh\n[ \"$*\" = '--noblock_for_lock info workspace' ]\n"
+	require.NoError(t, os.WriteFile(bazelPath, []byte(probe), 0755))
 	flags.Set(t, "bazel_command", bazelPath)
-	probe := "#!/bin/sh\n[ \"$*\" = '--noblock_for_lock info workspace' ] || exit 99\n"
-	require.NoError(t, os.WriteFile(bazelPath, []byte(probe+"echo 'workspace lock held' >&2\nexit 1\n"), 0755))
 	var output bytes.Buffer
-	ws.log.log.writer = &output
-	marker := filepath.Join(ws.rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE")
+	invocationLog := newInvocationLog(nil)
+	invocationLog.writer = &output
+	ws := &workspace{rootDir: rootDir, log: &buildEventReporter{log: invocationLog}}
 
-	ws.prepareRunnerForNextInvocation(t.Context(), ws.rootDir)
-	require.Contains(t, output.String(), "workspace lock held")
-	require.FileExists(t, marker)
-	requireGitPackCount(t, repoDir, 2)
-
-	require.NoError(t, os.Remove(marker))
-	require.NoError(t, os.WriteFile(bazelPath, []byte(probe+"exit 0\n"), 0755))
-	startupOptions := filepath.Join(ws.rootDir, lastStartupOptionsFile)
+	// The probe can succeed, but it must not fall back to probing without
+	// startup options when the saved options are unreadable.
+	require.NoError(t, ws.checkBazelWorkspaceLock(t.Context()))
+	startupOptions := filepath.Join(rootDir, lastStartupOptionsFile)
 	require.NoError(t, os.WriteFile(startupOptions, []byte("[\"--bazelrc\""), 0644))
-	ws.prepareRunnerForNextInvocation(t.Context(), ws.rootDir)
-	require.Contains(t, output.String(), "read Bazel startup options")
-	require.FileExists(t, marker)
-	requireGitPackCount(t, repoDir, 2)
 
-	require.NoError(t, os.Remove(marker))
-	require.NoError(t, os.Remove(startupOptions))
-	ws.prepareRunnerForNextInvocation(t.Context(), ws.rootDir)
-	requireGitPackCount(t, repoDir, 1)
+	ws.prepareRunnerForNextInvocation(t.Context(), rootDir)
+	require.Contains(t, output.String(), "read Bazel startup options")
+	require.FileExists(t, filepath.Join(rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE"))
 }
 
 func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
