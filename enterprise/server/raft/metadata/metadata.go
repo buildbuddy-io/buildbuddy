@@ -146,7 +146,6 @@ func NewFromFlags(env *real_environment.RealEnv) (*Server, error) {
 		partitionSet.Add(p.ID)
 		if p.ID == constants.DefaultPartitionID {
 			haveDefault = true
-			break
 		}
 	}
 	if !haveDefault {
