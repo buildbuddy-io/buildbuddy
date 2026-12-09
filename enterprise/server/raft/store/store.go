@@ -239,6 +239,11 @@ func getPebbleOptions(mc *pebble.MetricsCollector) *pebble.Options {
 			DiskSlow:        mc.DiskSlow,
 		},
 	}
+	// Bloom filters let a lookup skip a table that does not have the key
+	// without reading a data block. The other levels inherit this policy.
+	// A Get does not use the last level's filters; only a prefix seek with
+	// IterOptions.UseL6Filters does.
+	pebbleOpts.Levels[0].FilterPolicy = pebble.BloomFilterPolicy(10)
 	if *blockCacheSizeBytes > 0 {
 		c := pebble.NewCache(*blockCacheSizeBytes)
 		pebbleOpts.Cache = c
