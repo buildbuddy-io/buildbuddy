@@ -216,15 +216,22 @@ func (cs *ClusterStarter) InitializeClusters() error {
 	return nil
 }
 
+func (cs *ClusterStarter) WaitDone(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-cs.doneSetup:
+		return true
+	}
+}
+
 func (cs *ClusterStarter) Done() bool {
-	done := false
 	select {
 	case <-cs.doneSetup:
-		done = true
+		return true
 	default:
-		done = false
+		return false
 	}
-	return done
 }
 
 // Runs one round of the algorithm that queries gossip for other bringup nodes
