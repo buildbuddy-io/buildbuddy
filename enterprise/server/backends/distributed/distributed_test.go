@@ -2505,7 +2505,12 @@ func TestLookasideWithMultipleShards(t *testing.T) {
 	require.Equal(t, opsBefore, len(memoryCache.ops))
 
 	require.NoError(t, dc.Delete(ctx, rns[0]))
-	require.Equal(t, len(rns)-1, dc.lookaside.Len())
+	deleted, ok := dc.lookasideKey(ctx, rns[0])
+	require.True(t, ok)
+	require.False(t, dc.lookaside.Contains(deleted))
+	kept, ok := dc.lookasideKey(ctx, rns[1])
+	require.True(t, ok)
+	require.True(t, dc.lookaside.Contains(kept))
 }
 
 func TestGetMultiLookaside(t *testing.T) {

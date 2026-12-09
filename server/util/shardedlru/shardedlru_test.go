@@ -2,6 +2,7 @@ package shardedlru_test
 
 import (
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -33,7 +34,6 @@ func TestRouting(t *testing.T) {
 	for i := range n {
 		require.True(t, l.Add(fmt.Sprintf("k%d", i), "v"))
 	}
-	require.Equal(t, n, l.Len())
 	for i := range n {
 		k := fmt.Sprintf("k%d", i)
 		require.True(t, l.Contains(k))
@@ -48,7 +48,7 @@ func TestRouting(t *testing.T) {
 		_, ok := l.Get(k)
 		require.False(t, ok)
 	}
-	require.Equal(t, 0, l.Len())
+	require.Equal(t, int64(0), l.Size())
 }
 
 func TestSizeNeverExceedsBudget(t *testing.T) {
@@ -71,7 +71,7 @@ func TestNewFailsWhenShardSizeIsZero(t *testing.T) {
 // Mostly reads with some writes, roughly the lookaside's mix. Run with
 // -test.cpu to see how contention scales with parallelism.
 func BenchmarkGetAdd(b *testing.B) {
-	const numKeys = 100_000
+	const numKeys = 2_000_000
 	keys := make([]string, numKeys)
 	for i := range keys {
 		// Shaped like lookaside keys: partition/blobs/<sha256>/<size>.
@@ -81,6 +81,9 @@ func BenchmarkGetAdd(b *testing.B) {
 		for _, k := range keys {
 			l.Add(k, k)
 		}
+		// Collect the previous variant's LRU so its GC doesn't land in this
+		// variant's timing.
+		runtime.GC()
 		var seed atomic.Int64
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {

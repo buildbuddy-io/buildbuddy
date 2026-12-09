@@ -53,12 +53,3 @@ func (s *LRU[V]) Size() int64 {
 	}
 	return n
 }
-
-// Len returns the total number of items across all shards.
-func (s *LRU[V]) Len() int {
-	var n int
-	for _, l := range s.shards {
-		n += l.Len()
-	}
-	return n
-}
