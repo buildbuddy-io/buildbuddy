@@ -91,6 +91,15 @@ type ContentAddressableStorageServer struct {
 
 	// Tree cache pointers this app recently missed on.
 	walked *rotatingbloom.Filter
+
+	treeCacheWritesDone func()
+}
+
+// SetTreeCacheWritesDoneHook sets a function that each GetTree calls once its
+// background tree cache writes have finished, even if it wrote nothing. For
+// tests.
+func (s *ContentAddressableStorageServer) SetTreeCacheWritesDoneHook(done func()) {
+	s.treeCacheWritesDone = done
 }
 
 func Register(env *real_environment.RealEnv) error {
@@ -1079,6 +1088,9 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		go func() {
 			cacheEG.Wait()
 			cacheCancel()
+			if s.treeCacheWritesDone != nil {
+				s.treeCacheWritesDone()
+			}
 		}()
 	}()
 

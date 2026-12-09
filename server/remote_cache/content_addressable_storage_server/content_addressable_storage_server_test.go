@@ -58,10 +58,13 @@ import (
 	gstatus "google.golang.org/grpc/status"
 )
 
-func runCASServer(ctx context.Context, t *testing.T, env *testenv.TestEnv) *grpc.ClientConn {
+func runCASServer(ctx context.Context, t *testing.T, env *testenv.TestEnv, configure ...func(*content_addressable_storage_server.ContentAddressableStorageServer)) *grpc.ClientConn {
 	casServer, err := content_addressable_storage_server.NewContentAddressableStorageServer(env)
 	if err != nil {
 		t.Error(err)
+	}
+	for _, c := range configure {
+		c(casServer)
 	}
 	byteStreamServer, err := byte_stream_server.NewByteStreamServer(env)
 	if err != nil {
@@ -2378,6 +2381,18 @@ type dedupeSpy struct {
 	// multiGets counts GetMulti calls, which GetTree makes to fetch the
 	// directories under each node it doesn't find in the tree cache.
 	multiGets int
+	// walksDone counts GetTree calls whose tree cache writes have finished.
+	walksDone int
+}
+
+// waitForWalks waits until n GetTree calls have finished their tree cache
+// writes, so that the absence of a write can be asserted.
+func (c *dedupeSpy) waitForWalks(t *testing.T, n int) {
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.walksDone >= n
+	}, 30*time.Second, 10*time.Millisecond)
 }
 
 func (c *dedupeSpy) GetMulti(ctx context.Context, resources []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
@@ -2453,7 +2468,13 @@ func newTreeCacheSpyServerWithEnv(t *testing.T, te *testenv.TestEnv) (context.Co
 	require.NoError(t, err)
 	spy := &dedupeSpy{Cache: mc, blobs: map[string][]byte{}}
 	te.SetCache(spy)
-	clientConn := runCASServer(ctx, t, te)
+	clientConn := runCASServer(ctx, t, te, func(s *content_addressable_storage_server.ContentAddressableStorageServer) {
+		s.SetTreeCacheWritesDoneHook(func() {
+			spy.mu.Lock()
+			spy.walksDone++
+			spy.mu.Unlock()
+		})
+	})
 	return ctx, spy, bspb.NewByteStreamClient(clientConn), repb.NewContentAddressableStorageClient(clientConn)
 }
 
@@ -2505,6 +2526,7 @@ func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
 	root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
 
 	want := readTreeHashes(ctx, t, casClient, root)
+	spy.waitForWalks(t, 1)
 	assert.Equal(t, 0, spy.pointerCount(), "the first walk writes nothing")
 
 	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, root))
@@ -2518,6 +2540,7 @@ func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
 	fetchesBefore := spy.getMultiCalls()
 	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, root))
 	assert.Equal(t, 1, spy.getMultiCalls()-fetchesBefore)
+	spy.waitForWalks(t, 3)
 	assert.Equal(t, 1, spy.pointerCount(), "only the highest directory is written")
 }
 
@@ -2528,6 +2551,7 @@ func TestGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) {
 
 	root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
 	readTreeHashes(ctx, t, casClient, root)
+	spy.waitForWalks(t, 1)
 	assert.Equal(t, 0, spy.pointerCount())
 }
 
@@ -2546,6 +2570,7 @@ func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
 		root := uploadDirOf(ctx, t, bsClient, dirNode("n", chainOf(ctx, t, bsClient, 4)))
 		readTreeHashes(ctx, t, casClient, root)
 	}
+	spy.waitForWalks(t, 2)
 	assert.Equal(t, 0, spy.pointerCount())
 }
 
@@ -2625,9 +2650,7 @@ func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
 			readTreeHashes(ctx, t, casClient, root)
 			clock.Advance(tc.sinceWalk)
 			readTreeHashes(ctx, t, casClient, root)
-			if tc.wantWrite {
-				spy.treeCaches(t, 1)
-			}
+			spy.waitForWalks(t, 2)
 			assert.Equal(t, boolToInt(tc.wantWrite), spy.pointerCount())
 		})
 	}
