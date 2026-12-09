@@ -66,7 +66,6 @@ var (
 
 	treeCacheSeed                      = flag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
 	treeCacheAdmitOnSecondWalk         = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within 30 to 90 minutes), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
-	treeCacheDedupeEntries             = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
 	treeCachePointerNearestReplicaOnly = expflag.Bool("cache.tree_cache_pointer_nearest_replica_only", false, "If true, tree cache pointer lookups ask only the nearest replica, so a pointer held only by a farther replica reads as a miss.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
@@ -622,16 +621,14 @@ func makeTreeCacheDigest(digestFunction repb.DigestFunction_Value, buf []byte) (
 	return digest.NewResourceName(d, instanceName, rspb.CacheType_CAS, digestFunction), nil
 }
 
-func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, rootDir *capb.DirectoryWithDigest, treeCachePointer *digest.ResourceName, treeCache *capb.TreeCache, dedupe bool) error {
+func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, rootDir *capb.DirectoryWithDigest, treeCachePointer *digest.ResourceName, treeCache *capb.TreeCache) error {
 	rootCache, childCaches, err := splitTree(rootDir, treeCache)
 	if err != nil {
 		return nil
 	}
-	if dedupe {
-		rootCache.Children = dedupeDirectories(rootCache.Children)
-		for _, childCache := range childCaches {
-			childCache.Children = dedupeDirectories(childCache.Children)
-		}
+	rootCache.Children = dedupeDirectories(rootCache.Children)
+	for _, childCache := range childCaches {
+		childCache.Children = dedupeDirectories(childCache.Children)
 	}
 
 	allChildren := rootCache.GetChildren()
@@ -1219,9 +1216,8 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			treeCache := &capb.TreeCache{
 				Children: slices.Concat(allDescendents, allCachedSubtreeContents),
 			}
-			dedupe := treeCacheDedupeEntries.Get(ctx)
 			cacheEG.Go(func() error {
-				return s.cacheTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, treeCache, dedupe)
+				return s.cacheTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, treeCache)
 			})
 		}
 		return &fetchResult{
