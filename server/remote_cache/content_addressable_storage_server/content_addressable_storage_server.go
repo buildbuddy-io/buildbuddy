@@ -1224,7 +1224,10 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		}
 		allDescendents = append(allDescendents, leaves...)
 
-		if writeTreeCache && (len(allDescendents)+len(allCachedSubtreeContents)) >= *minTreeCacheDescendents {
+		// Always write a directory that contains a cached subtree: writeTreeCache
+		// made us read the subtree, and skipping the write would repeat that read
+		// on every walk.
+		if writeTreeCache && (len(allCachedSubtrees) > 0 || len(allDescendents)+len(allCachedSubtreeContents) >= *minTreeCacheDescendents) {
 			treeCache := &capb.TreeCache{
 				Children: slices.Concat(allDescendents, allCachedSubtreeContents),
 			}

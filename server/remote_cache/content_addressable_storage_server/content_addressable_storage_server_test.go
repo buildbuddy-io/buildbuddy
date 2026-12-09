@@ -2578,6 +2578,31 @@ func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
 	assert.Equal(t, readTreeHashes(ctx, t, casClient, shared), entryHashes(entries[1]))
 }
 
+func TestGetTreeCachingAdmitOnSecondWalkWritesParentOfSmallCachedSubtree(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
+	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
+	flags.Set(t, "cache.get_tree_subtree_min_dir_count", 2)
+	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
+
+	child := chainOf(ctx, t, bsClient, 4)
+	rootC := uploadDirOf(ctx, t, bsClient, dirNode("c", child))
+	getTreeWithSubtrees(ctx, t, casClient, rootC)
+	getTreeWithSubtrees(ctx, t, casClient, rootC)
+	spy.treeCaches(t, 1)
+
+	// child's entry is now below the minimum, as after the minimum is raised
+	// or after dedupe shrinks an entry. A parent that read it must still be
+	// written, or every later walk re-reads child's contents.
+	flags.Set(t, "cache.tree_cache_min_descendents", 100)
+	parent := uploadDirOf(ctx, t, bsClient, dirNode("x", child))
+	rootP := uploadDirOf(ctx, t, bsClient, dirNode("p", parent))
+	getTreeWithSubtrees(ctx, t, casClient, rootP)
+	getTreeWithSubtrees(ctx, t, casClient, rootP)
+	entries := spy.treeCaches(t, 2)
+	require.Len(t, entries, 2)
+	assert.Equal(t, readTreeHashes(ctx, t, casClient, parent), entryHashes(entries[1]))
+}
+
 func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
