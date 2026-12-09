@@ -5,6 +5,12 @@
   border-radius: 8px;
   font-size: 15px;
   margin-left: auto;
+  /* Lets the filter shrink to the width of the top bar, so that long filter
+   * badges wrap onto more rows instead of overflowing the page. */
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 
   --row-height: 40px;
 }
@@ -129,12 +135,17 @@
   opacity: 0.5;
 }
 
-.global-filter > :not(:last-child) {
-  margin-right: 8px;
-}
-
 .global-filter .popup-wrapper {
   position: relative;
+}
+
+.global-filter .filter-menu-popup-wrapper {
+  flex-shrink: 1;
+  min-width: 0;
+  /* Leaves room for the clear button, so that on narrow screens the filter
+   * button shares a row with it and the sort and date buttons wrap below,
+   * instead of all of them squeezing the filter button into a thin column. */
+  max-width: calc(100% - var(--row-height) - 8px);
 }
 
 .global-filter .icon-text-button {
@@ -146,8 +157,9 @@
 }
 
 .global-filter .filter-menu-button {
-  max-width: 400px;
-  flex-shrink: 1;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  max-height: none;
 }
 
 .global-filter .filter-menu-button .role-badge {
@@ -156,9 +168,6 @@
 }
 
 .global-filter .advanced-badge {
-  max-width: 100px;
-  overflow: hidden;
-  text-overflow: ellipsis;
   font-size: 14px;
   font-weight: 500;
   background-color: var(--color-filter-advanced-badge-bg);
@@ -166,7 +175,10 @@
   border-left: 4px solid var(--status-color);
   border-radius: 20px;
   padding: 2px 8px;
-  white-space: nowrap;
+  /* Show the whole value, even a long target label, by breaking it across
+   * lines when it is wider than the filter button. */
+  overflow-wrap: anywhere;
+  text-align: left;
   display: flex;
   align-items: center;
 }

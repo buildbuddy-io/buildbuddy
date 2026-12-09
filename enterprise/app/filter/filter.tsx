@@ -352,7 +352,7 @@ export default class FilterComponent extends React.Component<FilterProps, State>
             <X className="white" />
           </FilledButton>
         )}
-        <div className="popup-wrapper">
+        <div className="popup-wrapper filter-menu-popup-wrapper">
           <OutlinedButton
             className={`filter-menu-button icon-text-button ${isFiltering ? "" : "square"}`}
             onClick={this.onOpenFilterMenu.bind(this)}>
