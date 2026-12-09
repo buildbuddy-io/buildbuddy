@@ -179,8 +179,6 @@ type shortCircuitProvider struct {
 	inner *sdktrace.TracerProvider
 }
 
-// Shutdown and ForceFlush are looked up by type assertion on the global
-// provider (e.g. the bazelcache prober), so they must be forwarded.
 func (p *shortCircuitProvider) Shutdown(ctx context.Context) error {
 	return p.inner.Shutdown(ctx)
 }
