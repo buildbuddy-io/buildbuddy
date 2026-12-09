@@ -574,7 +574,7 @@ func zstdDecompress(t *testing.T, b []byte) []byte {
 	return out
 }
 
-func TestGetTree(t *testing.T) {
+func testGetTree(t *testing.T) {
 	instanceName := ""
 	ctx := context.Background()
 	te := testenv.GetTestEnv(t)
@@ -618,7 +618,28 @@ func TestGetTree(t *testing.T) {
 	assert.ElementsMatch(t, allFiles, treeFiles)
 }
 
-func TestGetTreeCaching(t *testing.T) {
+// Tree cache writes are asynchronous, so reads until one is served from the
+// tree cache, checking the files each time.
+func readTreeUntilCacheHit(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient, instanceName string, root *repb.Digest, wantFiles []string) {
+	treeCacheHits := func() float64 {
+		return testmetrics.CounterValueForLabels(t, metrics.TreeCacheLookupCount, prometheus.Labels{
+			metrics.TreeCacheLookupStatus: "hit",
+			metrics.TreeCacheLookupLevel:  "1",
+		})
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		before := treeCacheHits()
+		files := cas.ReadTree(ctx, t, casClient, instanceName, root)
+		assert.ElementsMatch(t, wantFiles, files)
+		if treeCacheHits() > before {
+			return
+		}
+		require.True(t, time.Now().Before(deadline), "no tree cache hit")
+	}
+}
+
+func testGetTreeCaching(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	instanceName := ""
 	ctx := context.Background()
@@ -674,25 +695,18 @@ func TestGetTreeCaching(t *testing.T) {
 	uploadedFiles1 := append(child1Files, child2Files...)
 	uploadedFiles1 = append(uploadedFiles1, "child1", "child2")
 
-	start := time.Now()
 	treeFiles1 := cas.ReadTree(ctx, t, casClient, instanceName, rootDigest1)
-	fetch1Time := time.Since(start)
 
 	assert.ElementsMatch(t, uploadedFiles1, treeFiles1)
 
 	uploadedFiles2 := append(child2Files, child3Files...)
 	uploadedFiles2 = append(uploadedFiles2, "child2", "child3")
-	start = time.Now()
-	treeFiles2 := cas.ReadTree(ctx, t, casClient, instanceName, rootDigest2)
-	fetch2Time := time.Since(start)
-
-	assert.ElementsMatch(t, uploadedFiles2, treeFiles2)
-	assert.Less(t, fetch2Time, fetch1Time/2)
+	readTreeUntilCacheHit(ctx, t, casClient, instanceName, rootDigest2, uploadedFiles2)
 }
 
 // Reads cached trees whose TreeCaches are too small for the buffer pool, fit
 // in it, and are bigger than its biggest buffers.
-func TestGetTreeCachingTreeCacheSizes(t *testing.T) {
+func testGetTreeCachingTreeCacheSizes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// The TreeCache is about numDirs * fileNameLen bytes.
@@ -786,7 +800,7 @@ func NestForTest(t *testing.T, ctx context.Context, bsClient bspb.ByteStreamClie
 	return rootDigest, outFiles
 }
 
-func TestGetTreeCachingWithSplitting(t *testing.T) {
+func testGetTreeCachingWithSplitting(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
 
@@ -843,24 +857,17 @@ func TestGetTreeCachingWithSplitting(t *testing.T) {
 	uploadedFiles1 = append(uploadedFiles1, "child1", "node_modules")
 	uploadedFiles1 = append(uploadedFiles1, extraFiles1...)
 
-	start := time.Now()
 	treeFiles1 := cas.ReadTree(ctx, t, casClient, instanceName, rootDigest1)
-	fetch1Time := time.Since(start)
 
 	assert.ElementsMatch(t, uploadedFiles1, treeFiles1)
 
 	uploadedFiles2 := append(nodeModulesFiles, child3Files...)
 	uploadedFiles2 = append(uploadedFiles2, "node_modules", "child3")
 	uploadedFiles2 = append(uploadedFiles2, extraFiles2...)
-	start = time.Now()
-	treeFiles2 := cas.ReadTree(ctx, t, casClient, instanceName, rootDigest2)
-	fetch2Time := time.Since(start)
-
-	assert.ElementsMatch(t, uploadedFiles2, treeFiles2)
-	assert.Less(t, fetch2Time, fetch1Time/2)
+	readTreeUntilCacheHit(ctx, t, casClient, instanceName, rootDigest2, uploadedFiles2)
 }
 
-func TestGetTreeWithSubtrees(t *testing.T) {
+func testGetTreeWithSubtrees(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 
 	instanceName := ""
@@ -1786,7 +1793,7 @@ func (c *treeCacheSpy) blobRN(i int) *rspb.ResourceName {
 }
 
 type treeResult struct {
-	dirs     map[string]bool // digests of directories sent inline
+	dirs     map[string]int  // digests of directories sent inline, with counts
 	subtrees map[string]bool // digests of cached subtree blobs sent
 }
 
@@ -1800,7 +1807,7 @@ func getTree(ctx context.Context, t *testing.T, casClient repb.ContentAddressabl
 		SendCachedSubtreeDigests: sendSubtrees,
 	})
 	require.NoError(t, err)
-	res := treeResult{dirs: map[string]bool{}, subtrees: map[string]bool{}}
+	res := treeResult{dirs: map[string]int{}, subtrees: map[string]bool{}}
 	for {
 		rsp, err := stream.Recv()
 		if err == io.EOF {
@@ -1810,7 +1817,7 @@ func getTree(ctx context.Context, t *testing.T, casClient repb.ContentAddressabl
 		for _, dir := range rsp.GetDirectories() {
 			d, err := digest.ComputeForMessage(dir, repb.DigestFunction_SHA256)
 			require.NoError(t, err)
-			res.dirs[d.GetHash()] = true
+			res.dirs[d.GetHash()]++
 		}
 		for _, st := range rsp.GetSubtrees() {
 			res.subtrees[st.GetDigest().GetHash()] = true
@@ -1920,7 +1927,7 @@ func setupSkipFetch(t *testing.T) *skipFetchFixture {
 	return &skipFetchFixture{ctx: ctx, spy: spy, cache: c, casClient: casClient, rootDigest1: rootDigest1, rootDigest2: rootDigest2, nestedRoot: nestedRoot}
 }
 
-func TestGetTreeSkipCachedSubtreeFetch(t *testing.T) {
+func testGetTreeSkipCachedSubtreeFetch(t *testing.T) {
 	f := setupSkipFetch(t)
 
 	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", false)
@@ -1940,7 +1947,7 @@ func TestGetTreeSkipCachedSubtreeFetch(t *testing.T) {
 	assert.Positive(t, findMissing)
 }
 
-func TestGetTreeSkipCachedSubtreeFetch_SubtreeBelowMinDirCountIsSentInline(t *testing.T) {
+func testGetTreeSkipCachedSubtreeFetch_SubtreeBelowMinDirCountIsSentInline(t *testing.T) {
 	f := setupSkipFetch(t)
 	flags.Set(t, "cache.get_tree_subtree_min_dir_count", 100000)
 
@@ -1957,7 +1964,7 @@ func TestGetTreeSkipCachedSubtreeFetch_SubtreeBelowMinDirCountIsSentInline(t *te
 	f.assertCompleteTree(t, f.rootDigest2, got)
 }
 
-func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
+func testGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	f := setupSkipFetch(t)
 	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", false)
 	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
@@ -1976,7 +1983,7 @@ func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
 	assert.Equal(t, pointers, f.spy.pointerCount(), "legacy pointers are not rewritten")
 }
 
-func TestGetTree_RewritesLegacyTreeCacheEntry(t *testing.T) {
+func testGetTree_RewritesLegacyTreeCacheEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		splittingMinSize int
@@ -2013,7 +2020,7 @@ func TestGetTree_RewritesLegacyTreeCacheEntry(t *testing.T) {
 	}
 }
 
-func TestGetTree_RewriteOfLegacyTreeCacheEntryDedupes(t *testing.T) {
+func testGetTree_RewriteOfLegacyTreeCacheEntryDedupes(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	flags.Set(t, "cache.tree_cache_dedupe_entries", false)
 	te := testenv.GetTestEnv(t)
@@ -2049,7 +2056,7 @@ func TestGetTree_RewriteOfLegacyTreeCacheEntryDedupes(t *testing.T) {
 // This test reproduces the old code path in GetTree that reads the ActionResults - it's the best we
 // can do to simulate the rollback scenario. This test can be deleted when the ActionResult path is
 // removed.
-func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
+func testTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
 	f := setupSkipFetch(t)
 
 	f.spy.mu.Lock()
@@ -2068,7 +2075,7 @@ func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
 	}
 }
 
-func TestGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) {
+func testGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) {
 	f := setupSkipFetch(t)
 	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", false)
 	full := getTree(f.ctx, t, f.casClient, f.rootDigest2, false)
@@ -2084,7 +2091,7 @@ func TestGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) 
 	assert.Equal(t, full.dirs, got.dirs)
 }
 
-func TestGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk(t *testing.T) {
+func testGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
 	f := setupSplitSkipFetch(t)
 
@@ -2103,7 +2110,7 @@ func TestGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk(t *testi
 	f.assertCompleteTree(t, f.rootDigest2, got)
 }
 
-func TestGetTreeSkipCachedSubtreeFetch_WriteAboveCachedSubtreeIncludesContents(t *testing.T) {
+func testGetTreeSkipCachedSubtreeFetch_WriteAboveCachedSubtreeIncludesContents(t *testing.T) {
 	f := setupSkipFetch(t)
 	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
@@ -2278,7 +2285,7 @@ func setupSharedSplitTree(t *testing.T) (ctx context.Context, spy *treeCacheSpy,
 	return
 }
 
-func TestTreeCachePointerDirCount_SharedSplitChildCountedOnce(t *testing.T) {
+func testTreeCachePointerDirCount_SharedSplitChildCountedOnce(t *testing.T) {
 	ctx, spy, casClient, root, top, seed := setupSharedSplitTree(t)
 
 	ptr := spy.lastPointer(t, top.GetHash(), seed)
@@ -2414,7 +2421,7 @@ func chainOf(ctx context.Context, t *testing.T, bsClient bspb.ByteStreamClient, 
 	return d
 }
 
-func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
+func testGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
 	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
 	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
@@ -2439,7 +2446,7 @@ func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
 	assert.Equal(t, 1, spy.pointerCount(), "only the highest directory is written")
 }
 
-func TestGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) {
+func testGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
 	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
@@ -2449,7 +2456,7 @@ func TestGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) {
 	assert.Equal(t, 0, spy.pointerCount())
 }
 
-func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
+func testGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
 	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
 	te := testenv.GetTestEnv(t)
@@ -2467,7 +2474,7 @@ func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
 	assert.Equal(t, 0, spy.pointerCount())
 }
 
-func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
+func testGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
 	flags.Set(t, "cache.tree_cache_admit_on_second_walk", true)
 	te := testenv.GetTestEnv(t)
@@ -2496,7 +2503,7 @@ func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
 	assert.Equal(t, readTreeHashes(ctx, t, casClient, shared), entryHashes(entries[1]))
 }
 
-func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
+func testGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		sinceWalk time.Duration
@@ -2585,7 +2592,7 @@ func entryContaining(t *testing.T, entries []*capb.TreeCache, dir *repb.Digest) 
 	return found[0]
 }
 
-func TestGetTreeCachingDedupeEntries(t *testing.T) {
+func testGetTreeCachingDedupeEntries(t *testing.T) {
 	for _, dedupe := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dedupe=%v", dedupe), func(t *testing.T) {
 			flags.Set(t, "cache.tree_cache_write_probability", 1.0)
@@ -2638,7 +2645,7 @@ func uploadRepeatedDirs(ctx context.Context, t *testing.T, bsClient bspb.ByteStr
 	return pre, root, wrap
 }
 
-func TestGetTreeCachingDedupeEntriesCopiedIntoParent(t *testing.T) {
+func testGetTreeCachingDedupeEntriesCopiedIntoParent(t *testing.T) {
 	for _, dedupe := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dedupe=%v", dedupe), func(t *testing.T) {
 			flags.Set(t, "cache.tree_cache_write_probability", 1.0)
@@ -2676,7 +2683,7 @@ func TestGetTreeCachingDedupeEntriesCopiedIntoParent(t *testing.T) {
 	}
 }
 
-func TestGetTreeCachingDedupeEntriesSplitChildren(t *testing.T) {
+func testGetTreeCachingDedupeEntriesSplitChildren(t *testing.T) {
 	for _, dedupe := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dedupe=%v", dedupe), func(t *testing.T) {
 			flags.Set(t, "cache.tree_cache_write_probability", 1.0)
@@ -2724,7 +2731,7 @@ func TestGetTreeCachingDedupeEntriesSplitChildren(t *testing.T) {
 
 // Executors read cached subtrees by reference; the directories they get must
 // be the same as an inline GetTree returns.
-func TestGetTreeCachingDedupeEntriesExecutorPath(t *testing.T) {
+func testGetTreeCachingDedupeEntriesExecutorPath(t *testing.T) {
 	for _, dedupe := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dedupe=%v", dedupe), func(t *testing.T) {
 			flags.Set(t, "cache.tree_cache_write_probability", 1.0)
@@ -2779,7 +2786,7 @@ func TestGetTreeCachingDedupeEntriesExecutorPath(t *testing.T) {
 	}
 }
 
-func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
+func testGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
 
@@ -2825,4 +2832,245 @@ func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
 		return false
 	}, 30*time.Second, 10*time.Millisecond)
 	assert.Equal(t, want, got)
+}
+
+func TestRawTreeCacheMessagesAreWireCompatible(t *testing.T) {
+	rn := &rspb.ResourceName{
+		Digest:         &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 42},
+		InstanceName:   "inst",
+		DigestFunction: repb.DigestFunction_SHA256,
+		CacheType:      rspb.CacheType_CAS,
+	}
+	dir := &repb.Directory{
+		Files:       []*repb.FileNode{{Name: "f", Digest: rn.GetDigest(), IsExecutable: true}},
+		Directories: []*repb.DirectoryNode{{Name: "d", Digest: rn.GetDigest()}},
+		Symlinks:    []*repb.SymlinkNode{{Name: "s", Target: "f"}},
+	}
+	dirBytes, err := proto.Marshal(dir)
+	require.NoError(t, err)
+
+	typed := &capb.TreeCache{
+		Children:          []*capb.DirectoryWithDigest{{Directory: dir, ResourceName: rn}, {Directory: dir, ResourceName: rn}},
+		TreeCacheChildren: []*rspb.ResourceName{rn},
+	}
+	raw := &capb.RawTreeCache{
+		Children:          []*capb.RawDirectoryWithDigest{{Directory: dirBytes, ResourceName: rn}, {Directory: dirBytes, ResourceName: rn}},
+		TreeCacheChildren: []*rspb.ResourceName{rn},
+	}
+	assertSameBytes(t, typed, raw)
+
+	subtrees := []*repb.SubtreeResourceName{{Digest: rn.GetDigest(), InstanceName: "inst", DigestFunction: repb.DigestFunction_SHA256}}
+	assertSameBytes(t,
+		&repb.GetTreeResponse{Directories: []*repb.Directory{dir, dir}, NextPageToken: "tok", Subtrees: subtrees},
+		&capb.RawGetTreeResponse{Directories: [][]byte{dirBytes, dirBytes}, NextPageToken: "tok", Subtrees: subtrees})
+}
+
+func assertSameBytes(t *testing.T, a, b proto.Message) {
+	aBytes, err := proto.Marshal(a)
+	require.NoError(t, err)
+	bBytes, err := proto.Marshal(b)
+	require.NoError(t, err)
+	assert.Equal(t, aBytes, bBytes)
+}
+
+func TestGetTreeRawDirectories(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) *skipFetchFixture
+		root  func(f *skipFetchFixture) *repb.Digest
+	}{
+		{"unsplit", setupSkipFetch, func(f *skipFetchFixture) *repb.Digest { return f.rootDigest2 }},
+		// The root is read from the CAS and its child comes from the tree cache.
+		{"mixed_cached_and_uncached", setupSkipFetch, func(f *skipFetchFixture) *repb.Digest { return f.nestedRoot }},
+		{"split", setupSplitSkipFetch, func(f *skipFetchFixture) *repb.Digest { return f.rootDigest2 }},
+	} {
+		for _, minDirCount := range []int{10, 100000} {
+			t.Run(fmt.Sprintf("%s/min_dir_count_%d", tc.name, minDirCount), func(t *testing.T) {
+				flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
+				f := tc.setup(t)
+				flags.Set(t, "cache.get_tree_subtree_min_dir_count", minDirCount)
+				flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
+				root := tc.root(f)
+
+				flags.Set(t, "cache.get_tree_raw_directories", false)
+				want := getTreeWithSubtrees(f.ctx, t, f.casClient, root)
+				flags.Set(t, "cache.get_tree_raw_directories", true)
+				got := getTreeWithSubtrees(f.ctx, t, f.casClient, root)
+				assert.Equal(t, want, got)
+				f.assertCompleteTree(t, root, got)
+
+				// Not sending subtrees reads every entry.
+				flags.Set(t, "cache.get_tree_raw_directories", false)
+				want = getTree(f.ctx, t, f.casClient, root, false)
+				flags.Set(t, "cache.get_tree_raw_directories", true)
+				assert.Equal(t, want, getTree(f.ctx, t, f.casClient, root, false))
+			})
+		}
+	}
+}
+
+// Stored directories aren't decoded, so a corrupt one reaches the client
+// instead of turning the entry into a miss.
+func TestGetTreeRawDirectories_StoredBytesArePassedThrough(t *testing.T) {
+	f := setupSkipFetch(t)
+	flags.Set(t, "cache.get_tree_subtree_min_dir_count", 100000)
+	corrupt, err := proto.Marshal(&capb.RawTreeCache{Children: []*capb.RawDirectoryWithDigest{{
+		Directory:    []byte{0xff},
+		ResourceName: &rspb.ResourceName{Digest: &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1}},
+	}}})
+	require.NoError(t, err)
+	for i := 0; i < f.spy.pointerCount(); i++ {
+		require.NoError(t, f.cache.Set(f.ctx, f.spy.blobRN(i), corrupt))
+	}
+
+	flags.Set(t, "cache.get_tree_raw_directories", false)
+	f.assertCompleteTree(t, f.rootDigest2, getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2))
+
+	flags.Set(t, "cache.get_tree_raw_directories", true)
+	stream, err := f.casClient.GetTree(f.ctx, &repb.GetTreeRequest{RootDigest: f.rootDigest2})
+	require.NoError(t, err)
+	for err == nil {
+		_, err = stream.Recv()
+	}
+	// The client fails to unmarshal the corrupt directory.
+	assert.Equal(t, gcodes.Internal, gstatus.Code(err), "%v", err)
+}
+
+// Entries written in raw mode must read back identically with the flag off
+// (rollback, or old servers during a deploy).
+func TestGetTreeRawDirectories_EntriesWrittenInRawModeReadBackTyped(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) *skipFetchFixture
+	}{
+		{"unsplit", setupSkipFetch},
+		{"split", setupSplitSkipFetch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
+			flags.Set(t, "cache.get_tree_raw_directories", true)
+			f := tc.setup(t)
+			flags.Set(t, "cache.get_tree_raw_directories", false)
+			flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
+
+			hits := testmetrics.CounterValueForLabels(t, metrics.TreeCacheLookupCount, prometheus.Labels{
+				metrics.TreeCacheLookupStatus: "hit",
+				metrics.TreeCacheLookupLevel:  "1",
+			})
+			got := getTree(f.ctx, t, f.casClient, f.rootDigest2, false)
+			require.Greater(t, testmetrics.CounterValueForLabels(t, metrics.TreeCacheLookupCount, prometheus.Labels{
+				metrics.TreeCacheLookupStatus: "hit",
+				metrics.TreeCacheLookupLevel:  "1",
+			}), hits, "expected the raw entries to be read")
+			f.assertCompleteTree(t, f.rootDigest2, getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2))
+
+			// A different seed ignores every entry, giving the typed-only tree.
+			flags.Set(t, "cache.tree_cache_seed", "cold")
+			assert.Equal(t, getTree(f.ctx, t, f.casClient, f.rootDigest2, false), got)
+		})
+	}
+}
+
+// Runs fn with GetTree's typed path and with its raw path.
+func forEachGetTreeMode(t *testing.T, fn func(t *testing.T)) {
+	for _, raw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("raw_directories_%t", raw), func(t *testing.T) {
+			flags.Set(t, "cache.get_tree_raw_directories", raw)
+			fn(t)
+		})
+	}
+}
+
+func TestGetTree(t *testing.T) { forEachGetTreeMode(t, testGetTree) }
+
+func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalk)
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability)
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkIsPerGroup)
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite)
+}
+
+func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkWindow)
+}
+
+func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingEntryOrderIsDeterministic)
+}
+
+func TestGetTreeCaching(t *testing.T) { forEachGetTreeMode(t, testGetTreeCaching) }
+
+func TestGetTreeCachingTreeCacheSizes(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingTreeCacheSizes)
+}
+
+func TestGetTreeCachingWithSplitting(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingWithSplitting)
+}
+
+func TestGetTreeWithSubtrees(t *testing.T) { forEachGetTreeMode(t, testGetTreeWithSubtrees) }
+
+func TestGetTreeSkipCachedSubtreeFetch(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeSkipCachedSubtreeFetch)
+}
+
+func TestGetTreeSkipCachedSubtreeFetch_SubtreeBelowMinDirCountIsSentInline(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeSkipCachedSubtreeFetch_SubtreeBelowMinDirCountIsSentInline)
+}
+
+func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer)
+}
+
+func TestGetTree_RewritesLegacyTreeCacheEntry(t *testing.T) {
+	forEachGetTreeMode(t, testGetTree_RewritesLegacyTreeCacheEntry)
+}
+
+func TestGetTree_RewriteOfLegacyTreeCacheEntryDedupes(t *testing.T) {
+	forEachGetTreeMode(t, testGetTree_RewriteOfLegacyTreeCacheEntryDedupes)
+}
+
+func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
+	forEachGetTreeMode(t, testTreeCachePointer_RollbackOldServerSeesMiss)
+}
+
+func TestGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk)
+}
+
+func TestGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk)
+}
+
+func TestGetTreeSkipCachedSubtreeFetch_WriteAboveCachedSubtreeIncludesContents(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeSkipCachedSubtreeFetch_WriteAboveCachedSubtreeIncludesContents)
+}
+
+func TestTreeCachePointerDirCount_SharedSplitChildCountedOnce(t *testing.T) {
+	forEachGetTreeMode(t, testTreeCachePointerDirCount_SharedSplitChildCountedOnce)
+}
+
+func TestGetTreeCachingDedupeEntries(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingDedupeEntries)
+}
+
+func TestGetTreeCachingDedupeEntriesCopiedIntoParent(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingDedupeEntriesCopiedIntoParent)
+}
+
+func TestGetTreeCachingDedupeEntriesSplitChildren(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingDedupeEntriesSplitChildren)
+}
+
+func TestGetTreeCachingDedupeEntriesExecutorPath(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingDedupeEntriesExecutorPath)
 }

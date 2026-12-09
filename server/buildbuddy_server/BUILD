@@ -114,6 +114,7 @@ go_test(
         "//server/http/interceptors",
         "//server/interfaces",
         "//server/remote_cache/cachetools",
+        "//server/remote_cache/content_addressable_storage_server",
         "//server/remote_cache/digest",
         "//server/tables",
         "//server/testutil/testauditlog",

@@ -270,6 +270,28 @@ message TreeCache {
   repeated resource.ResourceName tree_cache_children = 2;
 }
 
+// Wire-compatible with DirectoryWithDigest, TreeCache and
+// build.bazel.remote.execution.v2.GetTreeResponse, but the directories are left
+// as serialized bytes so they can be passed through without decoding. Keep the
+// field numbers and types in sync with the messages they mirror.
+message RawDirectoryWithDigest {
+  reserved 2;
+
+  bytes directory = 1;
+  resource.ResourceName resource_name = 3;
+}
+
+message RawTreeCache {
+  repeated RawDirectoryWithDigest children = 1;
+  repeated resource.ResourceName tree_cache_children = 2;
+}
+
+message RawGetTreeResponse {
+  repeated bytes directories = 1;
+  string next_page_token = 2;
+  repeated build.bazel.remote.execution.v2.SubtreeResourceName subtrees = 1000;
+}
+
 // A pointer to a tree cache digest, stored in the AC.
 message TreeCachePointer {
   // The digest of the TreeCache (in the CAS)

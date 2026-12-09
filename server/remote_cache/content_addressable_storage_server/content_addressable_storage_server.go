@@ -68,6 +68,9 @@ var (
 	treeCacheLegacyRewriteProb    = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
 	treeCacheAdmitOnSecondWalk    = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within about an hour), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
 	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
+	// Gates the *Raw copies of the GetTree functions, each placed after its
+	// typed original. After the rollout, the copies replace the originals.
+	getTreeRawDirectories = expflag.Bool("cache.get_tree_raw_directories", false, "If true, GetTree sends directories as their serialized bytes and never decodes those read from the tree cache.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
 )
@@ -592,6 +595,36 @@ func (s *ContentAddressableStorageServer) fetchDir(ctx context.Context, dirName 
 	return dir, nil
 }
 
+// fetchedDir is a directory as stored, plus its decoded form. dir is nil only
+// for tree cache hit contents that no tree cache write will use.
+type fetchedDir struct {
+	raw *capb.RawDirectoryWithDigest
+	dir *repb.Directory
+}
+
+// Copy of fetchDir.
+func (s *ContentAddressableStorageServer) fetchDirRaw(ctx context.Context, dirName *digest.ResourceName) (fetchedDir, error) {
+	if err := dirName.Validate(); err != nil {
+		return fetchedDir{}, err
+	}
+	blob, err := s.cache.Get(ctx, dirName.ToProto())
+	if err != nil {
+		if status.IsNotFoundError(err) {
+			return fetchedDir{}, digest.MissingDigestError(dirName.GetDigest())
+		}
+		return fetchedDir{}, err
+	}
+
+	dir := &repb.Directory{}
+	if err := proto.Unmarshal(blob, dir); err != nil {
+		return fetchedDir{}, err
+	}
+	return fetchedDir{
+		raw: &capb.RawDirectoryWithDigest{Directory: blob, ResourceName: dirName.ToProto()},
+		dir: dir,
+	}, nil
+}
+
 func makeTreeCachePointer(seed string, directoryNode *rspb.ResourceName, digestFunction repb.DigestFunction_Value) (*digest.ResourceName, error) {
 	buf := strings.NewReader(directoryNode.GetDigest().GetHash() + seed)
 	d, err := digest.Compute(buf, digestFunction)
@@ -735,6 +768,170 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 	return nil
 }
 
+// decodedDirs returns dirs in decoded form for splitting, and their bytes by
+// hash.
+func decodedDirs(dirs []fetchedDir) ([]*capb.DirectoryWithDigest, map[string][]byte, error) {
+	decoded := make([]*capb.DirectoryWithDigest, 0, len(dirs))
+	rawByHash := make(map[string][]byte, len(dirs))
+	for _, d := range dirs {
+		if d.dir == nil {
+			return nil, nil, status.InternalErrorf("directory %s was not decoded", d.raw.GetResourceName().GetDigest().GetHash())
+		}
+		decoded = append(decoded, &capb.DirectoryWithDigest{Directory: d.dir, ResourceName: d.raw.GetResourceName()})
+		rawByHash[d.raw.GetResourceName().GetDigest().GetHash()] = d.raw.GetDirectory()
+	}
+	return decoded, rawByHash, nil
+}
+
+// toRawTreeCache re-attaches the stored bytes of tc's directories, so that
+// writing a tree cache entry never re-encodes a Directory.
+func toRawTreeCache(tc *capb.TreeCache, rawByHash map[string][]byte) (*capb.RawTreeCache, error) {
+	out := &capb.RawTreeCache{
+		Children:          make([]*capb.RawDirectoryWithDigest, 0, len(tc.GetChildren())),
+		TreeCacheChildren: tc.GetTreeCacheChildren(),
+	}
+	for _, child := range tc.GetChildren() {
+		raw, ok := rawByHash[child.GetResourceName().GetDigest().GetHash()]
+		if !ok {
+			return nil, status.InternalErrorf("no bytes for directory %s", child.GetResourceName().GetDigest().GetHash())
+		}
+		out.Children = append(out.Children, &capb.RawDirectoryWithDigest{Directory: raw, ResourceName: child.GetResourceName()})
+	}
+	return out, nil
+}
+
+// Copy of cacheTreeNode. The tree is split using the decoded directories; the
+// entries are written from the original bytes.
+func (s *ContentAddressableStorageServer) cacheRawTreeNode(ctx context.Context, rootDir fetchedDir, treeCachePointer *digest.ResourceName, dirs []fetchedDir, dedupe bool) error {
+	decoded, rawByHash, err := decodedDirs(append([]fetchedDir{rootDir}, dirs...))
+	if err != nil {
+		return err
+	}
+	rootCache, childCaches, err := splitTree(decoded[0], &capb.TreeCache{Children: decoded[1:]})
+	if err != nil {
+		return nil
+	}
+	if dedupe {
+		rootCache.Children = dedupeDirectories(rootCache.Children)
+		for _, childCache := range childCaches {
+			childCache.Children = dedupeDirectories(childCache.Children)
+		}
+	}
+
+	allChildren := rootCache.GetChildren()
+	for _, childCache := range childCaches {
+		allChildren = append(allChildren, childCache.GetChildren()...)
+	}
+	if !isComplete(allChildren) {
+		// incomplete tree cache error will be logged by `isComplete`.
+		return nil
+	}
+
+	childBytesWritten := 0
+	dirCount := len(rootCache.GetChildren())
+	if len(childCaches) > 0 {
+		mu := &sync.Mutex{}
+		countedChildren := set.Set[string]{}
+		eg, egCtx := errgroup.WithContext(ctx)
+		for _, childCache := range childCaches {
+			eg.Go(func() error {
+				rawChildCache, err := toRawTreeCache(childCache, rawByHash)
+				if err != nil {
+					return err
+				}
+				childBuf, err := proto.Marshal(rawChildCache)
+				if err != nil {
+					return err
+				}
+				childBlob, err := makeTreeCacheDigest(treeCachePointer.GetDigestFunction(), childBuf)
+				if err != nil {
+					return err
+				}
+				rn := childBlob.ToProto()
+				present, err := s.cache.Contains(egCtx, rn)
+				if err != nil {
+					return err
+				}
+				if !present {
+					if err := s.cache.Set(egCtx, rn, childBuf); err != nil {
+						return err
+					}
+					metrics.TreeCacheSplitWriteCount.Inc()
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if !present {
+					childBytesWritten += len(childBuf)
+				}
+				// A split child under several paths is stored, and read, once.
+				if hash := childBlob.GetDigest().GetHash(); !countedChildren.Contains(hash) {
+					countedChildren.Add(hash)
+					dirCount += len(childCache.GetChildren())
+				}
+				rootCache.TreeCacheChildren = append(rootCache.TreeCacheChildren, childBlob.ToProto())
+				return nil
+			})
+		}
+		if err := eg.Wait(); err != nil {
+			return err
+		}
+		// The append order above depends on goroutine return order, so sort the
+		// children to keep the serialized root TreeCache (and thus its digest)
+		// deterministic for identical trees.
+		slices.SortFunc(rootCache.TreeCacheChildren, func(a *rspb.ResourceName, b *rspb.ResourceName) int {
+			return strings.Compare(a.GetDigest().GetHash(), b.GetDigest().GetHash())
+		})
+		rootCache.TreeCacheChildren = slices.CompactFunc(rootCache.TreeCacheChildren, dedupeResourceProtos)
+	}
+
+	rawRootCache, err := toRawTreeCache(rootCache, rawByHash)
+	if err != nil {
+		return err
+	}
+	buf, err := proto.Marshal(rawRootCache)
+	if err != nil {
+		return err
+	}
+
+	treeCacheBlob, err := makeTreeCacheDigest(treeCachePointer.GetDigestFunction(), buf)
+	if err != nil {
+		return err
+	}
+	if err := s.cache.Set(ctx, treeCacheBlob.ToProto(), buf); err != nil {
+		return err
+	}
+	pointerBuf, err := proto.Marshal(&capb.TreeCachePointer{
+		TreeCacheDigest:   treeCacheBlob.GetDigest(),
+		DirCount:          int64(dirCount),
+		TreeCacheChildren: rootCache.GetTreeCacheChildren(),
+	})
+	if err != nil {
+		return err
+	}
+
+	if err = s.cache.Set(ctx, treeCachePointer.ToProto(), pointerBuf); err == nil {
+		metrics.TreeCacheSetCount.With(prometheus.Labels{
+			metrics.TreeCacheSetStatus: "success",
+		}).Inc()
+		metrics.TreeCacheBytesTransferred.With(prometheus.Labels{
+			metrics.TreeCacheOperation: "write",
+		}).Add(float64(len(buf) + childBytesWritten))
+	} else {
+		if context.Cause(ctx) != nil && context.Cause(ctx) == context.DeadlineExceeded {
+			metrics.TreeCacheSetCount.With(prometheus.Labels{
+				metrics.TreeCacheSetStatus: "deadline_exceeded",
+			}).Inc()
+			log.Debugf("Could not set treeCache blob (extended context timed out): %s. TreeCache directory count: %d, split count: %d", context.Cause(ctx), len(dirs), len(childCaches))
+		} else {
+			metrics.TreeCacheSetCount.With(prometheus.Labels{
+				metrics.TreeCacheSetStatus: "other_error",
+			}).Inc()
+			log.Debugf("Could not set treeCache blob (an error was thrown):  %s. TreeCache directory count: %d, split count: %d", err, len(dirs), len(childCaches))
+		}
+	}
+	return nil
+}
+
 // readTreeCache returns the TreeCache stored under rn and its serialized size.
 func (s *ContentAddressableStorageServer) readTreeCache(ctx context.Context, rn *rspb.ResourceName) (*capb.TreeCache, int, error) {
 	if rn.GetDigest().GetSizeBytes() < minPooledTreeCacheSizeBytes {
@@ -767,6 +964,43 @@ func (s *ContentAddressableStorageServer) readTreeCache(ctx context.Context, rn 
 
 func unmarshalTreeCache(data []byte) (*capb.TreeCache, int, error) {
 	treeCache := &capb.TreeCache{}
+	if err := proto.Unmarshal(data, treeCache); err != nil {
+		return nil, 0, err
+	}
+	return treeCache, len(data), nil
+}
+
+// Copy of readTreeCache.
+func (s *ContentAddressableStorageServer) readRawTreeCache(ctx context.Context, rn *rspb.ResourceName) (*capb.RawTreeCache, int, error) {
+	if rn.GetDigest().GetSizeBytes() < minPooledTreeCacheSizeBytes {
+		data, err := s.cache.Get(ctx, rn)
+		if err != nil {
+			return nil, 0, err
+		}
+		return unmarshalRawTreeCache(data)
+	}
+
+	rc, err := s.cache.Reader(ctx, rn, 0, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rc.Close()
+
+	// Unmarshaling copies, so the buffer can be pooled. bytes.MinRead of
+	// spare capacity lets io.Copy see EOF without growing the buffer.
+	bufSize := digest.SafeBufferSize(rn, maxPooledTreeCacheBufSizeBytes) + bytes.MinRead
+	pooled := treeCacheBufPool.Get(int64(bufSize))
+	defer treeCacheBufPool.Put(pooled)
+	buf := bytes.NewBuffer(pooled[:0])
+
+	if _, err := io.Copy(buf, rc); err != nil {
+		return nil, 0, err
+	}
+	return unmarshalRawTreeCache(buf.Bytes())
+}
+
+func unmarshalRawTreeCache(data []byte) (*capb.RawTreeCache, int, error) {
+	treeCache := &capb.RawTreeCache{}
 	if err := proto.Unmarshal(data, treeCache); err != nil {
 		return nil, 0, err
 	}
@@ -817,11 +1051,65 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 	return treeCache.GetChildren(), bytesRead, nil
 }
 
+// Copy of readTreeCacheContents.
+func (s *ContentAddressableStorageServer) readRawTreeCacheContents(ctx context.Context, treeCacheRN *digest.ResourceName) ([]*capb.RawDirectoryWithDigest, int, error) {
+	treeCache, bytesRead, err := s.readRawTreeCache(ctx, treeCacheRN.ToProto())
+	if err != nil {
+		return nil, 0, status.NotFoundErrorf("tree-cache-not-found")
+	}
+
+	if len(treeCache.GetTreeCacheChildren()) > 0 {
+		mu := &sync.Mutex{}
+		eg, egCtx := errgroup.WithContext(ctx)
+		for _, childTreeCache := range treeCache.GetTreeCacheChildren() {
+			childRN := digest.ResourceNameFromProto(childTreeCache)
+			eg.Go(func() error {
+				extraKids, extraBytes, err := s.readRawTreeCacheContents(egCtx, childRN)
+				if err != nil {
+					if status.IsNotFoundError(err) {
+						metrics.TreeCacheSplitLookupCount.With(prometheus.Labels{
+							metrics.TreeCacheSplitLookupStatus: "miss",
+						}).Inc()
+					} else {
+						metrics.TreeCacheSplitLookupCount.With(prometheus.Labels{
+							metrics.TreeCacheSplitLookupStatus: "failure",
+						}).Inc()
+					}
+
+					return err
+				}
+				metrics.TreeCacheSplitLookupCount.With(prometheus.Labels{
+					metrics.TreeCacheSplitLookupStatus: "hit",
+				}).Inc()
+				mu.Lock()
+				defer mu.Unlock()
+				treeCache.Children = append(treeCache.Children, extraKids...)
+				bytesRead += extraBytes
+				return nil
+			})
+		}
+		if err := eg.Wait(); err != nil {
+			return nil, 0, err
+		}
+	}
+	return treeCache.GetChildren(), bytesRead, nil
+}
+
 type treeCacheHit struct {
 	rn           *digest.ResourceName
 	sendAsDigest bool
 	// nil if the contents weren't read, which only happens when sendAsDigest is set.
 	dirs []*capb.DirectoryWithDigest
+	// Whether the pointer is a legacy ActionResult. Implies that dirs is set.
+	legacy bool
+}
+
+// Copy of treeCacheHit.
+type rawTreeCacheHit struct {
+	rn           *digest.ResourceName
+	sendAsDigest bool
+	// nil if the contents weren't read, which only happens when sendAsDigest is set.
+	dirs []*capb.RawDirectoryWithDigest
 	// Whether the pointer is a legacy ActionResult. Implies that dirs is set.
 	legacy bool
 }
@@ -930,6 +1218,58 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 	return hit, nil
 }
 
+// Copy of lookupCachedTreeNode.
+func (s *ContentAddressableStorageServer) lookupCachedRawTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed bool) (*rawTreeCacheHit, error) {
+	levelLabel := fmt.Sprintf("%d", min(level, 12))
+	miss := func() (*rawTreeCacheHit, error) {
+		metrics.TreeCacheLookupCount.With(prometheus.Labels{
+			metrics.TreeCacheLookupStatus: "miss",
+			metrics.TreeCacheLookupLevel:  levelLabel,
+		}).Inc()
+		return nil, status.NotFoundErrorf("tree-cache-not-found")
+	}
+
+	treeCacheRN, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer)
+	if err != nil {
+		return miss()
+	}
+	hit := &rawTreeCacheHit{rn: treeCacheRN, legacy: ptr == nil}
+	bytesRead := 0
+	contentsStatus := "skipped"
+
+	if ptr != nil && skipReadAllowed && worthSendingAsDigest(int(ptr.GetDirCount())) {
+		if err := s.checkTreeCacheBlobsExist(ctx, treeCacheRN, ptr); err != nil {
+			return miss()
+		}
+		hit.sendAsDigest = true
+	} else {
+		if hit.dirs, bytesRead, err = s.readRawTreeCacheContents(ctx, treeCacheRN); err != nil {
+			return miss()
+		}
+		hit.sendAsDigest = digestAllowed && worthSendingAsDigest(len(hit.dirs))
+		contentsStatus = "read"
+
+		if ptr == nil && skipReadAllowed && hit.sendAsDigest {
+			contentsStatus = "read_no_metadata"
+		}
+	}
+
+	if hit.legacy {
+		metrics.TreeCacheLegacyHitCount.Inc()
+	}
+	metrics.TreeCacheHitContentsCount.With(prometheus.Labels{
+		metrics.TreeCacheContentsStatus: contentsStatus,
+	}).Inc()
+	metrics.TreeCacheLookupCount.With(prometheus.Labels{
+		metrics.TreeCacheLookupStatus: "hit",
+		metrics.TreeCacheLookupLevel:  levelLabel,
+	}).Inc()
+	metrics.TreeCacheBytesTransferred.With(prometheus.Labels{
+		metrics.TreeCacheOperation: "read",
+	}).Add(float64(bytesRead))
+	return hit, nil
+}
+
 func (s *ContentAddressableStorageServer) fetchDirectory(ctx context.Context, remoteInstanceName string, digestFunction repb.DigestFunction_Value, dd *capb.DirectoryWithDigest) ([]*capb.DirectoryWithDigest, error) {
 	dir := dd.Directory
 	if len(dir.Directories) == 0 {
@@ -964,6 +1304,64 @@ func (s *ContentAddressableStorageServer) fetchDirectory(ctx context.Context, re
 			return nil, status.NotFoundErrorf("Found empty directory for digest %s.", d.GetHash())
 		}
 		children = append(children, &capb.DirectoryWithDigest{Directory: subDir, ResourceName: rn})
+	}
+	return children, nil
+}
+
+// hitFetchedDirs wraps the contents of a tree cache hit, decoding them if
+// decode is set.
+func hitFetchedDirs(raws []*capb.RawDirectoryWithDigest, decode bool) ([]fetchedDir, error) {
+	out := make([]fetchedDir, len(raws))
+	for i, raw := range raws {
+		out[i].raw = raw
+		if decode {
+			out[i].dir = &repb.Directory{}
+			if err := proto.Unmarshal(raw.GetDirectory(), out[i].dir); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+// Copy of fetchDirectory.
+func (s *ContentAddressableStorageServer) fetchDirectoryRaw(ctx context.Context, remoteInstanceName string, digestFunction repb.DigestFunction_Value, dd fetchedDir) ([]fetchedDir, error) {
+	dir := dd.dir
+	if len(dir.Directories) == 0 {
+		return nil, nil
+	}
+	subdirDigests := make([]*rspb.ResourceName, 0, len(dir.Directories))
+	for _, dirNode := range dir.Directories {
+		rn := digest.NewResourceName(dirNode.GetDigest(), remoteInstanceName, rspb.CacheType_CAS, digestFunction)
+		if rn.IsEmpty() {
+			continue
+		}
+		subdirDigests = append(subdirDigests, rn.ToProto())
+	}
+	rspMap, err := s.cache.GetMulti(ctx, subdirDigests)
+	if err != nil {
+		return nil, err
+	}
+
+	children := make([]fetchedDir, 0, len(subdirDigests))
+	for _, rn := range subdirDigests {
+		d := rn.GetDigest()
+		blob, ok := rspMap[d]
+		if !ok {
+			return nil, digest.MissingDigestError(d)
+		}
+		subDir := &repb.Directory{}
+		if err := proto.Unmarshal(blob, subDir); err != nil {
+			return nil, err
+		}
+		if len(subDir.Directories) == 0 && len(subDir.Files) == 0 && len(subDir.Symlinks) == 0 {
+			log.Warningf("Found empty directory for digest: %s blob: [%+v]", d.GetHash(), blob)
+			return nil, status.NotFoundErrorf("Found empty directory for digest %s.", d.GetHash())
+		}
+		children = append(children, fetchedDir{
+			raw: &capb.RawDirectoryWithDigest{Directory: blob, ResourceName: rn},
+			dir: subDir,
+		})
 	}
 	return children, nil
 }
@@ -1033,6 +1431,9 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	ctx, err := prefix.AttachUserPrefixToContext(stream.Context(), s.env.GetAuthenticator())
 	if err != nil {
 		return err
+	}
+	if getTreeRawDirectories.Get(ctx) {
+		return s.getTreeRaw(ctx, req, stream, rootDirRN, rpcStart)
 	}
 	rootDir, err := s.fetchDir(ctx, rootDirRN)
 	if err != nil {
@@ -1274,6 +1675,248 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	log.Debugf("GetTree sent %d dirs inline and %d cached subtrees, fetched across %d calls in cumulative %s (total time: %s)", dirCount, len(result.cachedSubtrees), fetchCount, fetchDuration, time.Since(rpcStart))
 	if rspSizeBytes > 0 {
 		return stream.Send(rsp)
+	}
+	return nil
+}
+
+// Copy of GetTree that sends capb.RawGetTreeResponse with SendMsg.
+func (s *ContentAddressableStorageServer) getTreeRaw(ctx context.Context, req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer, rootDirRN *digest.ResourceName, rpcStart time.Time) error {
+	rootDir, err := s.fetchDirRaw(ctx, rootDirRN)
+	if err != nil {
+		return err
+	}
+
+	mu := &sync.Mutex{}
+	rsp := &capb.RawGetTreeResponse{}
+	rspSizeBytes := int64(0)
+	dirCount := 0
+	fetchCount := 0
+	fetchDuration := time.Duration(0)
+
+	finishDir := func(dirWithDigest fetchedDir) error {
+		mu.Lock()
+		defer mu.Unlock()
+
+		size := dirWithDigest.raw.GetResourceName().GetDigest().GetSizeBytes()
+
+		if rspSizeBytes+size > rpcutil.GRPCMaxSizeBytes {
+			if err := stream.SendMsg(rsp); err != nil {
+				return err
+			}
+			rsp = &capb.RawGetTreeResponse{}
+			rspSizeBytes = 0
+		}
+		rspSizeBytes += size
+		rsp.Directories = append(rsp.Directories, dirWithDigest.raw.GetDirectory())
+		dirCount += 1
+		return nil
+	}
+
+	cacheCtx, cacheCancel := background.ExtendContextForFinalization(ctx, 1*time.Second)
+	cacheEG, cacheEGCtx := errgroup.WithContext(cacheCtx)
+	// Finalize tree cache sets; but don't wait forever.
+	defer func() {
+		go func() {
+			cacheEG.Wait()
+			cacheCancel()
+		}()
+	}()
+
+	type fetchResult struct {
+		// If the root node of the tree was found in the TreeCache, this value
+		// will be non-nil and contain the CAS RN of the whole tree.
+		cachedRoot   *digest.ResourceName
+		sendAsDigest bool
+		// The trees that should be sent directly to the client (they are not
+		// part of a cached subtree).  Note that when cachedRoot is set, this
+		// slice will contain the entire tree, or be empty if its contents
+		// were not read.
+		mainDirectories []fetchedDir
+		// Resource names pointing to subtrees that were found in the cache and
+		// are considered big enough to be worth caching on the client side.
+		cachedSubtrees []*digest.ResourceName
+		// The directories contained in cachedSubtrees, kept for ancestor tree
+		// cache writes. Every subtree is read if an ancestor in this request
+		// writes a tree cache entry; otherwise skipped reads leave their
+		// subtrees out.
+		subtreeDirectories []fetchedDir
+	}
+
+	subtreesRequested := req.GetSendCachedSubtreeDigests()
+	skipSubtreeFetch := subtreesRequested && getTreeSkipCachedSubtreeFetch.Get(ctx)
+	seed := *treeCacheSeed
+	legacyRewriteProbability := treeCacheLegacyRewriteProb.Get(ctx)
+	admitOnSecondWalk := treeCacheAdmitOnSecondWalk.Get(ctx)
+	var groupPrefix string
+	if admitOnSecondWalk {
+		if groupPrefix, err = prefix.UserPrefixFromContext(ctx); err != nil {
+			return err
+		}
+	}
+
+	var fetch func(ctx context.Context, dirWithDigest fetchedDir, level int, contentsNeeded bool) (*fetchResult, error)
+	fetch = func(ctx context.Context, dirWithDigest fetchedDir, level int, contentsNeeded bool) (*fetchResult, error) {
+		if len(dirWithDigest.dir.GetDirectories()) == 0 {
+			return &fetchResult{
+				mainDirectories: []fetchedDir{dirWithDigest},
+			}, nil
+		}
+
+		treeCachePointer, err := makeTreeCachePointer(seed, dirWithDigest.raw.GetResourceName(), req.GetDigestFunction())
+		if err != nil {
+			return nil, err
+		}
+		if *enableTreeCaching && level >= *minTreeCacheLevel {
+			// The root is never sent as a digest.
+			digestAllowed := subtreesRequested && level > 0
+			skipReadAllowed := digestAllowed && skipSubtreeFetch && !contentsNeeded
+			if hit, err := s.lookupCachedRawTreeNode(ctx, level, treeCachePointer, digestAllowed, skipReadAllowed); err == nil {
+				rewrite := hit.legacy && rand.Float64() < legacyRewriteProbability
+				// contentsNeeded means an ancestor writes a tree cache entry,
+				// which needs these decoded.
+				hitDirs, err := hitFetchedDirs(hit.dirs, contentsNeeded || rewrite)
+				if err != nil {
+					return nil, err
+				}
+				if rewrite {
+					dedupe := treeCacheDedupeEntries.Get(ctx)
+					cacheEG.Go(func() error {
+						return s.cacheRawTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, hitDirs, dedupe)
+					})
+				}
+				return &fetchResult{
+					mainDirectories: hitDirs,
+					cachedRoot:      hit.rn,
+					sendAsDigest:    hit.sendAsDigest,
+				}, nil
+			}
+		}
+
+		writeTreeCache := *enableTreeCaching && level >= *minTreeCacheLevel
+		if writeTreeCache {
+			if admitOnSecondWalk {
+				var keyBuf [128]byte
+				key := append(append(keyBuf[:0], groupPrefix...), treeCachePointer.GetDigest().GetHash()...)
+				walkedBefore := s.walked.TestAndAdd(key)
+				// If contentsNeeded is true, it means an ancestor is being written.
+				// We don't cache children in the same request as an ancestor.
+				writeTreeCache = walkedBefore && !contentsNeeded
+			} else {
+				writeTreeCache = rand.Float64() <= *treeCacheWriteProbability
+			}
+		}
+		childContentsNeeded := contentsNeeded || writeTreeCache
+
+		start := time.Now()
+		children, err := s.fetchDirectoryRaw(ctx, req.GetInstanceName(), req.GetDigestFunction(), dirWithDigest)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		fetchDuration += time.Since(start)
+		fetchCount += 1
+		mu.Unlock()
+
+		allDescendents := make([]fetchedDir, 0, len(children))
+		allDescendents = append(allDescendents, dirWithDigest)
+		allCachedSubtrees := make([]*digest.ResourceName, 0)
+		allCachedSubtreeContents := make([]fetchedDir, 0)
+
+		leaves := make([]fetchedDir, 0, len(children))
+		eg, egCtx := errgroup.WithContext(ctx)
+		for _, childDirWithDigest := range children {
+			if len(childDirWithDigest.dir.GetDirectories()) == 0 {
+				leaves = append(leaves, childDirWithDigest)
+				continue
+			}
+			l := level
+			eg.Go(func() error {
+				grandchild, err := fetch(egCtx, childDirWithDigest, l+1, childContentsNeeded)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if grandchild.sendAsDigest {
+					// This grandchild was cached--we are guaranteed that cachedSubtrees
+					// will be empty (TreeCache entries are always complete), so we
+					// record the subtree root for our response.  The contents (nil
+					// unless read) are kept for ancestor tree cache writes.
+					allCachedSubtrees = append(allCachedSubtrees, grandchild.cachedRoot)
+					allCachedSubtreeContents = append(allCachedSubtreeContents, grandchild.mainDirectories...)
+				} else {
+					// Three possibilities here:
+					// 0.  Subtrees aren't being requested; all contents will be in
+					//     mainDirectories and we copy up.
+					// 1.  The grandchild is cached, but small: all directories will be in
+					//     mainDirectories, and cachedSubtrees will be empty.  We copy its
+					//     contents to our response instead of sending it as a subtree.
+					// 2.  The grandchild is not cached, but some of its own children might
+					//     have been cached, so we will happily send those subtree RNs back
+					//     to the client--we copy those upward (recursively) in addition to
+					//     all of the uncached content in mainDirectories.
+					allDescendents = append(allDescendents, grandchild.mainDirectories...)
+					if len(grandchild.cachedSubtrees) > 0 {
+						allCachedSubtrees = append(allCachedSubtrees, grandchild.cachedSubtrees...)
+						allCachedSubtreeContents = append(allCachedSubtreeContents, grandchild.subtreeDirectories...)
+					}
+				}
+				return nil
+			})
+		}
+		if err := eg.Wait(); err != nil {
+			return nil, err
+		}
+		allDescendents = append(allDescendents, leaves...)
+
+		if writeTreeCache && (len(allDescendents)+len(allCachedSubtreeContents)) >= *minTreeCacheDescendents {
+			dirs := slices.Concat(allDescendents, allCachedSubtreeContents)
+			dedupe := treeCacheDedupeEntries.Get(ctx)
+			cacheEG.Go(func() error {
+				return s.cacheRawTreeNode(cacheEGCtx, dirWithDigest, treeCachePointer, dirs, dedupe)
+			})
+		}
+		return &fetchResult{
+			cachedRoot:         nil,
+			mainDirectories:    allDescendents,
+			cachedSubtrees:     allCachedSubtrees,
+			subtreeDirectories: allCachedSubtreeContents,
+		}, nil
+	}
+
+	// We can't send back a "subtree" for the root element, so there's no use in
+	// checking if it was cached or not--and the tree is guaranteed to have all
+	// nodes in it in that case as well.
+	result, err := fetch(ctx, rootDir, 0, false)
+	if err != nil {
+		return err
+	}
+	for _, dir := range result.mainDirectories {
+		if err := finishDir(dir); err != nil {
+			return err
+		}
+	}
+
+	if len(result.cachedSubtrees) > 0 {
+		// Sort and dedupe cached subtrees in case we ever want to cache this response somewhere.
+		slices.SortFunc(result.cachedSubtrees, compareSubtrees)
+		result.cachedSubtrees = slices.CompactFunc(result.cachedSubtrees, dedupeResources)
+		rsp.Subtrees = make([]*repb.SubtreeResourceName, 0, len(result.cachedSubtrees))
+		for _, st := range result.cachedSubtrees {
+			rsp.Subtrees = append(rsp.Subtrees, &repb.SubtreeResourceName{
+				Digest:         st.GetDigest(),
+				InstanceName:   st.GetInstanceName(),
+				DigestFunction: st.GetDigestFunction(),
+				Compressor:     st.GetCompressor(),
+			})
+		}
+		// Make sure we send all subtree data below.
+		rspSizeBytes = 1
+	}
+
+	log.Debugf("GetTree sent %d dirs inline and %d cached subtrees, fetched across %d calls in cumulative %s (total time: %s)", dirCount, len(result.cachedSubtrees), fetchCount, fetchDuration, time.Since(rpcStart))
+	if rspSizeBytes > 0 {
+		return stream.SendMsg(rsp)
 	}
 	return nil
 }

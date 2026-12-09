@@ -1808,6 +1808,27 @@ func (s *getTreeStreamAdapter) Send(rsp *repb.GetTreeResponse) error {
 	})
 }
 
+// SendMsg translates the raw responses GetTree sends with SendMsg. This decode
+// only runs for the UI's GetTree; REAPI clients get the raw bytes as is.
+func (s *getTreeStreamAdapter) SendMsg(m any) error {
+	raw, ok := m.(*capb.RawGetTreeResponse)
+	if !ok {
+		return s.BuildBuddyService_GetTreeServer.SendMsg(m)
+	}
+	dirs := make([]*repb.Directory, 0, len(raw.GetDirectories()))
+	for _, b := range raw.GetDirectories() {
+		dir := &repb.Directory{}
+		if err := proto.Unmarshal(b, dir); err != nil {
+			return status.InternalErrorf("unmarshal directory: %s", err)
+		}
+		dirs = append(dirs, dir)
+	}
+	return s.BuildBuddyService_GetTreeServer.Send(&capb.GetTreeResponse{
+		Directories:   dirs,
+		NextPageToken: raw.GetNextPageToken(),
+	})
+}
+
 func (s *BuildBuddyServer) GetTree(req *capb.GetTreeRequest, stream bbspb.BuildBuddyService_GetTreeServer) error {
 	casServer := s.env.GetCASServer()
 	if casServer == nil {
