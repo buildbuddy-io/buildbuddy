@@ -402,6 +402,23 @@ type logMeta struct {
 
 const logMetaKey = "log-meta"
 
+// Fields is the immutable set of fields added to a context by EnrichContext.
+// A nil *Fields is empty.
+type Fields logMeta
+
+// ContextFields returns the fields added to ctx by EnrichContext.
+func ContextFields(ctx context.Context) *Fields {
+	m, _ := ctx.Value(logMetaKey).(*logMeta)
+	return (*Fields)(m)
+}
+
+// Range calls fn for each field, newest first.
+func (f *Fields) Range(fn func(key, value string)) {
+	for m := (*logMeta)(f); m != nil; m = m.prev {
+		fn(m.key, m.value)
+	}
+}
+
 func EnrichContext(ctx context.Context, key, value string) context.Context {
 	prev, _ := ctx.Value(logMetaKey).(*logMeta)
 	return context.WithValue(ctx, logMetaKey, &logMeta{prev, key, value})

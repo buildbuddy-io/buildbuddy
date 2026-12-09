@@ -1,6 +1,7 @@
 package log_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -60,4 +61,17 @@ func TestConfigureEnableStructuredLogging(t *testing.T) {
 	// Check that Configure changed these vars to conform with GCP logging.
 	assert.Equal(t, zl.LevelFieldName, "severity")
 	assert.Equal(t, zl.TimestampFieldName, "timestamp")
+}
+
+func TestContextFields(t *testing.T) {
+	var got []string
+	record := func(k, v string) { got = append(got, k+"="+v) }
+
+	log.ContextFields(context.Background()).Range(record)
+	assert.Empty(t, got)
+
+	ctx := log.EnrichContext(context.Background(), "a", "1")
+	ctx = log.EnrichContext(ctx, "b", "2")
+	log.ContextFields(ctx).Range(record)
+	assert.Equal(t, []string{"b=2", "a=1"}, got)
 }
