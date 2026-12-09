@@ -146,6 +146,8 @@ type partitionUsage struct {
 	// hasLocalRange reports whether this node has a replica of the range that
 	// contains a key.
 	hasLocalRange func(key []byte) bool
+	// Limits the logging of records that have no local range.
+	noRangeLog rate.Sometimes
 
 	mu sync.RWMutex
 	// Global view of usage, keyed by Node Host ID.
@@ -490,11 +492,6 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 			// Every later entry is newer.
 			break
 		}
-		if !pu.hasLocalRange(objectKey) {
-			// A delete would not reach this node's copy of the record.
-			pu.metrics.atimeIndexEntriesWithoutRange.Inc()
-			continue
-		}
 		md, err := pu.recordForIndexEntry(db, indexKey, objectKey)
 		if err != nil {
 			log.Warningf("partition %q: skipping atime index entry %q: %s", pu.part.ID, indexKey, err)
@@ -504,6 +501,15 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 			if err := pu.deleteOrphanEntry(db, indexKey, objectKey); err != nil {
 				return err
 			}
+			continue
+		}
+		// Checked after the record: an orphan entry can outlive its range.
+		if !pu.hasLocalRange(objectKey) {
+			// A delete would not reach this node's copy of the record.
+			pu.metrics.atimeIndexEntriesWithoutRange.Inc()
+			pu.noRangeLog.Do(func() {
+				log.Warningf("partition %q: not evicting record %q: no local range", pu.part.ID, objectKey)
+			})
 			continue
 		}
 		candidate := &evictionCandidate{
@@ -821,6 +827,7 @@ func New(
 			nodes:                 make(map[string]*nodePartitionUsage),
 			dbGetter:              dbGetter,
 			hasLocalRange:         hasLocalRange,
+			noRangeLog:            rate.Sometimes{Interval: time.Minute},
 			gcsDeletes:            make(chan *sgpb.StorageMetadata_GCSMetadata, *gcsDeleteBufferSize),
 			evictionRateLimit:     *evictionRateLimit,
 			evictionSleepDuration: *evictionSleepDuration,
