@@ -35,7 +35,10 @@ const (
 
 type Side string
 
-const SideServer Side = "server"
+const (
+	SideServer Side = "server"
+	SideClient Side = "client"
+)
 
 const numShards = 64
 
@@ -74,7 +77,8 @@ type Record struct {
 	method string
 	side   Side
 	start  int64 // unix nanos
-	peer   net.Addr
+	// The server RPC this client RPC was made from, if any.
+	parent *Record
 	// Zero if the RPC has no deadline.
 	deadline time.Time
 	tracker  *Tracker
@@ -89,8 +93,10 @@ type Record struct {
 	recvWaiting atomic.Int32
 	sendBlocked atomic.Int32
 
-	// Guards the handler-set phase.
+	// Guards peer and the handler-set phase. A client's peer is only known
+	// after the RPC begins.
 	mu         sync.Mutex
+	peer       net.Addr
 	phase      string
 	phaseSince int64 // unix nanos
 
@@ -187,27 +193,43 @@ func (t *Tracker) ServerOptions() []grpc.ServerOption {
 // StatsHandler returns the server-side stats handler that creates and tracks
 // the RPC records.
 func (t *Tracker) StatsHandler() stats.Handler {
-	return serverHandler{t}
+	return handler{t, SideServer}
 }
 
-type serverHandler struct{ t *Tracker }
+// ClientStatsHandler returns the client-side stats handler. Client RPCs made
+// with the context of a tracked server RPC are linked to it. It should be
+// registered after other stats handlers on the connection.
+func (t *Tracker) ClientStatsHandler() stats.Handler {
+	return handler{t, SideClient}
+}
 
-func (h serverHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+type handler struct {
+	t    *Tracker
+	side Side
+}
+
+func (h handler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
 	r := &Record{
 		id:      h.t.nextID.Add(1),
 		method:  info.FullMethodName,
-		side:    SideServer,
+		side:    h.side,
 		tracker: h.t,
 		phase:   PhaseRunning,
 	}
-	if p, ok := peer.FromContext(ctx); ok {
-		r.peer = p.Addr
+	if h.side == SideServer {
+		if p, ok := peer.FromContext(ctx); ok {
+			r.peer = p.Addr
+		}
+	} else {
+		// The record is only in the returned ctx, so handlers still see the
+		// server RPC's record.
+		r.parent = FromContext(ctx)
 	}
 	r.deadline, _ = ctx.Deadline()
 	return context.WithValue(ctx, recordKey{}, r)
 }
 
-func (h serverHandler) HandleRPC(ctx context.Context, s stats.RPCStats) {
+func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 	r := FromContext(ctx)
 	if r == nil {
 		return
@@ -220,6 +242,12 @@ func (h serverHandler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 		r.start, r.phaseSince = now, now
 		r.lastProgress.Store(now)
 		h.t.insert(r)
+	case *stats.OutHeader:
+		if h.side == SideClient && ev.RemoteAddr != nil {
+			r.mu.Lock()
+			r.peer = ev.RemoteAddr
+			r.mu.Unlock()
+		}
 	case *stats.InPayload:
 		r.lastProgress.Store(h.t.at(ev.RecvTime))
 		r.msgsIn.Add(1)
@@ -231,11 +259,11 @@ func (h serverHandler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 	}
 }
 
-func (h serverHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+func (h handler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
 	return ctx
 }
 
-func (h serverHandler) HandleConn(context.Context, stats.ConnStats) {}
+func (h handler) HandleConn(context.Context, stats.ConnStats) {}
 
 func (t *Tracker) insert(r *Record) {
 	s := t.shardFor(r)
@@ -317,6 +345,8 @@ type Info struct {
 	HandlerPhase string
 	PhaseAge     time.Duration
 	Peer         string
+	// ParentID is the ID of the server RPC a client RPC was made from, or 0.
+	ParentID uint64
 	// Deadline is zero if the RPC has none.
 	Deadline   time.Time
 	DeadlineIn time.Duration
@@ -347,7 +377,7 @@ func (t *Tracker) Snapshot() []Info {
 func (r *Record) info(now time.Time) Info {
 	n := now.UnixNano()
 	r.mu.Lock()
-	phase, since := r.phase, r.phaseSince
+	phase, since, peer := r.phase, r.phaseSince, r.peer
 	r.mu.Unlock()
 	in := Info{
 		ID:           r.id,
@@ -368,8 +398,11 @@ func (r *Record) info(now time.Time) Info {
 	} else if r.recvWaiting.Load() > 0 {
 		in.Phase = PhaseWaitingOnClient
 	}
-	if r.peer != nil {
-		in.Peer = r.peer.String()
+	if peer != nil {
+		in.Peer = peer.String()
+	}
+	if r.parent != nil {
+		in.ParentID = r.parent.id
 	}
 	if !r.deadline.IsZero() {
 		in.DeadlineIn = r.deadline.Sub(now)
@@ -434,6 +467,22 @@ func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
 	}
 }
 
+// handlerName is the generated gRPC handler function to look for in a
+// goroutine dump: _<Service>_<Method>_Handler, Service being the last
+// component of the service name.
+func handlerName(full string) string {
+	service, method := splitMethod(full)
+	if i := strings.LastIndex(service, "."); i >= 0 {
+		service = service[i+1:]
+	}
+	return "_" + service + "_" + method + "_Handler"
+}
+
+type childRPC struct {
+	Method, Peer string
+	Age, Stalled time.Duration
+}
+
 var pageTemplate = template.Must(template.New("rpcz").Funcs(template.FuncMap{
 	"fields": func(f *log.Fields) string {
 		var parts []string
@@ -445,17 +494,21 @@ var pageTemplate = template.Must(template.New("rpcz").Funcs(template.FuncMap{
 <html><head><title>rpcz</title>
 <style>body{font-family:monospace}td,th{padding:2px 10px;text-align:left}</style></head>
 <body>
-<h2><a href="?">rpcz</a>{{if .Method}}: {{.Method}}{{end}}</h2>
+<h2><a href="?">rpcz</a>{{if .Method}}: {{.Side}} {{.Method}}{{end}}</h2>
+<p><a href="/debug/pprof/goroutine?debug=2">goroutine dump</a>{{if .HandlerName}}; search it for {{.HandlerName}}{{end}}</p>
 {{if .Method}}
 <table>
-<tr><th>id</th><th>age</th><th>stalled</th><th>phase</th><th>handler phase age</th><th>peer</th><th>deadline in</th><th>msgs in</th><th>msgs out</th><th>fields</th></tr>
-{{range .Infos}}<tr><td>{{.ID}}</td><td>{{dur .Age}}</td><td>{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} (handler: {{.HandlerPhase}}){{end}}</td><td>{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td>{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td>{{.MsgsIn}}</td><td>{{.MsgsOut}}</td><td>{{fields .Fields}}</td></tr>
+<tr><th>id</th><th>age</th><th>stalled</th><th>phase</th><th>handler phase age</th><th>peer</th><th>deadline in</th><th>msgs in</th><th>msgs out</th><th>fields</th><th>in-flight client RPCs</th></tr>
+{{range .Infos}}<tr><td>{{.ID}}</td><td>{{dur .Age}}</td><td>{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} (handler: {{.HandlerPhase}}){{end}}</td><td>{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td>{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td>{{.MsgsIn}}</td><td>{{.MsgsOut}}</td><td>{{fields .Fields}}</td><td>{{range index $.Children .ID}}{{.Method}} -&gt; {{.Peer}} (age {{dur .Age}}, stalled {{dur .Stalled}})<br>{{end}}</td></tr>
 {{end}}</table>
 {{else}}
+{{range .Sections}}<h3>{{.Title}}</h3>
 <table>
-<tr><th>side</th><th>method</th><th>active</th><th>oldest</th><th>max stalled</th></tr>
-{{range .Summaries}}<tr><td>{{.Side}}</td><td><a href="?method={{.Method}}">{{.Method}}</a></td><td>{{.Active}}</td><td>{{dur .OldestAge}}</td><td>{{dur .MaxStalled}}</td></tr>
+<tr><th>method</th><th>active</th><th>oldest</th><th>max stalled</th></tr>
+{{range .Summaries}}<tr><td><a href="?side={{.Side}}&amp;method={{.Method}}">{{.Method}}</a></td><td>{{.Active}}</td><td>{{dur .OldestAge}}</td><td>{{dur .MaxStalled}}</td></tr>
 {{end}}</table>
+{{end}}
+<p>gRPC never ends client streams that the caller abandoned without canceling or draining them, so those stay listed under Client and keep their parent server RPC from being freed.</p>
 {{end}}
 </body></html>
 `))
@@ -463,11 +516,16 @@ var pageTemplate = template.Must(template.New("rpcz").Funcs(template.FuncMap{
 // Handler serves the rpcz page. It only uses relative links so that it works
 // behind tunnels and port-forwards.
 //
-// Query parameters: method=<full method> lists that method's RPCs, and
-// min_stalled=<duration> hides RPCs stalled for less than that.
+// Query parameters: method=<full method> lists that method's RPCs (side=client
+// selects client RPCs), and min_stalled=<duration> hides RPCs stalled for less
+// than that.
 func (t *Tracker) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		method := req.URL.Query().Get("method")
+		side := SideServer
+		if req.URL.Query().Get("side") == string(SideClient) {
+			side = SideClient
+		}
 		var minStalled time.Duration
 		if v := req.URL.Query().Get("min_stalled"); v != "" {
 			d, err := time.ParseDuration(v)
@@ -478,16 +536,38 @@ func (t *Tracker) Handler() http.Handler {
 			minStalled = d
 		}
 		infos := t.Snapshot()
-		data := struct {
-			Method    string
-			Infos     []Info
+		type section struct {
+			Title     string
 			Summaries []*methodSummary
-		}{Method: method}
+		}
+		data := struct {
+			Method      string
+			Side        Side
+			HandlerName string
+			Infos       []Info
+			Children    map[uint64][]childRPC
+			Sections    []section
+		}{Method: method, Side: side}
 		if method == "" {
-			data.Summaries = summarize(infos)
-		} else {
+			var server, client []Info
 			for _, in := range infos {
-				if in.Method == method && in.Stalled >= minStalled {
+				if in.Side == SideServer {
+					server = append(server, in)
+				} else {
+					client = append(client, in)
+				}
+			}
+			data.Sections = []section{{"Server", summarize(server)}, {"Client", summarize(client)}}
+		} else {
+			if side == SideServer {
+				data.HandlerName = handlerName(method)
+			}
+			data.Children = map[uint64][]childRPC{}
+			for _, in := range infos {
+				if in.ParentID != 0 {
+					data.Children[in.ParentID] = append(data.Children[in.ParentID], childRPC{in.Method, in.Peer, in.Age, in.Stalled})
+				}
+				if in.Method == method && in.Side == side && in.Stalled >= minStalled {
 					data.Infos = append(data.Infos, in)
 				}
 			}

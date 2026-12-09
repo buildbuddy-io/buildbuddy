@@ -18,6 +18,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
@@ -444,7 +445,7 @@ func CommonGRPCClientOptions() []grpc.DialOption {
 	if *rpcutil.OTELGRPCMessageEventsEnabled {
 		otelOpts = append(otelOpts, otelgrpc.WithMessageEvents(otelgrpc.ReceivedEvents, otelgrpc.SentEvents))
 	}
-	return []grpc.DialOption{
+	opts := []grpc.DialOption{
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelOpts...)),
 		rpcutil.ClientSizeMetricsDialOption(),
 		interceptors.GetUnaryClientInterceptor(),
@@ -466,6 +467,12 @@ func CommonGRPCClientOptions() []grpc.DialOption {
 			PermitWithoutStream: true,
 		}),
 	}
+	if rpcz.Enabled() {
+		// Last, so its ctx value is closest to the top of the ctx used for
+		// payload events.
+		opts = append(opts, grpc.WithStatsHandler(rpcz.Default().ClientStatsHandler()))
+	}
+	return opts
 }
 
 type ConnCacheOpts struct {

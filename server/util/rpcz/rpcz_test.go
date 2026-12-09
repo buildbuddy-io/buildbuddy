@@ -317,6 +317,224 @@ func TestPage(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
+// linked is two in-process servers sharing one tracker. Svc1.Forward calls
+// Svc2.Block through a client conn that has the tracker's client handler;
+// Svc1.QuickThenBlock makes a quick Svc2.Quick call, sets a phase and blocks.
+// Svc2.Block and Svc2.Count block until gate is closed.
+type linked struct {
+	tracker      *rpcz.Tracker
+	clock        *clockwork.FakeClock
+	gate         chan struct{}
+	release      func()
+	addr1, addr2 string
+	// Both have the client handler. conn1 is used by the test, so its RPCs
+	// have no parent.
+	conn1, conn2 *grpc.ClientConn
+}
+
+const (
+	forwardMethod  = "/test.Svc1/Forward"
+	quickThenPhase = "/test.Svc1/QuickThenBlock"
+	svc2Block      = "/test.Svc2/Block"
+	svc2Quick      = "/test.Svc2/Quick"
+	svc2Count      = "/test.Svc2/Count"
+)
+
+func unaryMethod(name string, fn func(ctx context.Context) error) grpc.MethodDesc {
+	return grpc.MethodDesc{
+		MethodName: name,
+		Handler: func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			if err := dec(&pspb.PingRequest{}); err != nil {
+				return nil, err
+			}
+			return &pspb.PingResponse{}, fn(ctx)
+		},
+	}
+}
+
+func serve(t *testing.T, tracker *rpcz.Tracker, desc *grpc.ServiceDesc) string {
+	srv := grpc.NewServer(tracker.ServerOptions()...)
+	srv.RegisterService(desc, struct{}{})
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	return lis.Addr().String()
+}
+
+func (l *linked) dial(t *testing.T, addr string) *grpc.ClientConn {
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(l.tracker.ClientStatsHandler()))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func (l *linked) block(ctx context.Context) {
+	select {
+	case <-l.gate:
+	case <-ctx.Done():
+	}
+}
+
+func startLinked(t *testing.T) *linked {
+	clock := clockwork.NewFakeClock()
+	l := &linked{tracker: rpcz.New(clock), clock: clock, gate: make(chan struct{})}
+	var once sync.Once
+	l.release = func() { once.Do(func() { close(l.gate) }) }
+	t.Cleanup(l.release)
+
+	l.addr2 = serve(t, l.tracker, &grpc.ServiceDesc{
+		ServiceName: "test.Svc2",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{
+			unaryMethod("Block", func(ctx context.Context) error { l.block(ctx); return nil }),
+			unaryMethod("Quick", func(context.Context) error { return nil }),
+		},
+		Streams: []grpc.StreamDesc{{
+			StreamName:    "Count",
+			ClientStreams: true,
+			Handler: func(_ any, ss grpc.ServerStream) error {
+				for range 3 {
+					if err := ss.RecvMsg(&pspb.PingRequest{}); err != nil {
+						return err
+					}
+				}
+				l.block(ss.Context())
+				return nil
+			},
+		}},
+	})
+	l.conn2 = l.dial(t, l.addr2)
+
+	l.addr1 = serve(t, l.tracker, &grpc.ServiceDesc{
+		ServiceName: "test.Svc1",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{
+			unaryMethod("Forward", func(ctx context.Context) error {
+				return l.conn2.Invoke(ctx, svc2Block, &pspb.PingRequest{}, &pspb.PingResponse{})
+			}),
+			unaryMethod("QuickThenBlock", func(ctx context.Context) error {
+				if err := l.conn2.Invoke(ctx, svc2Quick, &pspb.PingRequest{}, &pspb.PingResponse{}); err != nil {
+					return err
+				}
+				rpcz.SetPhase(ctx, "after call")
+				l.block(ctx)
+				return nil
+			}),
+		},
+	})
+	l.conn1 = l.dial(t, l.addr1)
+	return l
+}
+
+func (l *linked) waitFor(t *testing.T, side rpcz.Side, method string, cond func([]rpcz.Info) bool) []rpcz.Info {
+	var got []rpcz.Info
+	require.Eventually(t, func() bool {
+		got = nil
+		for _, in := range l.tracker.Snapshot() {
+			if in.Side == side && in.Method == method {
+				got = append(got, in)
+			}
+		}
+		return cond(got)
+	}, pollTimeout, pollTick)
+	return got
+}
+
+func (l *linked) waitIdle(t *testing.T) {
+	require.Eventually(t, func() bool { return len(l.tracker.Snapshot()) == 0 }, pollTimeout, pollTick)
+}
+
+func (l *linked) page(t *testing.T, url string) string {
+	rec := httptest.NewRecorder()
+	l.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
+	require.Equal(t, 200, rec.Code)
+	return rec.Body.String()
+}
+
+func (l *linked) invokeAsync(t *testing.T, conn *grpc.ClientConn, method string) <-chan error {
+	ctx, cancel := context.WithTimeout(context.Background(), pollTimeout)
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() {
+		done <- conn.Invoke(ctx, method, &pspb.PingRequest{}, &pspb.PingResponse{})
+	}()
+	return done
+}
+
+func TestClientRPCLinkedToParent(t *testing.T) {
+	l := startLinked(t)
+	done := l.invokeAsync(t, l.conn1, forwardMethod)
+
+	child := l.waitFor(t, rpcz.SideClient, svc2Block, func(i []rpcz.Info) bool { return len(i) == 1 })[0]
+	parent := l.waitFor(t, rpcz.SideServer, forwardMethod, func(i []rpcz.Info) bool { return len(i) == 1 })[0]
+	require.Equal(t, parent.ID, child.ParentID)
+	require.Equal(t, l.addr2, child.Peer)
+
+	body := l.page(t, "/debug/rpcz?method="+forwardMethod)
+	require.Contains(t, body, svc2Block)
+	require.Contains(t, body, l.addr2)
+
+	l.release()
+	require.NoError(t, <-done)
+	l.waitIdle(t)
+}
+
+func TestClientRPCWithoutParent(t *testing.T) {
+	l := startLinked(t)
+	done := l.invokeAsync(t, l.conn2, svc2Block)
+
+	child := l.waitFor(t, rpcz.SideClient, svc2Block, func(i []rpcz.Info) bool { return len(i) == 1 })[0]
+	require.Zero(t, child.ParentID)
+	require.Equal(t, l.addr2, child.Peer)
+	body := l.page(t, "/debug/rpcz")
+	require.Contains(t, body, "Client")
+	require.Contains(t, body, svc2Block)
+	require.Contains(t, l.page(t, "/debug/rpcz?side=client&method="+svc2Block), l.addr2)
+
+	l.release()
+	require.NoError(t, <-done)
+	l.waitIdle(t)
+}
+
+func TestSetPhaseTargetsServerRecordAfterClientCall(t *testing.T) {
+	l := startLinked(t)
+	l.invokeAsync(t, l.conn1, quickThenPhase)
+
+	got := l.waitFor(t, rpcz.SideServer, quickThenPhase, func(i []rpcz.Info) bool {
+		return len(i) == 1 && i[0].HandlerPhase == "after call"
+	})
+	require.Equal(t, "after call", got[0].Phase)
+}
+
+func TestClientStreamProgress(t *testing.T) {
+	l := startLinked(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cs, err := l.conn2.NewStream(ctx, &grpc.StreamDesc{StreamName: "Count", ClientStreams: true}, svc2Count)
+	require.NoError(t, err)
+	for range 3 {
+		require.NoError(t, cs.SendMsg(&pspb.PingRequest{}))
+	}
+
+	l.waitFor(t, rpcz.SideClient, svc2Count, func(i []rpcz.Info) bool { return len(i) == 1 && i[0].MsgsOut == 3 })
+	l.waitFor(t, rpcz.SideServer, svc2Count, func(i []rpcz.Info) bool { return len(i) == 1 && i[0].MsgsIn == 3 })
+	l.clock.Advance(10 * time.Minute)
+	got := l.waitFor(t, rpcz.SideClient, svc2Count, func(i []rpcz.Info) bool { return len(i) == 1 })
+	require.Equal(t, 10*time.Minute, got[0].Stalled)
+}
+
+func TestPageShowsHandlerName(t *testing.T) {
+	tr := rpcz.New(nil)
+	rec := httptest.NewRecorder()
+	tr.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs", nil))
+	require.Equal(t, 200, rec.Code)
+	require.Contains(t, rec.Body.String(), "_ContentAddressableStorage_FindMissingBlobs_Handler")
+	require.Contains(t, rec.Body.String(), "/debug/pprof/goroutine?debug=2")
+}
+
 func TestConcurrentTrackAndRead(t *testing.T) {
 	tr := rpcz.New(nil)
 	reg := prometheus.NewPedanticRegistry()
@@ -431,16 +649,18 @@ var benchService = grpc.ServiceDesc{
 }
 
 // BenchmarkServer compares an RPC through a real server with rpcz off, rpcz
-// on and x/net/trace on.
+// on (server or client side) and x/net/trace on.
 func BenchmarkServer(b *testing.B) {
 	variants := []struct {
 		name    string
 		opts    func() []grpc.ServerOption
 		tracing bool
+		client  bool
 	}{
-		{"off", func() []grpc.ServerOption { return nil }, false},
-		{"rpcz", func() []grpc.ServerOption { return rpcz.New(nil).ServerOptions() }, false},
-		{"xnettrace", func() []grpc.ServerOption { return nil }, true},
+		{"off", func() []grpc.ServerOption { return nil }, false, false},
+		{"rpcz", func() []grpc.ServerOption { return rpcz.New(nil).ServerOptions() }, false, false},
+		{"rpcz-client", func() []grpc.ServerOption { return nil }, false, true},
+		{"xnettrace", func() []grpc.ServerOption { return nil }, true, false},
 	}
 	for _, v := range variants {
 		b.Run(v.name, func(b *testing.B) {
@@ -455,10 +675,15 @@ func BenchmarkServer(b *testing.B) {
 			srv.RegisterService(&benchService, struct{}{})
 			go srv.Serve(lis)
 			b.Cleanup(srv.Stop)
-			conn, err := grpc.NewClient("passthrough:///bufnet",
+			dialOpts := []grpc.DialOption{
 				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
 				grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithMeterProvider(rpcutil.MeterProvider()))),
-				grpc.WithTransportCredentials(insecure.NewCredentials()))
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			}
+			if v.client {
+				dialOpts = append(dialOpts, grpc.WithStatsHandler(rpcz.New(nil).ClientStatsHandler()))
+			}
+			conn, err := grpc.NewClient("passthrough:///bufnet", dialOpts...)
 			require.NoError(b, err)
 			b.Cleanup(func() { conn.Close() })
 
