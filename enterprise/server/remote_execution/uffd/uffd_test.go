@@ -993,6 +993,49 @@ func BenchmarkUFFDHandler(b *testing.B) {
 		})
 	})
 
+	// All threads fault on the same window at once, so several events queue
+	// per handler wakeup and all but the first are cheap EEXISTs.
+	barrierSameWindow := func(b *testing.B, threads int, samePage bool) {
+		if runtime.GOMAXPROCS(0) <= threads {
+			b.Skipf("need >%d CPUs so faulting goroutines don't starve the UFFD handler", threads)
+		}
+		runBench(b, false, func(dst []byte, faultNanos, faultCount *atomic.Int64) {
+			var arrived atomic.Int64
+			var wg sync.WaitGroup
+			for tid := range threads {
+				wg.Add(1)
+				go func(tid int) {
+					defer wg.Done()
+					var sum byte
+					inWindowOff := copyWindowBytes / 2
+					if !samePage {
+						inWindowOff = tid * (copyWindowBytes / threads)
+					}
+					for w := range numWindows {
+						arrived.Add(1)
+						for arrived.Load() < int64((w+1)*threads) {
+						}
+						off := w*copyWindowBytes + inWindowOff
+						t0 := time.Now()
+						sum += dst[off]
+						faultNanos.Add(time.Since(t0).Nanoseconds())
+						faultCount.Add(1)
+					}
+					sink.Add(uint32(sum))
+				}(tid)
+			}
+			wg.Wait()
+		})
+	}
+
+	b.Run("16threads_barrier_same_window", func(b *testing.B) {
+		barrierSameWindow(b, 16, false)
+	})
+
+	b.Run("16threads_barrier_same_page", func(b *testing.B) {
+		barrierSameWindow(b, 16, true)
+	})
+
 	b.Run("seeded_thp_mid_window_30us_work", func(b *testing.B) {
 		runBench(b, true, func(dst []byte, faultNanos, faultCount *atomic.Int64) {
 			midOff := copyWindowBytes / 2

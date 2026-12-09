@@ -768,6 +768,7 @@ func readEvents(uffd uintptr, buf []UffdMsg, dst []*uffdEvent) ([]*uffdEvent, er
 		nBytes, _, errno := syscall.Syscall(syscall.SYS_READ, uffd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf))*msgSize)
 		if errno != 0 {
 			if errno == unix.EAGAIN {
+				// No more messages in the notification queue
 				return dst, nil
 			}
 			return nil, status.InternalErrorf("read event from uffd failed with errno(%d)", errno)
