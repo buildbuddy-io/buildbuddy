@@ -3293,9 +3293,11 @@ func TestNonSoftDeletedPartitionsNotDeleted(t *testing.T) {
 
 // Snapshot and split tests.
 //
-// The data range A [a, z) splits at m into A [a, m) and B [m, z). Ranges on a
-// node share one Pebble keyspace, and B inherits A's data in [m, z) without a
-// copy, so A and B on one node can overwrite each other's data.
+// LeftRange is the data range that splits. It covers [a, z) before the split
+// and [a, m) after. RightRange is the new range, [m, z). Ranges on a node share
+// one Pebble keyspace, and RightRange inherits LeftRange's data in [m, z)
+// without a copy, so LeftRange and RightRange on one node can overwrite each
+// other's data.
 //
 // These tests assert properties of the data and eventual progress, not a
 // particular mechanism, so they hold for any correct fix. Each scenario must
@@ -3316,16 +3318,17 @@ const (
 	janitorScanInterval = 30 * time.Second
 )
 
-// Record hashes start with leftHashPrefix in A's new span and with
-// rightHashPrefix in B's. The split key is the record key with hash
+// Record hashes start with leftHashPrefix in LeftRange's new span and with
+// rightHashPrefix in RightRange's. The split key is the record key with hash
 // splitHashPrefix followed by zeros, so it falls between the two.
 const (
 	leftHashPrefix  = '1'
 	splitHashPrefix = '8'
 	rightHashPrefix = 'c'
 
-	// Tests that split B again do it at the key with hash secondSplitHashPrefix
-	// followed by zeros. Hashes starting with farRightHashPrefix fall above it.
+	// Tests that split RightRange again do it at the key with hash
+	// secondSplitHashPrefix followed by zeros. Hashes starting with
+	// farRightHashPrefix fall above it.
 	secondSplitHashPrefix = 'e'
 	farRightHashPrefix    = 'f'
 )
@@ -3333,15 +3336,15 @@ const (
 // Reasons for skipping tests that fail because of known bugs. Remove a skip
 // when its bug is fixed.
 const (
-	skipOldSnapshot   = "known bug: a replica of A that is behind the split installs an old snapshot over B's newer data"
-	skipLogReplay     = "known bug: a replica of A that is behind the split replays old writes over B's newer data"
-	skipInheritedData = "known bug: a replica of B started by the janitor never gets the data B inherited from A"
+	skipOldSnapshot   = "known bug: a replica of LeftRange that is behind the split installs an old snapshot over RightRange's newer data"
+	skipLogReplay     = "known bug: a replica of LeftRange that is behind the split replays old writes over RightRange's newer data"
+	skipInheritedData = "known bug: a replica of RightRange started by the janitor never gets the data RightRange inherited from LeftRange"
 )
 
 // deletedValue marks an acknowledged delete in splitCluster.written.
 const deletedValue = "\x00deleted"
 
-// splitCluster is three stores running the meta range and data range A.
+// splitCluster is three stores running the meta range and LeftRange.
 type splitCluster struct {
 	ctx    context.Context
 	clock  *clockwork.FakeClock
@@ -3349,7 +3352,7 @@ type splitCluster struct {
 	stores []*testutil.TestingStore
 	down   map[*testutil.TestingStore]bool
 
-	// dataStart and dataEnd are A's span before any split.
+	// dataStart and dataEnd are LeftRange's span before any split.
 	dataStart, dataEnd []byte
 	splitKey           []byte
 
@@ -3386,7 +3389,7 @@ func newSplitCluster(t *testing.T) *splitCluster {
 	testutil.WaitForRangeLease(t, c.ctx, c.stores, leftRangeID)
 	// A replica that is still catching up when a test splits may skip the
 	// split's prepare entry by installing a later snapshot. Then only the
-	// janitor starts B on its node.
+	// janitor starts RightRange on its node.
 	for _, s := range c.stores {
 		c.waitForCatchUp(t, s, constants.MetaRangeID)
 		c.waitForCatchUp(t, s, leftRangeID)
@@ -3422,8 +3425,8 @@ func makeRecord(t testing.TB, prefix byte, i int) (*sgpb.FileRecord, []byte) {
 	return fr, key
 }
 
-// newKeys returns n keys that haven't been used yet, in A's new span if left
-// is true and in B's otherwise.
+// newKeys returns n keys that haven't been used yet, in LeftRange's new span if
+// left is true and in RightRange's otherwise.
 func (c *splitCluster) newKeys(t testing.TB, left bool, n int) [][]byte {
 	prefix := byte(rightHashPrefix)
 	if left {
@@ -4206,16 +4209,18 @@ func TestSplitWritesAcrossTxn(t *testing.T) {
 			c.mustWrite(t, rightKeys[0], "after")
 
 			if op == rfpb.FinalizeOperation_COMMIT {
-				// A request built for A before the split can't change B's data.
+				// A request built for LeftRange before the split can't change
+				// RightRange's data.
 				err := c.propose(t, leftRangeID, sp.oldLeft, rbuilder.NewBatchBuilder().Add(c.setRequest(t, rightKeys[1], "stale")))
 				require.Error(t, err)
 				require.True(t, status.IsOutOfRangeError(err), "got %v", err)
-				// Neither can a request to A with the current header.
+				// Neither can a request to LeftRange with the current header.
 				err = c.propose(t, leftRangeID, nil, rbuilder.NewBatchBuilder().Add(c.setRequest(t, rightKeys[1], "stale")))
 				require.Error(t, err)
 			} else {
-				// Every node started B before the rollback. The janitor removes
-				// B without touching the data A owns again.
+				// Every node started RightRange before the rollback. The
+				// janitor removes RightRange without touching the data
+				// LeftRange owns again.
 				rightRangeID := sp.right.GetRangeId()
 				ok := c.runJanitorUntil(func() bool {
 					return !slices.ContainsFunc(c.stores, func(s *testutil.TestingStore) bool {
@@ -4229,12 +4234,14 @@ func TestSplitWritesAcrossTxn(t *testing.T) {
 	}
 }
 
-// TestOldSnapshotDeliveredAfterSplit delivers a snapshot of A taken before
-// the split commits to a node where B has newer writes. The snapshot is
-// legal for that node's A, which hasn't applied the split commit.
+// TestOldSnapshotDeliveredAfterSplit delivers a snapshot of LeftRange taken
+// before the split commits to a node where RightRange has newer writes. The
+// snapshot is legal for that node's LeftRange, which hasn't applied the split
+// commit.
 func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
-	// B starts on node N through the split's prepare hook. N's A then falls
-	// behind and is sent a snapshot taken between prepare and commit.
+	// RightRange starts on node N through the split's prepare hook. N's
+	// LeftRange then falls behind and is sent a snapshot taken between prepare
+	// and commit.
 	t.Run("prepare_hook", func(t *testing.T) {
 		t.Skip(skipOldSnapshot)
 		c := newSplitCluster(t)
@@ -4254,15 +4261,16 @@ func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
 
 		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
 		c.mustWriteAll(t, rightKeys, "after")
-		// N's B has been running since prepare, so it applies the new writes.
+		// N's RightRange has been running since prepare, so it applies the new
+		// writes.
 		require.Eventually(t, func() bool { return hasLocalValues(t, n, rightKeys, "after") }, settleTimeout, 100*time.Millisecond)
 
 		gate.Release()
 		c.checkInvariants(t)
 	})
 
-	// N's A misses the split while it waits for a snapshot taken before
-	// prepare. The janitor may start B on N in the meantime.
+	// N's LeftRange misses the split while it waits for a snapshot taken before
+	// prepare. The janitor may start RightRange on N in the meantime.
 	t.Run("janitor", func(t *testing.T) {
 		t.Skip(skipOldSnapshot)
 		c := newSplitCluster(t)
@@ -4285,30 +4293,30 @@ func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
 		started := waitUpTo(15*time.Second, func() bool {
 			return c.isOpen(n, sp.right.GetRangeId()) && hasLocalValues(t, n, rightKeys, "after")
 		})
-		t.Logf("B started on N with the new writes before the old snapshot arrived: %t", started)
+		t.Logf("RightRange started on N with the new writes before the old snapshot arrived: %t", started)
 
 		gate.Release()
 		c.checkInvariants(t)
 	})
 }
 
-// TestMissedSplit stops node N's replica of A for the whole split. N's store
-// keeps running, so the janitor can start B on N before N's A catches up.
-// N's A catches up by replaying its log or through a snapshot taken after the
-// split.
+// TestMissedSplit stops node N's replica of LeftRange for the whole split. N's
+// store keeps running, so the janitor can start RightRange on N before N's
+// LeftRange catches up. N's LeftRange catches up by replaying its log or
+// through a snapshot taken after the split.
 func TestMissedSplit(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// keepLeftLog keeps the entries N's A missed, so N's A replays them
-		// instead of receiving a snapshot.
+		// keepLeftLog keeps the entries N's LeftRange missed, so N's LeftRange
+		// replays them instead of receiving a snapshot.
 		keepLeftLog bool
-		// keepRightLog keeps B's log, so a new replica of B replays it
-		// instead of receiving a snapshot.
+		// keepRightLog keeps RightRange's log, so a new replica of RightRange
+		// replays it instead of receiving a snapshot.
 		keepRightLog bool
-		// overwrite writes new values through B to some of the keys written
-		// before the split.
+		// overwrite writes new values through RightRange to some of the keys
+		// written before the split.
 		overwrite bool
-		// janitorFirst runs the janitor before N's A restarts.
+		// janitorFirst runs the janitor before N's LeftRange restarts.
 		janitorFirst bool
 		// skip is why the case is skipped, if it is.
 		skip string
@@ -4317,8 +4325,8 @@ func TestMissedSplit(t *testing.T) {
 		{name: "replay/janitor_after", keepLeftLog: true},
 		{name: "replay/overwrite/janitor_first", keepLeftLog: true, overwrite: true, janitorFirst: true, skip: skipLogReplay},
 		{name: "replay/overwrite/janitor_after", keepLeftLog: true, overwrite: true},
-		// Fails only if N's A stopped before applying its last committed
-		// entries.
+		// Fails only if N's LeftRange stopped before applying its last
+		// committed entries.
 		{name: "snapshot/overwrite/janitor_first", overwrite: true, janitorFirst: true, skip: skipLogReplay},
 		{name: "snapshot/overwrite/janitor_after", overwrite: true},
 		{name: "snapshot/keep_right_log/janitor_first", keepRightLog: true, overwrite: true, janitorFirst: true, skip: skipInheritedData},
@@ -4349,8 +4357,8 @@ func TestMissedSplit(t *testing.T) {
 			lateLeft, lateRight := c.newKeys(t, true, 3), c.newKeys(t, false, 3)
 			c.mustWriteAll(t, lateLeft, "late")
 			c.mustWriteAll(t, lateRight, "late")
-			// Nothing writes these again, so B's log never has them. N's B can
-			// only get them from the data it inherits.
+			// Nothing writes these again, so RightRange's log never has them.
+			// N's RightRange can only get them from the data it inherits.
 			c.mustWriteAll(t, c.newKeys(t, false, 3), "late")
 			sp := c.prepareSplit(t, leftRangeID)
 			sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
@@ -4374,14 +4382,14 @@ func TestMissedSplit(t *testing.T) {
 				started := waitUpTo(15*time.Second, func() bool {
 					return c.isOpen(n, sp.right.GetRangeId()) && hasLocalValues(t, n, newRight, "post")
 				})
-				t.Logf("B started on N before N's A restarted: %t", started)
+				t.Logf("RightRange started on N before N's LeftRange restarted: %t", started)
 			}
 
 			c.restartReplica(t, n, leftRangeID, nReplicaID)
 			require.Eventually(t, func() bool {
 				rd := n.GetRange(leftRangeID)
 				return rd != nil && bytes.Equal(rd.GetEnd(), c.splitKey)
-			}, settleTimeout, 100*time.Millisecond, "N's A didn't apply the split")
+			}, settleTimeout, 100*time.Millisecond, "N's LeftRange didn't apply the split")
 			c.runJanitor()
 			c.checkInvariants(t)
 		})
@@ -4391,7 +4399,7 @@ func TestMissedSplit(t *testing.T) {
 // TestRestartDuringSplit restarts node N at points in the split where
 // in-memory work is lost.
 func TestRestartDuringSplit(t *testing.T) {
-	// N applies prepare, but crashes before its hook starts B.
+	// N applies prepare, but crashes before its hook starts RightRange.
 	t.Run("before_prepare_hook", func(t *testing.T) {
 		c := newSplitCluster(t)
 		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
@@ -4415,7 +4423,8 @@ func TestRestartDuringSplit(t *testing.T) {
 		c.checkInvariants(t)
 	})
 
-	// N restarts after B starts, and the split finishes while N is down.
+	// N restarts after RightRange starts, and the split finishes while N is
+	// down.
 	for _, op := range []rfpb.FinalizeOperation{rfpb.FinalizeOperation_COMMIT, rfpb.FinalizeOperation_ROLLBACK} {
 		t.Run("after_child_start/"+strings.ToLower(op.String()), func(t *testing.T) {
 			c := newSplitCluster(t)
@@ -4446,7 +4455,8 @@ func TestRestartDuringSplit(t *testing.T) {
 	}
 
 	// Every node applies the commit but crashes before its snapshot hook runs,
-	// so the logs of A and B aren't compacted. N restarts afterwards.
+	// so the logs of LeftRange and RightRange aren't compacted. N restarts
+	// afterwards.
 	t.Run("before_commit_hooks", func(t *testing.T) {
 		c := newSplitCluster(t)
 		skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
@@ -4575,8 +4585,8 @@ func (c *splitCluster) addReplica(t testing.TB, rangeID uint64, s *testutil.Test
 }
 
 // TestPartialSplitFinalize stops the coordinator after it finalizes only some
-// of the split's statements (in order: A, B, meta). The stores' own txn
-// recovery must finish the split without losing data.
+// of the split's statements (in order: LeftRange, RightRange, meta). The
+// stores' own txn recovery must finish the split without losing data.
 func TestPartialSplitFinalize(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -4605,14 +4615,17 @@ func TestPartialSplitFinalize(t *testing.T) {
 	}
 }
 
-// TestSnapshotsRecoverConcurrently pauses N's A halfway through installing a
-// snapshot of A taken before the split, while B starts and recovers on N.
+// TestSnapshotsRecoverConcurrently pauses N's LeftRange halfway through
+// installing a snapshot of LeftRange taken before the split, while RightRange
+// starts and recovers on N.
 func TestSnapshotsRecoverConcurrently(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// pauseRight also pauses N's B halfway through a snapshot of B.
+		// pauseRight also pauses N's RightRange halfway through a snapshot of
+		// RightRange.
 		pauseRight bool
-		// releaseRightFirst lets N's B finish recovering before N's A.
+		// releaseRightFirst lets N's RightRange finish recovering before N's
+		// LeftRange.
 		releaseRightFirst bool
 		// skip is why the case is skipped, if it is.
 		skip string
@@ -4650,10 +4663,10 @@ func TestSnapshotsRecoverConcurrently(t *testing.T) {
 			c.runJanitor()
 			if tc.pauseRight {
 				paused := waitUpTo(15*time.Second, rightGate.hasStarted)
-				t.Logf("N's B paused in recovery: %t", paused)
+				t.Logf("N's RightRange paused in recovery: %t", paused)
 			} else {
 				started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, rightKeys, "after") })
-				t.Logf("N's B applied the new writes while N's A was recovering: %t", started)
+				t.Logf("N's RightRange applied the new writes while N's LeftRange was recovering: %t", started)
 			}
 
 			if tc.releaseRightFirst {
@@ -4668,9 +4681,9 @@ func TestSnapshotsRecoverConcurrently(t *testing.T) {
 	}
 }
 
-// TestInterruptedSnapshotRecovery stops N while its A is halfway through
-// installing a snapshot, after the old data is cleared. The janitor also runs.
-// The partial install must not become authoritative.
+// TestInterruptedSnapshotRecovery stops N while its LeftRange is halfway
+// through installing a snapshot, after the old data is cleared. The janitor
+// also runs. The partial install must not become authoritative.
 func TestInterruptedSnapshotRecovery(t *testing.T) {
 	c := newSplitCluster(t)
 	c.mustWriteAll(t, c.newKeys(t, true, 3), "early")
@@ -4697,11 +4710,11 @@ func TestInterruptedSnapshotRecovery(t *testing.T) {
 	c.checkInvariants(t)
 }
 
-// TestIncompleteRightRangeLeads gives B on N authority while N's B may be
-// missing data it inherited from A: B's log was never compacted, so a B
-// started by the janitor replays only B's own writes. Reads through N must
-// still return the inherited data, and snapshots N sends must not copy a hole
-// to other replicas.
+// TestIncompleteRightRangeLeads gives RightRange on N authority while N's
+// RightRange may be missing data it inherited from LeftRange: RightRange's log
+// was never compacted, so a RightRange started by the janitor replays only
+// RightRange's own writes. Reads through N must still return the inherited
+// data, and snapshots N sends must not copy a hole to other replicas.
 func TestIncompleteRightRangeLeads(t *testing.T) {
 	t.Skip(skipInheritedData)
 	c := newSplitCluster(t)
@@ -4712,7 +4725,7 @@ func TestIncompleteRightRangeLeads(t *testing.T) {
 
 	n := c.follower(t, leftRangeID)
 	nReplicaID := c.stopReplica(t, n, leftRangeID)
-	// Only A's log and N's missed writes have these.
+	// Only LeftRange's log and N's missed writes have these.
 	c.mustWriteAll(t, c.newKeys(t, false, 3), "late")
 	sp := c.prepareSplit(t, leftRangeID)
 	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
@@ -4724,15 +4737,15 @@ func TestIncompleteRightRangeLeads(t *testing.T) {
 	require.Eventually(t, func() bool {
 		rd := n.GetRange(leftRangeID)
 		return rd != nil && bytes.Equal(rd.GetEnd(), c.splitKey)
-	}, settleTimeout, 100*time.Millisecond, "N's A didn't apply the split")
+	}, settleTimeout, 100*time.Millisecond, "N's LeftRange didn't apply the split")
 	c.runJanitor()
 
 	moved := c.moveLeadership(t, rightRangeID, n)
-	t.Logf("N got B's lease: %t", moved)
+	t.Logf("N got RightRange's lease: %t", moved)
 	c.requireAcknowledgedWrites(t)
 
 	if moved {
-		// Make another replica of B rebuild itself from N's snapshot.
+		// Make another replica of RightRange rebuild itself from N's snapshot.
 		other := c.follower(t, rightRangeID)
 		otherReplicaID := c.stopReplica(t, other, rightRangeID)
 		c.compactLog(t, rightRangeID)
@@ -4741,9 +4754,9 @@ func TestIncompleteRightRangeLeads(t *testing.T) {
 	c.checkInvariants(t)
 }
 
-// TestAddReplicaWhileLeftRangeBehind adds a replica of B to N while N's A
-// still covers B's span with its pre-split descriptor. The add must
-// eventually succeed without losing data.
+// TestAddReplicaWhileLeftRangeBehind adds a replica of RightRange to N while
+// N's LeftRange still covers RightRange's span with its pre-split descriptor.
+// The add must eventually succeed without losing data.
 func TestAddReplicaWhileLeftRangeBehind(t *testing.T) {
 	c := newSplitCluster(t)
 	c.mustWriteAll(t, c.newKeys(t, true, 3), "early")
@@ -4755,12 +4768,12 @@ func TestAddReplicaWhileLeftRangeBehind(t *testing.T) {
 	sp := c.prepareSplit(t, leftRangeID)
 	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
 	rightRangeID := sp.right.GetRangeId()
-	// N's replica of B never started. Take it out of B so it can be added
-	// back.
+	// N's replica of RightRange never started. Take it out of RightRange so it
+	// can be added back.
 	c.removeReplica(t, rightRangeID, n)
 	c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
 
-	// N's A restarts and waits for a snapshot, so it's open with its
+	// N's LeftRange restarts and waits for a snapshot, so it's open with its
 	// pre-split descriptor.
 	c.compactLog(t, leftRangeID)
 	gate := blockSnapshots(t, leftRangeID)
@@ -4768,7 +4781,7 @@ func TestAddReplicaWhileLeftRangeBehind(t *testing.T) {
 	gate.waitStarted(t)
 
 	err := c.addReplica(t, rightRangeID, n, 15*time.Second)
-	t.Logf("Adding B to N while N's A is behind returned %v", err)
+	t.Logf("Adding RightRange to N while N's LeftRange is behind returned %v", err)
 
 	gate.Release()
 	ok := waitUpTo(2*settleTimeout, func() bool {
@@ -4787,21 +4800,22 @@ func TestAddReplicaWhileLeftRangeBehind(t *testing.T) {
 		err = c.addReplica(t, rightRangeID, n, 30*time.Second)
 		return false
 	})
-	require.True(t, ok, "B was never added to N: %v", err)
+	require.True(t, ok, "RightRange was never added to N: %v", err)
 	c.checkInvariants(t)
 }
 
-// TestRemoveStaleLeftReplica removes N's A, which missed the split, from A
-// while N may run B. Removing N's A deletes data from N and drops N's A from
-// the store, which must not affect B.
+// TestRemoveStaleLeftReplica removes N's LeftRange, which missed the split,
+// from LeftRange while N may run RightRange. Removing N's LeftRange deletes
+// data from N and drops N's LeftRange from the store, which must not affect
+// RightRange.
 func TestRemoveStaleLeftReplica(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// openStale restarts N's A before the removal. It stays open with its
-		// pre-split descriptor because its snapshot is held back. If N's A
-		// stopped before applying its last committed entries, it applies
-		// them on restart, over B's newer data. Whether any are left is
-		// timing-dependent.
+		// openStale restarts N's LeftRange before the removal. It stays open
+		// with its pre-split descriptor because its snapshot is held back. If
+		// N's LeftRange stopped before applying its last committed entries, it
+		// applies them on restart, over RightRange's newer data. Whether any
+		// are left is timing-dependent.
 		openStale bool
 		// skip is why the case is skipped, if it is.
 		skip string
@@ -4827,7 +4841,7 @@ func TestRemoveStaleLeftReplica(t *testing.T) {
 
 			c.runJanitor()
 			started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, rightKeys, "after") })
-			t.Logf("B started on N before N's A was removed: %t", started)
+			t.Logf("RightRange started on N before N's LeftRange was removed: %t", started)
 
 			var gate *snapshotGate
 			if tc.openStale {
@@ -4849,7 +4863,7 @@ func TestRemoveStaleLeftReplica(t *testing.T) {
 }
 
 // TestSplitCommitNeedsLaggingReplica commits a split when the only quorum for
-// A includes a replica that needs a snapshot taken while the split is
+// LeftRange includes a replica that needs a snapshot taken while the split is
 // prepared. Snapshot recovery must not wait on the split it is needed for.
 func TestSplitCommitNeedsLaggingReplica(t *testing.T) {
 	c := newSplitCluster(t)
@@ -4869,9 +4883,9 @@ func TestSplitCommitNeedsLaggingReplica(t *testing.T) {
 	c.waitForOpenEverywhere(t, sp.right.GetRangeId())
 	nReplicaID := c.stopReplica(t, n, leftRangeID)
 	c.compactLog(t, leftRangeID)
-	// Stop X before N's A restarts. Then A's only quorum is the leaseholder
-	// and N, so the commit can't apply until N installs a snapshot taken
-	// while the split is prepared.
+	// Stop X before N's LeftRange restarts. Then LeftRange's only quorum is the
+	// leaseholder and N, so the commit can't apply until N installs a snapshot
+	// taken while the split is prepared.
 	c.stopStore(t, x)
 	c.restartReplica(t, n, leftRangeID, nReplicaID)
 
@@ -4884,9 +4898,9 @@ func TestSplitCommitNeedsLaggingReplica(t *testing.T) {
 	c.checkInvariants(t)
 }
 
-// TestBlockedSnapshotDoesNotBlockOtherRanges keeps a snapshot of A stuck
-// while N's replica of the meta range also needs a snapshot. The meta range
-// must still catch up.
+// TestBlockedSnapshotDoesNotBlockOtherRanges keeps a snapshot of LeftRange
+// stuck while N's replica of the meta range also needs a snapshot. The meta
+// range must still catch up.
 func TestBlockedSnapshotDoesNotBlockOtherRanges(t *testing.T) {
 	c := newSplitCluster(t)
 	c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
@@ -4910,8 +4924,8 @@ func TestBlockedSnapshotDoesNotBlockOtherRanges(t *testing.T) {
 	c.checkInvariants(t)
 }
 
-// TestAbandonedSplit leaves a split prepared and never records a decision,
-// as if the coordinator died, while a replica of A needs a snapshot. The
+// TestAbandonedSplit leaves a split prepared and never records a decision, as
+// if the coordinator died, while a replica of LeftRange needs a snapshot. The
 // stores' txn recovery rolls the split back, and the replica catches up.
 func TestAbandonedSplit(t *testing.T) {
 	c := newSplitCluster(t)
@@ -4938,11 +4952,12 @@ func TestAbandonedSplit(t *testing.T) {
 	c.checkInvariants(t)
 }
 
-// TestRepeatedSplits splits A into A and B, then B into B and C, while N's A
-// misses both splits.
+// TestRepeatedSplits splits LeftRange into LeftRange and RightRange, then
+// RightRange into RightRange and ThirdRange, while N's LeftRange misses both
+// splits.
 func TestRepeatedSplits(t *testing.T) {
-	// N's A is sent a snapshot taken before the first split, and it arrives
-	// after B and C have newer writes.
+	// N's LeftRange is sent a snapshot taken before the first split, and it
+	// arrives after RightRange and ThirdRange have newer writes.
 	t.Run("old_snapshot", func(t *testing.T) {
 		t.Skip(skipOldSnapshot)
 		c := newSplitCluster(t)
@@ -4967,13 +4982,13 @@ func TestRepeatedSplits(t *testing.T) {
 
 		c.runJanitor()
 		started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, farKeys, "after") })
-		t.Logf("C started on N with the new writes before the old snapshot arrived: %t", started)
+		t.Logf("ThirdRange started on N with the new writes before the old snapshot arrived: %t", started)
 		gate.Release()
 		c.checkInvariants(t)
 	})
 
-	// N's A replays both splits from its log after the janitor may have
-	// started B and C on N.
+	// N's LeftRange replays both splits from its log after the janitor may have
+	// started RightRange and ThirdRange on N.
 	t.Run("replay", func(t *testing.T) {
 		t.Skip(skipLogReplay)
 		c := newSplitCluster(t)
@@ -4995,12 +5010,12 @@ func TestRepeatedSplits(t *testing.T) {
 
 		c.runJanitor()
 		started := waitUpTo(15*time.Second, func() bool { return hasLocalValues(t, n, farKeys, "overwritten") })
-		t.Logf("C started on N before N's A restarted: %t", started)
+		t.Logf("ThirdRange started on N before N's LeftRange restarted: %t", started)
 		c.restartReplica(t, n, leftRangeID, nReplicaID)
 		require.Eventually(t, func() bool {
 			rd := n.GetRange(leftRangeID)
 			return rd != nil && bytes.Equal(rd.GetEnd(), c.splitKey)
-		}, settleTimeout, 100*time.Millisecond, "N's A didn't apply the first split")
+		}, settleTimeout, 100*time.Millisecond, "N's LeftRange didn't apply the first split")
 		c.runJanitor()
 		c.checkInvariants(t)
 	})
