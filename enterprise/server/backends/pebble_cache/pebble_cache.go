@@ -384,13 +384,6 @@ func (m *v4ToV5Migrator) FromVersion() filestore.PebbleKeyVersion {
 }
 func (m *v4ToV5Migrator) ToVersion() filestore.PebbleKeyVersion { return filestore.Version5 }
 
-type v5ToV6Migrator struct{}
-
-func (m *v5ToV6Migrator) FromVersion() filestore.PebbleKeyVersion {
-	return filestore.Version5
-}
-func (m *v5ToV6Migrator) ToVersion() filestore.PebbleKeyVersion { return filestore.Version6 }
-
 // Register creates a new PebbleCache from the configured flags and sets it in
 // the provided env.
 func Register(env *real_environment.RealEnv) error {
@@ -821,8 +814,7 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 	if newlyCreated {
 		activeVersion := *opts.ActiveKeyVersion
 		if activeVersion < 0 {
-			// Version5 is the maximum version for key used in pebble cache.
-			activeVersion = int64(filestore.Version5)
+			activeVersion = int64(filestore.MaxKeyVersion) - 1
 		}
 		versionMetadata.MinVersion = activeVersion
 		versionMetadata.MaxVersion = activeVersion
@@ -880,10 +872,6 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 		if pc.activeDatabaseVersion() >= filestore.Version5 {
 			// Migrate keys from 4->5.
 			pc.migrators = append(pc.migrators, &v4ToV5Migrator{})
-		}
-		if pc.activeDatabaseVersion() >= filestore.Version6 {
-			// Migrate keys from 5->6.
-			pc.migrators = append(pc.migrators, &v5ToV6Migrator{})
 		}
 	}
 
@@ -1381,9 +1369,6 @@ func (p *PebbleCache) migrateData(quitChan chan struct{}) error {
 	keysMigrated := 0
 	lastStatusUpdate := time.Now()
 
-	fileMetadata := sgpb.FileMetadataFromVTPool()
-	defer fileMetadata.ReturnToVTPool()
-
 	for iter.First(); iter.Valid(); iter.Next() {
 		if bytes.HasPrefix(iter.Key(), SystemKeyPrefix) {
 			continue
@@ -1439,24 +1424,7 @@ func (p *PebbleCache) migrateData(quitChan chan struct{}) error {
 		moveKey := func() error {
 			keyBytes, err := key.Bytes(version)
 			if err != nil {
-				// When we cannot migrate the key to the new version by just
-				// looking at the key, e.g. CAS keys from v5 to v6, we can
-				// construct the key from the metadata in the value.
-				if !errors.Is(err, filestore.ErrMissingKeyInfo) {
-					return err
-				}
-				if err := proto.Unmarshal(valBytes, fileMetadata); err != nil {
-					return err
-				}
-				fr := fileMetadata.GetFileRecord()
-				newKey, err := p.fileStorer.PebbleKey(fr)
-				if err != nil {
-					return err
-				}
-				keyBytes, err = newKey.Bytes(version)
-				if err != nil {
-					return err
-				}
+				return err
 			}
 			// Don't do anything if the key is already gone, it could have been
 			// already deleted by eviction.
@@ -3717,9 +3685,7 @@ func (e *partitionEvictor) randomKey(buf []byte) ([]byte, error) {
 		Isolation: &sgpb.Isolation{
 			CacheType:   rspb.CacheType_CAS,
 			PartitionId: e.part.ID,
-			// GroupID needs to be set in order to create a synthetic hash in V6
-			// keys. For earlier versions of CAS keys, GroupId will be ignored.
-			GroupId: interfaces.AuthAnonymousUser,
+			// Empty GroupID
 		},
 		Digest: &repb.Digest{
 			Hash: string(buf),
