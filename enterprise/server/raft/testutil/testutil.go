@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/client"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/config"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/constants"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/header"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/rbuilder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/registry"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/replica"
@@ -345,8 +347,7 @@ func (sf *StoreFactory) StartShard(t *testing.T, ctx context.Context, stores ...
 	err := bringup.InitializeShardsForMetaRange(ctx, sf.session, stores[0], MakeNodeGRPCAddressesMap(stores...))
 	require.NoError(t, err)
 	partition := disk.Partition{
-		ID:        constants.DefaultPartitionID,
-		NumRanges: 1,
+		ID: constants.DefaultPartitionID,
 	}
 	err = bringup.InitializeShardsForPartition(ctx, stores[0], MakeNodeGRPCAddressesMap(stores...), partition)
 	require.NoError(t, err)
@@ -396,6 +397,67 @@ type TestingProposer struct {
 	id  string
 	r   *replica.Replica
 	idx uint64
+}
+
+// SplitRange splits the given range, waits for the new range to be up on every
+// store that has a replica of it, and returns the new range's ID. It writes
+// records to the range's partition first, because an empty range cannot be
+// split.
+func SplitRange(t testing.TB, ctx context.Context, stores []*TestingStore, rangeID uint64) uint64 {
+	s := GetStoreWithRangeLease(t, ctx, stores, rangeID)
+	rd := s.GetRange(rangeID)
+	for range 50 {
+		WriteRecord(ctx, t, s, rd.GetPartitionId(), 1000)
+	}
+	req := &rfpb.SplitRangeRequest{
+		Header: header.MakeLinearizableWithRangeValidation(rd, rd.GetReplicas()[0]),
+		Range:  rd,
+	}
+	var right *rfpb.RangeDescriptor
+	for right == nil {
+		s = GetStoreWithRangeLease(t, ctx, stores, rangeID)
+		rsp, err := s.SplitRange(ctx, req)
+		if status.IsOutOfRangeError(err) && strings.HasPrefix(status.Message(err), constants.RangeLeaseInvalidMsg) {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		require.NoError(t, err)
+		right = rsp.GetRight()
+	}
+	// A store that catches up on the split from a snapshot does not start the
+	// new shard. The replica janitor would start it on its next scan; start it
+	// here, so that the test does not depend on the janitor.
+	initialMembers := make(map[uint64]string, len(right.GetReplicas()))
+	for _, repl := range right.GetReplicas() {
+		initialMembers[repl.GetReplicaId()] = repl.GetNhid()
+	}
+	var replicaStores []*TestingStore
+	for _, repl := range right.GetReplicas() {
+		for _, s := range stores {
+			if s.NHID() != repl.GetNhid() {
+				continue
+			}
+			_, err := s.StartShard(ctx, &rfpb.StartShardRequest{
+				RangeId:       right.GetRangeId(),
+				ReplicaId:     repl.GetReplicaId(),
+				InitialMember: initialMembers,
+			})
+			if !status.IsAlreadyExistsError(err) {
+				require.NoError(t, err)
+			}
+			replicaStores = append(replicaStores, s)
+		}
+	}
+	require.Eventually(t, func() bool {
+		for _, s := range replicaStores {
+			if s.GetRange(right.GetRangeId()) == nil {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 10*time.Millisecond, "range %d is not up on every store", right.GetRangeId())
+	WaitForRangeLease(t, ctx, stores, right.GetRangeId())
+	return right.GetRangeId()
 }
 
 func NewTestingProposer(t testing.TB, id string, r *replica.Replica) *TestingProposer {

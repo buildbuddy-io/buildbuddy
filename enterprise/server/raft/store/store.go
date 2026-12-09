@@ -2394,13 +2394,11 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 		return
 	}
 
-	// Skip range ids in a partition that's in the progress of initialization
+	// Skip the range of a partition that's in the progress of initialization
 	softDeletedPartitions := []*rfpb.PartitionDescriptor{}
 	for _, p := range partitions {
 		if p.GetState() == rfpb.PartitionDescriptor_INITIALIZING {
-			for i := 0; i < int(p.GetInitialNumRanges()); i++ {
-				rangeIDsToSkip.Add(p.GetFirstRangeId() + uint64(i))
-			}
+			rangeIDsToSkip.Add(p.GetFirstRangeId())
 		} else if p.GetState() == rfpb.PartitionDescriptor_SOFT_DELETED {
 			softDeletedPartitions = append(softDeletedPartitions, p)
 		}

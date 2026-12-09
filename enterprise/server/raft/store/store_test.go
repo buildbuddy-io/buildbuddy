@@ -2339,10 +2339,7 @@ func TestSplitAcrossClusters(t *testing.T) {
 	testutil.WaitForRangeLease(t, ctx, stores, 1)
 
 	// Only start ranges from default partition on s2.
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 1,
-	}
+	partition := disk.Partition{ID: "default"}
 	sf.InitializeShardsForPartition(t, ctx, partition, s2)
 
 	s := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
@@ -2774,15 +2771,16 @@ func TestRebalance(t *testing.T) {
 	s4 := sf.NewStore(t, testutil.StoreOptions{})
 	ctx := context.Background()
 
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 5,
-	}
+	// A partition starts with one range, so use several partitions to give
+	// the stores enough replicas to rebalance.
+	partitionIDs := []string{"default", "p1", "p2", "p3", "p4"}
 	// start shards for s1, s2, s3
 	log.Infof("==== start 3 shards====")
 	stores := []*testutil.TestingStore{s1, s2, s3}
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
-	sf.InitializeShardsForPartition(t, ctx, partition, stores...)
+	for _, id := range partitionIDs {
+		sf.InitializeShardsForPartition(t, ctx, disk.Partition{ID: id}, stores...)
+	}
 
 	{ // Verify that there are 3 replicas for range 2
 		log.Infof("==== verify range 2 has 3 replicas ====")
@@ -2793,7 +2791,7 @@ func TestRebalance(t *testing.T) {
 		require.Equal(t, 3, len(rd.GetReplicas()))
 	}
 
-	size := 1 + partition.NumRanges
+	size := 1 + len(partitionIDs)
 	for {
 		// advance the clock to trigger scan replicas
 		clock.Advance(61 * time.Second)
@@ -2837,10 +2835,7 @@ func TestZoneAwareRebalance(t *testing.T) {
 	s5 := sf.NewStore(t, testutil.StoreOptions{Zone: "zone-c"})
 	ctx := context.Background()
 
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 1,
-	}
+	partition := disk.Partition{ID: "default"}
 
 	// Initialize on s1, s2, s3 — all in zone-a.
 	stores := []*testutil.TestingStore{s1, s2, s3}
@@ -2865,53 +2860,6 @@ func TestZoneAwareRebalance(t *testing.T) {
 		30*time.Second, 10*time.Millisecond, "timed out waiting for zone-aware rebalancing")
 }
 
-func TestBringupSetRanges(t *testing.T) {
-	flags.Set(t, "cache.raft.entries_between_usage_checks", 1)
-	flags.Set(t, "cache.raft.target_range_size_bytes", 8000)
-	flags.Set(t, "cache.raft.min_replicas_per_range", 1)
-	flags.Set(t, "cache.raft.min_meta_range_replicas", 1)
-	flags.Set(t, "cache.raft.enable_txn_cleanup", false)
-	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
-
-	partition := disk.Partition{
-		ID:        "default",
-		NumRanges: 4,
-	}
-
-	clock := clockwork.NewFakeClock()
-	sf := testutil.NewStoreFactoryWithClock(t, clock)
-	s1 := sf.NewStore(t, testutil.StoreOptions{})
-	ctx := context.Background()
-
-	stores := []*testutil.TestingStore{s1}
-	sf.InitializeShardsForMetaRange(t, ctx, stores...)
-	sf.InitializeShardsForPartition(t, ctx, partition, stores...)
-
-	testutil.WaitForRangeLease(t, ctx, stores, 1) // metarange
-	testutil.WaitForRangeLease(t, ctx, stores, 2) // start -> 1st split
-	testutil.WaitForRangeLease(t, ctx, stores, 3) // 1st split -> 2nd split
-	testutil.WaitForRangeLease(t, ctx, stores, 4) // 2nd split -> 3rd split
-	testutil.WaitForRangeLease(t, ctx, stores, 5) // 3rd split -> end
-
-	writeNRecordsAndFlush(ctx, t, s1, 20, 1) // each write is 1000 bytes
-
-	ranges, err := s1.Sender().LookupRangeDescriptorsByIDs(ctx, []uint64{2, 3, 4, 5})
-	require.NoError(t, err)
-
-	require.Len(t, ranges, 4)
-	require.Equal(t, "PTdefault/", string(ranges[0].GetStart()))
-	require.Equal(t, "PTdefault/3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[0].GetEnd()))
-
-	require.Equal(t, "PTdefault/3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[1].GetStart()))
-	require.Equal(t, "PTdefault/7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe", string(ranges[1].GetEnd()))
-
-	require.Equal(t, "PTdefault/7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe", string(ranges[2].GetStart()))
-	require.Equal(t, "PTdefault/bffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd", string(ranges[2].GetEnd()))
-
-	require.Equal(t, "PTdefault/bffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd", string(ranges[3].GetStart()))
-	require.Equal(t, "PTdefault/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[3].GetEnd()))
-}
-
 func TestSetupNewPartitions(t *testing.T) {
 	flags.Set(t, "cache.raft.target_range_size_bytes", 0) // disable auto splitting
 	// disable txn cleanup and zombie scan, because advance the fake clock can
@@ -2927,17 +2875,14 @@ func TestSetupNewPartitions(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 		{
 			ID:           "foo",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    2,
 		},
 		{
 			ID:           "zoo",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    3,
 		},
 	}
 	sf.SetPartitions(partitions)
@@ -2962,12 +2907,12 @@ func TestSetupNewPartitions(t *testing.T) {
 		clock.Advance(2 * time.Second)
 
 		replicas := s1.ListOpenReplicasForTest()
-		if len(replicas) < 7 {
+		if len(replicas) < 4 {
 			log.Infof("====num of replicas on %s: %d", s1.NHID(), len(replicas))
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		log.Info("====7 shards all started")
+		log.Info("====4 shards all started")
 
 		s := testutil.GetStoreWithRangeLease(t, ctx, stores, 1)
 
@@ -2983,16 +2928,13 @@ func TestSetupNewPartitions(t *testing.T) {
 
 		pd1 := partitionDescriptors[0]
 		require.Equal(t, "default", pd1.GetId())
-		require.Equal(t, int64(1), pd1.GetInitialNumRanges())
 		require.Equal(t, uint64(2), pd1.GetFirstRangeId())
 
 		pd2 := partitionDescriptors[1]
 		require.Equal(t, "foo", pd2.GetId())
-		require.Equal(t, int64(2), pd2.GetInitialNumRanges())
 
 		pd3 := partitionDescriptors[2]
 		require.Equal(t, "zoo", pd3.GetId())
-		require.Equal(t, int64(3), pd3.GetInitialNumRanges())
 
 		if pd2.GetState() == rfpb.PartitionDescriptor_INITIALIZING || pd3.GetState() == rfpb.PartitionDescriptor_INITIALIZING {
 			log.Infof("partitions are still initializing: %+v, %+v", pd2, pd3)
@@ -3012,28 +2954,19 @@ func TestSetupNewPartitions(t *testing.T) {
 		{
 			ranges, err := s.Sender().LookupRangeDescriptorsForPartition(ctx, "foo")
 			require.NoError(t, err)
-			require.Len(t, ranges, 2)
+			require.Len(t, ranges, 1)
 			require.Equal(t, ranges[0].GetRangeId(), pd2.GetFirstRangeId())
 			require.Equal(t, "PTfoo/", string(ranges[0].GetStart()))
-			require.Equal(t, "PTfoo/7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[0].GetEnd()))
-
-			require.Equal(t, "PTfoo/7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", string(ranges[1].GetStart()))
-			require.Equal(t, "PTfoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[1].GetEnd()))
+			require.Equal(t, "PTfoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[0].GetEnd()))
 		}
 
 		{
 			ranges, err := s.Sender().LookupRangeDescriptorsForPartition(ctx, "zoo")
 			require.NoError(t, err)
-			require.Len(t, ranges, 3)
+			require.Len(t, ranges, 1)
 			require.Equal(t, ranges[0].GetRangeId(), pd3.GetFirstRangeId())
 			require.Equal(t, "PTzoo/", string(ranges[0].GetStart()))
-			require.Equal(t, "PTzoo/5555555555555555555555555555555555555555555555555555555555555555", string(ranges[0].GetEnd()))
-
-			require.Equal(t, "PTzoo/5555555555555555555555555555555555555555555555555555555555555555", string(ranges[1].GetStart()))
-			require.Equal(t, "PTzoo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", string(ranges[1].GetEnd()))
-
-			require.Equal(t, "PTzoo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", string(ranges[2].GetStart()))
-			require.Equal(t, "PTzoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[2].GetEnd()))
+			require.Equal(t, "PTzoo/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\xff", string(ranges[0].GetEnd()))
 		}
 		break
 	}
@@ -3053,12 +2986,10 @@ func TestSoftDeletePartitions(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 		{
 			ID:           "foo",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 			SoftDeleted:  true,
 		},
 	}
@@ -3074,18 +3005,18 @@ func TestSoftDeletePartitions(t *testing.T) {
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
 
 	sf.InitializeShardsForPartition(t, ctx, partitions[0], stores...)
-	// Set up 2 ranges for partition "foo" instead of 1 to test that both ranges
-	// will be stopped after soft-deletion.
 	sf.InitializeShardsForPartition(t, ctx, disk.Partition{
 		ID:           "foo",
 		MaxSizeBytes: int64(1_000_000_000), // 1G
-		NumRanges:    2,
 	}, stores...)
 
-	for i := 1; i <= 4; i++ {
-		testutil.WaitForRangeLease(t, ctx, stores, uint64(i)) // metarange
+	for i := 1; i <= 3; i++ {
+		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 		log.Infof("==== got range lease for range %d", i)
 	}
+	// Split foo's range, to test that both ranges are stopped after
+	// soft-deletion.
+	testutil.SplitRange(t, ctx, stores, 3)
 
 	require.Len(t, s1.ListOpenReplicasForTest(), 4)
 	require.Len(t, s2.ListOpenReplicasForTest(), 4)
@@ -3140,7 +3071,6 @@ func TestHardDeletePartitions(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 	}
 	sf.SetPartitions(partitions)
@@ -3155,18 +3085,19 @@ func TestHardDeletePartitions(t *testing.T) {
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
 
 	sf.InitializeShardsForPartition(t, ctx, partitions[0], stores...)
-	// Set up 2 ranges for partition "foo" instead of 1. We don't set SoftDeleted
-	// to true here, otherwise, the ranges will not be set up
+	// We don't set SoftDeleted to true here, otherwise, the ranges will not be
+	// set up
 	sf.InitializeShardsForPartition(t, ctx, disk.Partition{
 		ID:           "foo",
 		MaxSizeBytes: int64(1_000_000_000), // 1G
-		NumRanges:    2,
 	}, stores...)
 
-	for i := 1; i <= 4; i++ {
-		testutil.WaitForRangeLease(t, ctx, stores, uint64(i)) // metarange
+	for i := 1; i <= 3; i++ {
+		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 		log.Infof("==== got range lease for range %d", i)
 	}
+	// Split foo's range, to test that both ranges are deleted.
+	testutil.SplitRange(t, ctx, stores, 3)
 
 	s := testutil.GetStoreWithRangeLease(t, ctx, stores, 1)
 	log.Infof("==== set foo partition descriptor to be soft deleted")
@@ -3239,7 +3170,6 @@ func TestNonSoftDeletedPartitionsNotDeleted(t *testing.T) {
 		{
 			ID:           "default",
 			MaxSizeBytes: int64(1_000_000_000), // 1G
-			NumRanges:    1,
 		},
 	}
 	sf.SetPartitions(partitions)
@@ -3254,16 +3184,13 @@ func TestNonSoftDeletedPartitionsNotDeleted(t *testing.T) {
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
 
 	sf.InitializeShardsForPartition(t, ctx, partitions[0], stores...)
-	// Set up 2 ranges for partition "foo" instead of 1. We don't set SoftDeleted
-	// to true here, otherwise, the ranges will not be set up
 	sf.InitializeShardsForPartition(t, ctx, disk.Partition{
 		ID:           "foo",
 		MaxSizeBytes: int64(1_000_000_000), // 1G
-		NumRanges:    2,
 	}, stores...)
 
-	for i := 1; i <= 4; i++ {
-		testutil.WaitForRangeLease(t, ctx, stores, uint64(i)) // metarange
+	for i := 1; i <= 3; i++ {
+		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 		log.Infof("==== got range lease for range %d", i)
 	}
 
