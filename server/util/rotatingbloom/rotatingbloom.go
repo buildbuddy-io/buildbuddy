@@ -38,10 +38,8 @@ type Filter struct {
 	mu        sync.Mutex
 	cur, prev *bloom.BloomFilter // prev is nil until the first rotation, and after one following two idle periods
 	rotatedAt time.Time
-	addCount  int // keys new to cur
-	// Set while one caller allocates the next filter with mu released, so
-	// that other callers don't rotate too.
-	rotating bool
+	addCount  int  // keys new to cur
+	rotating  bool // whether one thread is actively rotating the buffers; to prevent others from rotating at the same time
 }
 
 func New(clock clockwork.Clock, opts Options) *Filter {
