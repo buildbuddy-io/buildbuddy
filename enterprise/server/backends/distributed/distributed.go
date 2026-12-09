@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"maps"
 	"net"
@@ -72,6 +73,7 @@ var (
 
 	lookasideCacheSizeBytes  = flag.Int64("cache.distributed_cache.lookaside_cache_size_bytes", 1_000_000_000, "Maximum size in bytes of the in-memory lookaside cache, which avoids disk lookups for frequently accessed small objects. Set to 0 to disable.")
 	lookasideCacheTTL        = flag.Duration("cache.distributed_cache.lookaside_cache_ttl", 1*time.Minute, "The maximum TTL of items served from the lookaside cache. When this flag is set to a duration >0, items will only be served from the lookaside cache if they were added less than this long ago. If it is set to a duration <=0, no TTL check will occur before serving items from the lookaside cache. This value should be << atime_update_threshold when used in the authoritative cache.")
+	lookasideCacheShards     = flag.Int("cache.distributed_cache.lookaside_cache_shards", 1, "Number of independently locked shards the lookaside cache is split into. Each shard gets an equal share of the size. 1 uses a single lock.")
 	maxLookasideEntryBytes   = flag.Int64("cache.distributed_cache.max_lookaside_entry_bytes", 10_000, "The biggest allowed entry size in the lookaside cache.")
 	maxHintedHandoffsPerPeer = flag.Int64("cache.distributed_cache.max_hinted_handoffs_per_peer", 100_000, "The maximum number of hinted handoffs to keep in memory. Each hinted handoff is a digest (~64 bytes), prefix, and peer (40 bytes). So keeping around 100000 of these means an extra 10MB per peer.")
 )
@@ -87,6 +89,7 @@ type Options struct {
 	ReplicationFactor            int
 	ClusterSize                  int
 	LookasideCacheSizeBytes      int64
+	LookasideCacheShards         int // 0 is treated as 1.
 	EnableLocalWrites            bool
 	EnableLocalCompressionLookup bool
 	ReadThroughLocalCache        bool
@@ -114,7 +117,8 @@ type Cache struct {
 	env                      environment.Env
 	local                    interfaces.Cache
 	log                      log.Logger
-	lookaside                lru.LRU[lookasideCacheEntry]
+	lookaside                []lru.LRU[lookasideCacheEntry]
+	lookasideSeed            maphash.Seed
 	lookasideRightsizeConfig atomic.Pointer[lookasideRightsizeConfig]
 	peerZones                map[string]string
 	hintedHandoffsMu         *sync.RWMutex
@@ -149,6 +153,7 @@ func Register(env *real_environment.RealEnv) error {
 		EnableLocalWrites:            *enableLocalWrites,
 		EnableLocalCompressionLookup: *enableLocalCompressionLookup,
 		LookasideCacheSizeBytes:      *lookasideCacheSizeBytes,
+		LookasideCacheShards:         *lookasideCacheShards,
 		ReadThroughLocalCache:        *readThroughLocalCache,
 	}
 	if *enableKubernetesDiscovery {
@@ -245,30 +250,35 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 	dc.lookasideRightsizeConfig.Store(&lookasideRightsizeConfig{enabled: true, ratio: defaultRightsizeLookasideRatio})
 
 	if opts.LookasideCacheSizeBytes > 0 {
-		l, err := lru.New[lookasideCacheEntry](&lru.Config[lookasideCacheEntry]{
-			Name:    "distributed_lookaside_cache",
-			MaxSize: opts.LookasideCacheSizeBytes,
-			OnEvict: func(key string, v lookasideCacheEntry, reason lru.EvictionReason) {
-				age := time.Since(time.UnixMilli(v.createdAtMillis))
-				metrics.LookasideCacheEvictionAgeMsec.WithLabelValues(string(reason)).Observe(float64(age.Milliseconds()))
-			},
-			SizeFn: func(v lookasideCacheEntry) int64 {
-				// []byte size + 8 bytes for the int64 timestamp.
-				return int64(cap(v.data) + 8)
-			},
-			ThreadSafe: true,
-			TTL:        *lookasideCacheTTL,
-		})
-		if err != nil {
-			return nil, err
+		numShards := max(opts.LookasideCacheShards, 1)
+		dc.lookasideSeed = maphash.MakeSeed()
+		dc.lookaside = make([]lru.LRU[lookasideCacheEntry], numShards)
+		for i := range dc.lookaside {
+			l, err := lru.New[lookasideCacheEntry](&lru.Config[lookasideCacheEntry]{
+				Name:    "distributed_lookaside_cache",
+				MaxSize: opts.LookasideCacheSizeBytes / int64(numShards),
+				OnEvict: func(key string, v lookasideCacheEntry, reason lru.EvictionReason) {
+					age := time.Since(time.UnixMilli(v.createdAtMillis))
+					metrics.LookasideCacheEvictionAgeMsec.WithLabelValues(string(reason)).Observe(float64(age.Milliseconds()))
+				},
+				SizeFn: func(v lookasideCacheEntry) int64 {
+					// []byte size + 8 bytes for the int64 timestamp.
+					return int64(cap(v.data) + 8)
+				},
+				ThreadSafe: true,
+				TTL:        *lookasideCacheTTL,
+			})
+			if err != nil {
+				return nil, err
+			}
+			dc.lookaside[i] = l
 		}
-		dc.lookaside = l
 
 		lookasideCacheTTLString := "INF"
 		if *lookasideCacheTTL > 0 {
 			lookasideCacheTTLString = lookasideCacheTTL.String()
 		}
-		dc.log.Infof("Initialized lookaside cache (Size %d, ttl=%s)", opts.LookasideCacheSizeBytes, lookasideCacheTTLString)
+		dc.log.Infof("Initialized lookaside cache (Size %d, shards=%d, ttl=%s)", opts.LookasideCacheSizeBytes, numShards, lookasideCacheTTLString)
 	}
 
 	if zone := resources.GetZone(); zone != "" {
@@ -521,6 +531,10 @@ func (c *Cache) addLookasideEntry(ctx context.Context, r *rspb.ResourceName, dat
 	c.setLookasideEntry(k, data)
 }
 
+func (c *Cache) lookasideShard(key string) lru.LRU[lookasideCacheEntry] {
+	return c.lookaside[maphash.String(c.lookasideSeed, key)%uint64(len(c.lookaside))]
+}
+
 func (c *Cache) setLookasideEntry(lookasideKey string, data []byte) {
 	// Right-size the slice before we store it so we don't retain oversized
 	// buffers.
@@ -530,8 +544,9 @@ func (c *Cache) setLookasideEntry(lookasideKey string, data []byte) {
 		data:            data,
 	}
 
-	if !c.lookaside.Contains(lookasideKey) {
-		c.lookaside.Add(lookasideKey, entry)
+	shard := c.lookasideShard(lookasideKey)
+	if !shard.Contains(lookasideKey) {
+		shard.Add(lookasideKey, entry)
 	}
 	c.log.Debugf("Set %q in lookaside cache", lookasideKey)
 }
@@ -569,7 +584,7 @@ func (c *Cache) getLookasideEntry(ctx context.Context, r *rspb.ResourceName) ([]
 		return nil, false
 	}
 
-	entry, found := c.lookaside.Get(k)
+	entry, found := c.lookasideShard(k).Get(k)
 
 	lookasideCacheLookupCount[found].Inc()
 	lookasideCacheLookupBytes[found].Add(float64(r.GetDigest().GetSizeBytes()))
@@ -2070,7 +2085,7 @@ func (c *Cache) Delete(ctx context.Context, r *rspb.ResourceName) error {
 	if c.lookasideCacheEnabled() {
 		key, ok := c.lookasideKey(ctx, r)
 		if ok {
-			c.lookaside.Remove(key)
+			c.lookasideShard(key).Remove(key)
 		}
 	}
 	return nil
