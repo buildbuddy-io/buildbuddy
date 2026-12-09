@@ -18,6 +18,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
@@ -46,6 +47,7 @@ var (
 	defaultTracker = sync.OnceValue(func() *Tracker {
 		t := New(nil)
 		prometheus.MustRegister(t)
+		MirrorLogs()
 		return t
 	})
 
@@ -85,6 +87,8 @@ type Record struct {
 
 	msgsIn, msgsOut atomic.Int64
 	fields          atomic.Pointer[log.Fields]
+	// Allocated on the first mirrored log line; most RPCs never log.
+	logs atomic.Pointer[logRing]
 
 	lastProgress atomic.Int64 // unix nanos
 
@@ -118,6 +122,92 @@ func (r *Record) SetPhase(phase string) {
 	r.phaseSince = now
 	r.mu.Unlock()
 	r.lastProgress.Store(now)
+}
+
+const (
+	logRingSize = 16
+	maxLogBytes = 1 << 10
+)
+
+type logEntry struct {
+	seq   uint64
+	time  int64 // unix nanos
+	level zerolog.Level
+	msg   string
+}
+
+// logRing keeps the last logRingSize log lines of an RPC.
+type logRing struct {
+	slots     [logRingSize]atomic.Pointer[logEntry]
+	total     atomic.Uint64
+	firstTime atomic.Int64 // unix nanos
+}
+
+// MirrorLogs makes log.Ctx* lines logged with the context of a tracked RPC
+// show up on that RPC's page. It must be called before concurrent logging.
+func MirrorLogs() {
+	log.SetCtxLogHook(mirrorLog)
+}
+
+func mirrorLog(ctx context.Context, level zerolog.Level, msg string) {
+	r := FromContext(ctx)
+	if r == nil {
+		return
+	}
+	// Handlers may add fields after the interceptor stored them.
+	r.fields.Store(log.ContextFields(ctx))
+	r.appendLog(level, msg)
+}
+
+func (r *Record) appendLog(level zerolog.Level, msg string) {
+	if len(msg) > maxLogBytes {
+		msg = msg[:maxLogBytes] + "..."
+	} else {
+		// Don't pin the backing array of a larger string.
+		msg = strings.Clone(msg)
+	}
+	ring := r.logs.Load()
+	if ring == nil {
+		r.logs.CompareAndSwap(nil, &logRing{})
+		ring = r.logs.Load()
+	}
+	now := r.tracker.now().UnixNano()
+	seq := ring.total.Add(1) - 1
+	if seq == 0 {
+		ring.firstTime.Store(now)
+	}
+	ring.slots[seq%logRingSize].Store(&logEntry{seq: seq, time: now, level: level, msg: msg})
+}
+
+// LogLine is a log line logged with an RPC's context.
+type LogLine struct {
+	Time  time.Time
+	Level string
+	Msg   string
+}
+
+// logLines returns the retained lines, oldest first, and how many earlier
+// lines were dropped and when the first of them was logged.
+func (r *Record) logLines() (lines []LogLine, dropped uint64, firstTime time.Time) {
+	ring := r.logs.Load()
+	if ring == nil {
+		return nil, 0, time.Time{}
+	}
+	total := ring.total.Load()
+	for seq := total - min(total, logRingSize); seq < total; seq++ {
+		// A concurrent append may not have stored its entry yet, or a newer
+		// one may have replaced the slot.
+		e := ring.slots[seq%logRingSize].Load()
+		if e == nil || e.seq != seq {
+			continue
+		}
+		lines = append(lines, LogLine{time.Unix(0, e.time), e.level.String(), e.msg})
+	}
+	if total > logRingSize {
+		dropped = total - logRingSize
+		firstTime = time.Unix(0, ring.firstTime.Load())
+	}
+	return lines, dropped, firstTime
 }
 
 // FromContext returns the tracked RPC of ctx, or nil. Hot paths that set
@@ -353,6 +443,11 @@ type Info struct {
 	MsgsIn     int64
 	MsgsOut    int64
 	Fields     *log.Fields
+	// Logs are the lines logged with the RPC's context, oldest first.
+	// DroppedLogs earlier lines were evicted, the first at FirstLogTime.
+	Logs         []LogLine
+	DroppedLogs  uint64
+	FirstLogTime time.Time
 }
 
 // Snapshot returns all in-flight RPCs.
@@ -393,6 +488,7 @@ func (r *Record) info(now time.Time) Info {
 		MsgsOut:      r.msgsOut.Load(),
 		Fields:       r.fields.Load(),
 	}
+	in.Logs, in.DroppedLogs, in.FirstLogTime = r.logLines()
 	if r.sendBlocked.Load() > 0 {
 		in.Phase = PhaseSending
 	} else if r.recvWaiting.Load() > 0 {
@@ -489,6 +585,7 @@ var pageTemplate = template.Must(template.New("rpcz").Funcs(template.FuncMap{
 		f.Range(func(k, v string) { parts = append(parts, k+"="+v) })
 		return strings.Join(parts, " ")
 	},
+	"ts":  func(t time.Time) string { return t.Format("15:04:05.000") },
 	"dur": func(d time.Duration) string { return d.Round(time.Millisecond).String() },
 }).Parse(`<!DOCTYPE html>
 <html><head><title>rpcz</title>
@@ -500,6 +597,9 @@ var pageTemplate = template.Must(template.New("rpcz").Funcs(template.FuncMap{
 <table>
 <tr><th>id</th><th>age</th><th>stalled</th><th>phase</th><th>handler phase age</th><th>peer</th><th>deadline in</th><th>msgs in</th><th>msgs out</th><th>fields</th><th>in-flight client RPCs</th></tr>
 {{range .Infos}}<tr><td>{{.ID}}</td><td>{{dur .Age}}</td><td>{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} (handler: {{.HandlerPhase}}){{end}}</td><td>{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td>{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td>{{.MsgsIn}}</td><td>{{.MsgsOut}}</td><td>{{fields .Fields}}</td><td>{{range index $.Children .ID}}{{.Method}} -&gt; {{.Peer}} (age {{dur .Age}}, stalled {{dur .Stalled}})<br>{{end}}</td></tr>
+{{if .Logs}}<tr><td></td><td colspan="10"><pre>{{if .DroppedLogs}}{{.DroppedLogs}} earlier lines dropped ({{ts .FirstLogTime}} to {{ts (index .Logs 0).Time}})
+{{end}}{{range .Logs}}{{ts .Time}} {{.Level}} {{.Msg}}
+{{end}}</pre></td></tr>{{end}}
 {{end}}</table>
 {{else}}
 {{range .Sections}}<h3>{{.Title}}</h3>

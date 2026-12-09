@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +33,7 @@ const (
 	blockMethod   = "/test.Svc/Block"
 	idleMethod    = "/test.Svc/Idle"
 	oneThenMethod = "/test.Svc/OneThenBlock"
+	logMethod     = "/test.Svc/LogThenBlock"
 	bgRecvMethod  = "/test.Svc/BackgroundRecv"
 	unknownMethod = "/test.Svc/Unknown"
 	pollTimeout   = 30 * time.Second
@@ -74,7 +77,16 @@ func startServer(t *testing.T, extra ...grpc.ServerOption) *testServer {
 				}
 				return ic(ctx, req, &grpc.UnaryServerInfo{FullMethod: blockMethod}, h)
 			},
-		}},
+		}, unaryMethod("LogThenBlock", func(ctx context.Context) error {
+			log.CtxInfof(ctx, "step %d", 1)
+			log.CtxWarningf(ctx, "step 2")
+			log.CtxInfof(log.EnrichContext(ctx, "late_field", "late-value"), "step 3")
+			select {
+			case <-s.gate:
+			case <-ctx.Done():
+			}
+			return nil
+		})},
 		Streams: []grpc.StreamDesc{
 			{
 				StreamName:    "Idle",
@@ -284,6 +296,36 @@ func TestGauges(t *testing.T) {
 		_, ok := gaugeValues(t, reg)["buildbuddy_rpc_inflight/OneThenBlock"]
 		return !ok
 	}, pollTimeout, pollTick)
+}
+
+func TestMain(m *testing.M) {
+	rpcz.MirrorLogs()
+	os.Exit(m.Run())
+}
+
+func TestLogLinesShownOnRPCPage(t *testing.T) {
+	s := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), pollTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.conn.Invoke(ctx, logMethod, &pspb.PingRequest{}, &pspb.PingResponse{})
+	}()
+	s.waitFor(t, logMethod, func(i []rpcz.Info) bool { return len(i) == 1 && len(i[0].Logs) == 3 })
+
+	rec := httptest.NewRecorder()
+	s.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+logMethod, nil))
+	require.Equal(t, 200, rec.Code)
+	body := rec.Body.String()
+	i1 := strings.Index(body, "info step 1")
+	i2 := strings.Index(body, "warn step 2")
+	i3 := strings.Index(body, "info step 3")
+	require.True(t, 0 <= i1 && i1 < i2 && i2 < i3, body)
+	// Added by the handler after the interceptor stored the fields.
+	require.Contains(t, body, "late_field=late-value")
+
+	s.release()
+	require.NoError(t, <-done)
 }
 
 func TestPage(t *testing.T) {

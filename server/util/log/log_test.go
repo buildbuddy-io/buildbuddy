@@ -1,7 +1,9 @@
 package log_test
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -61,6 +63,88 @@ func TestConfigureEnableStructuredLogging(t *testing.T) {
 	// Check that Configure changed these vars to conform with GCP logging.
 	assert.Equal(t, zl.LevelFieldName, "severity")
 	assert.Equal(t, zl.TimestampFieldName, "timestamp")
+}
+
+type hookedLine struct {
+	level zl.Level
+	msg   string
+}
+
+func TestCtxLogHookDoesNotChangeOutput(t *testing.T) {
+	var buf bytes.Buffer
+	prev := zllog.Logger
+	zllog.Logger = zl.New(&buf).Level(zl.InfoLevel)
+	t.Cleanup(func() { zllog.Logger = prev })
+	t.Cleanup(func() { log.SetCtxLogHook(nil) })
+
+	ctx := log.EnrichContext(context.Background(), "k", "v")
+	long := strings.Repeat("y", 5000)
+	sub := log.NamedSubLogger("sub")
+	calls := map[string]func(){
+		"CtxInfof":    func() { log.CtxInfof(ctx, "a %d %s", 1, "b") },
+		"CtxInfo":     func() { log.CtxInfo(ctx, "plain") },
+		"CtxWarningf": func() { log.CtxWarningf(ctx, "w %d", 2) },
+		"CtxWarning":  func() { log.CtxWarning(ctx, "w") },
+		"CtxErrorf":   func() { log.CtxErrorf(ctx, "e %q", long) },
+		"CtxError":    func() { log.CtxError(ctx, "e") },
+		"CtxDebugf":   func() { log.CtxDebugf(ctx, "filtered %d", 1) },
+		"CtxDebug":    func() { log.CtxDebug(ctx, "filtered") },
+		"LoggerInfof": func() { sub.CtxInfof(ctx, "l %d", 3) },
+		"LoggerWarn":  func() { sub.CtxWarningf(ctx, "l %d", 4) },
+		"LoggerErr":   func() { sub.CtxErrorf(ctx, "l %d", 5) },
+		"LoggerDebug": func() { sub.CtxDebugf(ctx, "filtered") },
+	}
+	capture := func(fn func()) string {
+		buf.Reset()
+		fn()
+		return buf.String()
+	}
+
+	var hooked []hookedLine
+	for name, fn := range calls {
+		log.SetCtxLogHook(nil)
+		want := capture(fn)
+		log.SetCtxLogHook(func(_ context.Context, level zl.Level, msg string) {
+			hooked = append(hooked, hookedLine{level, msg})
+		})
+		hooked = nil
+		got := capture(fn)
+		assert.Equal(t, want, got, name)
+		if name == "CtxInfof" {
+			// Other tests may have renamed the level field.
+			assert.Equal(t, `{"`+zl.LevelFieldName+`":"info","k":"v","message":"a 1 b"}`+"\n", got)
+		}
+		// Lines filtered by level are neither written nor mirrored.
+		if want == "" {
+			assert.Empty(t, hooked, name)
+		} else {
+			assert.Len(t, hooked, 1, name)
+		}
+	}
+}
+
+func TestCtxLogHookReceivesFormattedMessage(t *testing.T) {
+	var buf bytes.Buffer
+	prev := zllog.Logger
+	zllog.Logger = zl.New(&buf)
+	t.Cleanup(func() { zllog.Logger = prev })
+	var got []hookedLine
+	log.SetCtxLogHook(func(_ context.Context, level zl.Level, msg string) {
+		got = append(got, hookedLine{level, msg})
+	})
+	t.Cleanup(func() { log.SetCtxLogHook(nil) })
+
+	log.CtxInfof(context.Background(), "step %d", 1)
+	log.CtxWarning(context.Background(), "plain")
+	assert.Equal(t, []hookedLine{{zl.InfoLevel, "step 1"}, {zl.WarnLevel, "plain"}}, got)
+}
+
+func TestCtxLoggingWithoutHook(t *testing.T) {
+	log.SetCtxLogHook(nil)
+	assert.NotPanics(t, func() {
+		log.CtxInfof(context.Background(), "x %d", 1)
+		log.CtxError(context.Background(), "x")
+	})
 }
 
 func TestContextFields(t *testing.T) {

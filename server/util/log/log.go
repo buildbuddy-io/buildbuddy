@@ -210,7 +210,13 @@ func (l *Logger) CtxDebugf(ctx context.Context, format string, args ...any) {
 		return
 	}
 	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if h := ctxLogHook; h != nil {
+		msg := fmt.Sprintf(format, args...)
+		e.Msg(msg)
+		h(ctx, zerolog.DebugLevel, msg)
+	} else {
+		e.Msgf(format, args...)
+	}
 }
 
 // Info logs to the INFO log.
@@ -229,8 +235,17 @@ func (l *Logger) Infof(format string, args ...any) {
 // (e.g. invocation_id, request_id)
 func (l *Logger) CtxInfof(ctx context.Context, format string, args ...any) {
 	e := l.zl.Info()
+	if e == nil {
+		return
+	}
 	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if h := ctxLogHook; h != nil {
+		msg := fmt.Sprintf(format, args...)
+		e.Msg(msg)
+		h(ctx, zerolog.InfoLevel, msg)
+	} else {
+		e.Msgf(format, args...)
+	}
 }
 
 // Warning logs to the WARNING log.
@@ -255,8 +270,16 @@ func (l *Logger) Warningf(format string, args ...any) {
 // (e.g. invocation_id, request_id)
 func (l *Logger) CtxWarningf(ctx context.Context, format string, args ...any) {
 	e := l.zl.Warn()
-	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if e != nil {
+		enrichEventFromContext(ctx, e)
+		if h := ctxLogHook; h != nil {
+			msg := fmt.Sprintf(format, args...)
+			e.Msg(msg)
+			h(ctx, zerolog.WarnLevel, msg)
+		} else {
+			e.Msgf(format, args...)
+		}
+	}
 	metrics.Logs.With(prometheus.Labels{
 		metrics.StatusHumanReadableLabel: "warning",
 	}).Inc()
@@ -284,8 +307,16 @@ func (l *Logger) Errorf(format string, args ...any) {
 // (e.g. invocation_id, request_id)
 func (l *Logger) CtxErrorf(ctx context.Context, format string, args ...any) {
 	e := l.zl.Error()
-	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if e != nil {
+		enrichEventFromContext(ctx, e)
+		if h := ctxLogHook; h != nil {
+			msg := fmt.Sprintf(format, args...)
+			e.Msg(msg)
+			h(ctx, zerolog.ErrorLevel, msg)
+		} else {
+			e.Msgf(format, args...)
+		}
+	}
 	metrics.Logs.With(prometheus.Labels{
 		metrics.StatusHumanReadableLabel: "error",
 	}).Inc()
@@ -381,6 +412,18 @@ func NamedSubLogger(name string) Logger {
 	}
 }
 
+// CtxLogHook receives every emitted Ctx* log line (not those filtered by
+// level), with the message after formatting.
+type CtxLogHook func(ctx context.Context, level zerolog.Level, msg string)
+
+var ctxLogHook CtxLogHook
+
+// SetCtxLogHook sets the hook called for emitted Ctx* log lines. It must be
+// called before any concurrent logging.
+func SetCtxLogHook(h CtxLogHook) {
+	ctxLogHook = h
+}
+
 func enrichEventFromContext(ctx context.Context, e *zerolog.Event) {
 	// Not supposed to happen, but let's not panic if it does.
 	if ctx == nil {
@@ -455,6 +498,9 @@ func CtxDebug(ctx context.Context, message string) {
 	}
 	enrichEventFromContext(ctx, e)
 	e.Msg(message)
+	if h := ctxLogHook; h != nil {
+		h(ctx, zerolog.DebugLevel, message)
+	}
 }
 
 // CtxDebugf logs to the DEBUG log. Arguments are handled in the manner of
@@ -467,7 +513,13 @@ func CtxDebugf(ctx context.Context, format string, args ...any) {
 		return
 	}
 	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if h := ctxLogHook; h != nil {
+		msg := fmt.Sprintf(format, args...)
+		e.Msg(msg)
+		h(ctx, zerolog.DebugLevel, msg)
+	} else {
+		e.Msgf(format, args...)
+	}
 }
 
 // Info logs to the INFO log.
@@ -485,8 +537,14 @@ func Infof(format string, args ...any) {
 // (e.g. invocation_id, request_id)
 func CtxInfo(ctx context.Context, message string) {
 	e := log.Info()
+	if e == nil {
+		return
+	}
 	enrichEventFromContext(ctx, e)
 	e.Msg(message)
+	if h := ctxLogHook; h != nil {
+		h(ctx, zerolog.InfoLevel, message)
+	}
 }
 
 // CtxInfof logs to the INFO log. Arguments are handled in the manner of
@@ -495,8 +553,17 @@ func CtxInfo(ctx context.Context, message string) {
 // (e.g. invocation_id, request_id)
 func CtxInfof(ctx context.Context, format string, args ...any) {
 	e := log.Info()
+	if e == nil {
+		return
+	}
 	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if h := ctxLogHook; h != nil {
+		msg := fmt.Sprintf(format, args...)
+		e.Msg(msg)
+		h(ctx, zerolog.InfoLevel, msg)
+	} else {
+		e.Msgf(format, args...)
+	}
 }
 
 // Warning logs to the WARNING log.
@@ -520,8 +587,13 @@ func Warningf(format string, args ...any) {
 // (e.g. invocation_id, request_id)
 func CtxWarning(ctx context.Context, message string) {
 	e := log.Warn()
-	enrichEventFromContext(ctx, e)
-	e.Msg(message)
+	if e != nil {
+		enrichEventFromContext(ctx, e)
+		e.Msg(message)
+		if h := ctxLogHook; h != nil {
+			h(ctx, zerolog.WarnLevel, message)
+		}
+	}
 	metrics.Logs.With(prometheus.Labels{
 		metrics.StatusHumanReadableLabel: "warning",
 	}).Inc()
@@ -533,8 +605,16 @@ func CtxWarning(ctx context.Context, message string) {
 // (e.g. invocation_id, request_id)
 func CtxWarningf(ctx context.Context, format string, args ...any) {
 	e := log.Warn()
-	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if e != nil {
+		enrichEventFromContext(ctx, e)
+		if h := ctxLogHook; h != nil {
+			msg := fmt.Sprintf(format, args...)
+			e.Msg(msg)
+			h(ctx, zerolog.WarnLevel, msg)
+		} else {
+			e.Msgf(format, args...)
+		}
+	}
 	metrics.Logs.With(prometheus.Labels{
 		metrics.StatusHumanReadableLabel: "warning",
 	}).Inc()
@@ -561,8 +641,13 @@ func Errorf(format string, args ...any) {
 // (e.g. invocation_id, request_id)
 func CtxError(ctx context.Context, message string) {
 	e := log.Error()
-	enrichEventFromContext(ctx, e)
-	e.Msg(message)
+	if e != nil {
+		enrichEventFromContext(ctx, e)
+		e.Msg(message)
+		if h := ctxLogHook; h != nil {
+			h(ctx, zerolog.ErrorLevel, message)
+		}
+	}
 	metrics.Logs.With(prometheus.Labels{
 		metrics.StatusHumanReadableLabel: "error",
 	}).Inc()
@@ -574,8 +659,16 @@ func CtxError(ctx context.Context, message string) {
 // (e.g. invocation_id, request_id)
 func CtxErrorf(ctx context.Context, format string, args ...any) {
 	e := log.Error()
-	enrichEventFromContext(ctx, e)
-	e.Msgf(format, args...)
+	if e != nil {
+		enrichEventFromContext(ctx, e)
+		if h := ctxLogHook; h != nil {
+			msg := fmt.Sprintf(format, args...)
+			e.Msg(msg)
+			h(ctx, zerolog.ErrorLevel, msg)
+		} else {
+			e.Msgf(format, args...)
+		}
+	}
 	metrics.Logs.With(prometheus.Labels{
 		metrics.StatusHumanReadableLabel: "error",
 	}).Inc()

@@ -10,6 +10,7 @@ go_library(
         "//server/util/log",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_prometheus_client_golang//prometheus",
+        "@com_github_rs_zerolog//:zerolog",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//peer",
         "@org_golang_google_grpc//stats",
@@ -18,14 +19,19 @@ go_library(
 
 go_test(
     name = "rpcz_test",
-    srcs = ["rpcz_test.go"],
+    srcs = [
+        "rpcz_internal_test.go",
+        "rpcz_test.go",
+    ],
+    embed = [":rpcz"],
     deps = [
-        ":rpcz",
         "//proto:ping_service_go_proto",
         "//server/util/log",
         "//server/util/rpcutil",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_prometheus_client_golang//prometheus",
+        "@com_github_rs_zerolog//:zerolog",
+        "@com_github_rs_zerolog//log",
         "@com_github_stretchr_testify//require",
         "@io_opentelemetry_go_contrib_instrumentation_google_golang_org_grpc_otelgrpc//:otelgrpc",
         "@org_golang_google_grpc//:grpc",
