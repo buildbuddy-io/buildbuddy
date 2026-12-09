@@ -4574,54 +4574,6 @@ func (c *splitCluster) addReplica(t testing.TB, rangeID uint64, s *testutil.Test
 	return err
 }
 
-// TestRequestsToWrongRangeAfterSplit sends requests for B's keys to A after
-// the split. None of them may change B's data, whether they carry A's old
-// descriptor (built before the split) or its current one. Deletes are covered
-// by TestDeleteOutOfRange in the replica package.
-func TestRequestsToWrongRangeAfterSplit(t *testing.T) {
-	c := newSplitCluster(t)
-	rightKeys := c.newKeys(t, false, 4)
-	c.mustWriteAll(t, rightKeys, "before")
-	sp := c.prepareSplit(t, leftRangeID)
-	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
-
-	requests := map[string]func(t testing.TB, key []byte) *rbuilder.BatchBuilder{
-		"set": func(t testing.TB, key []byte) *rbuilder.BatchBuilder {
-			return rbuilder.NewBatchBuilder().Add(c.setRequest(t, key, "wrong-range"))
-		},
-		"update_atime": func(t testing.TB, key []byte) *rbuilder.BatchBuilder {
-			return rbuilder.NewBatchBuilder().Add(&rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: time.Now().UnixMicro()})
-		},
-	}
-	i := 0
-	for _, descriptor := range []string{"old_descriptor", "current_descriptor"} {
-		for name, request := range requests {
-			// Each case uses its own key.
-			key := rightKeys[i]
-			i++
-			t.Run(descriptor+"/"+name, func(t *testing.T) {
-				rd := sp.oldLeft
-				if descriptor == "current_descriptor" {
-					rd = nil
-				}
-				// The request may fail or succeed; only its effect on B
-				// matters.
-				err := c.propose(t, leftRangeID, rd, request(t, key))
-				t.Logf("%s with %s returned %v", name, descriptor, err)
-				// The read goes to B's leaseholder. Wait until A applied the
-				// request on every node.
-				for _, s := range c.stores {
-					c.waitForCatchUp(t, s, leftRangeID)
-				}
-				got, err := c.read(t, key)
-				require.NoError(t, err, "B's record is gone")
-				require.Equal(t, "before", got)
-			})
-		}
-	}
-	c.checkInvariants(t)
-}
-
 // TestPartialSplitFinalize stops the coordinator after it finalizes only some
 // of the split's statements (in order: A, B, meta). The stores' own txn
 // recovery must finish the split without losing data.

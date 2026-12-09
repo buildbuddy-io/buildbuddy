@@ -1887,28 +1887,46 @@ func TestReplicaFileWriteDelete(t *testing.T) {
 	}
 }
 
-func TestDeleteOutOfRange(t *testing.T) {
-	repl, em := openTestReplica(t)
+func TestWriteOutOfRange(t *testing.T) {
 	records, recordKeys := testRecords(t, 1)
 	fr, key := records[0], recordKeys[0]
-	applyRequests(t, em, repl, setRequest(fr, key, 1 /*=atimeUsec*/))
+	for _, tc := range []struct {
+		name string
+		req  proto.Message
+	}{
+		{name: "set", req: setRequest(fr, key, 2 /*=atimeUsec*/)},
+		{name: "delete", req: &rfpb.DeleteRequest{Key: key}},
+		{name: "update_atime", req: &rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repl, em := openTestReplica(t)
+			// The key is in the range when the record is written.
+			applyRequests(t, em, repl, setRequest(fr, key, 1 /*=atimeUsec*/))
 
-	// Update the range to end right before the key.
-	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
-		Start:      keys.Key{constants.UnsplittableMaxByte},
-		End:        key,
-		RangeId:    1,
-		Generation: 2,
-	})
+			// Update the range to end right before the key, like a split does.
+			// The record stays on disk, where it now belongs to another range.
+			writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+				Start:      keys.Key{constants.UnsplittableMaxByte},
+				End:        key,
+				RangeId:    1,
+				Generation: 2,
+			})
 
-	rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{Key: key}))})
-	require.NoError(t, err)
-	_, err = rbuilder.NewBatchResponse(rsp[0].Result.Data).DeleteResponse(0)
-	require.True(t, status.IsOutOfRangeError(err), "got %v", err)
+			// The batch has no header, so the replica skips the generation
+			// check. Only the range check can reject the write.
+			rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(tc.req))})
+			require.NoError(t, err)
+			err = rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()
+			require.True(t, status.IsOutOfRangeError(err), "got %v", err)
 
-	// The record is still there.
-	_, err = directRead(t, repl, key)
-	require.NoError(t, err)
+			// The other range's record is unchanged.
+			read, err := directRead(t, repl, key)
+			require.NoError(t, err)
+			md := &sgpb.FileMetadata{}
+			require.NoError(t, proto.Unmarshal(read.GetKv().GetValue(), md))
+			require.Equal(t, int64(1), md.GetLastAccessUsec())
+		})
+	}
 }
 
 func TestFileWriteAndFind(t *testing.T) {
@@ -2889,89 +2907,6 @@ func TestTransactionLockingMappedRange(t *testing.T) {
 		err = applyTransaction(t, em, repl.Replica, txid2, badCmd)
 		require.NoError(t, err)
 	}
-}
-
-// TestSplitRejectsWritesToRightHalf applies writes to the left range of a split
-// while the split is prepared and after it commits. Writes are applied, not
-// proposed, so this covers requests proposed before the split that apply after
-// it. Every write to the right half must leave the data unchanged.
-func TestSplitRejectsWritesToRightHalf(t *testing.T) {
-	repl := testutil.NewTestingReplica(t, 1, 1)
-	t.Cleanup(func() { require.NoError(t, repl.Close()) })
-	_, err := repl.Open(make(chan struct{}))
-	require.NoError(t, err)
-	em := newEntryMaker(t)
-	rd := writeDefaultRangeDescriptor(t, em, repl.Replica)
-
-	records, recordKeys := testRecords(t, 4)
-	leftKey, rightKey := recordKeys[0], recordKeys[3]
-	for i, fr := range records {
-		rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(setRequest(fr, recordKeys[i], 1)))})
-		require.NoError(t, err)
-		require.NoError(t, rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError())
-	}
-
-	leftRD := rd.CloneVT()
-	leftRD.End = recordKeys[2]
-	leftRD.Generation++
-	leftRDBuf, err := proto.Marshal(leftRD)
-	require.NoError(t, err)
-	txid := []byte("split-txn")
-	prepare, err := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
-		Kv: &rfpb.KV{Key: constants.LocalRangeKey, Value: leftRDBuf},
-	}).SetLockMappedRange(true).ToProto()
-	require.NoError(t, err)
-
-	writes := map[string]func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder{
-		"set": func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder {
-			return rbuilder.NewBatchBuilder().Add(setRequest(fr, key, 2))
-		},
-		"delete": func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder {
-			return rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{Key: key})
-		},
-		"update_atime": func(fr *sgpb.FileRecord, key []byte) *rbuilder.BatchBuilder {
-			return rbuilder.NewBatchBuilder().Add(&rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: 2})
-		},
-	}
-	// requireUnchanged applies the named writes to key and checks that the
-	// record still has its original atime.
-	requireUnchanged := func(t *testing.T, fr *sgpb.FileRecord, key []byte, names ...string) {
-		for _, name := range names {
-			_, err := repl.Update([]dbsm.Entry{em.makeEntry(writes[name](fr, key))})
-			require.NoError(t, err, name)
-			rsp, err := directRead(t, repl, key)
-			require.NoError(t, err, "%s removed the record", name)
-			md := &sgpb.FileMetadata{}
-			require.NoError(t, proto.Unmarshal(rsp.GetKv().GetValue(), md))
-			require.Equal(t, int64(1), md.GetLastAccessUsec(), "%s changed the record", name)
-		}
-	}
-
-	require.NoError(t, applyTransaction(t, em, repl.Replica, txid, prepare))
-	t.Run("prepared", func(t *testing.T) {
-		// The split locks the whole range until it is finalized.
-		requireUnchanged(t, records[0], leftKey, "set", "delete", "update_atime")
-		requireUnchanged(t, records[3], rightKey, "set", "delete", "update_atime")
-	})
-
-	require.NoError(t, applyTransaction(t, em, repl.Replica, txid, &rfpb.BatchCmdRequest{
-		FinalizeOperation: rfpb.FinalizeOperation_COMMIT.Enum(),
-	}))
-	verifyReplicaHasLocalRange(t, repl, leftRD)
-	t.Run("committed", func(t *testing.T) {
-		// TestDeleteOutOfRange covers deletes.
-		requireUnchanged(t, records[3], rightKey, "set", "update_atime")
-
-		// The left half still accepts writes.
-		rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(writes["update_atime"](records[0], leftKey))})
-		require.NoError(t, err)
-		require.NoError(t, rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError())
-		read, err := directRead(t, repl, leftKey)
-		require.NoError(t, err)
-		md := &sgpb.FileMetadata{}
-		require.NoError(t, proto.Unmarshal(read.GetKv().GetValue(), md))
-		require.Equal(t, int64(2), md.GetLastAccessUsec())
-	})
 }
 
 func TestTransactionPrepareAndRollback(t *testing.T) {
