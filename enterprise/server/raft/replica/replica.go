@@ -982,9 +982,9 @@ func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 		totalSize += size
 	}
 
-	// The candidate closest to the middle of the range, and how far from it
-	// it is.
+	// The candidate closest to the middle of the range.
 	var splitKey []byte
+	// How far from the middle of the range is the candidate, in bytes.
 	var splitDistance int64
 	// The size of the left range, if the range is split at the current key.
 	leftSize := int64(0)
