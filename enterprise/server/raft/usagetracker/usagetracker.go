@@ -212,9 +212,9 @@ func (pu *partitionUsage) updateLocalSizeBytes(ctx context.Context) {
 			return
 		case <-ticker.Chan():
 			sizeBytes := pu.LocalSizeBytes()
-			pu.mu.RLock()
+			pu.mu.Lock()
 			pu.sizeBytes = sizeBytes
-			pu.mu.RUnlock()
+			pu.mu.Unlock()
 			pu.metrics.cachePartitionSizeBytes.Set(float64(sizeBytes))
 			pu.metrics.cachePartitionCapacityBytes.Set(float64(pu.part.MaxSizeBytes))
 		}
@@ -967,6 +967,7 @@ func (ut *Tracker) Statusz(ctx context.Context) string {
 
 		buf.WriteString(fmt.Sprintf("\t\tCapacity: %s / %s (%2.2f%% full)\n", units.BytesSize(float64(globalSizeBytes)), units.BytesSize(float64(p.MaxSizeBytes)), percentFull))
 
+		u.mu.RLock()
 		// Show nodes in a consistent order so that they don't jump around when
 		// refreshing the statusz page.
 		var nhids []string
@@ -982,6 +983,7 @@ func (ut *Tracker) Statusz(ctx context.Context) string {
 			}
 			buf.WriteString(fmt.Sprintf("\t\t\t%s: %s (last updated: %s)\n", nhid, units.BytesSize(float64(nu.sizeBytes)), nu.lastUpdate))
 		}
+		u.mu.RUnlock()
 	}
 	return buf.String()
 }
@@ -1057,9 +1059,9 @@ func (ut *Tracker) computeUsage() *rfpb.NodePartitionUsage {
 			PartitionId: p.ID,
 		}
 		if u, ok := ut.byPartition[p.ID]; ok {
-			u.mu.Lock()
+			u.mu.RLock()
 			up.SizeBytes = u.sizeBytes
-			u.mu.Unlock()
+			u.mu.RUnlock()
 		}
 		nu.PartitionUsage = append(nu.PartitionUsage, up)
 	}
