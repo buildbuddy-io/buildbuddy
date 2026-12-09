@@ -19,7 +19,7 @@ go_library(
 
 go_test(
     name = "grpc_compression_test",
-    srcs = ["select_test.go"],
+    srcs = ["grpc_compression_test.go"],
     embed = [":grpc_compression"],
     deps = ["@com_github_stretchr_testify//require"],
 )
