@@ -2,6 +2,7 @@ package rpcz_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -342,6 +343,10 @@ func TestGaugesEmitZeroForIdleSeenMethods(t *testing.T) {
 		require.Equal(t, 0.0, got, name)
 	}
 	require.Len(t, v, 2)
+
+	rec := httptest.NewRecorder()
+	tr.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz", nil))
+	require.Contains(t, rec.Body.String(), `<tr class="idle"><td>/a.B/Seen</td><td class="n">0</td>`)
 }
 
 func TestMain(m *testing.M) {
@@ -556,13 +561,15 @@ func TestClientRPCLinkedToParent(t *testing.T) {
 	l := startLinked(t)
 	done := l.invokeAsync(t, l.conn1, forwardMethod)
 
-	child := l.waitFor(t, rpcz.SideClient, svc2Block, func(i []rpcz.Info) bool { return len(i) == 1 })[0]
+	// The peer is only known once headers are sent, after the RPC is listed.
+	child := l.waitFor(t, rpcz.SideClient, svc2Block, func(i []rpcz.Info) bool { return len(i) == 1 && i[0].Peer != "" })[0]
 	parent := l.waitFor(t, rpcz.SideServer, forwardMethod, func(i []rpcz.Info) bool { return len(i) == 1 })[0]
 	require.Equal(t, parent.ID, child.ParentID)
 	require.Equal(t, l.addr2, child.Peer)
 
 	body := l.page(t, "/debug/rpcz?method="+forwardMethod)
-	require.Contains(t, body, svc2Block)
+	require.Contains(t, body, fmt.Sprintf(`href="?side=client&amp;method=%s#rpc-%d"`, strings.ReplaceAll(svc2Block, "/", "%2f"), child.ID))
+	require.Contains(t, l.page(t, "/debug/rpcz?side=client&method="+svc2Block), fmt.Sprintf(`id="rpc-%d"`, child.ID))
 	require.Contains(t, body, l.addr2)
 
 	l.release()
@@ -574,7 +581,8 @@ func TestClientRPCWithoutParent(t *testing.T) {
 	l := startLinked(t)
 	done := l.invokeAsync(t, l.conn2, svc2Block)
 
-	child := l.waitFor(t, rpcz.SideClient, svc2Block, func(i []rpcz.Info) bool { return len(i) == 1 })[0]
+	// The peer is only known once headers are sent, after the RPC is listed.
+	child := l.waitFor(t, rpcz.SideClient, svc2Block, func(i []rpcz.Info) bool { return len(i) == 1 && i[0].Peer != "" })[0]
 	require.Zero(t, child.ParentID)
 	require.Equal(t, l.addr2, child.Peer)
 	body := l.page(t, "/debug/rpcz")
@@ -885,7 +893,7 @@ func TestAcceptanceStuckUnaryRPCIsFoundWithItsLocation(t *testing.T) {
 	body := rec.Body.String()
 	require.Contains(t, body, "test: waiting on gate")
 	require.Contains(t, body, "about to block")
-	require.Contains(t, body, childMethod+" -&gt; "+childAddr)
+	require.Contains(t, body, childMethod+"</a> -&gt; "+childAddr)
 	require.Contains(t, body, "/debug/pprof/goroutine?debug=2")
 
 	release()
