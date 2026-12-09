@@ -201,7 +201,11 @@ type shortCircuitTracer struct {
 func (t *shortCircuitTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	parent := trace.SpanFromContext(ctx)
 	if !parent.IsRecording() {
-		// Remote parents are excluded: the sampler re-decides those.
+		// Children of a local unsampled parent are always dropped by the
+		// sampler, so we can skip Start(). If the parent is remote, we must
+		// still call Start(): our sampler makes its own decision for those
+		// (name overrides, force-trace header) and may sample even though the
+		// remote didn't.
 		sc := parent.SpanContext()
 		if sc.IsValid() && !sc.IsSampled() && !sc.IsRemote() && !startsNewRoot(opts) {
 			return ctx, parent
