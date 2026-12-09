@@ -45,7 +45,8 @@ var (
 	// just limiting the task size that gets stored in redis.
 	milliCPULimit = flag.Int64("remote_execution.stored_task_size_millicpu_limit", 7500, "Limit placed on milliCPU calculated from task execution statistics.")
 
-	memoryLimitBytes = expflag.Int64("remote_execution.memory_limit_bytes", 0, "Task cgroup memory limit in bytes. Zero disables the limit.")
+	memoryLimitBytes     = expflag.Int64("remote_execution.memory_limit_bytes", 0, "Task cgroup memory limit in bytes. Zero disables the limit.")
+	recordBuildrootSizes = expflag.Bool("remote_execution.record_measured_buildroot_sizes", false, "If true, record the measured buildroot disk usage of each task, keyed by command. Has no effect unless remote_execution.use_measured_task_sizes is set, and only tasks whose executor measures buildroot disk usage are recorded.")
 )
 
 const (
@@ -106,6 +107,12 @@ const (
 
 	// Redis key prefix used for holding current task size estimates.
 	redisKeyPrefix = "taskSize"
+
+	// Redis key prefix used for holding measured buildroot sizes. These are
+	// stored separately from task size estimates because they are measured
+	// after the task completes, so they are written later, and may be written
+	// for tasks that have no task size estimate.
+	buildrootSizeRedisKeyPrefix = "taskBuildrootSize"
 )
 
 // The OCI spec only supports "shares" for specifying CPU weights, which are
@@ -362,6 +369,28 @@ func (s *taskSizer) UpdateForOOM(ctx context.Context, cmd *repb.Command, props *
 	return nil
 }
 
+// UpdateBuildrootSize records the measured disk usage of a task's buildroot
+// (workspace), keyed by group and command. The measurement is taken by the
+// executor after the task completes, so it is reported separately from the
+// usage stats that Update records.
+//
+// The value is the size of the whole buildroot when the task finished,
+// including its inputs, so it is a rough indication of how much local disk the
+// command needs rather than an exact requirement.
+func (s *taskSizer) UpdateBuildrootSize(ctx context.Context, cmd *repb.Command, buildrootDiskUsageBytes int64) error {
+	if !*useMeasuredSizes || buildrootDiskUsageBytes <= 0 {
+		return nil
+	}
+	if !recordBuildrootSizes.Get(ctx) {
+		return nil
+	}
+	key, err := s.redisKey(ctx, buildrootSizeRedisKeyPrefix, cmd)
+	if err != nil {
+		return err
+	}
+	return s.rdb.Set(ctx, key, buildrootDiskUsageBytes, sizeMeasurementExpiration).Err()
+}
+
 // EvaluateP90CPUTrial returns whether the command is included in the treatment
 // arm for the p90 CPU experiment. The second return value is the experiment arm
 // identifier (experiment name + arm name) which will be non-empty if the
@@ -524,6 +553,12 @@ func (s *taskSizer) lastRecordedSize(ctx context.Context, cmd *repb.Command) (*s
 }
 
 func (s *taskSizer) taskSizeKey(ctx context.Context, cmd *repb.Command) (string, error) {
+	return s.redisKey(ctx, redisKeyPrefix, cmd)
+}
+
+// redisKey returns the Redis key under the given prefix for data recorded
+// about the given command.
+func (s *taskSizer) redisKey(ctx context.Context, prefix string, cmd *repb.Command) (string, error) {
 	// Get group ID (task sizing is segmented by group)
 	groupKey, err := s.groupKey(ctx)
 	if err != nil {
@@ -537,7 +572,7 @@ func (s *taskSizer) taskSizeKey(ctx context.Context, cmd *repb.Command) (string,
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s/%s/%s", redisKeyPrefix, groupKey, cmdKey), nil
+	return fmt.Sprintf("%s/%s/%s", prefix, groupKey, cmdKey), nil
 }
 
 func (s *taskSizer) groupKey(ctx context.Context) (string, error) {

@@ -1224,6 +1224,10 @@ type TaskSizer interface {
 	// scheduledSize is the size the task was scheduled with, and
 	// observedMemoryBytes is the memory usage observed by the OOM killer.
 	UpdateForOOM(ctx context.Context, cmd *repb.Command, props *platform.Properties, scheduledSize *scpb.TaskSize, observedMemoryBytes int64) error
+
+	// UpdateBuildrootSize records the disk usage of a task's buildroot, which
+	// the executor measures after the task completes.
+	UpdateBuildrootSize(ctx context.Context, cmd *repb.Command, buildrootDiskUsageBytes int64) error
 }
 
 // ScheduledTask represents an execution task along with its scheduling metadata
