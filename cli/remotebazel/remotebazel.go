@@ -814,8 +814,58 @@ func streamLogs(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, inv
 	return nil
 }
 
+// The number of trailing lines of a live chunk that the server may still
+// rewrite. A live chunk is the chunk's final bytes followed by the rows of a
+// screen buffer where cursor controls can change them. For the runner's
+// invocation, which does not set --ui_actions_shown, the server makes that
+// buffer 2 * (8 + 4) = 24 rows high (see getNumActionsFromOptions and
+// NewEventLogWriter), so it holds at most 24 newlines.
+const liveChunkVolatileLines = 24
+
+// finalLivePrefixLen returns the length of the prefix of a live chunk buffer
+// that the server can no longer rewrite.
+func finalLivePrefixLen(buf []byte) int {
+	end := len(buf)
+	for range liveChunkVolatileLines + 1 {
+		end = bytes.LastIndexByte(buf[:end], '\n')
+		if end < 0 {
+			return 0
+		}
+	}
+	return end + 1
+}
+
+// appendOnlyLogPrinter prints a log stream to an output that can't be
+// redrawn, printing each byte of the log exactly once, as soon as the server
+// can no longer change it.
+type appendOnlyLogPrinter struct {
+	out io.Writer
+	// Log offset of the start of the current chunk: the total length of the
+	// finalized chunks received so far.
+	chunkStart int
+	// Log offset up to which the log has been printed. It can be past the
+	// end of a finalized chunk, because the server moves the last write of a
+	// full chunk to the next one.
+	printed int
+}
+
+func (p *appendOnlyLogPrinter) print(rsp *elpb.GetEventLogChunkResponse) {
+	buf := rsp.GetBuffer()
+	if rsp.GetLive() {
+		buf = buf[:finalLivePrefixLen(buf)]
+	}
+	end := p.chunkStart + len(buf)
+	if end > p.printed {
+		_, _ = p.out.Write(buf[p.printed-p.chunkStart:])
+		p.printed = end
+	}
+	if !rsp.GetLive() {
+		p.chunkStart = end
+	}
+}
+
 // printLogs prints logs for non-interactive mode, where we can't redraw the
-// live chunk. Each chunk is printed only when it is finalized.
+// live chunk.
 func printLogs(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, invocationID string) error {
 	defer resetTerminalStyles()
 
@@ -824,6 +874,7 @@ func printLogs(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, invo
 		return status.WrapError(err, "get event log")
 	}
 
+	p := &appendOnlyLogPrinter{out: os.Stdout}
 	for {
 		_, l, err := stream.Recv()
 		if err == io.EOF {
@@ -832,12 +883,7 @@ func printLogs(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, invo
 		if err != nil {
 			return status.WrapError(err, "read log stream")
 		}
-		// Live chunks are still subject to change; only print each chunk once
-		// the server finalizes it, so lines are printed exactly once.
-		if l.GetLive() {
-			continue
-		}
-		os.Stdout.Write(l.GetBuffer())
+		p.print(l)
 	}
 }
 

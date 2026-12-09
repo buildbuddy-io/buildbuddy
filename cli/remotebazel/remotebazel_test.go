@@ -605,6 +605,102 @@ func TestPrintLogs_ReturnsStreamError(t *testing.T) {
 	require.Equal(t, "Analyzing: 1\n", out)
 }
 
+func TestFinalLivePrefixLen(t *testing.T) {
+	volatile := strings.Repeat("progress\n", liveChunkVolatileLines)
+	for _, tc := range []struct {
+		name string
+		buf  string
+		want int
+	}{
+		{
+			name: "empty",
+			buf:  "",
+			want: 0,
+		},
+		{
+			name: "only volatile lines",
+			buf:  volatile,
+			want: 0,
+		},
+		{
+			name: "final line before a full volatile window",
+			buf:  "final\n" + volatile,
+			want: len("final\n"),
+		},
+		{
+			// The last volatile row has no newline, so the newline count
+			// can't tell where the window starts, and the last final line is
+			// held back until a later update.
+			name: "volatile window ending mid-line",
+			buf:  "final\nheld\n" + strings.Repeat("progress\n", liveChunkVolatileLines-1) + "progress",
+			want: len("final\n"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, finalLivePrefixLen([]byte(tc.buf)))
+		})
+	}
+}
+
+func TestAppendOnlyLogPrinter(t *testing.T) {
+	progress := func(n int) string {
+		return strings.Repeat(fmt.Sprintf("progress %d\n", n), liveChunkVolatileLines)
+	}
+	var out strings.Builder
+	p := &appendOnlyLogPrinter{out: &out}
+	for _, step := range []struct {
+		rsp  *elpb.GetEventLogChunkResponse
+		want string
+	}{
+		{
+			// Lines before the volatile window are printed while the chunk
+			// is still live.
+			rsp: &elpb.GetEventLogChunkResponse{
+				Buffer:      []byte("line 1\n" + progress(1)),
+				NextChunkId: "0000",
+				Live:        true,
+			},
+			want: "line 1\n",
+		},
+		{
+			rsp: &elpb.GetEventLogChunkResponse{
+				Buffer:      []byte("line 1\nline 2\nline 3\n" + progress(2)),
+				NextChunkId: "0000",
+				Live:        true,
+			},
+			want: "line 1\nline 2\nline 3\n",
+		},
+		{
+			// The chunk filled up, so the server finalized it without its
+			// last write, which moves to the next chunk.
+			rsp: &elpb.GetEventLogChunkResponse{
+				Buffer:      []byte("line 1\nline 2\n"),
+				NextChunkId: "0001",
+			},
+			want: "line 1\nline 2\nline 3\n",
+		},
+		{
+			rsp: &elpb.GetEventLogChunkResponse{
+				Buffer:      []byte("line 3\nline 4\n" + progress(3)),
+				NextChunkId: "0001",
+				Live:        true,
+			},
+			want: "line 1\nline 2\nline 3\nline 4\n",
+		},
+		{
+			// When the invocation finishes, the final screen is written to
+			// the last chunk.
+			rsp: &elpb.GetEventLogChunkResponse{
+				Buffer: []byte("line 3\nline 4\nDone.\n"),
+			},
+			want: "line 1\nline 2\nline 3\nline 4\nDone.\n",
+		},
+	} {
+		p.print(step.rsp)
+		require.Equal(t, step.want, out.String())
+	}
+}
+
 func TestGitConfig_BranchAndSha(t *testing.T) {
 	// Setup the "remote" repo
 	remoteRepoPath, originalMasterHeadCommit := testgit.MakeTempRepo(t, map[string]string{"hello.txt": "exit 0"})
