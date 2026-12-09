@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"io"
 	"maps"
 	"net"
@@ -40,6 +39,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/peerset"
+	"github.com/buildbuddy-io/buildbuddy/server/util/shardedlru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/tracing"
 	"github.com/prometheus/client_golang/prometheus"
@@ -89,7 +89,7 @@ type Options struct {
 	ReplicationFactor            int
 	ClusterSize                  int
 	LookasideCacheSizeBytes      int64
-	LookasideCacheShards         int // 0 is treated as 1.
+	LookasideCacheShards         int
 	EnableLocalWrites            bool
 	EnableLocalCompressionLookup bool
 	ReadThroughLocalCache        bool
@@ -117,8 +117,7 @@ type Cache struct {
 	env                      environment.Env
 	local                    interfaces.Cache
 	log                      log.Logger
-	lookaside                []lru.LRU[lookasideCacheEntry]
-	lookasideSeed            maphash.Seed
+	lookaside                *shardedlru.LRU[lookasideCacheEntry]
 	lookasideRightsizeConfig atomic.Pointer[lookasideRightsizeConfig]
 	peerZones                map[string]string
 	hintedHandoffsMu         *sync.RWMutex
@@ -250,35 +249,30 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 	dc.lookasideRightsizeConfig.Store(&lookasideRightsizeConfig{enabled: true, ratio: defaultRightsizeLookasideRatio})
 
 	if opts.LookasideCacheSizeBytes > 0 {
-		numShards := int(min(max(int64(opts.LookasideCacheShards), 1), opts.LookasideCacheSizeBytes))
-		dc.lookasideSeed = maphash.MakeSeed()
-		dc.lookaside = make([]lru.LRU[lookasideCacheEntry], numShards)
-		for i := range dc.lookaside {
-			l, err := lru.New[lookasideCacheEntry](&lru.Config[lookasideCacheEntry]{
-				Name:    "distributed_lookaside_cache",
-				MaxSize: opts.LookasideCacheSizeBytes / int64(numShards),
-				OnEvict: func(key string, v lookasideCacheEntry, reason lru.EvictionReason) {
-					age := time.Since(time.UnixMilli(v.createdAtMillis))
-					metrics.LookasideCacheEvictionAgeMsec.WithLabelValues(string(reason)).Observe(float64(age.Milliseconds()))
-				},
-				SizeFn: func(v lookasideCacheEntry) int64 {
-					// []byte size + 8 bytes for the int64 timestamp.
-					return int64(cap(v.data) + 8)
-				},
-				ThreadSafe: true,
-				TTL:        *lookasideCacheTTL,
-			})
-			if err != nil {
-				return nil, err
-			}
-			dc.lookaside[i] = l
+		l, err := shardedlru.New(opts.LookasideCacheShards, &lru.Config[lookasideCacheEntry]{
+			Name:    "distributed_lookaside_cache",
+			MaxSize: opts.LookasideCacheSizeBytes,
+			OnEvict: func(key string, v lookasideCacheEntry, reason lru.EvictionReason) {
+				age := time.Since(time.UnixMilli(v.createdAtMillis))
+				metrics.LookasideCacheEvictionAgeMsec.WithLabelValues(string(reason)).Observe(float64(age.Milliseconds()))
+			},
+			SizeFn: func(v lookasideCacheEntry) int64 {
+				// []byte size + 8 bytes for the int64 timestamp.
+				return int64(cap(v.data) + 8)
+			},
+			ThreadSafe: true,
+			TTL:        *lookasideCacheTTL,
+		})
+		if err != nil {
+			return nil, err
 		}
+		dc.lookaside = l
 
 		lookasideCacheTTLString := "INF"
 		if *lookasideCacheTTL > 0 {
 			lookasideCacheTTLString = lookasideCacheTTL.String()
 		}
-		dc.log.Infof("Initialized lookaside cache (Size %d, shards=%d, ttl=%s)", opts.LookasideCacheSizeBytes, numShards, lookasideCacheTTLString)
+		dc.log.Infof("Initialized lookaside cache (Size %d, shards=%d, ttl=%s)", opts.LookasideCacheSizeBytes, opts.LookasideCacheShards, lookasideCacheTTLString)
 	}
 
 	if zone := resources.GetZone(); zone != "" {
@@ -531,10 +525,6 @@ func (c *Cache) addLookasideEntry(ctx context.Context, r *rspb.ResourceName, dat
 	c.setLookasideEntry(k, data)
 }
 
-func (c *Cache) lookasideShard(key string) lru.LRU[lookasideCacheEntry] {
-	return c.lookaside[maphash.String(c.lookasideSeed, key)%uint64(len(c.lookaside))]
-}
-
 func (c *Cache) setLookasideEntry(lookasideKey string, data []byte) {
 	// Right-size the slice before we store it so we don't retain oversized
 	// buffers.
@@ -544,9 +534,8 @@ func (c *Cache) setLookasideEntry(lookasideKey string, data []byte) {
 		data:            data,
 	}
 
-	shard := c.lookasideShard(lookasideKey)
-	if !shard.Contains(lookasideKey) {
-		shard.Add(lookasideKey, entry)
+	if !c.lookaside.Contains(lookasideKey) {
+		c.lookaside.Add(lookasideKey, entry)
 	}
 	c.log.Debugf("Set %q in lookaside cache", lookasideKey)
 }
@@ -584,7 +573,7 @@ func (c *Cache) getLookasideEntry(ctx context.Context, r *rspb.ResourceName) ([]
 		return nil, false
 	}
 
-	entry, found := c.lookasideShard(k).Get(k)
+	entry, found := c.lookaside.Get(k)
 
 	lookasideCacheLookupCount[found].Inc()
 	lookasideCacheLookupBytes[found].Add(float64(r.GetDigest().GetSizeBytes()))
@@ -2085,7 +2074,7 @@ func (c *Cache) Delete(ctx context.Context, r *rspb.ResourceName) error {
 	if c.lookasideCacheEnabled() {
 		key, ok := c.lookasideKey(ctx, r)
 		if ok {
-			c.lookasideShard(key).Remove(key)
+			c.lookaside.Remove(key)
 		}
 	}
 	return nil

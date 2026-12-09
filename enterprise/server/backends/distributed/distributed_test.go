@@ -95,6 +95,9 @@ func waitForShutdown(c *Cache) {
 }
 
 func startNewDCache(t *testing.T, te environment.Env, config Options, baseCache interfaces.Cache) *Cache {
+	if config.LookasideCacheSizeBytes > 0 && config.LookasideCacheShards == 0 {
+		config.LookasideCacheShards = 1
+	}
 	c, err := NewDistributedCache(te, baseCache, config, te.GetHealthChecker())
 	if err != nil {
 		t.Fatal(err)
@@ -2471,102 +2474,38 @@ func TestAbandonedReadDoesntWriteToLookaside(t *testing.T) {
 	assert.Equal(t, 4, len(memoryCache.ops), "Ops were %v", memoryCache.ops)
 }
 
-func TestShardedLookaside(t *testing.T) {
-	for _, shards := range []int{1, 4} {
-		t.Run(fmt.Sprintf("shards=%d", shards), func(t *testing.T) {
-			env, _, ctx := getEnvAuthAndCtx(t)
-			peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
-			config := Options{
-				ReplicationFactor:       1,
-				Nodes:                   []string{peer},
-				DisableLocalLookup:      true,
-				LookasideCacheSizeBytes: 1_000_000,
-				LookasideCacheShards:    shards,
-				ListenAddr:              peer,
-			}
-			memoryCache := traceCache(newMemoryCache(t, 1_000_000))
-			dc := startNewDCache(t, env, config, memoryCache)
-			waitForReady(t, config.ListenAddr)
-			require.Len(t, dc.lookaside, shards)
-
-			const numEntries = 100
-			var rns []*rspb.ResourceName
-			for range numEntries {
-				rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-				require.NoError(t, dc.Set(ctx, rn, buf))
-				readAndCompareDigest(t, ctx, dc, rn)
-				rns = append(rns, rn)
-			}
-
-			total := 0
-			for _, l := range dc.lookaside {
-				total += l.Len()
-			}
-			require.Equal(t, numEntries, total)
-
-			// Repeat reads are served from the lookaside cache.
-			opsBefore := len(memoryCache.ops)
-			for _, rn := range rns {
-				readAndCompareDigest(t, ctx, dc, rn)
-			}
-			require.Equal(t, opsBefore, len(memoryCache.ops))
-
-			// Delete removes the entry from its shard.
-			require.NoError(t, dc.Delete(ctx, rns[0]))
-			total = 0
-			for _, l := range dc.lookaside {
-				total += l.Len()
-			}
-			require.Equal(t, numEntries-1, total)
-		})
-	}
-}
-
-func TestLookasideShardsSplitSizeBudget(t *testing.T) {
-	const shards = 4
-	const budget = 4_320 // About 10 entries per shard.
+func TestLookasideWithMultipleShards(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
 	config := Options{
 		ReplicationFactor:       1,
 		Nodes:                   []string{peer},
 		DisableLocalLookup:      true,
-		LookasideCacheSizeBytes: budget,
-		LookasideCacheShards:    shards,
+		LookasideCacheSizeBytes: 1_000_000,
+		LookasideCacheShards:    4,
 		ListenAddr:              peer,
 	}
-	dc := startNewDCache(t, env, config, newMemoryCache(t, 1_000_000))
+	memoryCache := traceCache(newMemoryCache(t, 1_000_000))
+	dc := startNewDCache(t, env, config, memoryCache)
 	waitForReady(t, config.ListenAddr)
-	require.Len(t, dc.lookaside, shards)
 
-	for range 200 {
+	var rns []*rspb.ResourceName
+	for range 100 {
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dc.Set(ctx, rn, buf))
 		readAndCompareDigest(t, ctx, dc, rn)
+		rns = append(rns, rn)
 	}
 
-	total := int64(0)
-	for _, l := range dc.lookaside {
-		require.LessOrEqual(t, l.Size(), int64(budget/shards))
-		total += l.Size()
+	// Repeat reads are served from the lookaside cache.
+	opsBefore := len(memoryCache.ops)
+	for _, rn := range rns {
+		readAndCompareDigest(t, ctx, dc, rn)
 	}
-	require.LessOrEqual(t, total, int64(budget))
-}
+	require.Equal(t, opsBefore, len(memoryCache.ops))
 
-func TestLookasideShardsClampedToSize(t *testing.T) {
-	env, _, _ := getEnvAuthAndCtx(t)
-	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
-	config := Options{
-		ReplicationFactor:       1,
-		Nodes:                   []string{peer},
-		DisableLocalLookup:      true,
-		LookasideCacheSizeBytes: 2,
-		LookasideCacheShards:    8,
-		ListenAddr:              peer,
-	}
-	dc := startNewDCache(t, env, config, newMemoryCache(t, 1_000_000))
-	waitForReady(t, config.ListenAddr)
-	require.Len(t, dc.lookaside, 2)
+	require.NoError(t, dc.Delete(ctx, rns[0]))
+	require.Equal(t, len(rns)-1, dc.lookaside.Len())
 }
 
 func TestGetMultiLookaside(t *testing.T) {

@@ -149,6 +149,7 @@ func getDistributedCache(t testing.TB, te environment.Env, c interfaces.Cache, l
 		Nodes:                        []string{listenAddr},
 		DisableLocalLookup:           true,
 		LookasideCacheSizeBytes:      lookasideCacheSizeBytes,
+		LookasideCacheShards:         1,
 		EnableLocalCompressionLookup: true,
 	}
 	dc, err := distributed.NewDistributedCache(te, c, conf, te.GetHealthChecker())
