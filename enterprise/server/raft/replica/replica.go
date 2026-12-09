@@ -945,14 +945,17 @@ func absInt(i int64) int64 {
 	return i
 }
 
+// findSplitPoint returns the key to split the range at: the record's key
+// closest to the middle of the range, among those that leave each side with
+// more than 20% of the range's size.
 func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 	sm.rangeMu.Lock()
-	rangeDescriptor := sm.rangeDescriptor
+	rd := sm.rangeDescriptor
 	sm.rangeMu.Unlock()
 
-	iterOpts := &pebble.IterOptions{
-		LowerBound: rangeDescriptor.GetStart(),
-		UpperBound: rangeDescriptor.GetEnd(),
+	// The meta range, and anything else before the data ranges, is not split.
+	if bytes.Compare(rd.GetStart(), []byte{constants.UnsplittableMaxByte}) < 0 {
+		return nil, status.FailedPreconditionErrorf("[%s] cannot split a range that starts at %q", sm.name(), rd.GetStart())
 	}
 
 	db, err := sm.leaser.DB()
@@ -961,114 +964,54 @@ func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 	}
 	defer db.Close()
 
-	iter, err := db.NewIter(iterOpts)
+	iter, err := db.NewIter(&pebble.IterOptions{
+		LowerBound: rd.GetStart(),
+		UpperBound: rd.GetEnd(),
+	})
 	if err != nil {
 		return nil, err
 	}
 	defer iter.Close()
 
 	totalSize := int64(0)
-	totalRows := 0
 	for iter.First(); iter.Valid(); iter.Next() {
-		sizeBytes, err := sizeOf(iter.Key(), iter.Value())
+		size, err := sizeOf(iter.Key(), iter.Value())
 		if err != nil {
 			return nil, err
 		}
-		totalSize += sizeBytes
-		totalRows += 1
+		totalSize += size
 	}
 
-	optimalSplitSize := totalSize / 2
-	minSplitSize := totalSize / 5
-	maxSplitSize := totalSize - minSplitSize
-
-	leftSize := int64(0)
-	leftRows := 0
-	var lastKey []byte
-
-	splitSize := int64(0)
-	splitRows := 0
+	// The candidate closest to the middle of the range.
 	var splitKey []byte
-
+	// How far from the middle of the range is the candidate, in bytes.
+	var splitDistance int64
+	// The size of the left range, if the range is split at the current key.
+	leftSize := int64(0)
 	for iter.First(); iter.Valid(); iter.Next() {
-		if canSplitKeys(lastKey, iter.Key()) {
-			splitDistance := absInt(optimalSplitSize - leftSize)
-			bestSplitDistance := absInt(optimalSplitSize - splitSize)
-			if leftRows > 2 && leftSize > minSplitSize && leftSize < maxSplitSize && splitDistance < bestSplitDistance {
-				if len(splitKey) != len(lastKey) {
-					splitKey = make([]byte, len(lastKey))
-				}
-				copy(splitKey, lastKey)
-				splitSize = leftSize
-				splitRows = leftRows
+		key := iter.Key()
+		if leftSize > totalSize/5 && leftSize < totalSize-totalSize/5 {
+			distance := absInt(totalSize/2 - leftSize)
+			if splitKey == nil || distance < splitDistance {
+				splitKey, splitDistance = append(splitKey[:0], key...), distance
 			}
 		}
-		size, err := sizeOf(iter.Key(), iter.Value())
+		if leftSize >= totalSize/2 {
+			// Every later key is farther from the middle.
+			break
+		}
+
+		size, err := sizeOf(key, iter.Value())
 		if err != nil {
 			return nil, err
 		}
 		leftSize += size
-		leftRows += 1
-		if len(lastKey) != len(iter.Key()) {
-			lastKey = make([]byte, len(iter.Key()))
-		}
-		copy(lastKey, iter.Key())
 	}
 
 	if splitKey == nil {
-		sm.printRange(db, iterOpts, "unsplittable range")
-		return nil, status.NotFoundErrorf("[%s] Could not find split point. (Total size: %d, start split size: %d", sm.name(), totalSize, leftSize)
+		return nil, status.NotFoundErrorf("[%s] Could not find split point. (Total size: %d)", sm.name(), totalSize)
 	}
-	sm.log.Debugf("Cluster %d found split @ %q start rows: %d, size: %d, end rows: %d, size: %d", sm.rangeID, splitKey, splitRows, splitSize, totalRows-splitRows, totalSize-splitSize)
-	return &rfpb.FindSplitPointResponse{
-		SplitKey: splitKey,
-	}, nil
-}
-
-func canSplitKeys(startKey, endKey []byte) bool {
-	if len(startKey) == 0 || len(endKey) == 0 {
-		return false
-	}
-	// Disallow splitting the metarange, or any range before '\x04'.
-	splitStart := []byte{constants.UnsplittableMaxByte}
-	if bytes.Compare(endKey, splitStart) <= 0 {
-		// start-end is before splitStart
-		return false
-	}
-	if bytes.Compare(startKey, splitStart) <= 0 && bytes.Compare(endKey, splitStart) > 0 {
-		// start-end crosses splitStart boundary
-		return false
-	}
-
-	// Disallow splitting pebble file-metadata from stored-file-data.
-	// File mdata will have a key like /foo/bar/baz
-	// File data will have a key like /foo/bar/baz-{1..n}
-	if bytes.HasPrefix(endKey, startKey) {
-		log.Debugf("can't split between %q and %q, prefix match", startKey, endKey)
-		return false
-	}
-
-	return true
-}
-
-func (sm *Replica) printRange(r pebble.Reader, iterOpts *pebble.IterOptions, tag string) {
-	iter, err := r.NewIter(iterOpts)
-	if err != nil {
-		sm.log.Errorf("Error creating pebble iter: %s", err)
-		return
-	}
-	defer iter.Close()
-
-	totalSize := int64(0)
-	for iter.First(); iter.Valid(); iter.Next() {
-		size, err := sizeOf(iter.Key(), iter.Value())
-		if err != nil {
-			sm.log.Errorf("Error computing size of %s: %s", iter.Key(), err)
-			continue
-		}
-		totalSize += size
-		sm.log.Infof("%q: key: %q (%d)", tag, iter.Key(), totalSize)
-	}
+	return &rfpb.FindSplitPointResponse{SplitKey: splitKey}, nil
 }
 
 func (sm *Replica) fetchRanges(db ReplicaReader, req *rfpb.FetchRangesRequest) (*rfpb.FetchRangesResponse, error) {

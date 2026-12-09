@@ -2227,6 +2227,59 @@ func TestUsage(t *testing.T) {
 	}
 }
 
+func TestFindSplitPoint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The size of each record's data, in key order.
+		recordSizes []int
+		// The range should be split at this record's key.
+		wantRecord int
+		wantErr    bool
+	}{
+		{name: "equal records", recordSizes: []int{100, 100, 100, 100, 100, 100, 100, 100, 100, 100}, wantRecord: 5},
+		{name: "two records", recordSizes: []int{100, 100}, wantRecord: 1},
+		{name: "large first record", recordSizes: []int{5000, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100}, wantRecord: 1},
+		{name: "no key between 20% and 80%", recordSizes: []int{20000, 100, 100, 100}, wantErr: true},
+		{name: "one record", recordSizes: []int{100}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repl, em := openTestReplica(t)
+			var recordKeys [][]byte
+			var reqs []proto.Message
+			for i, size := range tc.recordSizes {
+				fr := &sgpb.FileRecord{
+					Isolation: &sgpb.Isolation{
+						CacheType:   rspb.CacheType_CAS,
+						PartitionId: defaultPartition,
+						GroupId:     "GR1",
+					},
+					Digest:         &repb.Digest{Hash: fmt.Sprintf("%064x", i+1), SizeBytes: int64(size)},
+					DigestFunction: repb.DigestFunction_SHA256,
+				}
+				key, err := filestore.RaftKey(fr)
+				require.NoError(t, err)
+				recordKeys = append(recordKeys, key)
+				req := setRequest(fr, key, 1 /*=atimeUsec*/)
+				req.FileMetadata.StorageMetadata.InlineMetadata.Data = make([]byte, size)
+				reqs = append(reqs, req)
+			}
+			applyRequests(t, em, repl, reqs...)
+
+			buf, err := rbuilder.NewBatchBuilder().Add(&rfpb.FindSplitPointRequest{}).ToBuf()
+			require.NoError(t, err)
+			rspBuf, err := repl.Lookup(buf)
+			require.NoError(t, err)
+			rsp, err := rbuilder.NewBatchResponse(rspBuf).FindSplitPointResponse(0)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, string(recordKeys[tc.wantRecord]), string(rsp.GetSplitKey()))
+		})
+	}
+}
+
 // applyTransaction exercises the same persistence and memory publication path
 // as Raft, rather than committing transaction helper batches directly.
 func applyTransaction(t *testing.T, em *entryMaker, repl *replica.Replica, txid []byte, req *rfpb.BatchCmdRequest) error {
