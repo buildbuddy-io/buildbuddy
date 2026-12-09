@@ -698,10 +698,8 @@ func (s *ContentAddressableStorageServer) cacheTreeNode(ctx context.Context, roo
 		return err
 	}
 
-	// We could store the entire tree cache entry in the action result, but
-	// doing so would mean potentially storing a very large action. Instead
-	// we write the tree cache entry contents to the CAS, and use a pointer
-	// based only on the cached directory name to find it.
+	// The entry goes in the CAS; the small pointer, keyed by the directory,
+	// lets hits check existence without reading the entry.
 	treeCacheBlob, err := makeTreeCacheDigest(treeCachePointer.GetDigestFunction(), buf)
 	if err != nil {
 		return err
@@ -863,8 +861,8 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 	if err := proto.Unmarshal(pointerBuf, ptr); err != nil {
 		return nil, nil, err
 	}
-	// Pointers written by older servers are ActionResults, which never set
-	// this field.
+	// Pointers written by older servers are ActionResults, which either fail
+	// to unmarshal here or lack this field.
 	if ptr.GetTreeCacheDigest() == nil {
 		return nil, nil, status.NotFoundErrorf("tree-cache-not-found")
 	}
