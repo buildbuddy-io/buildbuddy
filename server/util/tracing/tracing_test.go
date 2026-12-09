@@ -14,9 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
-
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 
 	tpb "github.com/buildbuddy-io/buildbuddy/proto/trace"
 )
@@ -149,9 +148,38 @@ func TestChildOfLocalSampledParentIsRecorded(t *testing.T) {
 	require.NotEqual(t, parent.SpanContext().SpanID(), child.SpanContext().SpanID())
 }
 
+type recordingExporter struct {
+	spans []sdktrace.ReadOnlySpan
+}
+
+func (e *recordingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	e.spans = append(e.spans, spans...)
+	return nil
+}
+
+func (e *recordingExporter) Shutdown(ctx context.Context) error { return nil }
+
+func TestGlobalProviderFlushesOnShutdown(t *testing.T) {
+	flags.Set(t, "app.trace_fraction", 1.0)
+	exp := &recordingExporter{}
+	require.NoError(t, tracing.SetupTracingWithExporter(testenv.GetTestEnv(t), exp))
+
+	shutdowner, ok := otel.GetTracerProvider().(interface{ Shutdown(context.Context) error })
+	require.True(t, ok, "global tracer provider must implement Shutdown")
+
+	_, span := tracing.StartNamedSpan(context.Background(), "flushed")
+	span.End()
+	require.Empty(t, exp.spans)
+
+	require.NoError(t, shutdowner.Shutdown(context.Background()))
+	require.Len(t, exp.spans, 1)
+}
+
 func TestChildOfRemoteUnsampledParentIsResampled(t *testing.T) {
+	// Only the override can sample this span.
+	flags.Set(t, "app.trace_fraction", 0.0)
 	flags.Set(t, "app.trace_fraction_overrides", []string{"forced_name=1"})
-	setupTracing(t, nil)
+	require.NoError(t, tracing.SetupTracingWithExporter(testenv.GetTestEnv(t), &recordingExporter{}))
 
 	_, child := tracing.StartNamedSpan(parentContext(false, true), "forced_name")
 	defer child.End()
