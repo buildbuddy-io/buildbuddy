@@ -1959,12 +1959,6 @@ func (c *treeCacheSpy) makePointersLegacy(ctx context.Context, t *testing.T) {
 	}
 }
 
-func (c *treeCacheSpy) blobWrite(i int) *capb.TreeCache {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.blobWrites[i]
-}
-
 func setupSkipFetch(t *testing.T) *skipFetchFixture {
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 	// Only the roots of the depth-10 trees are large enough to be cached.
@@ -2008,154 +2002,39 @@ func setupSkipFetch(t *testing.T) *skipFetchFixture {
 func TestGetTreeSkipCachedSubtreeFetch(t *testing.T) {
 	f := setupSkipFetch(t)
 
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", false)
-	f.spy.resetCounts()
-	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	gets, findMissing := f.spy.counts()
-	require.Len(t, want.subtrees, 1)
-	assert.Positive(t, gets)
-	assert.Zero(t, findMissing)
-
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 	f.spy.resetCounts()
 	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	gets, findMissing = f.spy.counts()
-	assert.Equal(t, want, got)
+	gets, findMissing := f.spy.counts()
+	require.Len(t, got.subtrees, 1)
 	assert.Zero(t, gets)
 	assert.Positive(t, findMissing)
+	f.assertCompleteTree(t, f.rootDigest2, got)
 }
 
 func TestGetTreeSkipCachedSubtreeFetch_SubtreeBelowMinDirCountIsSentInline(t *testing.T) {
 	f := setupSkipFetch(t)
 	flags.Set(t, "cache.get_tree_subtree_min_dir_count", 100000)
 
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", false)
-	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	require.Empty(t, want.subtrees)
-
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 	f.spy.resetCounts()
 	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	gets, _ := f.spy.counts()
-	assert.Equal(t, want, got)
+	assert.Empty(t, got.subtrees)
 	assert.Positive(t, gets)
 	f.assertCompleteTree(t, f.rootDigest2, got)
 }
 
-func TestGetTreeSkipCachedSubtreeFetch_LegacyActionResultPointer(t *testing.T) {
+func TestGetTree_LegacyActionResultPointerIsMiss(t *testing.T) {
 	f := setupSkipFetch(t)
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", false)
-	want := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	require.Len(t, want.subtrees, 1)
-
+	full := getTree(f.ctx, t, f.casClient, f.rootDigest2, false)
 	f.spy.makePointersLegacy(f.ctx, t)
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 
-	f.spy.resetCounts()
-	pointers := f.spy.pointerCount()
 	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-	gets, findMissing := f.spy.counts()
-	assert.Equal(t, want, got)
-	assert.Positive(t, gets)
-	assert.Zero(t, findMissing)
-	assert.Equal(t, pointers, f.spy.pointerCount(), "legacy pointers are not rewritten")
-}
-
-func TestGetTree_RewritesLegacyTreeCacheEntry(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		splittingMinSize int
-		setup            func(t *testing.T) *skipFetchFixture
-	}{
-		{"unsplit", 10000, setupSkipFetch},
-		{"split", 1000, setupSplitSkipFetch},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			flags.Set(t, "cache.tree_cache_splitting_min_size", tc.splittingMinSize)
-			f := tc.setup(t)
-			flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
-			flags.Set(t, "cache.tree_cache_dedupe_entries", true)
-			f.spy.makePointersLegacy(f.ctx, t)
-
-			flags.Set(t, "cache.tree_cache_legacy_rewrite_probability", 1.0)
-			pointers := f.spy.pointerCount()
-			legacyHits := testmetrics.CounterValue(t, metrics.TreeCacheLegacyHitCount)
-			legacy := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-			require.Len(t, legacy.subtrees, 1)
-			assert.Equal(t, 1.0, testmetrics.CounterValue(t, metrics.TreeCacheLegacyHitCount)-legacyHits)
-			f.spy.waitForPointers(t, pointers+1)
-
-			// The rewritten entry can be skipped, isn't rewritten again, and is complete.
-			f.spy.resetCounts()
-			got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
-			gets, findMissing := f.spy.counts()
-			require.Len(t, got.subtrees, 1)
-			assert.Zero(t, gets)
-			assert.Positive(t, findMissing)
-			assert.Equal(t, 1.0, testmetrics.CounterValue(t, metrics.TreeCacheLegacyHitCount)-legacyHits)
-			f.assertCompleteTree(t, f.rootDigest2, got)
-		})
-	}
-}
-
-func TestGetTree_RewriteOfLegacyTreeCacheEntryDedupes(t *testing.T) {
-	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
-	flags.Set(t, "cache.tree_cache_dedupe_entries", false)
-	te := testenv.GetTestEnv(t)
-	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
-	require.NoError(t, err)
-	mc, err := memory_cache.NewMemoryCache(1000000000)
-	require.NoError(t, err)
-	spy := &treeCacheSpy{Cache: mc}
-	te.SetCache(spy)
-	clientConn := runCASServer(ctx, t, te)
-	bsClient := bspb.NewByteStreamClient(clientConn)
-	casClient := repb.NewContentAddressableStorageClient(clientConn)
-
-	shared, _ := cas.MakeTree(ctx, t, bsClient, "", 1, 1)
-	n := uploadDirOf(ctx, t, bsClient, dirNode("a", shared), dirNode("b", shared))
-	top := uploadDirOf(ctx, t, bsClient, dirNode("n", n))
-	want := readTreeHashes(ctx, t, casClient, top)
-	spy.waitForPointers(t, 1)
-	require.Len(t, spy.blobWrite(0).GetChildren(), 5)
-	spy.makePointersLegacy(ctx, t)
-
-	flags.Set(t, "cache.tree_cache_write_probability", 0.0)
-	flags.Set(t, "cache.tree_cache_dedupe_entries", true)
-	flags.Set(t, "cache.tree_cache_legacy_rewrite_probability", 1.0)
-	assert.Equal(t, want, readTreeHashes(ctx, t, casClient, top))
-	spy.waitForPointers(t, 2)
-	assert.Len(t, spy.blobWrite(1).GetChildren(), 3)
-	assert.Equal(t, distinct(want), readTreeHashes(ctx, t, casClient, top))
-}
-
-// Tests a rollback scenario where newer servers have written TreeCachePointer protos, but
-// an older server tries to read them as ActionResult protos.
-// This test reproduces the old code path in GetTree that reads the ActionResults - it's the best we
-// can do to simulate the rollback scenario. This test can be deleted when the ActionResult path is
-// removed.
-func TestTreeCachePointer_RollbackOldServerSeesMiss(t *testing.T) {
-	f := setupSkipFetch(t)
-
-	f.spy.mu.Lock()
-	rns := slices.Clone(f.spy.pointerRNs)
-	f.spy.mu.Unlock()
-	require.NotEmpty(t, rns)
-	for _, rn := range rns {
-		buf, err := f.cache.Get(f.ctx, rn)
-		require.NoError(t, err)
-		ar := &repb.ActionResult{}
-		if err := proto.Unmarshal(buf, ar); err != nil {
-			continue
-		}
-		hit := len(ar.OutputFiles) >= 1 && ar.OutputFiles[0].Path == digest.TreeCacheRemoteInstanceName
-		assert.False(t, hit)
-	}
+	assert.Empty(t, got.subtrees)
+	assert.Equal(t, full.dirs, got.dirs)
 }
 
 func TestGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) {
 	f := setupSkipFetch(t)
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", false)
 	full := getTree(f.ctx, t, f.casClient, f.rootDigest2, false)
 
 	// Evict the blobs of both cached subtrees (child1 and child2).
@@ -2163,7 +2042,6 @@ func TestGetTreeSkipCachedSubtreeFetch_MissingBlobFallsBackToWalk(t *testing.T) 
 		require.NoError(t, f.cache.Delete(f.ctx, f.spy.blobRN(i)))
 	}
 
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	assert.Empty(t, got.subtrees)
 	assert.Equal(t, full.dirs, got.dirs)
@@ -2173,7 +2051,6 @@ func TestGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk(t *testi
 	flags.Set(t, "cache.tree_cache_splitting_min_size", 1000)
 	f := setupSplitSkipFetch(t)
 
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 	f.spy.resetCounts()
 	got := getTreeWithSubtrees(f.ctx, t, f.casClient, f.rootDigest2)
 	gets, findMissing := f.spy.counts()
@@ -2190,7 +2067,6 @@ func TestGetTreeSkipCachedSubtreeFetch_MissingSplitChildFallsBackToWalk(t *testi
 
 func TestGetTreeSkipCachedSubtreeFetch_WriteAboveCachedSubtreeIncludesContents(t *testing.T) {
 	f := setupSkipFetch(t)
-	flags.Set(t, "cache.get_tree_skip_cached_subtree_fetch", true)
 	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
 
 	// The directory at level 1 contains the cached child2 and child3, so it is written.
@@ -2299,12 +2175,6 @@ func (c *treeCacheSpy) waitForPointerWrites(t *testing.T, dirHash, seed string, 
 		}
 		return writes >= n
 	}, 30*time.Second, 10*time.Millisecond)
-}
-
-func (c *treeCacheSpy) pointerCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.pointers)
 }
 
 // Counts the number of directories in a tree, including duplicates.
