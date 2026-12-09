@@ -136,13 +136,7 @@ func NewFromFlags(env *real_environment.RealEnv) (*Server, error) {
 	partitionSet := make(set.Set[string])
 
 	haveDefault := false
-	for i, p := range ps {
-		if p.NumRanges == 0 {
-			ps[i].NumRanges = 1
-		}
-		if p.NumRanges > 10 {
-			return nil, status.FailedPreconditionErrorf("NumRanges is set to %d (>10) for partition %s", p.NumRanges, p.ID)
-		}
+	for _, p := range ps {
 		partitionSet.Add(p.ID)
 		if p.ID == constants.DefaultPartitionID {
 			haveDefault = true
@@ -154,7 +148,6 @@ func NewFromFlags(env *real_environment.RealEnv) (*Server, error) {
 		ps = append(ps, disk.Partition{
 			ID:           constants.DefaultPartitionID,
 			MaxSizeBytes: oss_cache_config.MaxSizeBytes(),
-			NumRanges:    1,
 		})
 	}
 
