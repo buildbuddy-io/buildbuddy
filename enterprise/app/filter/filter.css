@@ -6,7 +6,7 @@
   font-size: 15px;
   margin-left: auto;
   /* Lets the filter shrink to the width of the top bar, so that long filter
-   * badges wrap onto more rows instead of overflowing the page. */
+   * badges truncate instead of overflowing the page. */
   min-width: 0;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -140,12 +140,13 @@
 }
 
 .global-filter .filter-menu-popup-wrapper {
-  flex-shrink: 1;
+  /* The filter button grows to fit its badges. When the row is too narrow
+   * for that, the badges truncate, but the button stays at least 320px wide
+   * and the sort and date buttons wrap onto the next row instead. On screens
+   * too narrow for 320px, the button fills the row next to the clear button. */
+  flex: 1 1 min(320px, 100% - var(--row-height) - 8px);
+  max-width: max-content;
   min-width: 0;
-  /* Leaves room for the clear button, so that on narrow screens the filter
-   * button shares a row with it and the sort and date buttons wrap below,
-   * instead of all of them squeezing the filter button into a thin column. */
-  max-width: calc(100% - var(--row-height) - 8px);
 }
 
 .global-filter .icon-text-button {
@@ -157,9 +158,7 @@
 }
 
 .global-filter .filter-menu-button {
-  flex-wrap: wrap;
-  row-gap: 4px;
-  max-height: none;
+  max-width: 100%;
 }
 
 .global-filter .filter-menu-button .role-badge {
@@ -175,19 +174,24 @@
   border-left: 4px solid var(--status-color);
   border-radius: 20px;
   padding: 2px 8px;
-  /* Show the whole value, even a long target label, by breaking it across
-   * lines when it is wider than the filter button. */
-  overflow-wrap: anywhere;
-  text-align: left;
-  display: flex;
-  align-items: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* Each badge is as wide as its value when there is room. Otherwise, the
+   * badges split the space equally, and badges with short values give their
+   * unused share to the long ones, so only the long values get truncated.
+   * The minimum width keeps the icon and the first few characters visible.
+   * When even that doesn't fit, the filter button clips the last badges. */
+  flex: 1 1 0;
+  max-width: max-content;
+  min-width: 64px;
 }
 
 .global-filter .advanced-badge svg {
   width: 12px;
   opacity: 0.5;
   margin-right: 4px;
-  flex-shrink: 0;
+  vertical-align: middle;
 }
 
 .global-filter .filter-menu-button-label {
