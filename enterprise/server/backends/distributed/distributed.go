@@ -111,13 +111,21 @@ func (o *hintedHandoffOrder) String() string {
 		o.r.GetDigest().GetHash(), o.r.GetCacheType(), o.r.GetInstanceName())
 }
 
+// Satisfied by both lru.LRU and shardedlru.LRU.
+type lookasideLRU interface {
+	Add(key string, value lookasideCacheEntry) bool
+	Get(key string) (lookasideCacheEntry, bool)
+	Contains(key string) bool
+	Remove(key string) bool
+}
+
 // TODO(go/b/6456): use memory cache instead of LRU for lookaside cache
 type Cache struct {
 	authenticator            interfaces.Authenticator
 	env                      environment.Env
 	local                    interfaces.Cache
 	log                      log.Logger
-	lookaside                *shardedlru.LRU[lookasideCacheEntry]
+	lookaside                lookasideLRU
 	lookasideRightsizeConfig atomic.Pointer[lookasideRightsizeConfig]
 	peerZones                map[string]string
 	hintedHandoffsMu         *sync.RWMutex
@@ -249,7 +257,7 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 	dc.lookasideRightsizeConfig.Store(&lookasideRightsizeConfig{enabled: true, ratio: defaultRightsizeLookasideRatio})
 
 	if opts.LookasideCacheSizeBytes > 0 {
-		l, err := shardedlru.New(opts.LookasideCacheShards, &lru.Config[lookasideCacheEntry]{
+		cfg := &lru.Config[lookasideCacheEntry]{
 			Name:    "distributed_lookaside_cache",
 			MaxSize: opts.LookasideCacheSizeBytes,
 			OnEvict: func(key string, v lookasideCacheEntry, reason lru.EvictionReason) {
@@ -262,11 +270,18 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 			},
 			ThreadSafe: true,
 			TTL:        *lookasideCacheTTL,
-		})
+		}
+		// With one shard, use a plain LRU so the default path skips the
+		// sharding overhead (key hashing and an extra indirection).
+		var err error
+		if opts.LookasideCacheShards == 1 {
+			dc.lookaside, err = lru.New(cfg)
+		} else {
+			dc.lookaside, err = shardedlru.New(opts.LookasideCacheShards, cfg)
+		}
 		if err != nil {
 			return nil, err
 		}
-		dc.lookaside = l
 
 		lookasideCacheTTLString := "INF"
 		if *lookasideCacheTTL > 0 {
