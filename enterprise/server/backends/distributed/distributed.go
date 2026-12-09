@@ -250,7 +250,7 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 	dc.lookasideRightsizeConfig.Store(&lookasideRightsizeConfig{enabled: true, ratio: defaultRightsizeLookasideRatio})
 
 	if opts.LookasideCacheSizeBytes > 0 {
-		numShards := max(opts.LookasideCacheShards, 1)
+		numShards := int(min(max(int64(opts.LookasideCacheShards), 1), opts.LookasideCacheSizeBytes))
 		dc.lookasideSeed = maphash.MakeSeed()
 		dc.lookaside = make([]lru.LRU[lookasideCacheEntry], numShards)
 		for i := range dc.lookaside {

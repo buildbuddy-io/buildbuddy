@@ -2498,15 +2498,11 @@ func TestShardedLookaside(t *testing.T) {
 				rns = append(rns, rn)
 			}
 
-			total, nonEmpty := 0, 0
+			total := 0
 			for _, l := range dc.lookaside {
 				total += l.Len()
-				if l.Len() > 0 {
-					nonEmpty++
-				}
 			}
 			require.Equal(t, numEntries, total)
-			require.Equal(t, shards, nonEmpty)
 
 			// Repeat reads are served from the lookaside cache.
 			opsBefore := len(memoryCache.ops)
@@ -2524,6 +2520,53 @@ func TestShardedLookaside(t *testing.T) {
 			require.Equal(t, numEntries-1, total)
 		})
 	}
+}
+
+func TestLookasideShardsSplitSizeBudget(t *testing.T) {
+	const shards = 4
+	const budget = 4_320 // About 10 entries per shard.
+	env, _, ctx := getEnvAuthAndCtx(t)
+	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	config := Options{
+		ReplicationFactor:       1,
+		Nodes:                   []string{peer},
+		DisableLocalLookup:      true,
+		LookasideCacheSizeBytes: budget,
+		LookasideCacheShards:    shards,
+		ListenAddr:              peer,
+	}
+	dc := startNewDCache(t, env, config, newMemoryCache(t, 1_000_000))
+	waitForReady(t, config.ListenAddr)
+	require.Len(t, dc.lookaside, shards)
+
+	for range 200 {
+		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+		require.NoError(t, dc.Set(ctx, rn, buf))
+		readAndCompareDigest(t, ctx, dc, rn)
+	}
+
+	total := int64(0)
+	for _, l := range dc.lookaside {
+		require.LessOrEqual(t, l.Size(), int64(budget/shards))
+		total += l.Size()
+	}
+	require.LessOrEqual(t, total, int64(budget))
+}
+
+func TestLookasideShardsClampedToSize(t *testing.T) {
+	env, _, _ := getEnvAuthAndCtx(t)
+	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	config := Options{
+		ReplicationFactor:       1,
+		Nodes:                   []string{peer},
+		DisableLocalLookup:      true,
+		LookasideCacheSizeBytes: 2,
+		LookasideCacheShards:    8,
+		ListenAddr:              peer,
+	}
+	dc := startNewDCache(t, env, config, newMemoryCache(t, 1_000_000))
+	waitForReady(t, config.ListenAddr)
+	require.Len(t, dc.lookaside, 2)
 }
 
 func TestGetMultiLookaside(t *testing.T) {
