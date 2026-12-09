@@ -43,10 +43,13 @@ func TestLogRingOverflow(t *testing.T) {
 
 // The mirror hook is installed by TestMain.
 func TestMirrorIgnoresFilteredLevelsAndMissingRecord(t *testing.T) {
+	prev := zlog.Logger
+	zlog.Logger = zerolog.New(io.Discard).Level(zerolog.InfoLevel)
+	t.Cleanup(func() { zlog.Logger = prev })
 	r := newTestRecord(nil)
 	ctx := context.WithValue(context.Background(), recordKey{}, r)
 
-	// The default logger level is above debug, so the hook never runs.
+	// Debug is below the logger's level, so the hook never runs.
 	log.CtxDebugf(ctx, "filtered")
 	require.Nil(t, r.logs.Load())
 
@@ -156,12 +159,6 @@ func BenchmarkCollect(b *testing.B) {
 	// 4000 in-flight RPCs, 1% with log rings.
 	tr := New(nil)
 	trackRecords(tr, "/a.B/C", 4000, func(i int) bool { return i%100 == 0 })
-	b.Run("snapshot", func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			summarize(tr.Snapshot())
-		}
-	})
 	b.Run("summarizeActive", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {

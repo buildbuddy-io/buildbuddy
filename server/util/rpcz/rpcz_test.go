@@ -25,19 +25,21 @@ import (
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	pspb "github.com/buildbuddy-io/buildbuddy/proto/ping_service"
 )
 
 const (
-	blockMethod   = "/test.Svc/Block"
-	idleMethod    = "/test.Svc/Idle"
-	oneThenMethod = "/test.Svc/OneThenBlock"
-	logMethod     = "/test.Svc/LogThenBlock"
-	bgRecvMethod  = "/test.Svc/BackgroundRecv"
-	unknownMethod = "/test.Svc/Unknown"
-	pollTimeout   = 30 * time.Second
-	pollTick      = 5 * time.Millisecond
+	blockMethod       = "/test.Svc/Block"
+	idleMethod        = "/test.Svc/Idle"
+	oneThenMethod     = "/test.Svc/OneThenBlock"
+	logMethod         = "/test.Svc/LogThenBlock"
+	bgRecvMethod      = "/test.Svc/BackgroundRecv"
+	sendBlockedMethod = "/test.Svc/SendBlocked"
+	unknownMethod     = "/test.Svc/Unknown"
+	pollTimeout       = 30 * time.Second
+	pollTick          = 5 * time.Millisecond
 )
 
 // testServer runs handlers that block until gate is closed.
@@ -52,7 +54,12 @@ func (s *testServer) release() { close(s.gate) }
 
 func startServer(t *testing.T, extra ...grpc.ServerOption) *testServer {
 	clock := clockwork.NewFakeClock()
-	s := &testServer{tracker: rpcz.New(clock), clock: clock, gate: make(chan struct{})}
+	return startServerWithTracker(t, rpcz.New(clock), clock, extra...)
+}
+
+// startServerWithTracker takes a nil clock for a tracker on real time.
+func startServerWithTracker(t *testing.T, tracker *rpcz.Tracker, clock *clockwork.FakeClock, extra ...grpc.ServerOption) *testServer {
+	s := &testServer{tracker: tracker, clock: clock, gate: make(chan struct{})}
 
 	svc := grpc.ServiceDesc{
 		ServiceName: "test.Svc",
@@ -88,6 +95,25 @@ func startServer(t *testing.T, extra ...grpc.ServerOption) *testServer {
 			return nil
 		})},
 		Streams: []grpc.StreamDesc{
+			{
+				// Sends large messages the client never reads, until it
+				// blocks on flow control. A background Recv is outstanding.
+				StreamName:    "SendBlocked",
+				ClientStreams: true,
+				ServerStreams: true,
+				Handler: func(_ any, ss grpc.ServerStream) error {
+					go func() {
+						for ss.RecvMsg(&pspb.PingRequest{}) == nil {
+						}
+					}()
+					msg := &wrapperspb.BytesValue{Value: make([]byte, 1<<20)}
+					for {
+						if err := ss.SendMsg(msg); err != nil {
+							return err
+						}
+					}
+				},
+			},
 			{
 				StreamName:    "Idle",
 				ClientStreams: true,
@@ -290,12 +316,32 @@ func TestGauges(t *testing.T) {
 	require.Equal(t, 1.0, v["buildbuddy_rpc_inflight/OneThenBlock"])
 	require.Equal(t, 1.0, v["buildbuddy_rpc_inflight/Idle"])
 
-	// Ending the blocked stream removes its series.
+	// Ending the blocked stream leaves 0-valued series.
 	s.release()
 	require.Eventually(t, func() bool {
-		_, ok := gaugeValues(t, reg)["buildbuddy_rpc_inflight/OneThenBlock"]
-		return !ok
+		v := gaugeValues(t, reg)
+		in, ok := v["buildbuddy_rpc_inflight/OneThenBlock"]
+		return ok && in == 0
 	}, pollTimeout, pollTick)
+	require.Equal(t, 0.0, gaugeValues(t, reg)["buildbuddy_rpc_inflight_max_stalled_seconds/OneThenBlock"])
+}
+
+func TestGaugesEmitZeroForIdleSeenMethods(t *testing.T) {
+	tr := rpcz.New(clockwork.NewFakeClock())
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(tr))
+	handler := tr.StatsHandler()
+	ctx := handler.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/a.B/Seen"})
+	handler.HandleRPC(ctx, &stats.Begin{})
+	handler.HandleRPC(ctx, &stats.End{})
+
+	v := gaugeValues(t, reg)
+	for _, name := range []string{"buildbuddy_rpc_inflight", "buildbuddy_rpc_inflight_max_stalled_seconds"} {
+		got, ok := v[name+"/Seen"]
+		require.True(t, ok, name)
+		require.Equal(t, 0.0, got, name)
+	}
+	require.Len(t, v, 2)
 }
 
 func TestMain(m *testing.M) {
@@ -852,6 +898,71 @@ func TestAcceptanceStuckUnaryRPCIsFoundWithItsLocation(t *testing.T) {
 		}
 		return true
 	}, pollTimeout, pollTick)
+}
+
+func TestAcceptanceBlockedSendCountsAsStalled(t *testing.T) {
+	s := startServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s.openStream(t, ctx, "SendBlocked", sendBlockedMethod)
+
+	s.waitFor(t, sendBlockedMethod, func(i []rpcz.Info) bool {
+		return len(i) == 1 && i[0].Phase == rpcz.PhaseSending
+	})
+	s.clock.Advance(10 * time.Minute)
+
+	require.Equal(t, 10*time.Minute, s.infos(sendBlockedMethod)[0].Stalled)
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(s.tracker))
+	require.Equal(t, 600.0, gaugeValues(t, reg)["buildbuddy_rpc_inflight_max_stalled_seconds/SendBlocked"])
+}
+
+// With a real clock, timestamps come from gRPC's events; a wrong event field
+// would show up as a huge age.
+func TestAcceptanceRealClockTimestamps(t *testing.T) {
+	s := startServerWithTracker(t, rpcz.New(nil), nil)
+	clientConn, err := grpc.NewClient(s.conn.Target(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(s.tracker.ClientStatsHandler()))
+	require.NoError(t, err)
+	t.Cleanup(func() { clientConn.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cs, err := clientConn.NewStream(ctx, &grpc.StreamDesc{StreamName: "OneThenBlock", ClientStreams: true, ServerStreams: true}, oneThenMethod)
+	require.NoError(t, err)
+	require.NoError(t, cs.SendMsg(&pspb.PingRequest{}))
+
+	for _, side := range []rpcz.Side{rpcz.SideServer, rpcz.SideClient} {
+		var in rpcz.Info
+		require.Eventually(t, func() bool {
+			for _, i := range s.infos(oneThenMethod) {
+				if i.Side == side {
+					in = i
+					return i.MsgsIn+i.MsgsOut == 1
+				}
+			}
+			return false
+		}, pollTimeout, pollTick, side)
+		require.GreaterOrEqual(t, in.Stalled, time.Duration(0), side)
+		require.LessOrEqual(t, in.Stalled, in.Age, side)
+		require.Less(t, in.Age, 30*time.Second, side)
+	}
+}
+
+func TestAcceptanceStreamLogFields(t *testing.T) {
+	enrich := grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+		return h(srv, &ctxStream{ServerStream: ss, ctx: log.EnrichContext(ss.Context(), "request_id", "stream-req-1")})
+	})
+	s := startServer(t, enrich)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s.openStream(t, ctx, "Idle", idleMethod)
+	s.waitFor(t, idleMethod, func(i []rpcz.Info) bool { return len(i) == 1 })
+
+	rec := httptest.NewRecorder()
+	s.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+idleMethod, nil))
+	require.Equal(t, 200, rec.Code)
+	require.Contains(t, rec.Body.String(), "request_id=stream-req-1")
 }
 
 func TestAcceptanceIdleStreamIsNotStalledButWedgedStreamIs(t *testing.T) {

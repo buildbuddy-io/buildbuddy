@@ -210,7 +210,7 @@ func (l *Logger) CtxDebugf(ctx context.Context, format string, args ...any) {
 		return
 	}
 	enrichEventFromContext(ctx, e)
-	if h := ctxLogHook; h != nil {
+	if h := loadCtxLogHook(); h != nil {
 		msg := fmt.Sprintf(format, args...)
 		e.Msg(msg)
 		h(ctx, zerolog.DebugLevel, msg)
@@ -239,7 +239,7 @@ func (l *Logger) CtxInfof(ctx context.Context, format string, args ...any) {
 		return
 	}
 	enrichEventFromContext(ctx, e)
-	if h := ctxLogHook; h != nil {
+	if h := loadCtxLogHook(); h != nil {
 		msg := fmt.Sprintf(format, args...)
 		e.Msg(msg)
 		h(ctx, zerolog.InfoLevel, msg)
@@ -272,7 +272,7 @@ func (l *Logger) CtxWarningf(ctx context.Context, format string, args ...any) {
 	e := l.zl.Warn()
 	if e != nil {
 		enrichEventFromContext(ctx, e)
-		if h := ctxLogHook; h != nil {
+		if h := loadCtxLogHook(); h != nil {
 			msg := fmt.Sprintf(format, args...)
 			e.Msg(msg)
 			h(ctx, zerolog.WarnLevel, msg)
@@ -309,7 +309,7 @@ func (l *Logger) CtxErrorf(ctx context.Context, format string, args ...any) {
 	e := l.zl.Error()
 	if e != nil {
 		enrichEventFromContext(ctx, e)
-		if h := ctxLogHook; h != nil {
+		if h := loadCtxLogHook(); h != nil {
 			msg := fmt.Sprintf(format, args...)
 			e.Msg(msg)
 			h(ctx, zerolog.ErrorLevel, msg)
@@ -416,12 +416,23 @@ func NamedSubLogger(name string) Logger {
 // level), with the message after formatting.
 type CtxLogHook func(ctx context.Context, level zerolog.Level, msg string)
 
-var ctxLogHook CtxLogHook
+var ctxLogHook atomic.Pointer[CtxLogHook]
 
-// SetCtxLogHook sets the hook called for emitted Ctx* log lines. It must be
-// called before any concurrent logging.
+func loadCtxLogHook() CtxLogHook {
+	if h := ctxLogHook.Load(); h != nil {
+		return *h
+	}
+	return nil
+}
+
+// SetCtxLogHook sets the hook called for emitted Ctx* log lines. It is safe
+// to call concurrently with logging.
 func SetCtxLogHook(h CtxLogHook) {
-	ctxLogHook = h
+	if h == nil {
+		ctxLogHook.Store(nil)
+		return
+	}
+	ctxLogHook.Store(&h)
 }
 
 func enrichEventFromContext(ctx context.Context, e *zerolog.Event) {
@@ -498,7 +509,7 @@ func CtxDebug(ctx context.Context, message string) {
 	}
 	enrichEventFromContext(ctx, e)
 	e.Msg(message)
-	if h := ctxLogHook; h != nil {
+	if h := loadCtxLogHook(); h != nil {
 		h(ctx, zerolog.DebugLevel, message)
 	}
 }
@@ -513,7 +524,7 @@ func CtxDebugf(ctx context.Context, format string, args ...any) {
 		return
 	}
 	enrichEventFromContext(ctx, e)
-	if h := ctxLogHook; h != nil {
+	if h := loadCtxLogHook(); h != nil {
 		msg := fmt.Sprintf(format, args...)
 		e.Msg(msg)
 		h(ctx, zerolog.DebugLevel, msg)
@@ -542,7 +553,7 @@ func CtxInfo(ctx context.Context, message string) {
 	}
 	enrichEventFromContext(ctx, e)
 	e.Msg(message)
-	if h := ctxLogHook; h != nil {
+	if h := loadCtxLogHook(); h != nil {
 		h(ctx, zerolog.InfoLevel, message)
 	}
 }
@@ -557,7 +568,7 @@ func CtxInfof(ctx context.Context, format string, args ...any) {
 		return
 	}
 	enrichEventFromContext(ctx, e)
-	if h := ctxLogHook; h != nil {
+	if h := loadCtxLogHook(); h != nil {
 		msg := fmt.Sprintf(format, args...)
 		e.Msg(msg)
 		h(ctx, zerolog.InfoLevel, msg)
@@ -590,7 +601,7 @@ func CtxWarning(ctx context.Context, message string) {
 	if e != nil {
 		enrichEventFromContext(ctx, e)
 		e.Msg(message)
-		if h := ctxLogHook; h != nil {
+		if h := loadCtxLogHook(); h != nil {
 			h(ctx, zerolog.WarnLevel, message)
 		}
 	}
@@ -607,7 +618,7 @@ func CtxWarningf(ctx context.Context, format string, args ...any) {
 	e := log.Warn()
 	if e != nil {
 		enrichEventFromContext(ctx, e)
-		if h := ctxLogHook; h != nil {
+		if h := loadCtxLogHook(); h != nil {
 			msg := fmt.Sprintf(format, args...)
 			e.Msg(msg)
 			h(ctx, zerolog.WarnLevel, msg)
@@ -644,7 +655,7 @@ func CtxError(ctx context.Context, message string) {
 	if e != nil {
 		enrichEventFromContext(ctx, e)
 		e.Msg(message)
-		if h := ctxLogHook; h != nil {
+		if h := loadCtxLogHook(); h != nil {
 			h(ctx, zerolog.ErrorLevel, message)
 		}
 	}
@@ -661,7 +672,7 @@ func CtxErrorf(ctx context.Context, format string, args ...any) {
 	e := log.Error()
 	if e != nil {
 		enrichEventFromContext(ctx, e)
-		if h := ctxLogHook; h != nil {
+		if h := loadCtxLogHook(); h != nil {
 			msg := fmt.Sprintf(format, args...)
 			e.Msg(msg)
 			h(ctx, zerolog.ErrorLevel, msg)

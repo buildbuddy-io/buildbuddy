@@ -3,7 +3,9 @@ package log_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -139,12 +141,55 @@ func TestCtxLogHookReceivesFormattedMessage(t *testing.T) {
 	assert.Equal(t, []hookedLine{{zl.InfoLevel, "step 1"}, {zl.WarnLevel, "plain"}}, got)
 }
 
-func TestCtxLoggingWithoutHook(t *testing.T) {
-	log.SetCtxLogHook(nil)
-	assert.NotPanics(t, func() {
-		log.CtxInfof(context.Background(), "x %d", 1)
-		log.CtxError(context.Background(), "x")
-	})
+func TestCtxLogHookNotCalledForFilteredLevels(t *testing.T) {
+	var buf bytes.Buffer
+	prev := zllog.Logger
+	zllog.Logger = zl.New(&buf).Level(zl.WarnLevel)
+	t.Cleanup(func() { zllog.Logger = prev })
+	calls := 0
+	log.SetCtxLogHook(func(context.Context, zl.Level, string) { calls++ })
+	t.Cleanup(func() { log.SetCtxLogHook(nil) })
+
+	ctx := context.Background()
+	log.CtxInfo(ctx, "filtered")
+	log.CtxInfof(ctx, "filtered %d", 1)
+	assert.Empty(t, buf.String())
+	assert.Zero(t, calls)
+
+	log.CtxWarning(ctx, "kept")
+	assert.Equal(t, 1, calls)
+}
+
+func TestCtxLogHookSwappedConcurrentlyWithLogging(t *testing.T) {
+	prev := zllog.Logger
+	zllog.Logger = zl.New(io.Discard)
+	t.Cleanup(func() { zllog.Logger = prev })
+	t.Cleanup(func() { log.SetCtxLogHook(nil) })
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					log.CtxInfof(context.Background(), "x %d", 1)
+				}
+			}
+		})
+	}
+	hook := func(context.Context, zl.Level, string) {}
+	for i := range 1000 {
+		if i%2 == 0 {
+			log.SetCtxLogHook(hook)
+		} else {
+			log.SetCtxLogHook(nil)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }
 
 func TestContextFields(t *testing.T) {

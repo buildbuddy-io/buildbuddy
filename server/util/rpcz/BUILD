@@ -42,5 +42,6 @@ go_test(
         "@org_golang_google_grpc//stats",
         "@org_golang_google_grpc//status",
         "@org_golang_google_grpc//test/bufconn",
+        "@org_golang_google_protobuf//types/known/wrapperspb",
     ],
 )

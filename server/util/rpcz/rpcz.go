@@ -144,7 +144,7 @@ type logRing struct {
 }
 
 // MirrorLogs makes log.Ctx* lines logged with the context of a tracked RPC
-// show up on that RPC's page. It must be called before concurrent logging.
+// show up on that RPC's page.
 func MirrorLogs() {
 	log.SetCtxLogHook(mirrorLog)
 }
@@ -238,6 +238,11 @@ type Tracker struct {
 	clock  clockwork.Clock
 	nextID atomic.Uint64
 	shards [numShards]shard
+
+	// Every method seen so far, so the gauges can report 0 for idle methods
+	// instead of dropping their series. Copy-on-write: reads are lock-free.
+	seen   atomic.Pointer[map[methodKey]struct{}]
+	seenMu sync.Mutex
 }
 
 // New returns a tracker. A nil clock means real time.
@@ -355,7 +360,27 @@ func (h handler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Cont
 
 func (h handler) HandleConn(context.Context, stats.ConnStats) {}
 
+func (t *Tracker) markSeen(r *Record) {
+	k := methodKey{r.side, r.method}
+	if m := t.seen.Load(); m != nil {
+		if _, ok := (*m)[k]; ok {
+			return
+		}
+	}
+	t.seenMu.Lock()
+	defer t.seenMu.Unlock()
+	old := t.seen.Load()
+	next := map[methodKey]struct{}{k: {}}
+	if old != nil {
+		for k := range *old {
+			next[k] = struct{}{}
+		}
+	}
+	t.seen.Store(&next)
+}
+
 func (t *Tracker) insert(r *Record) {
+	t.markSeen(r)
 	s := t.shardFor(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -547,17 +572,10 @@ func (m summaries) sorted() []*methodSummary {
 	return out
 }
 
-func summarize(infos []Info) []*methodSummary {
-	m := summaries{}
-	for _, in := range infos {
-		m.add(in.Side, in.Method, in.Age, in.Stalled)
-	}
-	return m.sorted()
-}
-
-// summarizeActive is summarize(t.Snapshot()) without building an Info per RPC
-// or copying log rings; it only reads atomics under each shard lock.
-func (t *Tracker) summarizeActive() []*methodSummary {
+// summarizeActive summarizes in-flight RPCs by method without building an
+// Info per RPC or copying log rings; it only reads atomics under each shard
+// lock.
+func (t *Tracker) summarizeActive() summaries {
 	n := t.now().UnixNano()
 	m := summaries{}
 	for i := range t.shards {
@@ -568,7 +586,7 @@ func (t *Tracker) summarizeActive() []*methodSummary {
 		}
 		s.mu.Unlock()
 	}
-	return m.sorted()
+	return m
 }
 
 func splitMethod(full string) (service, method string) {
@@ -581,7 +599,15 @@ func (t *Tracker) Describe(chan<- *prometheus.Desc) {}
 
 // Collect implements prometheus.Collector.
 func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
-	for _, s := range t.summarizeActive() {
+	m := t.summarizeActive()
+	if seen := t.seen.Load(); seen != nil {
+		for k := range *seen {
+			if m[k] == nil {
+				m[k] = &methodSummary{Side: k.side, Method: k.method}
+			}
+		}
+	}
+	for _, s := range m.sorted() {
 		service, method := splitMethod(s.Method)
 		side := string(s.Side)
 		ch <- prometheus.MustNewConstMetric(inflightDesc, prometheus.GaugeValue, float64(s.Active), side, service, method)
@@ -661,7 +687,6 @@ func (t *Tracker) Handler() http.Handler {
 			}
 			minStalled = d
 		}
-		infos := t.Snapshot()
 		type section struct {
 			Title     string
 			Summaries []*methodSummary
@@ -675,16 +700,17 @@ func (t *Tracker) Handler() http.Handler {
 			Sections    []section
 		}{Method: method, Side: side}
 		if method == "" {
-			var server, client []Info
-			for _, in := range infos {
-				if in.Side == SideServer {
-					server = append(server, in)
+			var server, client []*methodSummary
+			for _, s := range t.summarizeActive().sorted() {
+				if s.Side == SideServer {
+					server = append(server, s)
 				} else {
-					client = append(client, in)
+					client = append(client, s)
 				}
 			}
-			data.Sections = []section{{"Server", summarize(server)}, {"Client", summarize(client)}}
+			data.Sections = []section{{"Server", server}, {"Client", client}}
 		} else {
+			infos := t.Snapshot()
 			if side == SideServer {
 				data.HandlerName = handlerName(method)
 			}
