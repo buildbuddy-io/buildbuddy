@@ -15,11 +15,42 @@ import (
 	"github.com/rs/zerolog"
 	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 )
 
 func newTestRecord(clock clockwork.Clock) *Record {
 	return &Record{tracker: New(clock)}
+}
+
+func endRPC(h stats.Handler, method string, err error) {
+	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
+	h.HandleRPC(ctx, &stats.Begin{})
+	h.HandleRPC(ctx, &stats.End{Error: err})
+}
+
+func TestSeenSkipsUnimplementedMethods(t *testing.T) {
+	tr := New(clockwork.NewFakeClock())
+	h := tr.StatsHandler()
+	endRPC(h, "/a.B/Real", status.Error(codes.NotFound, "not found"))
+	endRPC(h, "/a.B/MadeUp", status.Error(codes.Unimplemented, "unknown method"))
+
+	require.Equal(t, map[methodKey]struct{}{{SideServer, "/a.B/Real"}: {}}, *tr.seen.Load())
+}
+
+func TestSeenIsCapped(t *testing.T) {
+	tr := New(clockwork.NewFakeClock())
+	h := tr.StatsHandler()
+	for i := range maxSeen + 10 {
+		endRPC(h, fmt.Sprintf("/a.B/M%d", i), nil)
+	}
+	require.Len(t, *tr.seen.Load(), maxSeen)
+
+	// Active RPCs of methods past the cap are still summarized.
+	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/a.B/Late"})
+	h.HandleRPC(ctx, &stats.Begin{})
+	require.Equal(t, 1, tr.summarize()[methodKey{SideServer, "/a.B/Late"}].Active)
 }
 
 func TestLogRingOverflow(t *testing.T) {

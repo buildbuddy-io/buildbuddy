@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -21,8 +22,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 )
 
 var enabled = flag.Bool("rpcz.enabled", false, "Enables the /debug/rpcz in-flight RPC tracker.")
@@ -43,6 +46,9 @@ const (
 )
 
 const numShards = 64
+
+// Bounds the methods remembered for idle rows and zero-valued gauges.
+const maxSeen = 1000
 
 var (
 	defaultTracker = sync.OnceValue(func() *Tracker {
@@ -354,6 +360,11 @@ func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 		r.lastProgress.Store(h.t.at(ev.SentTime))
 		r.msgsOut.Add(1)
 	case *stats.End:
+		// With request forwarding, clients can send any method name; the
+		// backend rejects made-up ones as Unimplemented.
+		if status.Code(ev.Error) != codes.Unimplemented {
+			h.t.markSeen(r)
+		}
 		h.t.remove(r)
 	}
 }
@@ -367,13 +378,16 @@ func (h handler) HandleConn(context.Context, stats.ConnStats) {}
 func (t *Tracker) markSeen(r *Record) {
 	k := methodKey{r.side, r.method}
 	if m := t.seen.Load(); m != nil {
-		if _, ok := (*m)[k]; ok {
+		if _, ok := (*m)[k]; ok || len(*m) >= maxSeen {
 			return
 		}
 	}
 	t.seenMu.Lock()
 	defer t.seenMu.Unlock()
 	old := t.seen.Load()
+	if old != nil && len(*old) >= maxSeen {
+		return
+	}
 	next := map[methodKey]struct{}{k: {}}
 	if old != nil {
 		for k := range *old {
@@ -384,7 +398,6 @@ func (t *Tracker) markSeen(r *Record) {
 }
 
 func (t *Tracker) insert(r *Record) {
-	t.markSeen(r)
 	s := t.shardFor(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -616,6 +629,11 @@ func (t *Tracker) summarize() summaries {
 // Collect implements prometheus.Collector.
 func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
 	for _, s := range t.summarize().sorted() {
+		// Method names come from clients and can be invalid UTF-8, which
+		// MustNewConstMetric would panic on.
+		if !utf8.ValidString(s.Method) {
+			continue
+		}
 		service, method := splitMethod(s.Method)
 		side := string(s.Side)
 		ch <- prometheus.MustNewConstMetric(inflightDesc, prometheus.GaugeValue, float64(s.Active), side, service, method)

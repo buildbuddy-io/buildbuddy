@@ -327,6 +327,21 @@ func TestGauges(t *testing.T) {
 	require.Equal(t, 0.0, gaugeValues(t, reg)["buildbuddy_rpc_inflight_max_stalled_seconds/OneThenBlock"])
 }
 
+func TestGaugesSkipInvalidUTF8Methods(t *testing.T) {
+	tr := rpcz.New(clockwork.NewFakeClock())
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(tr))
+	handler := tr.StatsHandler()
+	for _, m := range []string{"/a.B/Good", "/a.B/Bad\xff"} {
+		ctx := handler.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: m})
+		handler.HandleRPC(ctx, &stats.Begin{})
+	}
+
+	v := gaugeValues(t, reg)
+	require.Equal(t, 1.0, v["buildbuddy_rpc_inflight/Good"])
+	require.Len(t, v, 2)
+}
+
 func TestGaugesEmitZeroForIdleSeenMethods(t *testing.T) {
 	tr := rpcz.New(clockwork.NewFakeClock())
 	reg := prometheus.NewPedanticRegistry()

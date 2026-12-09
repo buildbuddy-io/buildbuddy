@@ -12,8 +12,10 @@ go_library(
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_rs_zerolog//:zerolog",
         "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//peer",
         "@org_golang_google_grpc//stats",
+        "@org_golang_google_grpc//status",
     ],
 )
 
