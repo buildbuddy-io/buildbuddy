@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 )
 
 // Proxy is a basic in-process gRPC L7 proxy for use in tests.
@@ -145,3 +146,25 @@ func OutgoingToIncomingContext(t *testing.T, ctx context.Context) context.Contex
 	require.True(t, ok)
 	return metadata.NewIncomingContext(ctx, outgoingMD)
 }
+
+// EncodingRecorder is a client stats.Handler that records the grpc-encoding
+// of the last response.
+type EncodingRecorder struct {
+	Encoding string
+}
+
+func (r *EncodingRecorder) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (r *EncodingRecorder) HandleRPC(_ context.Context, s stats.RPCStats) {
+	if h, ok := s.(*stats.InHeader); ok {
+		r.Encoding = h.Compression
+	}
+}
+
+func (r *EncodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (r *EncodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
