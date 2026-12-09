@@ -159,7 +159,7 @@ func (rl *RaftListener) RemoveNodeUnloadedListener(id string) {
 }
 
 func (rl *RaftListener) NodeUnloaded(info raftio.NodeInfo) {
-	rl.nodeReady.handle(info, "NodeUnloaded")
+	rl.nodeUnloaded.handle(info, "NodeUnloaded")
 }
 
 func (rl *RaftListener) NodeDeleted(info raftio.NodeInfo) {
