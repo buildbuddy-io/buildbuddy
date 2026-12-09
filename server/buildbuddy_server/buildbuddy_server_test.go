@@ -22,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/http/interceptors"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/content_addressable_storage_server"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauditlog"
@@ -734,6 +735,68 @@ func TestGetTree(t *testing.T) {
 		Directories:   fakeCAS.getTreeResponses[1].GetDirectories(),
 		NextPageToken: fakeCAS.getTreeResponses[1].GetNextPageToken(),
 	}, stream.responses[1]))
+}
+
+// sendMsgRecorder records the messages GetTree sends with SendMsg.
+type sendMsgRecorder struct {
+	repb.ContentAddressableStorage_GetTreeServer
+	msgs []any
+}
+
+func (r *sendMsgRecorder) SendMsg(m any) error {
+	r.msgs = append(r.msgs, m)
+	return r.ContentAddressableStorage_GetTreeServer.SendMsg(m)
+}
+
+// recordingCASServer hands GetTree a stream that records SendMsg calls.
+type recordingCASServer struct {
+	*content_addressable_storage_server.ContentAddressableStorageServer
+	recorder *sendMsgRecorder
+}
+
+func (s *recordingCASServer) GetTree(req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer) error {
+	s.recorder.ContentAddressableStorage_GetTreeServer = stream
+	return s.ContentAddressableStorageServer.GetTree(req, s.recorder)
+}
+
+func TestGetTree_RawDirectoriesFlagWithRealCASServer(t *testing.T) {
+	flags.Set(t, "cache.get_tree_raw_directories", true)
+	te := testenv.GetTestEnv(t)
+	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
+	require.NoError(t, err)
+
+	child := &repb.Directory{Files: []*repb.FileNode{{Name: "child.txt"}}}
+	childDigest, err := digest.ComputeForMessage(child, repb.DigestFunction_SHA256)
+	require.NoError(t, err)
+	root := &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "child", Digest: childDigest}}}
+	rootDigest, err := digest.ComputeForMessage(root, repb.DigestFunction_SHA256)
+	require.NoError(t, err)
+	for d, dir := range map[*repb.Digest]*repb.Directory{childDigest: child, rootDigest: root} {
+		buf, err := proto.Marshal(dir)
+		require.NoError(t, err)
+		require.NoError(t, te.GetCache().Set(ctx, digest.NewCASResourceName(d, "", repb.DigestFunction_SHA256).ToProto(), buf))
+	}
+	casServer, err := content_addressable_storage_server.NewContentAddressableStorageServer(te)
+	require.NoError(t, err)
+	recorder := &sendMsgRecorder{}
+	te.SetCASServer(&recordingCASServer{ContentAddressableStorageServer: casServer, recorder: recorder})
+	server, err := buildbuddy_server.NewBuildBuddyServer(te, nil)
+	require.NoError(t, err)
+
+	stream := &fakeGetTreeStream{ctx: ctx}
+	err = server.GetTree(&capb.GetTreeRequest{RootDigest: rootDigest, DigestFunction: repb.DigestFunction_SHA256}, stream)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, recorder.msgs)
+	for _, m := range recorder.msgs {
+		require.IsType(t, &capb.RawGetTreeResponse{}, m)
+	}
+	var got []*repb.Directory
+	for _, rsp := range stream.responses {
+		got = append(got, rsp.GetDirectories()...)
+	}
+	require.Len(t, got, 2)
+	require.ElementsMatch(t, []*repb.Directory{root, child}, got)
 }
 
 func TestFileDownloadEndpoint(t *testing.T) {
