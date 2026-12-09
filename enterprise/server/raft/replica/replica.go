@@ -940,11 +940,9 @@ func absInt(i int64) int64 {
 	return i
 }
 
-// findSplitPoint returns the key to split the range at. It prefers the start
-// of a group, so that a group's keys stay together, and picks the one closest
-// to the middle of the range. If no group starts after the first record, it
-// uses the record's key closest to the middle, among those that leave each
-// side with more than 20% of the range's size.
+// findSplitPoint returns the key to split the range at: the record's key
+// closest to the middle of the range, among those that leave each side with
+// more than 20% of the range's size.
 func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 	sm.rangeMu.Lock()
 	rd := sm.rangeDescriptor
@@ -979,32 +977,24 @@ func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 		totalSize += size
 	}
 
-	// The candidates closest to the middle of the range, and how far from it
-	// they are.
-	var keySplit, groupSplit []byte
-	var keyDistance, groupDistance int64
+	// The candidate closest to the middle of the range, and how far from it
+	// it is.
+	var splitKey []byte
+	var splitDistance int64
 	// The size of the left range, if the range is split at the current key.
 	leftSize := int64(0)
-	var prevGroup []byte
 	for iter.First(); iter.Valid(); iter.Next() {
 		key := iter.Key()
-		distance := absInt(totalSize/2 - leftSize)
-		inBand := leftSize > totalSize/5 && leftSize < totalSize-totalSize/5
-		if inBand && (keySplit == nil || distance < keyDistance) {
-			keySplit, keyDistance = append(keySplit[:0], key...), distance
-		}
-		group := filestore.RaftKeyGroupPrefix(key)
-		// The first key does not count: the left range would be empty.
-		if leftSize > 0 && len(group) > 0 && !bytes.Equal(group, prevGroup) {
-			if groupSplit == nil || distance < groupDistance {
-				groupSplit, groupDistance = append(groupSplit[:0], group...), distance
-			}
-			if leftSize >= totalSize/2 {
-				// Everything after this is farther from the middle.
-				break
+		if leftSize > totalSize/5 && leftSize < totalSize-totalSize/5 {
+			distance := absInt(totalSize/2 - leftSize)
+			if splitKey == nil || distance < splitDistance {
+				splitKey, splitDistance = append(splitKey[:0], key...), distance
 			}
 		}
-		prevGroup = append(prevGroup[:0], group...)
+		if leftSize >= totalSize/2 {
+			// Every later key is farther from the middle.
+			break
+		}
 
 		size, err := sizeOf(key, iter.Value())
 		if err != nil {
@@ -1013,10 +1003,6 @@ func (sm *Replica) findSplitPoint() (*rfpb.FindSplitPointResponse, error) {
 		leftSize += size
 	}
 
-	splitKey := groupSplit
-	if splitKey == nil {
-		splitKey = keySplit
-	}
 	if splitKey == nil {
 		return nil, status.NotFoundErrorf("[%s] Could not find split point. (Total size: %d)", sm.name(), totalSize)
 	}

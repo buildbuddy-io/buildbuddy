@@ -2230,41 +2230,38 @@ func TestUsage(t *testing.T) {
 func TestFindSplitPoint(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// The number of records in each group, in key order. All records are
-		// the same size.
-		groupSizes []int
-		// The range should be split before this record: at the start of its
-		// group if wantGroupStart is set, and otherwise at its key.
-		wantRecord     int
-		wantGroupStart bool
-		wantErr        bool
+		// The size of each record's data, in key order.
+		recordSizes []int
+		// The range should be split at this record's key.
+		wantRecord int
+		wantErr    bool
 	}{
-		{name: "group start closest to the middle", groupSizes: []int{30, 30, 40}, wantRecord: 60, wantGroupStart: true},
-		{name: "group start far from the middle", groupSizes: []int{10, 85, 5}, wantRecord: 10, wantGroupStart: true},
-		{name: "group start after one record", groupSizes: []int{1, 99}, wantRecord: 1, wantGroupStart: true},
-		{name: "one group", groupSizes: []int{10}, wantRecord: 5},
-		{name: "one record", groupSizes: []int{1}, wantErr: true},
+		{name: "equal records", recordSizes: []int{100, 100, 100, 100, 100, 100, 100, 100, 100, 100}, wantRecord: 5},
+		{name: "two records", recordSizes: []int{100, 100}, wantRecord: 1},
+		{name: "large first record", recordSizes: []int{5000, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100}, wantRecord: 1},
+		{name: "no key between 20% and 80%", recordSizes: []int{20000, 100, 100, 100}, wantErr: true},
+		{name: "one record", recordSizes: []int{100}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repl, em := openTestReplica(t)
 			var recordKeys [][]byte
 			var reqs []proto.Message
-			for g, n := range tc.groupSizes {
-				for i := range n {
-					fr := &sgpb.FileRecord{
-						Isolation: &sgpb.Isolation{
-							CacheType:   rspb.CacheType_CAS,
-							PartitionId: defaultPartition,
-							GroupId:     fmt.Sprintf("GR%d", g+1),
-						},
-						Digest:         &repb.Digest{Hash: fmt.Sprintf("%064x", i+1), SizeBytes: inlinePayloadSize},
-						DigestFunction: repb.DigestFunction_SHA256,
-					}
-					key, err := filestore.RaftKey(fr)
-					require.NoError(t, err)
-					recordKeys = append(recordKeys, key)
-					reqs = append(reqs, setRequest(fr, key, 1 /*=atimeUsec*/))
+			for i, size := range tc.recordSizes {
+				fr := &sgpb.FileRecord{
+					Isolation: &sgpb.Isolation{
+						CacheType:   rspb.CacheType_CAS,
+						PartitionId: defaultPartition,
+						GroupId:     "GR1",
+					},
+					Digest:         &repb.Digest{Hash: fmt.Sprintf("%064x", i+1), SizeBytes: int64(size)},
+					DigestFunction: repb.DigestFunction_SHA256,
 				}
+				key, err := filestore.RaftKey(fr)
+				require.NoError(t, err)
+				recordKeys = append(recordKeys, key)
+				req := setRequest(fr, key, 1 /*=atimeUsec*/)
+				req.FileMetadata.StorageMetadata.InlineMetadata.Data = make([]byte, size)
+				reqs = append(reqs, req)
 			}
 			applyRequests(t, em, repl, reqs...)
 
@@ -2278,11 +2275,7 @@ func TestFindSplitPoint(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			want := recordKeys[tc.wantRecord]
-			if tc.wantGroupStart {
-				want = filestore.RaftKeyGroupPrefix(want)
-			}
-			require.Equal(t, string(want), string(rsp.GetSplitKey()))
+			require.Equal(t, string(recordKeys[tc.wantRecord]), string(rsp.GetSplitKey()))
 		})
 	}
 }

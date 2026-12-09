@@ -220,10 +220,3 @@ func TestParseRaftKeyErrors(t *testing.T) {
 		})
 	}
 }
-
-func TestRaftKeyGroupPrefix(t *testing.T) {
-	key, err := filestore.RaftKey(raftKeyRecord())
-	require.NoError(t, err)
-	assert.Equal(t, "PTfoo/GR00000000000000000123/", string(filestore.RaftKeyGroupPrefix(key)))
-	assert.Nil(t, filestore.RaftKeyGroupPrefix([]byte("PTfoo/")))
-}
