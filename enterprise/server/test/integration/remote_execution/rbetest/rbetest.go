@@ -1666,6 +1666,10 @@ func (f *FakeTaskSizer) UpdateForOOM(ctx context.Context, cmd *repb.Command, pro
 	return nil
 }
 
+func (f *FakeTaskSizer) UpdateBuildrootSize(ctx context.Context, cmd *repb.Command, buildrootDiskUsageBytes int64) error {
+	return nil
+}
+
 func (f *FakeTaskSizer) Predict(ctx context.Context, action *repb.Action, cmd *repb.Command, props *platform.Properties) *scpb.TaskSize {
 	return nil
 }

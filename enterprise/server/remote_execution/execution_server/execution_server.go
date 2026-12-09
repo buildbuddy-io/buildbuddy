@@ -1736,6 +1736,13 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			} else if ok {
 				if !isTeedTaskID(op.GetName()) {
 					s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
+					// cmd is only set once this stream has handled the
+					// COMPLETED message that precedes PostCompletionStats.
+					if cmd != nil {
+						if err := s.taskSizer.UpdateBuildrootSize(ctx, cmd, stats.GetBuildrootDiskUsageBytes()); err != nil {
+							log.CtxWarningf(ctx, "Failed to update buildroot size: %s", err)
+						}
+					}
 				}
 				if flushExecutionsOnEOF {
 					if err := s.updateExecutionPostCompletion(ctx, taskID, stats); err != nil {

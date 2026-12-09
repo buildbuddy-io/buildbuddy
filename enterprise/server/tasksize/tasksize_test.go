@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -749,6 +750,56 @@ func TestSizer_UpdateForOOM_DoesNotDecreaseExistingEstimate(t *testing.T) {
 	require.NotNil(t, ts)
 	assert.Equal(t, int64(5*1e9), ts.GetEstimatedMemoryBytes())
 	assert.Equal(t, int64(4000), ts.GetEstimatedMilliCpu())
+}
+
+func TestSizer_UpdateBuildrootSize(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		enabled        bool
+		sizes          []int64
+		expectedStored string
+	}{
+		{name: "records the measured size", enabled: true, sizes: []int64{3e9}, expectedStored: "3000000000"},
+		{name: "last measurement wins", enabled: true, sizes: []int64{3e9, 1e9}, expectedStored: "1000000000"},
+		{name: "missing measurement keeps the recorded size", enabled: true, sizes: []int64{3e9, 0}, expectedStored: "3000000000"},
+		{name: "missing measurement records nothing", enabled: true, sizes: []int64{0}},
+		{name: "disabled records nothing", enabled: false, sizes: []int64{3e9}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			flags.Set(t, "remote_execution.use_measured_task_sizes", true)
+			flags.Set(t, "remote_execution.record_measured_buildroot_sizes", test.enabled)
+
+			env := testenv.GetTestEnv(t)
+			rdb := testredis.Start(t).Client()
+			env.SetRemoteExecutionRedisClient(rdb)
+			auth := testauth.NewTestAuthenticator(t, testauth.TestUsers())
+			env.SetAuthenticator(auth)
+			sizer, err := tasksize.NewSizer(env)
+			require.NoError(t, err)
+
+			ctx := t.Context()
+			cmd := &repb.Command{Arguments: []string{"some_disk_hungry_command"}}
+			for _, size := range test.sizes {
+				err = sizer.UpdateBuildrootSize(ctx, cmd, size)
+				require.NoError(t, err)
+			}
+
+			// Buildroot sizes are stored under their own key, and never as a
+			// task size estimate.
+			keys, err := rdb.Keys(ctx, "*").Result()
+			require.NoError(t, err)
+			if test.expectedStored == "" {
+				require.Empty(t, keys)
+				return
+			}
+			require.Len(t, keys, 1)
+			require.True(t, strings.HasPrefix(keys[0], "taskBuildrootSize/"), "unexpected key %q", keys[0])
+			stored, err := rdb.Get(ctx, keys[0]).Result()
+			require.NoError(t, err)
+			assert.Equal(t, test.expectedStored, stored)
+			assert.Nil(t, sizer.Get(ctx, cmd, &platform.Properties{}))
+		})
+	}
 }
 
 func TestNewSizer_InvalidOOMResizeMultiplier(t *testing.T) {
