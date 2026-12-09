@@ -402,7 +402,8 @@ func (lk *LeaseKeeper) loadOrStoreNewLeaseAgent(rd *rfpb.RangeDescriptor, r *rep
 	la := lk.leases[rangeID]
 	if la != nil {
 		if la.replicaID == r.ReplicaID() {
-			// the store lease agent is for the same replica id, we don't need to create a new lease agent.
+			// Safe to reuse: outside tests, a replica never restarts in place
+			// with the same ID.
 			return la
 		}
 		lk.log.Warningf("stored leaseAgent is for c%dn%d, but the current replica is c%dn%d, overwriting", rangeID, la.replicaID, rangeID, r.ReplicaID())
