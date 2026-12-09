@@ -5,7 +5,9 @@
   border-radius: 8px;
   font-size: 15px;
   margin-left: auto;
-  min-width: 0;
+  flex: 1 1 0;
+  min-width: min(240px, 100%);
+  max-width: max-content;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
@@ -97,6 +99,7 @@
 }
 
 .global-filter .status-block {
+  flex-shrink: 0;
   width: 16px;
   height: 16px;
   border-radius: 4px;
