@@ -870,11 +870,7 @@ func (s *Store) Statusz(ctx context.Context) string {
 	})
 	for _, r := range replicas {
 		replicaName := fmt.Sprintf("  Shard: %5d   Replica: %5d", r.RangeID(), r.ReplicaID())
-		ru, err := r.Usage()
-		if err != nil {
-			buf.WriteString(fmt.Sprintf("%s error: %s\n", replicaName, err))
-			continue
-		}
+		readQPS, raftProposeQPS := r.QPS()
 		haveLease := 0
 		isLeader := 0
 		if s.isLeader(r.RangeID(), r.ReplicaID()) {
@@ -894,8 +890,8 @@ func (s *Store) Statusz(ctx context.Context) string {
 			replicaName,
 			isLeader,
 			haveLease,
-			ru.GetReadQps(),
-			ru.GetRaftProposeQps(),
+			readQPS,
+			raftProposeQPS,
 			numStaging,
 			numRemoving,
 			s.replicaInitStatusWaiter.InitStatus(r.RangeID(), r.ReplicaID()),
@@ -2695,12 +2691,9 @@ func (s *Store) usage(ctx context.Context) *rfpb.StoreUsage {
 	su.LeaseCount = s.leaseKeeper.LeaseCount(ctx)
 	s.replicas.Range(func(key, value any) bool {
 		r, _ := value.(*replica.Replica)
-		ru, err := r.Usage()
-		if err != nil {
-			return true // keep going
-		}
-		su.ReadQps += ru.GetReadQps()
-		su.RaftProposeQps += ru.GetRaftProposeQps()
+		readQPS, raftProposeQPS := r.QPS()
+		su.ReadQps += readQPS
+		su.RaftProposeQps += raftProposeQPS
 		return true
 	})
 
