@@ -36,7 +36,7 @@ type Filter struct {
 	clock clockwork.Clock
 
 	mu        sync.Mutex
-	cur, prev *bloom.BloomFilter // prev is nil until the first rotation, and after one following two idle periods
+	cur, prev *bloom.BloomFilter
 	rotatedAt time.Time
 	addCount  int  // keys new to cur
 	rotating  bool // whether one thread is actively rotating the buffers; to prevent others from rotating at the same time
