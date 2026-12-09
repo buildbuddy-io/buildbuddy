@@ -11,9 +11,11 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/jonboulle/clockwork"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/stats"
 )
 
 func newTestRecord(clock clockwork.Clock) *Record {
@@ -119,4 +121,51 @@ func BenchmarkCtxInfof(b *testing.B) {
 			}
 		})
 	}
+}
+
+// trackRecords starts n server RPCs of method, appending a log line to those
+// for which withLogs returns true.
+func trackRecords(tr *Tracker, method string, n int, withLogs func(i int) bool) {
+	h := tr.StatsHandler()
+	for i := range n {
+		ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
+		h.HandleRPC(ctx, &stats.Begin{})
+		if withLogs(i) {
+			FromContext(ctx).appendLog(zerolog.InfoLevel, "line")
+		}
+	}
+}
+
+func TestCollectWithPopulatedLogRings(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	tr := New(clock)
+	trackRecords(tr, "/a.B/C", 3, func(int) bool { return true })
+	clock.Advance(time.Minute)
+
+	require.NoError(t, testutil.CollectAndCompare(tr, strings.NewReader(`
+# HELP buildbuddy_rpc_inflight Number of in-flight RPCs.
+# TYPE buildbuddy_rpc_inflight gauge
+buildbuddy_rpc_inflight{grpc_method="C",grpc_service="a.B",side="server"} 3
+# HELP buildbuddy_rpc_inflight_max_stalled_seconds Longest time since any in-flight RPC made progress. Streams blocked waiting on the client are not stalled.
+# TYPE buildbuddy_rpc_inflight_max_stalled_seconds gauge
+buildbuddy_rpc_inflight_max_stalled_seconds{grpc_method="C",grpc_service="a.B",side="server"} 60
+`)))
+}
+
+func BenchmarkCollect(b *testing.B) {
+	// 4000 in-flight RPCs, 1% with log rings.
+	tr := New(nil)
+	trackRecords(tr, "/a.B/C", 4000, func(i int) bool { return i%100 == 0 })
+	b.Run("snapshot", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			summarize(tr.Snapshot())
+		}
+	})
+	b.Run("summarizeActive", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			tr.summarizeActive()
+		}
+	})
 }

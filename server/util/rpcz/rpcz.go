@@ -519,21 +519,23 @@ type methodSummary struct {
 	MaxStalled time.Duration
 }
 
-func summarize(infos []Info) []*methodSummary {
-	byKey := map[methodKey]*methodSummary{}
-	for _, in := range infos {
-		k := methodKey{in.Side, in.Method}
-		s := byKey[k]
-		if s == nil {
-			s = &methodSummary{Side: in.Side, Method: in.Method}
-			byKey[k] = s
-		}
-		s.Active++
-		s.OldestAge = max(s.OldestAge, in.Age)
-		s.MaxStalled = max(s.MaxStalled, in.Stalled)
+type summaries map[methodKey]*methodSummary
+
+func (m summaries) add(side Side, method string, age, stalled time.Duration) {
+	k := methodKey{side, method}
+	s := m[k]
+	if s == nil {
+		s = &methodSummary{Side: side, Method: method}
+		m[k] = s
 	}
-	out := make([]*methodSummary, 0, len(byKey))
-	for _, s := range byKey {
+	s.Active++
+	s.OldestAge = max(s.OldestAge, age)
+	s.MaxStalled = max(s.MaxStalled, stalled)
+}
+
+func (m summaries) sorted() []*methodSummary {
+	out := make([]*methodSummary, 0, len(m))
+	for _, s := range m {
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -543,6 +545,30 @@ func summarize(infos []Info) []*methodSummary {
 		return out[i].Side < out[j].Side
 	})
 	return out
+}
+
+func summarize(infos []Info) []*methodSummary {
+	m := summaries{}
+	for _, in := range infos {
+		m.add(in.Side, in.Method, in.Age, in.Stalled)
+	}
+	return m.sorted()
+}
+
+// summarizeActive is summarize(t.Snapshot()) without building an Info per RPC
+// or copying log rings; it only reads atomics under each shard lock.
+func (t *Tracker) summarizeActive() []*methodSummary {
+	n := t.now().UnixNano()
+	m := summaries{}
+	for i := range t.shards {
+		s := &t.shards[i]
+		s.mu.Lock()
+		for r := s.head; r != nil; r = r.next {
+			m.add(r.side, r.method, time.Duration(n-r.start), r.stalled(n))
+		}
+		s.mu.Unlock()
+	}
+	return m.sorted()
 }
 
 func splitMethod(full string) (service, method string) {
@@ -555,7 +581,7 @@ func (t *Tracker) Describe(chan<- *prometheus.Desc) {}
 
 // Collect implements prometheus.Collector.
 func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
-	for _, s := range summarize(t.Snapshot()) {
+	for _, s := range t.summarizeActive() {
 		service, method := splitMethod(s.Method)
 		side := string(s.Side)
 		ch <- prometheus.MustNewConstMetric(inflightDesc, prometheus.GaugeValue, float64(s.Active), side, service, method)
