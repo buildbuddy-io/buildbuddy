@@ -307,11 +307,14 @@ func TestTaskJWTCheckedAndCurrent(t *testing.T) {
 		savedTimeFunc := jwt.TimeFunc
 		t.Cleanup(func() { jwt.TimeFunc = savedTimeFunc })
 		jwt.TimeFunc = func() time.Time { return time.Now().Add(-time.Hour) }
-
+		// Request 1: valid JWT
 		ctx, err := e.a.AuthContextFromJWT(t.Context(), tokenString)
 		require.NoError(t, err)
 		requirePrincipal(t, ctx, c)
 
+		// Request 2 (sent to same server): same JWT but expired - should fail auth.
+		// This is worth testing because the server carries some
+		// state between the requests, such as the claims cache.
 		jwt.TimeFunc = savedTimeFunc
 		ctx, err = e.a.AuthContextFromJWT(t.Context(), tokenString)
 		requireRejected(t, ctx, err)
