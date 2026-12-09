@@ -2983,17 +2983,29 @@ func forEachGetTreeMode(t *testing.T, fn func(t *testing.T)) {
 
 func TestGetTree(t *testing.T) { forEachGetTreeMode(t, testGetTree) }
 
-func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) { forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalk) }
+func TestGetTreeCachingAdmitOnSecondWalk(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalk)
+}
 
-func TestGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) { forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability) }
+func TestGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkIgnoresWriteProbability)
+}
 
-func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) { forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkIsPerGroup) }
+func TestGetTreeCachingAdmitOnSecondWalkIsPerGroup(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkIsPerGroup)
+}
 
-func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) { forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite) }
+func TestGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkRecordsWalksBelowAWrite)
+}
 
-func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) { forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkWindow) }
+func TestGetTreeCachingAdmitOnSecondWalkWindow(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingAdmitOnSecondWalkWindow)
+}
 
-func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) { forEachGetTreeMode(t, testGetTreeCachingEntryOrderIsDeterministic) }
+func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
+	forEachGetTreeMode(t, testGetTreeCachingEntryOrderIsDeterministic)
+}
 
 func TestGetTreeCaching(t *testing.T) { forEachGetTreeMode(t, testGetTreeCaching) }
 
