@@ -5,8 +5,6 @@
   border-radius: 8px;
   font-size: 15px;
   margin-left: auto;
-  /* Lets the filter shrink to the width of the top bar, so that long filter
-   * badges truncate instead of overflowing the page. */
   min-width: 0;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -140,10 +138,6 @@
 }
 
 .global-filter .filter-menu-popup-wrapper {
-  /* The filter button grows to fit its badges. When the row is too narrow
-   * for that, the badges truncate, but the button stays at least 320px wide
-   * and the sort and date buttons wrap onto the next row instead. On screens
-   * too narrow for 320px, the button fills the row next to the clear button. */
   flex: 1 1 min(320px, 100% - var(--row-height) - 8px);
   max-width: max-content;
   min-width: 0;
@@ -177,11 +171,6 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  /* Each badge is as wide as its value when there is room. Otherwise, the
-   * badges split the space equally, and badges with short values give their
-   * unused share to the long ones, so only the long values get truncated.
-   * The minimum width keeps the icon and the first few characters visible.
-   * When even that doesn't fit, the filter button clips the last badges. */
   flex: 1 1 0;
   max-width: max-content;
   min-width: 64px;
