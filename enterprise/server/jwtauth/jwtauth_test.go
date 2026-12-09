@@ -257,15 +257,12 @@ func TestRegister(t *testing.T) {
 
 func TestTaskJWT_ValidCredentialsReturnOneClaimsValue(t *testing.T) {
 	e := setupTaskJWT(t)
+	want := groupClaims("GR1", e.inAnHour)
 
-	t.Run("valid token yields exactly one Claims value", func(t *testing.T) {
-		want := groupClaims("GR1", e.inAnHour)
+	ctx, err := e.a.AuthContextFromJWT(t.Context(), appJWT(t, want))
 
-		ctx, err := e.a.AuthContextFromJWT(t.Context(), appJWT(t, want))
-
-		require.NoError(t, err)
-		requireClaims(t, ctx, want)
-	})
+	require.NoError(t, err)
+	requireClaims(t, ctx, want)
 }
 
 func TestTaskJWT_InvalidCredentialsRejected(t *testing.T) {
@@ -333,9 +330,9 @@ func TestTaskJWT_InvalidCredentialsRejected(t *testing.T) {
 }
 
 func TestTaskJWT_MissingCredentialsReturnsAnonymousUserError(t *testing.T) {
-	setupTaskJWT(t)
+	e := setupTaskJWT(t)
 
-	ctx, err := newTestAuthenticator(t).AuthContextFromJWT(t.Context(), "")
+	ctx, err := e.a.AuthContextFromJWT(t.Context(), "")
 
 	require.NoError(t, err)
 	_, err = claims.ClaimsFromContext(ctx)
