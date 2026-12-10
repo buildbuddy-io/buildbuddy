@@ -2965,6 +2965,61 @@ func TestTransactionPrepareAndRollback(t *testing.T) {
 	require.Nil(t, buf)
 }
 
+func TestRejectedPrepareSkipsPostCommitHooks(t *testing.T) {
+	repl := testutil.NewTestingReplica(t, 1, 1)
+	require.NotNil(t, repl)
+	t.Cleanup(func() {
+		err := repl.Close()
+		require.NoError(t, err)
+	})
+
+	stopc := make(chan struct{})
+	_, err := repl.Open(stopc)
+	require.NoError(t, err)
+
+	em := newEntryMaker(t)
+	writeDefaultRangeDescriptor(t, em, repl.Replica)
+
+	// Record the hooks the replica would run, but don't run them.
+	var ranHooks []*rfpb.PostCommitHook
+	t.Cleanup(replica.TestingSetPostCommitHookFilter(func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+		ranHooks = append(ranHooks, hook)
+		return false
+	}))
+
+	prepare, err := rbuilder.NewBatchBuilder().Add(&rfpb.DirectWriteRequest{
+		Kv: &rfpb.KV{
+			Key:   []byte("foo"),
+			Value: []byte("bar"),
+		},
+	}).AddPostCommitHook(&rfpb.StartShardHook{
+		RangeId:       2,
+		InitialMember: map[uint64]string{1: "nhid-1"},
+	}).ToProto()
+	require.NoError(t, err)
+
+	// A prepare that arrives after its txn was rolled back is rejected, and
+	// its hooks don't run.
+	rolledBackTxid := []byte("TX1")
+	err = applyTransaction(t, em, repl.Replica, rolledBackTxid, &rfpb.BatchCmdRequest{FinalizeOperation: rfpb.FinalizeOperation_ROLLBACK.Enum(), TxnFinalizedAtUsec: time.Now().UnixMicro()})
+	require.NoError(t, err)
+	err = applyTransaction(t, em, repl.Replica, rolledBackTxid, prepare)
+	require.ErrorContains(t, err, constants.TxnRolledBackMessage)
+	require.Empty(t, ranHooks)
+
+	// A prepare that succeeds offers its hooks to run.
+	err = applyTransaction(t, em, repl.Replica, []byte("TX2"), prepare)
+	require.NoError(t, err)
+	require.Len(t, ranHooks, 1)
+	require.Equal(t, uint64(2), ranHooks[0].GetStartShard().GetRangeId())
+
+	// A prepare that conflicts with TX2's lock on "foo" is rejected, and its
+	// hooks don't run.
+	err = applyTransaction(t, em, repl.Replica, []byte("TX3"), prepare)
+	require.Error(t, err)
+	require.Len(t, ranHooks, 1)
+}
+
 func TestRollbackMarkerSurvivesRestartAndRejectsPrepare(t *testing.T) {
 	txid := []byte("TX1")
 	em := newEntryMaker(t)
