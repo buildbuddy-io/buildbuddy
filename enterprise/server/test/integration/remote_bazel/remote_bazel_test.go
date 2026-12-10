@@ -489,6 +489,7 @@ genrule(
 		apiKey = key.Value
 	})
 
+	t.Setenv("BUILDBUDDY_API_KEY", apiKey)
 	// Run remote bazel
 	randomStr := fmt.Sprintf("%d", time.Now().UnixMilli())
 	args := []string{
@@ -501,7 +502,6 @@ genrule(
 		"--run_remotely=0",
 		"run",
 		":main",
-		fmt.Sprintf("--remote_header=x-buildbuddy-api-key=%s", apiKey),
 	}
 	output := runRemoteBazelInSeparateProcess(t, repoDir, bbServer.GRPCAddress(), append(args, extraArgs...)...)
 	require.Contains(t, output, "Hello from main!")
