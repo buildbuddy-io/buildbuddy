@@ -54,6 +54,9 @@ type xcodeVersion struct {
 	version          string
 	developerDirPath string
 
+	// Non-empty only for a default matched by directory identity.
+	developerDirAlias string
+
 	// This map contains all of the Xcode SDKs that are installed and available
 	// for this version of Xcode. The keys are the SDK versions, and the values
 	// are the filesystem path of this SDKs developer directory. Like the
@@ -116,15 +119,25 @@ func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (s
 		}
 		return "", "", err
 	}
+	developerDir := xv.developerDirPath
+	if xv.developerDirAlias != "" {
+		// The SDK paths were discovered under the registered directory.
+		// Don't use its alias if it was retargeted after discovery.
+		aliasInfo, aliasErr := os.Stat(xv.developerDirAlias)
+		registeredInfo, registeredErr := os.Stat(developerDir)
+		if aliasErr == nil && registeredErr == nil && os.SameFile(aliasInfo, registeredInfo) {
+			developerDir = xv.developerDirAlias
+		}
+	}
 	if sdk == "" {
-		return xv.developerDirPath, "", nil
+		return developerDir, "", nil
 	}
 	sdkPath, ok := xv.sdks[sdk]
 	if !ok {
 		return "", "", status.FailedPreconditionErrorf("SDK %s not available for Xcode %s. Available SDKs are %s", sdk, xcodeVersion, sdksString(xv.sdks))
 	}
-	sdkRoot := fmt.Sprintf("%s/%s", xv.developerDirPath, sdkPath)
-	return xv.developerDirPath, sdkRoot, nil
+	sdkRoot := fmt.Sprintf("%s/%s", developerDir, sdkPath)
+	return developerDir, sdkRoot, nil
 }
 
 // Locates all Xcode versions installed on the host machine.
@@ -197,10 +210,18 @@ func versionMap(paths []string, defaultDeveloperDir string) map[string]*xcodeVer
 			log.Debugf("Mapped Xcode Version %s=>%s with SDKs %+v", version, developerDirPath, sdks)
 			versionMap[version] = xv
 		}
-		// A selected path can refer to the same installation through a symlink.
-		if defaultDeveloperDir == developerDirPath ||
-			(versionMap[defaultXcodeVersion] == nil && defaultInfo != nil && os.SameFile(defaultInfo, info)) {
+		if defaultDeveloperDir == developerDirPath {
 			versionMap[defaultXcodeVersion] = xv
+		} else if versionMap[defaultXcodeVersion] == nil && defaultInfo != nil && os.SameFile(defaultInfo, info) {
+			// Preserve the xcode-select spelling for the default without
+			// changing the registered path used by explicit versions.
+			selected := *xv
+			// Actions run from their own working directories. Preserve only
+			// absolute paths, and don't clean ".." across a symlink.
+			if filepath.IsAbs(defaultDeveloperDir) {
+				selected.developerDirAlias = "/" + strings.Trim(defaultDeveloperDir, "/")
+			}
+			versionMap[defaultXcodeVersion] = &selected
 		}
 	}
 	for _, path := range paths {

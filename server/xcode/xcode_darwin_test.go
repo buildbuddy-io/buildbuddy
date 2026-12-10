@@ -49,13 +49,53 @@ func TestXcodeDefaultNotMatchedByLaunchServicesPath(t *testing.T) {
 	bundle := filepath.Join(root, "Xcode 26.1.app")
 	developerDir := filepath.Join(bundle, developerDirectoryPath)
 	sdkPath := "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+	versionedSDK := "MacOSX26.1.sdk"
 	writeVersionPlist(t, bundle, "26.1", "17B55")
-	require.NoError(t, os.MkdirAll(filepath.Join(developerDir, sdkPath), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(developerDir, filepath.Dir(sdkPath), versionedSDK), 0755))
+	require.NoError(t, os.Symlink(versionedSDK, filepath.Join(developerDir, sdkPath)))
 
 	t.Run("selected through a symlink", func(t *testing.T) {
 		alias := filepath.Join(root, "Xcode.app")
 		require.NoError(t, os.Symlink(bundle, alias))
-		xl := &xcodeLocator{versions: versionMap([]string{bundle}, filepath.Join(alias, developerDirectoryPath))}
+		selectedDir := filepath.Join(alias, developerDirectoryPath)
+		for _, selectedPath := range []string{selectedDir, "/" + selectedDir + "/"} {
+			xl := &xcodeLocator{versions: versionMap([]string{bundle}, selectedPath)}
+			dev, sdkRoot, err := xl.PathsForVersionAndSDK("", "MacOSX")
+			require.NoError(t, err)
+			require.Equal(t, selectedDir, dev, "selected path: %q", selectedPath)
+			require.Equal(t, filepath.Join(selectedDir, sdkPath), sdkRoot)
+
+			dev, sdkRoot, err = xl.PathsForVersionAndSDK("26.1.0.17B55", "MacOSX")
+			require.NoError(t, err)
+			require.Equal(t, developerDir, dev)
+			require.Equal(t, filepath.Join(developerDir, sdkPath), sdkRoot)
+		}
+	})
+	t.Run("retargeted selection keeps registered path", func(t *testing.T) {
+		alias := filepath.Join(root, "RetargetedXcode.app")
+		require.NoError(t, os.Symlink(bundle, alias))
+		selectedDir := filepath.Join(alias, developerDirectoryPath)
+		xl := &xcodeLocator{versions: versionMap([]string{bundle}, selectedDir)}
+
+		updatedBundle := filepath.Join(root, "Xcode 26.2.app")
+		require.NoError(t, os.MkdirAll(filepath.Join(updatedBundle, developerDirectoryPath), 0755))
+		require.NoError(t, os.Remove(alias))
+		require.NoError(t, os.Symlink(updatedBundle, alias))
+
+		dev, sdkRoot, err := xl.PathsForVersionAndSDK("", "MacOSX")
+		require.NoError(t, err)
+		require.Equal(t, developerDir, dev)
+		require.Equal(t, filepath.Join(developerDir, sdkPath), sdkRoot)
+		info, err := os.Stat(sdkRoot)
+		require.NoError(t, err)
+		require.True(t, info.IsDir())
+	})
+	t.Run("relative selection keeps registered path", func(t *testing.T) {
+		alias := filepath.Join(root, "RelativeXcode.app")
+		require.NoError(t, os.Symlink(bundle, alias))
+		t.Chdir(root)
+		selectedDir := filepath.Join(filepath.Base(alias), developerDirectoryPath)
+		xl := &xcodeLocator{versions: versionMap([]string{bundle}, selectedDir)}
 		dev, sdkRoot, err := xl.PathsForVersionAndSDK("", "MacOSX")
 		require.NoError(t, err)
 		require.Equal(t, developerDir, dev)
