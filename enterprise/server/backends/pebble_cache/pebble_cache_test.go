@@ -27,6 +27,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/filestore"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/keys"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/transcoder"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/proxy_util"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -1135,7 +1136,7 @@ func TestCompression(t *testing.T) {
 	}{
 		{
 			desc:     "disk_multiple_compression_chunk",
-			blobSize: pebble_cache.CompressorBufSizeBytes + 1,
+			blobSize: transcoder.CompressorBufSizeBytes + 1,
 		},
 		{
 			desc:     "inline",
@@ -1401,7 +1402,7 @@ func TestCompressionOffset(t *testing.T) {
 	}{
 		{
 			desc:       "disk_multiple_compression_chunk",
-			blobSize:   pebble_cache.CompressorBufSizeBytes + 1,
+			blobSize:   transcoder.CompressorBufSizeBytes + 1,
 			readOffset: 2 * 1024,
 			readLimit:  10,
 		},
@@ -2751,7 +2752,7 @@ func TestEncryptionAndCompression(t *testing.T) {
 	}{
 		{
 			desc:     "disk_multiple_compression_chunk",
-			blobSize: pebble_cache.CompressorBufSizeBytes + 1,
+			blobSize: transcoder.CompressorBufSizeBytes + 1,
 		},
 		{
 			desc:     "inline",
