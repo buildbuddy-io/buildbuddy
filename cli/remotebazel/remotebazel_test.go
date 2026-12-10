@@ -1290,3 +1290,73 @@ func TestLookupBazelInvocationOutputs_FetchesEveryPage(t *testing.T) {
 		require.NotNil(t, req.Status)
 	}
 }
+
+func TestParseWaitUntil(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  rnpb.WaitCondition
+	}{
+		{"completed", rnpb.WaitCondition_COMPLETED},
+		{"started", rnpb.WaitCondition_STARTED},
+		{"queued", rnpb.WaitCondition_QUEUED},
+		{"QUEUED", rnpb.WaitCondition_QUEUED},
+	} {
+		got, err := parseWaitUntil(tc.value)
+		require.NoError(t, err, "value %q", tc.value)
+		require.Equal(t, tc.want, got, "value %q", tc.value)
+	}
+	for _, value := range []string{"", "soon", "unknown_condition"} {
+		_, err := parseWaitUntil(value)
+		require.True(t, status.IsInvalidArgumentError(err), "value %q: expected InvalidArgument, got: %v", value, err)
+	}
+}
+
+// Fakes only Run; any other BuildBuddyService call panics, which proves the
+// early-return path doesn't stream logs, wait for the result or cancel the run.
+type runOnlyBuildBuddyClient struct {
+	bbspb.BuildBuddyServiceClient
+
+	errs     []error
+	requests []*rnpb.RunRequest
+}
+
+func (c *runOnlyBuildBuddyClient) Run(ctx context.Context, req *rnpb.RunRequest, opts ...grpc.CallOption) (*rnpb.RunResponse, error) {
+	c.requests = append(c.requests, req)
+	if len(c.errs) > 0 {
+		err := c.errs[0]
+		c.errs = c.errs[1:]
+		return nil, err
+	}
+	return &rnpb.RunResponse{InvocationId: "test-invocation-id"}, nil
+}
+
+func TestStartRunWithoutWaiting(t *testing.T) {
+	idFile := filepath.Join(t.TempDir(), "iid")
+	originalIDFile := *invocationIDFile
+	*invocationIDFile = idFile
+	t.Cleanup(func() { *invocationIDFile = originalIDFile })
+
+	client := &runOnlyBuildBuddyClient{errs: []error{status.UnavailableError("transient")}}
+	req := &rnpb.RunRequest{WaitUntil: rnpb.WaitCondition_QUEUED}
+
+	exitCode, err := startRunWithoutWaiting(context.Background(), client, req)
+
+	require.NoError(t, err)
+	require.Equal(t, 0, exitCode)
+	// The transient error is retried once.
+	require.Len(t, client.requests, 2)
+	require.Equal(t, rnpb.WaitCondition_QUEUED, client.requests[1].GetWaitUntil())
+	got, err := os.ReadFile(idFile)
+	require.NoError(t, err)
+	require.Equal(t, "test-invocation-id", string(got))
+}
+
+func TestStartRunWithoutWaiting_DoesNotRetryPermanentErrors(t *testing.T) {
+	client := &runOnlyBuildBuddyClient{errs: []error{status.UnauthenticatedError("bad key")}}
+
+	exitCode, err := startRunWithoutWaiting(context.Background(), client, &rnpb.RunRequest{WaitUntil: rnpb.WaitCondition_STARTED})
+
+	require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated, got: %v", err)
+	require.Equal(t, 1, exitCode)
+	require.Len(t, client.requests, 1)
+}
