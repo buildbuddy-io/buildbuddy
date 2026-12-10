@@ -323,6 +323,17 @@ image_manifest(
     tags = ["manual"],
 )
 
+image_index(
+    name = "index",
+    manifests = [":image_manifest"],
+    platforms = [
+        "//platforms:linux_x86_64",
+        "//platforms:linux_arm64",
+    ],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
 image_load(
     name = "image",
     # Explicitly use containerd for clarity. The container will be accessible
@@ -339,4 +350,34 @@ image_load(
     repository = "enterprise/app",
     tag = "latest",
     tags = ["manual"],
+)
+
+image_load(
+    name = "release_image",
+    build_settings = {
+        "version": "//:version", 
+    },
+    daemon = "containerd",
+    image = ":index",
+    registry = "gcr.io",
+    repository = "flame-public/buildbuddy-app-enterprise",
+    stamp = select({
+        "//:is_version_unset": "force",
+        "//conditions:default": "auto",
+    }),
+    tag_list = select({
+        "//:is_version_unset": [
+            "-".join([s for s in ("enterprise-{{.STABLE_VERSION_TAG}}", arch) if s != None])
+            for arch in (None, "amd64", "arm64")
+        ],
+        "//conditions:default": [
+            "-".join([s for s in ("enterprise-{{.version}}", arch) if s != None])
+            for arch in (None, "amd64", "arm64")
+        ],
+    }) + select({
+        "//images:update_latest_tag": ["latest"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
 )

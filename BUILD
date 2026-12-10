@@ -1,6 +1,7 @@
 load("@aspect_bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
 load("@bazel_gazelle//:def.bzl", "DEFAULT_LANGUAGES", "gazelle", "gazelle_binary")
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@com_github_bazel_contrib_buildtools_v10//buildifier:def.bzl", "buildifier")
 load("@com_github_sluongng_nogo_analyzer//staticcheck:def.bzl", "ANALYZERS", "staticcheck_analyzers")
@@ -15,6 +16,16 @@ load("//rules/go:index.bzl", "go_sdk_tool")
 load("//rules/go/analyzer:def.bzl", "MODERNIZE_ANALYZERS", "MODERNIZE_CONFIG")
 
 package(default_visibility = ["//visibility:public"])
+
+string_flag(
+    name = "version",
+    build_setting_default = "",
+)
+
+config_setting(
+    name = "is_version_unset",
+    flag_values = {":version": ""},
+)
 
 npm_link_all_packages(name = "node_modules")
 

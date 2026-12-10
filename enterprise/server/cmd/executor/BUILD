@@ -833,3 +833,33 @@ image_load(
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
+
+image_load(
+    name = "release_image",
+    build_settings = {
+        "version": "//:version", 
+    },
+    daemon = "containerd",
+    image = ":index",
+    registry = "gcr.io",
+    repository = "flame-public/buildbuddy-executor-enterprise",
+    stamp = select({
+        "//:is_version_unset": "force",
+        "//conditions:default": "auto",
+    }),
+    tag_list = select({
+        "//:is_version_unset": [
+            "-".join([s for s in ("enterprise-{{.STABLE_VERSION_TAG}}", arch) if s != None])
+            for arch in (None, "amd64", "arm64")
+        ],
+        "//conditions:default": [
+            "-".join([s for s in ("enterprise-{{.version}}", arch) if s != None])
+            for arch in (None, "amd64", "arm64")
+        ],
+    }) + select({
+        "//images:update_latest_tag": ["latest"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
