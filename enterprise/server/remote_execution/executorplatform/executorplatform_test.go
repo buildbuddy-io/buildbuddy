@@ -373,6 +373,7 @@ func TestApplyOverrides_XcodeSelectors(t *testing.T) {
 			version: "12.4",
 			additionalEnv: []*repb.Command_EnvironmentVariable{
 				{Name: "APPLE_SDK_PLATFORM", Value: "iPhone"},
+				{Name: "SDKROOT", Value: "/command/sdk"},
 			},
 			overrides: []*repb.Platform_Property{
 				{Name: platform.EnvOverridesPropertyName, Value: "APPLE_SDK_PLATFORM=MacOSX"},
@@ -963,7 +964,7 @@ type xcodeLocator struct {
 	sdksDefault map[string]string
 }
 
-func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (string, string, error) {
+func (x *xcodeLocator) PathsForVersionAndSDK(ctx context.Context, xcodeVersion, sdk string, sdkRootOverridden bool) (string, string, error) {
 	var developerDir string
 	var sdkPath string
 	if strings.HasPrefix(xcodeVersion, "12.2") {
@@ -984,6 +985,9 @@ func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (s
 	}
 	if sdkPath == "" {
 		return "", "", fmt.Errorf("Invalid SDK '%s' for Xcode '%s'", sdk, xcodeVersion)
+	}
+	if sdkRootOverridden {
+		return developerDir, "", nil
 	}
 	sdkRoot := fmt.Sprintf("%s/%s", developerDir, sdkPath)
 	return developerDir, sdkRoot, nil

@@ -1571,7 +1571,8 @@ type XcodeLocator interface {
 	// Finds the Xcode matching the given Xcode version selector. Returns the
 	// developer directory for that Xcode and the SDK root for the given SDK.
 	// An empty SDK selector returns only the developer directory.
-	PathsForVersionAndSDK(xcodeVersion string, sdk string) (string, string, error)
+	// With an SDK root override, validates the SDK without deriving its root.
+	PathsForVersionAndSDK(ctx context.Context, xcodeVersion, sdk string, sdkRootOverridden bool) (string, string, error)
 }
 
 // DistributedLock provides a way to serialize access to a resource, where the
