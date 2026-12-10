@@ -27,11 +27,14 @@ This script will do the following:
 """
 
 @dataclass
-class Config:
-    daemon: str
+class ImageConfig:
     registry: str
     repository: str
     tags: list[str]
+
+@dataclass
+class ManifestTagsConfig:
+    manifest_tags: list[str]
 
 def die(message) -> NoReturn:
     print(message)
@@ -189,26 +192,53 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
                 'bazel',
                 'cquery',
                 '--output=files',
-                '--aspects=//images:common.bzl%load_config_aspect',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
                 '--output_groups=load_config',
             ] + index_release_args,
         ),
         capture_stdout=True,
-    ).stdout
+    ).stdout.strip()
     run_or_die(
         ' '.join(
             [
                 'bazel',
                 'build',
-                '--aspects=//images:common.bzl%load_config_aspect',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
                 '--output_groups=load_config'
             ] + index_release_args,
         )
     )
     with open(config_path) as f:
-        config = Config(**json.load(f))
+        config = ImageConfig(**json.load(f))
     project = config.registry + '/' + config.repository
     tags = [tag for tag in config.tags if tag != 'latest']
+
+    manifest_tags_paths = run_or_die(
+        ' '.join(
+            [
+                'bazel',
+                'cquery',
+                '--output=files',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
+                '--output_groups=manifest_tags',
+            ] + index_release_args,
+        ),
+        capture_stdout=True,
+    ).stdout.strip().split(sep="\n")
+    run_or_die(
+        ' '.join(
+            [
+                'bazel',
+                'build',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
+                '--output_groups=manifest_tags'
+            ] + index_release_args,
+        )
+    )
+    for manifest_tags_path in manifest_tags_paths:
+        with open(manifest_tags_path) as f:
+            tags.extend(ManifestTagsConfig(**json.load(f)).manifest_tags)
+
     if any(get_image(project, tag) == None for tag in tags):
         run_or_die(
             ' '.join(

@@ -5,6 +5,7 @@ load("@rules_distroless//distroless:defs.bzl", "flatten")
 load("@rules_img//img:image.bzl", "image_index", "image_manifest")
 load("@rules_img//img:layer.bzl", "image_layer", "layer_from_tar")
 load("@rules_img//img:load.bzl", "image_load")
+load("@rules_img//img:push.bzl", "image_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//images:common.bzl", "EXECUTOR_PACKAGE_ROOT")
 load(
@@ -834,12 +835,11 @@ image_load(
     visibility = ["//visibility:public"],
 )
 
-image_load(
+image_push(
     name = "release_image",
     build_settings = {
         "version": "//:version", 
     },
-    daemon = "containerd",
     image = ":index",
     registry = "gcr.io",
     repository = "flame-public/buildbuddy-executor-enterprise",
@@ -848,17 +848,15 @@ image_load(
         "//conditions:default": "auto",
     }),
     tag_list = select({
-        "//:is_version_unset": [
-            "-".join([s for s in ("enterprise-{{.STABLE_VERSION_TAG}}", arch) if s != None])
-            for arch in (None, "amd64", "arm64")
-        ],
-        "//conditions:default": [
-            "-".join([s for s in ("enterprise-{{.version}}", arch) if s != None])
-            for arch in (None, "amd64", "arm64")
-        ],
+        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}"],
+        "//conditions:default": ["enterprise-{{.version}}"],
     }) + select({
         "//images:update_latest_tag": ["latest"],
         "//conditions:default": [],
+    }),
+    manifest_tags = select({
+        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}-{{.arch}}"],
+        "//conditions:default": ["enterprise-{{.version}}-{{.arch}}"],
     }),
     tags = ["manual"],
     visibility = ["//visibility:public"],
