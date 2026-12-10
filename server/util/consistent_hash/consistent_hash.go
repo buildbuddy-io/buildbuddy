@@ -195,6 +195,11 @@ func (c *ConsistentHash) GetAllReplicas(key string) []string {
 
 	replicas := make([]string, 0, len(c.items))
 	replicas = append(replicas, c.items[originalIndex])
+	if len(c.items) == 1 {
+		// The walk below stops only when it adds the last item, so with one
+		// item it would visit every vnode.
+		return replicas
+	}
 	var replicaSet replicaBitset // This doesn't allocate since it's on the stack.
 	replicaSet.add(originalIndex)
 
