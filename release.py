@@ -172,22 +172,52 @@ def push_image_for_project(project, version_tag, bazel_target, skip_update_lates
 
 # push a rules_img index
 def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
-    index_release_args = ['-c', 'opt', '--stamp' '--define=release=true', bazel_target]
+    index_release_args = [
+        '-c',
+        'opt',
+        '--stamp',
+        '--define=release=true',
+        bazel_target,
+    ]
     if version_tag != "":
         index_release_args.append(f'--//:version={version_tag}')
     if not skip_update_latest_tag:
         index_release_args.append(f'--//images:enable_update_latest_tag')
     config_path = run_or_die(
-        'bazel cquery --output=files --aspects=//images:common.bzl%load_config_aspect --output_groups=load_config ' + ' '.join(index_release_args),
+        ' '.join(
+            [
+                'bazel',
+                'cquery',
+                '--output=files',
+                '--aspects=//images:common.bzl%load_config_aspect',
+                '--output_groups=load_config',
+            ] + index_release_args,
+        ),
         capture_stdout=True,
     ).stdout
-    run_or_die('bazel build --aspects=//images:common.bzl%load_config_aspect --output_groups=load_config ' + ' '.join(index_release_args))
+    run_or_die(
+        ' '.join(
+            [
+                'bazel',
+                'build',
+                '--aspects=//images:common.bzl%load_config_aspect',
+                '--output_groups=load_config'
+            ] + index_release_args,
+        )
+    )
     with open(config_path) as f:
         config = Config(**json.load(f))
     project = config.registry + '/' + config.repository
     tags = [tag for tag in config.tags if tag != 'latest']
     if any(get_image(project, tag) for tag in tags):
-        run_or_die(f'bazel run -c opt --stamp --define=release=true --//:version={version_tag} {bazel_target}')
+        run_or_die(
+            ' '.join(
+                [
+                    'bazel',
+                    'run',
+                ] + index_release_args,
+            ),
+        )
     else:
         print(f'Image gcr.io/{project}:{version_tag} already exists, skipping bazel build.')
         update_latest_tag(project, tags[0], None, skip_update_latest_tag)
@@ -341,8 +371,8 @@ def bump_and_tag_version(args):
 
     if not is_old_version_published and not args.force:
         die(f"The tag {old_version} does not correspond to a published github release." +
-        " It may be a draft release or it may have never been created." +
-        " If you still want to upgrade the version, rerun the script with --force.")
+            " It may be a draft release or it may have never been created." +
+            " If you still want to upgrade the version, rerun the script with --force.")
 
     if args.bump_version_type == 'none':
         return old_version
