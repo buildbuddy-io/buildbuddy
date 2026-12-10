@@ -223,14 +223,15 @@ The following configuration options are supported:
 - `--disable_retry`: By default, remote runs are automatically retried on transient
   errors. If your remote command is not idempotent (such as if you're running
   a deploy command), you should set this to true to disable retries.
-- `--wait_until` (`queued`, `started` or `completed`): When `bb remote` returns.
+- `--wait_until` (`queued` or `completed`): When `bb remote` returns.
   By default (`completed`), it streams logs and waits for the run to finish.
-  With `queued` or `started`, it prints the invocation ID and exits as soon as
-  the run is queued, or has started on a remote runner, without streaming logs,
-  waiting for the result or fetching outputs. The run keeps going and is not
-  canceled when `bb` exits. Combine with `--invocation_id_file` to capture the ID,
-  then follow the run in the UI or with the API. Useful when the caller can't
-  wait, such as an automated agent with a per-command time limit.
+  With `queued`, it prints the invocation ID to stdout and exits as soon as the
+  run is queued, without streaming logs, waiting for the result or fetching
+  outputs. The run keeps going and is not canceled when `bb` exits; unless
+  `--disable_retry` is set, the server retries it on transient errors, such as
+  a lost executor. Combine with `--invocation_id_file` to capture the ID, then
+  follow the run in the UI or with the API. Useful when the caller can't wait,
+  such as an automated agent with a per-command time limit.
 - `--git_fetch_url`: The URL the remote runner fetches the repo from. Defaults to the
   fetch URL of the configured git remote, converted to HTTPS. Set this to override the default.
   - Authenticating with a token requires an HTTPS URL. This flag is useful if the repo uses an
@@ -341,7 +342,7 @@ https://app.buildbuddy.io/api/v1/Run
 #### Checking for invocation completion
 
 If using the CLI, it will automatically stream logs for your remote run and
-exit when the remote run is complete.
+exit when the remote run is complete, unless `--wait_until=queued` is set.
 
 If using the `Run` API, you must manually check for invocation completion.
 

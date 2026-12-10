@@ -19,6 +19,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/cli/storage"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgit"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testshell"
+	"github.com/buildbuddy-io/buildbuddy/server/util/error_util"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lockingbuffer"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/terminal"
@@ -1297,7 +1298,6 @@ func TestParseWaitUntil(t *testing.T) {
 		want  rnpb.WaitCondition
 	}{
 		{"completed", rnpb.WaitCondition_COMPLETED},
-		{"started", rnpb.WaitCondition_STARTED},
 		{"queued", rnpb.WaitCondition_QUEUED},
 		{"QUEUED", rnpb.WaitCondition_QUEUED},
 	} {
@@ -1305,7 +1305,7 @@ func TestParseWaitUntil(t *testing.T) {
 		require.NoError(t, err, "value %q", tc.value)
 		require.Equal(t, tc.want, got, "value %q", tc.value)
 	}
-	for _, value := range []string{"", "soon", "unknown_condition"} {
+	for _, value := range []string{"", "soon", "started", "unknown_condition"} {
 		_, err := parseWaitUntil(value)
 		require.True(t, status.IsInvalidArgumentError(err), "value %q: expected InvalidArgument, got: %v", value, err)
 	}
@@ -1354,9 +1354,35 @@ func TestStartRunWithoutWaiting(t *testing.T) {
 func TestStartRunWithoutWaiting_DoesNotRetryPermanentErrors(t *testing.T) {
 	client := &runOnlyBuildBuddyClient{errs: []error{status.UnauthenticatedError("bad key")}}
 
-	exitCode, err := startRunWithoutWaiting(context.Background(), client, &rnpb.RunRequest{WaitUntil: rnpb.WaitCondition_STARTED})
+	exitCode, err := startRunWithoutWaiting(context.Background(), client, &rnpb.RunRequest{WaitUntil: rnpb.WaitCondition_QUEUED})
 
 	require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated, got: %v", err)
 	require.Equal(t, 1, exitCode)
 	require.Len(t, client.requests, 1)
+}
+
+func TestStartRunWithoutWaiting_DoesNotRetryUnrecoverableErrors(t *testing.T) {
+	for _, runErr := range []error{
+		error_util.RequestedExecutorNotFoundError(),
+		error_util.SnapshotNotFoundError("snapshot expired"),
+	} {
+		client := &runOnlyBuildBuddyClient{errs: []error{runErr}}
+
+		exitCode, err := startRunWithoutWaiting(context.Background(), client, &rnpb.RunRequest{WaitUntil: rnpb.WaitCondition_QUEUED})
+
+		require.NoError(t, err)
+		require.Equal(t, 1, exitCode)
+		require.Len(t, client.requests, 1, "error %v should not be retried", runErr)
+	}
+}
+
+func TestStartRunWithoutWaiting_FailsIfInvocationIDFileCantBeWritten(t *testing.T) {
+	originalIDFile := *invocationIDFile
+	*invocationIDFile = filepath.Join(t.TempDir(), "missing-dir", "iid")
+	t.Cleanup(func() { *invocationIDFile = originalIDFile })
+
+	exitCode, err := startRunWithoutWaiting(context.Background(), &runOnlyBuildBuddyClient{}, &rnpb.RunRequest{WaitUntil: rnpb.WaitCondition_QUEUED})
+
+	require.Error(t, err)
+	require.Equal(t, 1, exitCode)
 }
