@@ -1,12 +1,16 @@
 package pebblev2_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
+	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
@@ -144,4 +148,90 @@ func requireValue(t *testing.T, db pebblev2.IPebbleDB, key, want string) {
 	require.NoError(t, err)
 	defer closer.Close()
 	require.Equal(t, want, string(val))
+}
+
+func TestNewCacheWithShards(t *testing.T) {
+	c := pebblev2.NewCacheWithShards(8<<20, 7)
+	defer c.Unref()
+	require.Equal(t, 7, c.ClockProStats().Shards)
+
+	require.Panics(t, func() { pebblev2.NewCacheWithShards(8<<20, 0) })
+	require.Panics(t, func() { pebblev2.NewCacheWithShards(8<<20, -1) })
+}
+
+func TestClockProMetrics(t *testing.T) {
+	// Read back several times more data than the block cache holds, so the
+	// cache fills and its cold hand evicts. Memtables reserve their size from
+	// the block cache, so keep them small next to it.
+	const cacheSize = 8 << 20
+	c := pebblev2.NewCacheWithShards(cacheSize, 2)
+	defer c.Unref()
+	db, err := pebblev2.Open(testfs.MakeTempDir(t), "test", &pebblev2.Options{Cache: c, MemTableSize: 1 << 20})
+	require.NoError(t, err)
+	defer db.Close()
+	val := make([]byte, 1024)
+	const n = 32 << 10
+	key := func(i int) []byte { return []byte(fmt.Sprintf("key-%06d", i)) }
+	for i := range n {
+		require.NoError(t, db.Set(key(i), val, pebblev2.NoSync))
+	}
+	require.NoError(t, db.Flush())
+	for range 2 {
+		for i := range n {
+			_, closer, err := db.Get(key(i))
+			require.NoError(t, err)
+			require.NoError(t, closer.Close())
+		}
+	}
+
+	s := c.ClockProStats()
+	require.Equal(t, 2, s.Shards)
+	require.Positive(t, s.ColdEvictions)
+	require.GreaterOrEqual(t, s.StepsCold, s.ColdEvictions)
+	require.Positive(t, s.CountTest, "evicted blocks are remembered as test pages")
+	require.LessOrEqual(t, s.SizeHot+s.SizeCold, int64(cacheSize))
+	require.LessOrEqual(t, s.ColdTarget, int64(cacheSize))
+
+	// The new counters agree with pebble's own accounting: resident size is
+	// hot plus cold, and the block map holds resident and test pages.
+	// Metrics and ClockProStats are separate snapshots, and background work
+	// such as compactions can touch the cache between them, so compare them
+	// only when the stats are the same before and after reading Metrics.
+	require.Eventually(t, func() bool {
+		before := c.ClockProStats()
+		m := c.Metrics()
+		after := c.ClockProStats()
+		return before == after &&
+			m.Size == after.SizeHot+after.SizeCold &&
+			m.Count == after.CountHot+after.CountCold+after.CountTest
+	}, 10*time.Second, 10*time.Millisecond)
+
+	// The counters are global, so use a fresh label each run: a repeated run
+	// in the same process (-test.count) must not see earlier values.
+	cacheName := fmt.Sprintf("clockpro_v2_test_%d", time.Now().UnixNano())
+	nameLabel := prometheus.Labels{metrics.CacheNameLabel: cacheName}
+	handLabel := func(hand string) prometheus.Labels {
+		return prometheus.Labels{metrics.CacheNameLabel: cacheName, metrics.BlockCacheClockHandLabel: hand}
+	}
+	pageLabel := func(pageType string) prometheus.Labels {
+		return prometheus.Labels{metrics.CacheNameLabel: cacheName, metrics.BlockCachePageTypeLabel: pageType}
+	}
+	pebblev2.UpdateBlockCacheMetrics(cacheName, s, pebblev2.ClockProStats{})
+	require.Equal(t, float64(s.StepsCold), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("cold")))
+	require.Equal(t, float64(s.StepsHot), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("hot")))
+	require.Equal(t, float64(s.StepsTest), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("test")))
+	require.Equal(t, float64(s.ColdEvictions), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockColdEvictionsCount, nameLabel))
+	require.Equal(t, float64(s.SizeHot), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockSizeBytes, pageLabel("hot")))
+	require.Equal(t, float64(s.SizeCold), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockSizeBytes, pageLabel("cold")))
+	require.Equal(t, float64(s.SizeTest), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockSizeBytes, pageLabel("test")))
+	require.Equal(t, float64(s.CountTest), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockEntries, pageLabel("test")))
+	require.Equal(t, float64(s.ColdTarget), testmetrics.GaugeValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockColdTargetBytes, nameLabel))
+
+	// Counters export the change since the previous snapshot.
+	later := s
+	later.StepsCold += 5
+	later.ColdEvictions += 3
+	pebblev2.UpdateBlockCacheMetrics(cacheName, later, s)
+	require.Equal(t, float64(s.StepsCold+5), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("cold")))
+	require.Equal(t, float64(s.ColdEvictions+3), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockColdEvictionsCount, nameLabel))
 }

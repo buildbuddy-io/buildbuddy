@@ -97,6 +97,14 @@ go_deps.module_override(
 )
 go_deps.module_override(
     patch_strip = 1,
+    patches = [
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_v2_block_cache_shards.patch",
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_v2_clockpro_stats.patch",
+    ],
+    path = "github.com/cockroachdb/pebble/v2",
+)
+go_deps.module_override(
+    patch_strip = 1,
     path = "google.golang.org/grpc",
 )
 go_deps.module_override(

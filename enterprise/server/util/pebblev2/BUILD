@@ -26,9 +26,12 @@ go_test(
     srcs = ["pebblev2_test.go"],
     deps = [
         ":pebblev2",
+        "//server/metrics",
         "//server/testutil/testfs",
+        "//server/testutil/testmetrics",
         "//server/util/status",
         "@com_github_cockroachdb_pebble//:pebble",
+        "@com_github_prometheus_client_golang//prometheus",
         "@com_github_stretchr_testify//require",
         "@org_golang_x_sync//errgroup",
     ],

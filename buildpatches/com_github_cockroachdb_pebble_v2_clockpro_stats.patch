@@ -1,0 +1,105 @@
+diff --git a/internal/cache/clockpro.go b/internal/cache/clockpro.go
+--- a/internal/cache/clockpro.go
++++ b/internal/cache/clockpro.go
+@@ -112,6 +112,13 @@
+ 	countCold int64
+ 	countTest int64
+ 
++	// Cumulative hand steps and cold-page evictions, for ClockProStats. The
++	// hands only move with mu held for writing.
++	stepsCold     int64
++	stepsHot      int64
++	stepsTest     int64
++	coldEvictions int64
++
+ 	// Some fields in readShard are protected by mu. See comments in declaration
+ 	// of readShard.
+ 	readShard readShard
+@@ -560,6 +567,7 @@
+ 			c.countCold, c.sizeCold, countColdDebug, sizeColdDebug))
+ 	}
+ 
++	c.stepsCold++
+ 	e := c.handCold
+ 	if e.ptype == etCold {
+ 		if e.referenced.Load() {
+@@ -570,6 +578,7 @@
+ 			c.sizeHot += e.size
+ 			c.countHot++
+ 		} else {
++			c.coldEvictions++
+ 			e.setValue(nil)
+ 			e.ptype = etTest
+ 			c.sizeCold -= e.size
+@@ -597,6 +606,7 @@
+ 		}
+ 	}
+ 
++	c.stepsHot++
+ 	e := c.handHot
+ 	if e.ptype == etHot {
+ 		if e.referenced.Load() {
+@@ -627,6 +637,7 @@
+ 		}
+ 	}
+ 
++	c.stepsTest++
+ 	e := c.handTest
+ 	if e.ptype == etTest {
+ 		c.sizeTest -= e.size
+@@ -642,3 +653,42 @@
+ 
+ 	c.handTest = c.handTest.next()
+ }
++
++// ClockProStats is a snapshot of the CLOCK-Pro state summed over shards:
++// entry counts and sizes per page type (test pages are the non-resident
++// "ghost" entries of recently evicted blocks), the adaptive cold target, and
++// cumulative hand steps. Cold-hand steps per cold eviction show how far the
++// cold hand walks, holding the shard's write lock, to free space for an
++// insert: about 1 normally, and up to a whole shard when it has to pass over
++// long runs of hot and test pages.
++type ClockProStats struct {
++	Shards                         int
++	CountHot, CountCold, CountTest int64
++	SizeHot, SizeCold, SizeTest    int64
++	ColdTarget                     int64
++	StepsCold, StepsHot, StepsTest int64
++	ColdEvictions                  int64
++}
++
++// ClockProStats returns the cache's ClockProStats. It read-locks each shard
++// in turn.
++func (c *Cache) ClockProStats() ClockProStats {
++	s := ClockProStats{Shards: len(c.shards)}
++	for i := range c.shards {
++		sh := &c.shards[i]
++		sh.mu.RLock()
++		s.CountHot += sh.countHot
++		s.CountCold += sh.countCold
++		s.CountTest += sh.countTest
++		s.SizeHot += sh.sizeHot
++		s.SizeCold += sh.sizeCold
++		s.SizeTest += sh.sizeTest
++		s.ColdTarget += sh.coldTarget
++		s.StepsCold += sh.stepsCold
++		s.StepsHot += sh.stepsHot
++		s.StepsTest += sh.stepsTest
++		s.ColdEvictions += sh.coldEvictions
++		sh.mu.RUnlock()
++	}
++	return s
++}
+diff --git a/metrics.go b/metrics.go
+--- a/metrics.go
++++ b/metrics.go
+@@ -28,6 +28,9 @@
+ // CacheMetrics holds metrics for the block and file cache.
+ type CacheMetrics = cache.Metrics
+ 
++// ClockProStats is a snapshot of the block cache's CLOCK-Pro state.
++type ClockProStats = cache.ClockProStats
++
+ // FilterMetrics holds metrics for the filter policy
+ type FilterMetrics = sstable.FilterMetrics
+ 
