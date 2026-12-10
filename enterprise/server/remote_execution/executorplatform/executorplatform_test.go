@@ -109,9 +109,9 @@ func TestParse_ApplyOverrides(t *testing.T) {
 		errorExpected       bool
 		defaultXcodeVersion string
 	}{
-		// Darwin with xcode override but no sdk platform
+		// macOS with xcode override but no sdk platform
 		{[]*repb.Platform_Property{
-			{Name: "osfamily", Value: "darwin"},
+			{Name: "osfamily", Value: "macos"},
 		}, []*repb.Command_EnvironmentVariable{
 			{Name: "XCODE_VERSION_OVERRIDE", Value: "12.4.123"},
 		}, []*repb.Command_EnvironmentVariable{

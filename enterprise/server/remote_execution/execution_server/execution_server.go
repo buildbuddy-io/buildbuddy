@@ -1199,7 +1199,7 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	}
 
 	schedulingMetadata := &scpb.SchedulingMetadata{
-		Os:                props.OS,
+		Os:                platform.SchedulingOS(props.OS),
 		Arch:              props.Arch,
 		Pool:              pool.Name,
 		HostnamePattern:   hostnamePattern,
@@ -2283,16 +2283,17 @@ func setExecutionDuration(counts *tables.UsageCounts, duration time.Duration, is
 	if duration < 0 {
 		return
 	}
+	os = platform.NormalizeOS(os)
 	if isSelfHosted {
 		if os == platform.LinuxOperatingSystemName {
 			counts.SelfHostedLinuxExecutionDurationUsec += duration.Microseconds()
-		} else if os == platform.DarwinOperatingSystemName {
+		} else if os == platform.MacOSOperatingSystemName {
 			counts.SelfHostedMacExecutionDurationUsec += duration.Microseconds()
 		}
 	} else {
 		if os == platform.LinuxOperatingSystemName {
 			counts.LinuxExecutionDurationUsec += duration.Microseconds()
-		} else if os == platform.DarwinOperatingSystemName {
+		} else if os == platform.MacOSOperatingSystemName {
 			counts.MacExecutionDurationUsec += duration.Microseconds()
 		}
 	}
