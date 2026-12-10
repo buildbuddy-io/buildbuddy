@@ -61,19 +61,54 @@ describe("getSuggestions", () => {
     capabilities.config.expandedSuggestionsEnabled = previousExpandedSuggestionsEnabled;
   });
 
-  it("omits build-only flag suggestions for plain query but keeps gRPC logging", () => {
+  it("omits build-action suggestions for queries that do not execute actions but keeps gRPC logging", () => {
     const cases = [
-      { command: "query", expectBuildFlags: false },
-      { command: "build", expectBuildFlags: true },
+      {
+        command: "query",
+        expectBuildFlags: false,
+      },
+      {
+        command: "aquery",
+        buildOption: "0",
+        expectBuildFlags: false,
+      },
+      {
+        command: "cquery",
+        buildOption: "0",
+        expectBuildFlags: false,
+      },
+      {
+        command: "aquery",
+        buildOption: "1",
+        expectBuildFlags: true,
+      },
+      {
+        command: "cquery",
+        buildOption: "true",
+        expectBuildFlags: true,
+      },
+      {
+        command: "build",
+        expectBuildFlags: true,
+      },
     ];
 
-    for (const { command, expectBuildFlags } of cases) {
+    for (const { command, buildOption, expectBuildFlags } of cases) {
+      const options = [
+        new command_line.Option({
+          optionName: "remote_executor",
+          optionValue: "grpcs://executor.example.com",
+        }),
+      ];
+      if (buildOption !== undefined) {
+        options.push(new command_line.Option({ optionName: "build", optionValue: buildOption }));
+      }
       const model = new InvocationModel(
         new invocation.Invocation({
           event: [
             new invocation.InvocationEvent({
               buildEvent: new build_event_stream.BuildEvent({
-                started: new build_event_stream.BuildStarted({ command, buildToolVersion: "9.3.3" }),
+                started: new build_event_stream.BuildStarted({ command, buildToolVersion: "8.8.0" }),
               }),
             }),
           ],
@@ -83,14 +118,7 @@ describe("getSuggestions", () => {
               sections: [
                 new command_line.CommandLineSection({
                   sectionLabel: "command options",
-                  optionList: new command_line.OptionList({
-                    option: [
-                      new command_line.Option({
-                        optionName: "remote_executor",
-                        optionValue: "grpcs://executor.example.com",
-                      }),
-                    ],
-                  }),
+                  optionList: new command_line.OptionList({ option: options }),
                 }),
               ],
             }),
@@ -98,12 +126,14 @@ describe("getSuggestions", () => {
         })
       );
       const suggestions = getSuggestions({ model, buildLogs: "ordinary build logs", user: testUser() });
+      const context = `${command}, build option: ${buildOption ?? "absent"}`;
 
-      expect(hasSuggestion(suggestions, "--jobs")).withContext(command).toBe(expectBuildFlags);
+      expect(hasSuggestion(suggestions, "--jobs")).withContext(context).toBe(expectBuildFlags);
       expect(hasSuggestion(suggestions, "--execution_log_compact_file=execution_log.binpb.zst"))
-        .withContext(command)
+        .withContext(context)
         .toBe(expectBuildFlags);
-      expect(hasSuggestion(suggestions, "--remote_grpc_log=bazel-remote-grpc.log")).withContext(command).toBe(true);
+      expect(hasSuggestion(suggestions, "--rewind_lost_inputs")).withContext(context).toBe(expectBuildFlags);
+      expect(hasSuggestion(suggestions, "--remote_grpc_log=bazel-remote-grpc.log")).withContext(context).toBe(true);
     }
   });
 
