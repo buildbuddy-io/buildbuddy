@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -513,4 +514,36 @@ func (tc *Coordinator) RecoverTxnRecordForTest(ctx context.Context, txnRecord *r
 		return err
 	}
 	return tc.recoverTxnRecord(ctx, txnRecord, raw)
+}
+
+// DecideTxnForTest records the decision in txnRecord, the way RunTxn does:
+// it compare-and-swaps the stored record, which must still be PENDING. It
+// reports whether the swap happened. It returns false if the record is gone,
+// for example because txn recovery already rolled the txn back.
+func (tc *Coordinator) DecideTxnForTest(ctx context.Context, txnRecord *rfpb.TxnRecord) (bool, error) {
+	fetched, err := tc.fetchTxnRecords(ctx, true /*=includeLive*/)
+	if err != nil {
+		return false, err
+	}
+	txnID := txnRecord.GetTxnRequest().GetTransactionId()
+	for _, f := range fetched {
+		if !bytes.Equal(f.record.GetTxnRequest().GetTransactionId(), txnID) {
+			continue
+		}
+		if f.record.GetTxnState() != rfpb.TxnRecord_PENDING {
+			return false, nil
+		}
+		// Compare against the stored bytes: marshaling a record with map
+		// fields again may produce different bytes.
+		matched, _, err := tc.casTxnRecord(ctx, f.raw, txnRecord)
+		return matched, err
+	}
+	return false, nil
+}
+
+// FinalizeStatementForTest finalizes one statement of a txn with op, the way
+// the coordinator finalizes each statement. Tests use it to stop partway
+// through finalizing a txn.
+func (tc *Coordinator) FinalizeStatementForTest(ctx context.Context, txnID []byte, op rfpb.FinalizeOperation, stmt *rfpb.TxnRequest_Statement) error {
+	return tc.finalizeTxn(ctx, txnID, op, stmt)
 }

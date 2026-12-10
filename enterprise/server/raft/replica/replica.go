@@ -50,6 +50,19 @@ var (
 	// Tests lower this to exercise multi-batch restores.
 	snapshotBatchSizeBytes = 1 * gb
 
+	// Test hooks follow. All are nil outside tests. Tests set and restore them
+	// while replicas are running, so they're atomic.
+
+	// saveSnapshotHook runs before SaveSnapshot writes anything. See
+	// TestingSetSaveSnapshotHook.
+	saveSnapshotHook atomic.Pointer[SaveSnapshotHook]
+	// recoverSnapshotHook runs at each RecoverSnapshotStage of
+	// RecoverFromSnapshot. See TestingSetRecoverSnapshotHook.
+	recoverSnapshotHook atomic.Pointer[RecoverSnapshotHook]
+	// postCommitHookAllow decides whether singleUpdate runs each post-commit
+	// hook. See TestingSetPostCommitHookFilter.
+	postCommitHookAllow atomic.Pointer[PostCommitHookFilter]
+
 	// Estimated disk usage will be re-computed when more than this many
 	// state machine updates have happened since the last check.
 	// Assuming 1024 size chunks, checking every 1000 writes will mean
@@ -1893,6 +1906,10 @@ func (sm *Replica) singleUpdate(db pebble.IPebbleDB, entry dbsm.Entry) (dbsm.Ent
 	}
 	// Run post commit hooks, if any are set.
 	for _, hook := range batchReq.GetPostCommitHooks() {
+		if allow := postCommitHookAllow.Load(); allow != nil && !(*allow)(sm.NHID, sm.rangeID, hook) {
+			sm.log.Infof("Skipping post-commit hook %+v for test", hook)
+			continue
+		}
 		sm.handlePostCommit(hook)
 	}
 
@@ -2222,7 +2239,7 @@ func flushBatch(wb pebble.Batch) error {
 
 // applySnapshotFromReader restores a snapshot in bounded batches. It writes
 // the applied index last so a crash triggers snapshot reapplication.
-func (sm *Replica) applySnapshotFromReader(r io.Reader, db pebble.IPebbleDB) error {
+func (sm *Replica) applySnapshotFromReader(r io.Reader, db pebble.IPebbleDB, quit <-chan struct{}) error {
 	wb := db.NewBatch()
 	defer wb.Close()
 
@@ -2263,6 +2280,9 @@ func (sm *Replica) applySnapshotFromReader(r io.Reader, db pebble.IPebbleDB) err
 					if err := sm.clearRangeData(db, rangeDescriptor); err != nil {
 						return err
 					}
+					if err := sm.runRecoverSnapshotHook(RecoverSnapshotRangeDataCleared, quit); err != nil {
+						return err
+					}
 				}
 				if bytes.Equal(kv.Key, constants.LastAppliedIndexKey) {
 					lastAppliedIndexValue = kv.Value
@@ -2292,6 +2312,9 @@ func (sm *Replica) applySnapshotFromReader(r io.Reader, db pebble.IPebbleDB) err
 		if wb.Len() > snapshotBatchSizeBytes {
 			sm.log.Debugf("applySnapshotFromReader: flushed batch of size %s", units.BytesSize(float64(wb.Len())))
 			if err = flushBatch(wb); err != nil {
+				return err
+			}
+			if err := sm.runRecoverSnapshotHook(RecoverSnapshotBatchFlushed, quit); err != nil {
 				return err
 			}
 		}
@@ -2354,6 +2377,16 @@ func (sm *Replica) SaveSnapshot(preparedSnap any, w io.Writer, quit <-chan struc
 	}
 	defer snap.Close()
 
+	if hook := saveSnapshotHook.Load(); hook != nil {
+		(*hook)(sm.NHID, sm.rangeID, sm.replicaID, quit)
+		// The hook can return because the node stopped while it blocked. Don't
+		// send a snapshot then. Without a hook, SaveSnapshot ignores quit, as
+		// before the hooks were added.
+		if stopped(quit) {
+			return dbsm.ErrSnapshotStopped
+		}
+	}
+
 	tstart := time.Now()
 	defer func() {
 		sm.log.Infof("Took %s to save snapshot to writer", time.Since(tstart))
@@ -2397,7 +2430,11 @@ func (sm *Replica) RecoverFromSnapshot(r io.Reader, quit <-chan struct{}) error 
 		db.Close()
 		return err
 	}
-	err = sm.applySnapshotFromReader(r, db)
+	if err := sm.runRecoverSnapshotHook(RecoverSnapshotLocalDataCleared, quit); err != nil {
+		db.Close()
+		return err
+	}
+	err = sm.applySnapshotFromReader(r, db, quit)
 	db.Close() // close the DB before handling errors or checking keys.
 	if err != nil {
 		return err
@@ -2427,6 +2464,90 @@ func TestingSetSnapshotBatchSizeBytes(n int) int {
 	prev := snapshotBatchSizeBytes
 	snapshotBatchSizeBytes = n
 	return prev
+}
+
+// stopped reports whether quit, the channel Dragonboat closes when the node
+// stops, is closed.
+func stopped(quit <-chan struct{}) bool {
+	select {
+	case <-quit:
+		return true
+	default:
+		return false
+	}
+}
+
+// SaveSnapshotHook is called by SaveSnapshot. quit is closed when the node
+// stops.
+type SaveSnapshotHook func(nhid string, rangeID, replicaID uint64, quit <-chan struct{})
+
+// TestingSetSaveSnapshotHook sets a function that SaveSnapshot calls after the
+// snapshot is prepared and before anything is written. Blocking in the
+// function delays the snapshot's delivery. The function should return when
+// quit is closed; SaveSnapshot then stops. It returns a function that restores
+// the previous hook.
+func TestingSetSaveSnapshotHook(fn SaveSnapshotHook) func() {
+	prev := saveSnapshotHook.Swap(&fn)
+	return func() { saveSnapshotHook.Store(prev) }
+}
+
+// RecoverSnapshotStage is a point in RecoverFromSnapshot where tests can pause.
+type RecoverSnapshotStage int
+
+const (
+	// RecoverSnapshotLocalDataCleared is after the replica's local data is
+	// cleared. The range's data is still there.
+	RecoverSnapshotLocalDataCleared RecoverSnapshotStage = iota
+	// RecoverSnapshotRangeDataCleared is after the data in the snapshot's
+	// range is cleared, and before any of the snapshot's data is written.
+	RecoverSnapshotRangeDataCleared
+	// RecoverSnapshotBatchFlushed is after each batch of the snapshot is
+	// synced to disk, except the last one. The first batches hold the
+	// replica's local data, so they can come before
+	// RecoverSnapshotRangeDataCleared.
+	RecoverSnapshotBatchFlushed
+)
+
+// RecoverSnapshotHook is called at each stage of RecoverFromSnapshot. quit is
+// closed when the node stops.
+type RecoverSnapshotHook func(stage RecoverSnapshotStage, nhid string, rangeID, replicaID uint64, quit <-chan struct{})
+
+// runRecoverSnapshotHook runs the test hook, if any. It returns an error if the
+// recovery was stopped while the hook ran.
+func (sm *Replica) runRecoverSnapshotHook(stage RecoverSnapshotStage, quit <-chan struct{}) error {
+	hook := recoverSnapshotHook.Load()
+	if hook == nil {
+		return nil
+	}
+	(*hook)(stage, sm.NHID, sm.rangeID, sm.replicaID, quit)
+	// The hook can return because the node stopped while it blocked. Without a
+	// hook, recovery ignores quit, as before the hooks were added.
+	if stopped(quit) {
+		return dbsm.ErrSnapshotStopped
+	}
+	return nil
+}
+
+// TestingSetRecoverSnapshotHook sets a function that RecoverFromSnapshot calls
+// at each stage. Blocking in the function pauses the recovery there. The
+// function should return when quit is closed; RecoverFromSnapshot then stops.
+// It returns a function that restores the previous hook.
+func TestingSetRecoverSnapshotHook(fn RecoverSnapshotHook) func() {
+	prev := recoverSnapshotHook.Swap(&fn)
+	return func() { recoverSnapshotHook.Store(prev) }
+}
+
+// PostCommitHookFilter reports whether the replica of rangeID on nhid runs
+// hook.
+type PostCommitHookFilter func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool
+
+// TestingSetPostCommitHookFilter sets a function that decides whether a
+// replica runs a post-commit hook. Skipping a hook models a node that crashed
+// after applying the entry but before running its hooks. It returns a function
+// that restores the previous filter.
+func TestingSetPostCommitHookFilter(allow PostCommitHookFilter) func() {
+	prev := postCommitHookAllow.Swap(&allow)
+	return func() { postCommitHookAllow.Store(prev) }
 }
 
 // TestingSetAtimeIndexCleanupCommitSizeBytes overrides the batch size of

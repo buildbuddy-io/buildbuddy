@@ -1870,28 +1870,46 @@ func TestReplicaFileWriteDelete(t *testing.T) {
 	}
 }
 
-func TestDeleteOutOfRange(t *testing.T) {
-	repl, em := openTestReplica(t)
+func TestWriteOutOfRange(t *testing.T) {
 	records, recordKeys := testRecords(t, 1)
 	fr, key := records[0], recordKeys[0]
-	applyRequests(t, em, repl, setRequest(fr, key, 1 /*=atimeUsec*/))
+	for _, tc := range []struct {
+		name string
+		req  proto.Message
+	}{
+		{name: "set", req: setRequest(fr, key, 2 /*=atimeUsec*/)},
+		{name: "delete", req: &rfpb.DeleteRequest{Key: key}},
+		{name: "update_atime", req: &rfpb.UpdateAtimeRequest{Key: key, AccessTimeUsec: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repl, em := openTestReplica(t)
+			// The key is in the range when the record is written.
+			applyRequests(t, em, repl, setRequest(fr, key, 1 /*=atimeUsec*/))
 
-	// Update the range to end right before the key.
-	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
-		Start:      keys.Key{constants.UnsplittableMaxByte},
-		End:        key,
-		RangeId:    1,
-		Generation: 2,
-	})
+			// Update the range to end right before the key, like a split does.
+			// The record stays on disk, where it now belongs to another range.
+			writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+				Start:      keys.Key{constants.UnsplittableMaxByte},
+				End:        key,
+				RangeId:    1,
+				Generation: 2,
+			})
 
-	rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(&rfpb.DeleteRequest{Key: key}))})
-	require.NoError(t, err)
-	_, err = rbuilder.NewBatchResponse(rsp[0].Result.Data).DeleteResponse(0)
-	require.True(t, status.IsOutOfRangeError(err), "got %v", err)
+			// The batch has no header, so the replica skips the generation
+			// check. Only the range check can reject the write.
+			rsp, err := repl.Update([]dbsm.Entry{em.makeEntry(rbuilder.NewBatchBuilder().Add(tc.req))})
+			require.NoError(t, err)
+			err = rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()
+			require.True(t, status.IsOutOfRangeError(err), "got %v", err)
 
-	// The record is still there.
-	_, err = directRead(t, repl, key)
-	require.NoError(t, err)
+			// The other range's record is unchanged.
+			read, err := directRead(t, repl, key)
+			require.NoError(t, err)
+			md := &sgpb.FileMetadata{}
+			require.NoError(t, proto.Unmarshal(read.GetKv().GetValue(), md))
+			require.Equal(t, int64(1), md.GetLastAccessUsec())
+		})
+	}
 }
 
 func TestFileWriteAndFind(t *testing.T) {
