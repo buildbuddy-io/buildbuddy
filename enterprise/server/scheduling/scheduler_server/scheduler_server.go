@@ -3161,9 +3161,13 @@ func (s *SchedulerServer) cancelOnRemoteExecutor(ctx context.Context, node *exec
 // The (already-verified) base JWT is taken from the context. If
 // remote_execution.sign_reservation_jwts_with_es256 is enabled the JWT is
 // resigned using ES256 so that the executors can verify using a public key.
-func (s *SchedulerServer) reservationJWT(ctx context.Context) string {
+func (s *SchedulerServer) reservationJWT(ctx context.Context, metadata *scpb.SchedulingMetadata) string {
 	jwt := s.env.GetAuthenticator().TrustedJWTFromAuthContext(ctx)
-	if jwt == "" || !signReservationJWTsWithES256.Get(ctx) {
+	if jwt == "" {
+		return jwt
+	}
+	selfHosted := metadata.GetExecutorGroupId() != s.GetSharedExecutorPoolGroupID()
+	if !signReservationJWTsWithES256.Get(ctx, experiments.WithContext("self_hosted", selfHosted)) {
 		return jwt
 	}
 	es256JWT, err := s.reservationJWTResigner.Resign(ctx, jwt)
@@ -3190,7 +3194,7 @@ func (s *SchedulerServer) ScheduleTask(ctx context.Context, req *scpb.ScheduleTa
 	}
 	taskID := req.GetTaskId()
 	metadata := req.GetMetadata()
-	jwt := s.reservationJWT(ctx)
+	jwt := s.reservationJWT(ctx, metadata)
 	if err := s.insertTask(ctx, taskID, metadata, req.GetSerializedTask(), jwt); err != nil {
 		return nil, err
 	}
