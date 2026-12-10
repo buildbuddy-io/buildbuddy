@@ -626,8 +626,8 @@ type treeCacheEntry struct {
 
 // newTreeCacheEntry builds the entry for a directory. dirs are stored inline;
 // refs are other entries' blobs that readers fetch alongside this one, and
-// refDirCount is how many directories they hold.
-func newTreeCacheEntry(pointer *digest.ResourceName, dirs []*capb.DirectoryWithDigest, refs []*rspb.ResourceName, refDirCount int64) (*treeCacheEntry, error) {
+// dirCount is the number of directories in the entry and the ones it references.
+func newTreeCacheEntry(pointer *digest.ResourceName, dirs []*capb.DirectoryWithDigest, refs []*rspb.ResourceName, dirCount int64) (*treeCacheEntry, error) {
 	// Clone so the caller's slices are left intact. The walk collects
 	// directories in completion order; sort so identical trees get identical
 	// entries.
@@ -654,7 +654,7 @@ func newTreeCacheEntry(pointer *digest.ResourceName, dirs []*capb.DirectoryWithD
 		buf:     buf,
 		ptr: &capb.TreeCachePointer{
 			TreeCacheDigest:   blob.GetDigest(),
-			DirCount:          int64(len(dirs)) + refDirCount,
+			DirCount:          dirCount,
 			TreeCacheChildren: refs,
 		},
 	}, nil
@@ -663,15 +663,15 @@ func newTreeCacheEntry(pointer *digest.ResourceName, dirs []*capb.DirectoryWithD
 func (s *ContentAddressableStorageServer) writeTreeCacheEntry(ctx context.Context, e *treeCacheEntry) error {
 	// The entry goes in the CAS; the small pointer, keyed by the directory,
 	// lets hits check existence without reading the entry.
-	if err := s.cache.Set(ctx, e.blob.ToProto(), e.buf); err != nil {
-		return err
-	}
 	pointerBuf, err := proto.Marshal(e.ptr)
 	if err != nil {
 		return err
 	}
 
-	if err = s.cache.Set(ctx, e.pointer.ToProto(), pointerBuf); err == nil {
+	if err = s.cache.Set(ctx, e.blob.ToProto(), e.buf); err == nil {
+		err = s.cache.Set(ctx, e.pointer.ToProto(), pointerBuf)
+	}
+	if err == nil {
 		metrics.TreeCacheSetCount.With(prometheus.Labels{
 			metrics.TreeCacheSetStatus: "success",
 		}).Inc()
@@ -686,7 +686,7 @@ func (s *ContentAddressableStorageServer) writeTreeCacheEntry(ctx context.Contex
 		metrics.TreeCacheSetCount.With(prometheus.Labels{
 			metrics.TreeCacheSetStatus: status,
 		}).Inc()
-		log.Debugf("Could not set treeCache pointer (%s): %s. TreeCache directory count: %d", status, err, e.ptr.GetDirCount())
+		log.Debugf("Could not write treeCache entry (%s): %s. TreeCache directory count: %d", status, err, e.ptr.GetDirCount())
 	}
 	return nil
 }
@@ -759,6 +759,8 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 }
 
 type treeCacheHit struct {
+	// The entry's blob.
+	blob *digest.ResourceName
 	// Set only if the entry is sent to the client as a subtree digest.
 	subtree *digest.ResourceName
 	// The entry's directories. nil if they weren't read, which only happens
@@ -826,7 +828,7 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 	if err != nil {
 		return miss()
 	}
-	hit := &treeCacheHit{ptr: ptr}
+	hit := &treeCacheHit{blob: treeCacheRN, ptr: ptr}
 	if digestAllowed && worthSendingAsDigest(int(ptr.GetDirCount())) {
 		hit.subtree = treeCacheRN
 	}
@@ -854,22 +856,26 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 	return hit, nil
 }
 
-func (s *ContentAddressableStorageServer) fetchDirectory(ctx context.Context, remoteInstanceName string, digestFunction repb.DigestFunction_Value, dd *capb.DirectoryWithDigest) ([]*capb.DirectoryWithDigest, error) {
+// fetchDirectory returns dd's subdirectories, and for each whether it is named
+// node_modules.
+func (s *ContentAddressableStorageServer) fetchDirectory(ctx context.Context, remoteInstanceName string, digestFunction repb.DigestFunction_Value, dd *capb.DirectoryWithDigest) ([]*capb.DirectoryWithDigest, []bool, error) {
 	dir := dd.Directory
 	if len(dir.Directories) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	subdirDigests := make([]*rspb.ResourceName, 0, len(dir.Directories))
+	isNodeModules := make([]bool, 0, len(dir.Directories))
 	for _, dirNode := range dir.Directories {
 		rn := digest.NewResourceName(dirNode.GetDigest(), remoteInstanceName, rspb.CacheType_CAS, digestFunction)
 		if rn.IsEmpty() {
 			continue
 		}
 		subdirDigests = append(subdirDigests, rn.ToProto())
+		isNodeModules = append(isNodeModules, dirNode.GetName() == "node_modules")
 	}
 	rspMap, err := s.cache.GetMulti(ctx, subdirDigests)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	children := make([]*capb.DirectoryWithDigest, 0, len(subdirDigests))
@@ -877,19 +883,19 @@ func (s *ContentAddressableStorageServer) fetchDirectory(ctx context.Context, re
 		d := rn.GetDigest()
 		blob, ok := rspMap[d]
 		if !ok {
-			return nil, digest.MissingDigestError(d)
+			return nil, nil, digest.MissingDigestError(d)
 		}
 		subDir := &repb.Directory{}
 		if err := proto.Unmarshal(blob, subDir); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(subDir.Directories) == 0 && len(subDir.Files) == 0 && len(subDir.Symlinks) == 0 {
 			log.Warningf("Found empty directory for digest: %s blob: [%+v]", d.GetHash(), blob)
-			return nil, status.NotFoundErrorf("Found empty directory for digest %s.", d.GetHash())
+			return nil, nil, status.NotFoundErrorf("Found empty directory for digest %s.", d.GetHash())
 		}
 		children = append(children, &capb.DirectoryWithDigest{Directory: subDir, ResourceName: rn})
 	}
-	return children, nil
+	return children, isNodeModules, nil
 }
 
 func compareSubtrees(a *digest.ResourceName, b *digest.ResourceName) int {
@@ -1003,6 +1009,15 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		}()
 	}()
 
+	// pendingEntry is a tree cache entry being built in the background.
+	// blob and children are valid once done is closed and err is nil.
+	type pendingEntry struct {
+		done     chan struct{}
+		err      error
+		blob     *rspb.ResourceName
+		children []*rspb.ResourceName
+	}
+
 	type fetchResult struct {
 		// The directories that should be sent directly to the client (they are
 		// not part of a cached subtree).
@@ -1015,10 +1030,42 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		// their own.
 		entryDirectories []*capb.DirectoryWithDigest
 		// Entries (and their references) holding the rest of the directories
-		// below, which an ancestor's tree cache entry references, and the
-		// number of directories they hold.
-		refs        []*rspb.ResourceName
+		// below, which an ancestor's tree cache entry references.
+		refs []*rspb.ResourceName
+		// Entries still being built, to be referenced like refs.
+		pending []*pendingEntry
+		// The number of directories in refs and pending.
 		refDirCount int64
+	}
+
+	// buildEntry builds an entry once the pending entries it references are
+	// built, and writes it. p, if set, is resolved as soon as the entry is built.
+	buildEntry := func(pointer *digest.ResourceName, dirs []*capb.DirectoryWithDigest, refs []*rspb.ResourceName, pending []*pendingEntry, dirCount int64, p *pendingEntry) error {
+		entry, err := func() (*treeCacheEntry, error) {
+			for _, dep := range pending {
+				select {
+				case <-dep.done:
+				case <-cacheEGCtx.Done():
+					return nil, context.Cause(cacheEGCtx)
+				}
+				if dep.err != nil {
+					return nil, dep.err
+				}
+				refs = append(append(refs, dep.blob), dep.children...)
+			}
+			return newTreeCacheEntry(pointer, dirs, refs, dirCount)
+		}()
+		if p != nil {
+			if err == nil {
+				p.blob, p.children = entry.blob.ToProto(), entry.ptr.GetTreeCacheChildren()
+			}
+			p.err = err
+			close(p.done)
+		}
+		if err != nil {
+			return err
+		}
+		return s.writeTreeCacheEntry(cacheEGCtx, entry)
 	}
 
 	subtreesRequested := req.GetSendCachedSubtreeDigests()
@@ -1031,8 +1078,8 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 
 	// ancestorWriting is set if an ancestor in this request is writing a tree
 	// cache entry.
-	var fetch func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, name string, level int, ancestorWriting bool) (*fetchResult, error)
-	fetch = func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, name string, level int, ancestorWriting bool) (*fetchResult, error) {
+	var fetch func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, isNodeModules bool, level int, ancestorWriting bool) (*fetchResult, error)
+	fetch = func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, isNodeModules bool, level int, ancestorWriting bool) (*fetchResult, error) {
 		if len(dirWithDigest.GetDirectory().GetDirectories()) == 0 {
 			dirs := []*capb.DirectoryWithDigest{dirWithDigest}
 			return &fetchResult{mainDirectories: dirs, entryDirectories: dirs}, nil
@@ -1050,14 +1097,15 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			// The root is never sent as a digest.
 			digestAllowed := subtreesRequested && level > 0
 			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, nearestReplicaOnly); err == nil {
-				if hit.subtree == nil {
-					return &fetchResult{mainDirectories: hit.dirs, entryDirectories: hit.dirs}, nil
+				result := &fetchResult{
+					mainDirectories: hit.dirs,
+					refs:            append([]*rspb.ResourceName{hit.blob.ToProto()}, hit.ptr.GetTreeCacheChildren()...),
+					refDirCount:     hit.ptr.GetDirCount(),
 				}
-				return &fetchResult{
-					cachedSubtrees: []*digest.ResourceName{hit.subtree},
-					refs:           append([]*rspb.ResourceName{hit.subtree.ToProto()}, hit.ptr.GetTreeCacheChildren()...),
-					refDirCount:    hit.ptr.GetDirCount(),
-				}, nil
+				if hit.subtree != nil {
+					result.cachedSubtrees = []*digest.ResourceName{hit.subtree}
+				}
+				return result, nil
 			}
 			hash := treeCachePointer.GetDigest().GetHash()
 			key := make([]byte, 0, len(groupPrefix)+len(hash))
@@ -1071,7 +1119,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		writeTreeCache := walkedBefore && !ancestorWriting
 
 		start := time.Now()
-		children, err := s.fetchDirectory(ctx, req.GetInstanceName(), req.GetDigestFunction(), dirWithDigest)
+		children, childIsNodeModules, err := s.fetchDirectory(ctx, req.GetInstanceName(), req.GetDigestFunction(), dirWithDigest)
 		if err != nil {
 			return nil, err
 		}
@@ -1080,25 +1128,19 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		fetchCount += 1
 		mu.Unlock()
 
-		childNames := make(map[string]string, len(dirWithDigest.GetDirectory().GetDirectories()))
-		for _, dirNode := range dirWithDigest.GetDirectory().GetDirectories() {
-			childNames[dirNode.GetDigest().GetHash()] = dirNode.GetName()
-		}
-
 		result := &fetchResult{
 			mainDirectories:  []*capb.DirectoryWithDigest{dirWithDigest},
 			entryDirectories: []*capb.DirectoryWithDigest{dirWithDigest},
 		}
 		leaves := children[:0]
 		eg, egCtx := errgroup.WithContext(ctx)
-		for _, childDirWithDigest := range children {
+		for i, childDirWithDigest := range children {
 			if len(childDirWithDigest.GetDirectory().GetDirectories()) == 0 {
 				leaves = append(leaves, childDirWithDigest)
 				continue
 			}
 			eg.Go(func() error {
-				childName := childNames[childDirWithDigest.GetResourceName().GetDigest().GetHash()]
-				child, err := fetch(egCtx, childDirWithDigest, childName, level+1, ancestorWriting || writeTreeCache)
+				child, err := fetch(egCtx, childDirWithDigest, childIsNodeModules[i], level+1, ancestorWriting || writeTreeCache)
 				if err != nil {
 					return err
 				}
@@ -1108,6 +1150,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 				result.cachedSubtrees = append(result.cachedSubtrees, child.cachedSubtrees...)
 				result.entryDirectories = append(result.entryDirectories, child.entryDirectories...)
 				result.refs = append(result.refs, child.refs...)
+				result.pending = append(result.pending, child.pending...)
 				result.refDirCount += child.refDirCount
 				return nil
 			})
@@ -1119,21 +1162,19 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		result.entryDirectories = append(result.entryDirectories, leaves...)
 
 		dirCount := int64(len(result.entryDirectories)) + result.refDirCount
-		ownEntry := ancestorWriting && name == "node_modules" && dirCount > int64(*treeCacheSplittingMinSize)
+		ownEntry := ancestorWriting && isNodeModules && dirCount > int64(*treeCacheSplittingMinSize)
 		if cacheable && (writeTreeCache || ownEntry) && dirCount >= int64(*minTreeCacheDescendents) {
-			entry, err := newTreeCacheEntry(treeCachePointer, result.entryDirectories, result.refs, result.refDirCount)
-			if err != nil {
-				return nil, err
-			}
-			cacheEG.Go(func() error {
-				return s.writeTreeCacheEntry(cacheEGCtx, entry)
-			})
+			dirs, refs, pending := result.entryDirectories, result.refs, result.pending
+			var p *pendingEntry
 			if ownEntry {
 				// The ancestor's entry references this one instead of copying it.
-				result.entryDirectories = nil
-				result.refs = append([]*rspb.ResourceName{entry.blob.ToProto()}, entry.ptr.GetTreeCacheChildren()...)
-				result.refDirCount = entry.ptr.GetDirCount()
+				p = &pendingEntry{done: make(chan struct{})}
+				result.entryDirectories, result.refs = nil, nil
+				result.pending, result.refDirCount = []*pendingEntry{p}, dirCount
 			}
+			cacheEG.Go(func() error {
+				return buildEntry(treeCachePointer, dirs, refs, pending, dirCount, p)
+			})
 		}
 		return result, nil
 	}
@@ -1148,7 +1189,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	result, err := fetch(ctx, &capb.DirectoryWithDigest{
 		Directory:    rootDir,
 		ResourceName: rootDirRN.ToProto(),
-	}, "", 0, false)
+	}, false, 0, false)
 	if err != nil {
 		return err
 	}

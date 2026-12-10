@@ -2115,6 +2115,44 @@ func TestGetTreeCachingDedupeEntries(t *testing.T) {
 	assert.Equal(t, distinct(want), got)
 }
 
+func TestGetTreeCachingLargeNodeModulesGetsOwnEntry(t *testing.T) {
+	flags.Set(t, "cache.tree_cache_splitting_min_size", 5)
+	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
+
+	nodeModules, _ := cas.MakeTree(ctx, t, bsClient, "", 1, 10)
+	src, _ := cas.MakeTree(ctx, t, bsClient, "", 1, 2)
+	// top (level 1) is written on its second walk, and references the entry
+	// that node_modules gets in the same request.
+	top := uploadDirOf(ctx, t, bsClient, dirNode("node_modules", nodeModules), dirNode("src", src))
+	root := uploadDirOf(ctx, t, bsClient, dirNode("top", top))
+
+	want := readTreeHashes(ctx, t, casClient, root)
+	readTreeHashes(ctx, t, casClient, root)
+	spy.waitForWalks(t, 2)
+
+	entries := spy.treeCaches(t, 2)
+	require.Len(t, entries, 2)
+	var topEntry, nodeModulesEntry *capb.TreeCache
+	for _, e := range entries {
+		if len(e.GetTreeCacheChildren()) == 1 {
+			topEntry = e
+		} else {
+			nodeModulesEntry = e
+		}
+	}
+	require.NotNil(t, topEntry)
+	require.NotNil(t, nodeModulesEntry)
+	assert.Empty(t, nodeModulesEntry.GetTreeCacheChildren())
+	assert.Len(t, nodeModulesEntry.GetChildren(), 11)
+	assert.Len(t, topEntry.GetChildren(), 1+3, "top and src, not node_modules")
+
+	// The third read is served from the tree cache.
+	fetchesBefore := spy.getMultiCalls()
+	got := readTreeHashes(ctx, t, casClient, root)
+	assert.Equal(t, 1, spy.getMultiCalls()-fetchesBefore)
+	assert.Equal(t, want, got)
+}
+
 func TestGetTreeCachingEntryOrderIsDeterministic(t *testing.T) {
 	ctx, spy, bsClient, casClient := newTreeCacheSpyServer(t)
 
