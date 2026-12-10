@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/clientidentity"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_env"
@@ -15,10 +16,12 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testmetrics"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/assert"
@@ -27,6 +30,7 @@ import (
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	expb "github.com/buildbuddy-io/buildbuddy/proto/experiments"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 )
@@ -467,6 +471,31 @@ func TestApplyOverrides_PersistentVolumesExperiment(t *testing.T) {
 	want, err := platform.ParsePersistentVolumes("cache:/tmp/.cache", "other:/other")
 	require.NoError(t, err)
 	require.Equal(t, want, platformProps.PersistentVolumes)
+}
+
+func TestApplyOverrides_PersistentVolumesExperiment_RBEOnlyKey(t *testing.T) {
+	expflag.SetFlagProvider(expflag.NewContextProvider())
+	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
+
+	// Create a task authenticated with an RBE-only API key in a group with
+	// the persistent volumes experiment on.
+	platformProps, err := platform.ParseProperties(&repb.ExecutionTask{Command: &repb.Command{}})
+	require.NoError(t, err)
+	tokenString, err := claims.AssembleJWT(&claims.Claims{
+		GroupID:      "GR1",
+		Capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE, cappb.Capability_RBE_CACHE_WRITE},
+	}, jwt.SigningMethodHS256)
+	require.NoError(t, err)
+	ctx := auth.ContextWithTrustedJWT(t.Context(), tokenString)
+	ctx = expflag.ContextWithEvaluatedFlags(ctx, []*expb.EvaluatedFlag{
+		{Name: execution_experiments.PersistentVolumes.Name(), Variant: "treatment", Value: &expb.EvaluatedFlag_StringValue{StringValue: "cache:/tmp/.cache"}},
+	})
+
+	// The task should fail rather than be allowed to use persistent volumes,
+	// since this is state that is shared between tasks.
+	err = ApplyOverrides(ctx, testenv.GetTestEnv(t), bare, platformProps, &repb.ExecutionTask{Command: &repb.Command{}})
+	require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDenied, got: %v", err)
+	require.Empty(t, platformProps.PersistentVolumes)
 }
 
 func TestEnvAndArgOverrides(t *testing.T) {
