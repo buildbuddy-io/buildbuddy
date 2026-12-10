@@ -2534,8 +2534,10 @@ const (
 	// RecoverSnapshotRangeDataCleared is after the data in the snapshot's
 	// range is cleared, and before any of the snapshot's data is written.
 	RecoverSnapshotRangeDataCleared
-	// RecoverSnapshotBatchFlushed is after each batch of the snapshot's data
-	// is synced to disk, except the last one.
+	// RecoverSnapshotBatchFlushed is after each batch of the snapshot is
+	// synced to disk, except the last one. The first batches hold the
+	// replica's local data, so they can come before
+	// RecoverSnapshotRangeDataCleared.
 	RecoverSnapshotBatchFlushed
 )
 

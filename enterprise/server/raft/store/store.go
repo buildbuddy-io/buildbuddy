@@ -2340,14 +2340,17 @@ func (j *replicaJanitor) scan(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.Chan():
-			if err := j.scanForZombies(ctx); err != nil {
+			if _, err := j.scanForZombies(ctx); err != nil {
 				j.store.log.Warningf("replica janitor scan failed: %s", err)
 			}
 		}
 	}
 }
 
-func (j *replicaJanitor) scanForZombies(ctx context.Context) error {
+// scanForZombies queues a cleanup task for each local replica that shouldn't
+// exist and each missing replica that should. It returns the IDs of the ranges
+// it found work for, including ones whose task was already queued.
+func (j *replicaJanitor) scanForZombies(ctx context.Context) ([]uint64, error) {
 	nInfo := j.store.nodeHost.GetNodeHostInfo(dragonboat.NodeHostInfoOption{})
 	rangeIDs := make([]uint64, 0, len(nInfo.ShardInfoList))
 	shardStateMap := make(map[uint64]zombieCleanupTask, len(nInfo.LogInfo))
@@ -2377,7 +2380,7 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) error {
 
 	txnRecords, err := j.store.txnCoordinator.FetchTxnRecords(ctx, true /*=includeLive*/)
 	if err != nil {
-		return status.WrapError(err, "failed to fetch txnRecords")
+		return nil, status.WrapError(err, "failed to fetch txnRecords")
 	}
 	rangeIDsToSkip := make(set.Set[uint64])
 	for _, tr := range txnRecords {
@@ -2388,7 +2391,7 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) error {
 
 	partitions, err := j.store.sender.FetchPartitionDescriptors(ctx)
 	if err != nil {
-		return status.WrapError(err, "failed to fetch partitions")
+		return nil, status.WrapError(err, "failed to fetch partitions")
 	}
 
 	// Skip the range of a partition that's in the progress of initialization
@@ -2407,13 +2410,14 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) error {
 		Nhid:     j.store.NHID(),
 	})
 	if err != nil {
-		return status.WrapError(err, "failed to lookup ranges by NHID")
+		return nil, status.WrapError(err, "failed to lookup ranges by NHID")
 	}
 	rangeMap := make(map[uint64]*rfpb.RangeDescriptor, len(ranges))
 	for _, rd := range ranges {
 		rangeMap[rd.GetRangeId()] = rd
 	}
 
+	var found []uint64
 	// Find zombie shards: shards that exist locally but shouldn't.
 	for rangeID, ss := range shardStateMap {
 		if rangeIDsToSkip.Contains(rangeID) {
@@ -2423,6 +2427,7 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) error {
 		if newSS.action == zombieCleanupNoAction {
 			continue
 		}
+		found = append(found, rangeID)
 		// this is a zombie.
 		j.mu.Lock()
 		inQueue := j.rangeIDsInQueue[rangeID]
@@ -2461,6 +2466,7 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) error {
 		if ourReplica == nil {
 			continue
 		}
+		found = append(found, rangeID)
 		j.mu.Lock()
 		inQueue := j.rangeIDsInQueue[rangeID]
 		j.mu.Unlock()
@@ -2479,20 +2485,14 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) error {
 	}
 
 	metrics.RaftZombieCleanupTasks.Set(float64(len(j.tasks)))
-	return nil
+	return found, nil
 }
 
-// ScanForZombiesForTest runs one replica janitor scan and returns the IDs of the
-// ranges that have a cleanup task queued afterwards. It must not run at the same
-// time as a scan started by the janitor's ticker.
+// ScanForZombiesForTest runs one replica janitor scan and returns the IDs of
+// the ranges it found cleanup work for. It must not run at the same time as a
+// scan started by the janitor's ticker.
 func (s *Store) ScanForZombiesForTest(ctx context.Context) ([]uint64, error) {
-	j := s.replicaJanitor
-	if err := j.scanForZombies(ctx); err != nil {
-		return nil, err
-	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return slices.Collect(maps.Keys(j.rangeIDsInQueue)), nil
+	return s.replicaJanitor.scanForZombies(ctx)
 }
 
 func (j *replicaJanitor) removeZombie(ctx context.Context, task zombieCleanupTask) (zombieCleanupAction, error) {

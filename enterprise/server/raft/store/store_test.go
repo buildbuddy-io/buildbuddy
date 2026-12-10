@@ -3649,14 +3649,8 @@ func inlineData(t testing.TB, buf []byte) string {
 	return string(md.GetStorageMetadata().GetInlineMetadata().GetData())
 }
 
-// localValue reads key from s's Pebble database, bypassing Raft.
-func localValue(t testing.TB, s *testutil.TestingStore, key []byte) (string, bool) {
-	value, ok, err := tryLocalValue(s, key)
-	require.NoError(t, err)
-	return value, ok
-}
-
-// tryLocalValue is like localValue, but can be called from any goroutine.
+// tryLocalValue reads key from s's Pebble database, bypassing Raft. It can be
+// called from any goroutine.
 func tryLocalValue(s *testutil.TestingStore, key []byte) (string, bool, error) {
 	db, err := s.LeaserForTest().DB()
 	if err != nil {
@@ -3678,9 +3672,16 @@ func tryLocalValue(s *testutil.TestingStore, key []byte) (string, bool, error) {
 	return string(md.GetStorageMetadata().GetInlineMetadata().GetData()), true, nil
 }
 
+// hasLocalValues reports whether every key has value in s's Pebble database.
+// It can be called from any goroutine, for example in require.Eventually.
 func hasLocalValues(t testing.TB, s *testutil.TestingStore, keys [][]byte, value string) bool {
 	for _, key := range keys {
-		if got, ok := localValue(t, s, key); !ok || got != value {
+		got, ok, err := tryLocalValue(s, key)
+		if err != nil {
+			t.Logf("failed to read key %q on %s: %s", key, s.NHID(), err)
+			return false
+		}
+		if !ok || got != value {
 			return false
 		}
 	}
@@ -3853,18 +3854,18 @@ func (c *splitCluster) requireJanitorStarts(t testing.TB, s *testutil.TestingSto
 }
 
 // requireJanitorKeeps runs one janitor scan on each of stores and checks that
-// the scan queues no task for rangeID and the store keeps running it.
+// the scan finds no work for rangeID and the store keeps running it.
 func (c *splitCluster) requireJanitorKeeps(t testing.TB, rangeID uint64, stores ...*testutil.TestingStore) {
 	t.Helper()
 	for _, s := range stores {
-		require.NotContains(t, c.scanJanitor(t, s), rangeID, "the janitor queued a task for range %d on %s", rangeID, s.NHID())
+		require.NotContains(t, c.scanJanitor(t, s), rangeID, "the janitor found work for range %d on %s", rangeID, s.NHID())
 		require.True(t, c.isOpen(s, rangeID), "range %d isn't running on %s", rangeID, s.NHID())
 	}
 }
 
 // scanJanitor runs one replica janitor scan on s and returns the IDs of the
-// ranges that have a cleanup task queued. It retries a scan that fails, since
-// a failed scan doesn't look at every range.
+// ranges it found cleanup work for. It retries a scan that fails, since a
+// failed scan doesn't look at every range.
 func (c *splitCluster) scanJanitor(t testing.TB, s *testutil.TestingStore) []uint64 {
 	t.Helper()
 	var queued []uint64
@@ -4093,9 +4094,12 @@ func blockSnapshots(t testing.TB, rangeID uint64) *snapshotGate {
 // blockRecoveries returns gates that pause snapshot recoveries on s when pause
 // returns true.
 func blockRecoveries(t testing.TB, s *testutil.TestingStore, pause func(stage replica.RecoverSnapshotStage) bool) *snapshotGates {
+	// Read the NHID once: the hook runs on Dragonboat's goroutines, and
+	// restarting s replaces its store.
+	sNHID := s.NHID()
 	return newSnapshotGates(t, func(gs *snapshotGates) func() {
 		return replica.TestingSetRecoverSnapshotHook(func(stage replica.RecoverSnapshotStage, nhid string, rangeID, replicaID uint64, quit <-chan struct{}) {
-			if nhid == s.NHID() {
+			if nhid == sNHID {
 				gs.wait(rangeID, quit, func() bool { return pause(stage) })
 			}
 		})
@@ -4586,9 +4590,9 @@ func TestMissedSplit(t *testing.T) {
 		// prepare, before the prepare's hook starts RightRange, and runs the
 		// janitor there.
 		janitorDuring bool
-		// nLeads gives N's RightRange the lease, so reads go through it. Then
-		// another replica of RightRange rebuilds itself from N's snapshot, which
-		// must not copy missing data.
+		// nLeads gives N's RightRange the lease, so reads go through it.
+		// Then another replica of RightRange rebuilds itself from N's
+		// snapshot, which must not copy missing data.
 		nLeads bool
 		// skip is why the case is skipped, if it is.
 		skip string
@@ -4621,8 +4625,9 @@ func TestMissedSplit(t *testing.T) {
 			var reachOnce, resumeOnce sync.Once
 			resumeHook := func() { resumeOnce.Do(func() { close(resume) }) }
 			t.Cleanup(resumeHook)
+			nNHID := n.NHID()
 			skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
-				if tc.janitorDuring && hook.GetStartShard() != nil && nhid == n.NHID() && rangeID == leftRangeID {
+				if tc.janitorDuring && hook.GetStartShard() != nil && nhid == nNHID && rangeID == leftRangeID {
 					reachOnce.Do(func() { close(startHookReached) })
 					<-resume
 					return false
@@ -4684,8 +4689,8 @@ func TestMissedSplit(t *testing.T) {
 			c.runJanitor()
 
 			if tc.nLeads {
-				// A fix may keep an incomplete RightRange from leading, but it must
-				// let RightRange lead once it's complete.
+				// A fix may keep an incomplete RightRange from leading, but
+				// it must let RightRange lead once it's complete.
 				require.True(t, c.moveLeadership(t, rightRangeID, n), "N didn't get RightRange's lease")
 				c.requireAcknowledgedWrites(t)
 				other := c.follower(t, rightRangeID)
@@ -4708,8 +4713,9 @@ func TestRestartDuringSplit(t *testing.T) {
 		c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
 
 		n := c.follower(t, leftRangeID)
+		nNHID := n.NHID()
 		restore := skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
-			return nhid == n.NHID() && hook.GetStartShard() != nil
+			return nhid == nNHID && hook.GetStartShard() != nil
 		})
 		sp := c.prepareSplit(t, leftRangeID)
 		// N must apply the prepare, with its hook skipped, before it stops.
@@ -4951,8 +4957,8 @@ func TestAbandonedSplit(t *testing.T) {
 
 // TestPartialSplitFinalize stops the coordinator after it commits or rolls back
 // only some of the split's statements, and uses both halves before txn recovery
-// finishes the split. The meta range still has the old descriptor, so requests may fail, but
-// a request that succeeds must be right.
+// finishes the split. The meta range still has the old descriptor, so requests
+// may fail, but a request that succeeds must be right.
 func TestPartialSplitFinalize(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -5042,8 +5048,14 @@ func TestPartialSplitFinalize(t *testing.T) {
 func TestLostStartHookBlocksQuorum(t *testing.T) {
 	// loseStartHook skips the hook on stores until restore is called.
 	loseStartHook := func(t *testing.T, stores ...*testutil.TestingStore) (restore func()) {
+		// The test restarts stores while the filter is installed, which
+		// replaces their store, so read the NHIDs now.
+		var nhids []string
+		for _, s := range stores {
+			nhids = append(nhids, s.NHID())
+		}
 		return skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
-			return hook.GetStartShard() != nil && slices.ContainsFunc(stores, func(s *testutil.TestingStore) bool { return s.NHID() == nhid })
+			return hook.GetStartShard() != nil && slices.Contains(nhids, nhid)
 		})
 	}
 
