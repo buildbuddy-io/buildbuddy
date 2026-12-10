@@ -762,6 +762,7 @@ proto_library(
         ":invocation_proto",
         ":iprules_proto",
         ":notification_proto",
+        ":oidc_proto",
         ":quota_proto",
         ":repo_proto",
         ":runner_proto",
@@ -783,6 +784,15 @@ proto_library(
     name = "notification_proto",
     srcs = ["notification.proto"],
     deps = [
+        ":context_proto",
+    ],
+)
+
+proto_library(
+    name = "oidc_proto",
+    srcs = ["oidc.proto"],
+    deps = [
+        ":capability_proto",
         ":context_proto",
     ],
 )
@@ -1629,6 +1639,7 @@ go_proto_library(
         ":invocation_go_proto",
         ":iprules_go_proto",
         ":notification_go_proto",
+        ":oidc_go_proto",
         ":quota_go_proto",
         ":repo_go_proto",
         ":resource_go_proto",
@@ -1652,6 +1663,16 @@ go_proto_library(
     importpath = "github.com/buildbuddy-io/buildbuddy/proto/notification",
     proto = ":notification_proto",
     deps = [
+        ":context_go_proto",
+    ],
+)
+
+go_proto_library(
+    name = "oidc_go_proto",
+    importpath = "github.com/buildbuddy-io/buildbuddy/proto/oidc",
+    proto = ":oidc_proto",
+    deps = [
+        ":capability_go_proto",
         ":context_go_proto",
     ],
 )
@@ -2395,6 +2416,15 @@ ts_proto_library(
 )
 
 ts_proto_library(
+    name = "oidc_ts_proto",
+    proto = ":oidc_proto",
+    deps = [
+        ":capability_ts_proto",
+        ":context_ts_proto",
+    ],
+)
+
+ts_proto_library(
     name = "profile_ts_proto",
     proto = ":profile_proto",
     deps = [
@@ -2618,6 +2648,7 @@ ts_proto_library(
         ":invocation_ts_proto",
         ":iprules_ts_proto",
         ":notification_ts_proto",
+        ":oidc_ts_proto",
         ":quota_ts_proto",
         ":repo_ts_proto",
         ":runner_ts_proto",

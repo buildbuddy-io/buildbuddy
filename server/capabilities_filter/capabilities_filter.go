@@ -231,6 +231,11 @@ var (
 		buildBuddyServicePrefix + "DeleteIPRule",
 		buildBuddyServicePrefix + "GetIPRulesConfig",
 		buildBuddyServicePrefix + "SetIPRulesConfig",
+		// OIDC trust rules.
+		buildBuddyServicePrefix + "GetOidcTrustRules",
+		buildBuddyServicePrefix + "CreateOidcTrustRule",
+		buildBuddyServicePrefix + "UpdateOidcTrustRule",
+		buildBuddyServicePrefix + "DeleteOidcTrustRule",
 		// GCP
 		buildBuddyServicePrefix + "GetGCPProject",
 	}
