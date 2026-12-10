@@ -117,7 +117,7 @@ func AuthorizeRead(u interfaces.UserInfo, acl *aclpb.ACL) error {
 	if perms&OTHERS_READ != 0 {
 		return nil
 	}
-	isOwner := u.GetUserID() == acl.GetUserId().GetId()
+	isOwner := u.GetUserID() != "" && u.GetUserID() == acl.GetUserId().GetId()
 	if isOwner && perms&OWNER_READ != 0 {
 		return nil
 	}
@@ -147,7 +147,7 @@ func AuthorizeWrite(authenticatedUser *interfaces.UserInfo, acl *aclpb.ACL) erro
 	if perms&OTHERS_WRITE != 0 {
 		log.Warning("Ignoring request to allow OTHERS_WRITE. This should not happen!")
 	}
-	isOwner := u.GetUserID() == acl.GetUserId().GetId()
+	isOwner := u.GetUserID() != "" && u.GetUserID() == acl.GetUserId().GetId()
 	if isOwner && perms&OWNER_WRITE != 0 {
 		return nil
 	}

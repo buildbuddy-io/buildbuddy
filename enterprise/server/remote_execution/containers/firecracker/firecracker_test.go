@@ -718,6 +718,71 @@ func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T
 	require.Contains(t, string(res.Stderr), "Input/output error")
 }
 
+func TestFirecrackerExec_LazyInputsExecCanceled_CopiesUnreadInputDeclaredAsOutput(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	// input.txt is an input and also an output. The command never reads it,
+	// so the container only fetches it when it copies the outputs, which is
+	// after the test cancels the exec context.
+	inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, inputResource, inputContents)
+	require.NoError(t, err)
+	cmd := &repb.Command{
+		Arguments:   []string{"sh", "-c", "echo started >&2; sleep infinity"},
+		OutputFiles: []string{"input.txt"},
+	}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "input.txt", Digest: inputResource.GetDigest()},
+		}}},
+		OutputFiles: cmd.GetOutputFiles(),
+	})
+	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+	require.NoError(t, err)
+	err = c.Create(ctx, opts.ActionWorkingDirectory)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := c.Remove(context.Background())
+		require.NoError(t, err)
+	})
+	// Cancel the exec context once the command is running, as is the case
+	// when a task times out.
+	stderrReader, stderrWriter := io.Pipe()
+	execCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		_, _ = io.ReadFull(stderrReader, make([]byte, len("started\n")))
+	}()
+
+	res := c.Exec(execCtx, cmd, &interfaces.Stdio{Stderr: stderrWriter})
+
+	require.True(t, status.IsCanceledError(res.Error), "expected Canceled, but got: %s", res.Error)
+	copiedInput := testfs.ReadFileAsString(t, workDir, "input.txt")
+	require.Equal(t, string(inputContents), copiedInput)
+}
+
 func TestFirecrackerLifecycle(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})

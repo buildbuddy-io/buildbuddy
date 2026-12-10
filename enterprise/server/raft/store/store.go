@@ -83,7 +83,7 @@ var (
 	enableDriver                  = flag.Bool("cache.raft.enable_driver", true, "If true, enable placement driver")
 	enableTxnCleanup              = flag.Bool("cache.raft.enable_txn_cleanup", true, "If true, clean up stuck transactions periodically")
 	enableRegistryPreload         = flag.Bool("cache.raft.enable_registry_preload", false, "If true, preload the registry on start-up")
-	enableAutoRatchet             = flag.Bool("cache.raft.enable_auto_ratchet", false, "If true, automatically upgrade on-disk format to the version set by cache.raft.auto_ratchet_format_major_version.")
+	enableAutoRatchet             = flag.Bool("cache.raft.enable_auto_ratchet", true, "If true, automatically upgrade on-disk format to the version set by cache.raft.auto_ratchet_format_major_version.")
 	autoRatchetFormatMajorVersion = flag.Uint64("cache.raft.auto_ratchet_format_major_version", uint64(pebble.FormatVirtualSSTables), "The pebble format major version to upgrade to when cache.raft.enable_auto_ratchet is set. The default, 16 (FormatVirtualSSTables), is the newest format pebble v1 can open. Upgrades cannot be undone, and versions above 16 prevent rolling back to a pebble v1 binary.")
 	blockCacheSizeBytes           = flag.Int64("cache.raft.block_cache_size_bytes", 1e9, "How much ram to give the block cache")
 	dragonboatBlockCacheSizeBytes = flag.Uint64("cache.raft.dragonboat_block_cache_size_bytes", 1e9, "How much ram to give the block cache in dragonboat")
@@ -239,6 +239,11 @@ func getPebbleOptions(mc *pebble.MetricsCollector) *pebble.Options {
 			DiskSlow:        mc.DiskSlow,
 		},
 	}
+	// Bloom filters let a lookup skip a table that does not have the key
+	// without reading a data block. The other levels inherit this policy.
+	// A Get does not use the last level's filters; only a prefix seek with
+	// IterOptions.UseL6Filters does.
+	pebbleOpts.Levels[0].FilterPolicy = pebble.BloomFilterPolicy(10)
 	if *blockCacheSizeBytes > 0 {
 		c := pebble.NewCache(*blockCacheSizeBytes)
 		pebbleOpts.Cache = c
@@ -493,6 +498,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 			if err := nodeHost.StartOnDiskReplica(nil, false /*=join*/, s.ReplicaFactoryFn, rc); err != nil {
 				if errors.Is(err, dragonboat.ErrReplicaRemoved) {
 					s.log.Debugf("Replica c%dn%d was removed in the past, skipping.", logInfo.ShardID, logInfo.ReplicaID)
+					s.replicaInitStatusWaiter.StopWaiting(logInfo.ShardID, logInfo.ReplicaID)
 					return nil
 				}
 				return status.InternalErrorf("failed to start c%dn%d: %w", logInfo.ShardID, logInfo.ReplicaID, err)
@@ -870,11 +876,7 @@ func (s *Store) Statusz(ctx context.Context) string {
 	})
 	for _, r := range replicas {
 		replicaName := fmt.Sprintf("  Shard: %5d   Replica: %5d", r.RangeID(), r.ReplicaID())
-		ru, err := r.Usage()
-		if err != nil {
-			buf.WriteString(fmt.Sprintf("%s error: %s\n", replicaName, err))
-			continue
-		}
+		readQPS, raftProposeQPS := r.QPS()
 		haveLease := 0
 		isLeader := 0
 		if s.isLeader(r.RangeID(), r.ReplicaID()) {
@@ -894,8 +896,8 @@ func (s *Store) Statusz(ctx context.Context) string {
 			replicaName,
 			isLeader,
 			haveLease,
-			ru.GetReadQps(),
-			ru.GetRaftProposeQps(),
+			readQPS,
+			raftProposeQPS,
 			numStaging,
 			numRemoving,
 			s.replicaInitStatusWaiter.InitStatus(r.RangeID(), r.ReplicaID()),
@@ -2343,12 +2345,17 @@ func (j *replicaJanitor) scan(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.Chan():
-			j.scanForZombies(ctx)
+			if _, err := j.scanForZombies(ctx); err != nil {
+				j.store.log.Warningf("replica janitor scan failed: %s", err)
+			}
 		}
 	}
 }
 
-func (j *replicaJanitor) scanForZombies(ctx context.Context) {
+// scanForZombies queues a cleanup task for each local replica that shouldn't
+// exist and each missing replica that should. It returns the IDs of the ranges
+// it found work for, including ones whose task was already queued.
+func (j *replicaJanitor) scanForZombies(ctx context.Context) ([]uint64, error) {
 	nInfo := j.store.nodeHost.GetNodeHostInfo(dragonboat.NodeHostInfoOption{})
 	rangeIDs := make([]uint64, 0, len(nInfo.ShardInfoList))
 	shardStateMap := make(map[uint64]zombieCleanupTask, len(nInfo.LogInfo))
@@ -2378,8 +2385,7 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 
 	txnRecords, err := j.store.txnCoordinator.FetchTxnRecords(ctx, true /*=includeLive*/)
 	if err != nil {
-		j.store.log.Warningf("failed to fetch txnRecords: %s", err)
-		return
+		return nil, status.WrapError(err, "failed to fetch txnRecords")
 	}
 	rangeIDsToSkip := make(set.Set[uint64])
 	for _, tr := range txnRecords {
@@ -2390,17 +2396,14 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 
 	partitions, err := j.store.sender.FetchPartitionDescriptors(ctx)
 	if err != nil {
-		j.store.log.Warningf("failed to fetch partitions: %s", err)
-		return
+		return nil, status.WrapError(err, "failed to fetch partitions")
 	}
 
-	// Skip range ids in a partition that's in the progress of initialization
+	// Skip the range of a partition that's in the progress of initialization
 	softDeletedPartitions := []*rfpb.PartitionDescriptor{}
 	for _, p := range partitions {
 		if p.GetState() == rfpb.PartitionDescriptor_INITIALIZING {
-			for i := 0; i < int(p.GetInitialNumRanges()); i++ {
-				rangeIDsToSkip.Add(p.GetFirstRangeId() + uint64(i))
-			}
+			rangeIDsToSkip.Add(p.GetFirstRangeId())
 		} else if p.GetState() == rfpb.PartitionDescriptor_SOFT_DELETED {
 			softDeletedPartitions = append(softDeletedPartitions, p)
 		}
@@ -2412,14 +2415,14 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 		Nhid:     j.store.NHID(),
 	})
 	if err != nil {
-		j.store.log.Warningf("failed to lookup ranges by NHID: %s", err)
-		return
+		return nil, status.WrapError(err, "failed to lookup ranges by NHID")
 	}
 	rangeMap := make(map[uint64]*rfpb.RangeDescriptor, len(ranges))
 	for _, rd := range ranges {
 		rangeMap[rd.GetRangeId()] = rd
 	}
 
+	var found []uint64
 	// Find zombie shards: shards that exist locally but shouldn't.
 	for rangeID, ss := range shardStateMap {
 		if rangeIDsToSkip.Contains(rangeID) {
@@ -2429,6 +2432,7 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 		if newSS.action == zombieCleanupNoAction {
 			continue
 		}
+		found = append(found, rangeID)
 		// this is a zombie.
 		j.mu.Lock()
 		inQueue := j.rangeIDsInQueue[rangeID]
@@ -2467,6 +2471,7 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 		if ourReplica == nil {
 			continue
 		}
+		found = append(found, rangeID)
 		j.mu.Lock()
 		inQueue := j.rangeIDsInQueue[rangeID]
 		j.mu.Unlock()
@@ -2485,6 +2490,14 @@ func (j *replicaJanitor) scanForZombies(ctx context.Context) {
 	}
 
 	metrics.RaftZombieCleanupTasks.Set(float64(len(j.tasks)))
+	return found, nil
+}
+
+// ScanForZombiesForTest runs one replica janitor scan and returns the IDs of
+// the ranges it found cleanup work for. It must not run at the same time as a
+// scan started by the janitor's ticker.
+func (s *Store) ScanForZombiesForTest(ctx context.Context) ([]uint64, error) {
+	return s.replicaJanitor.scanForZombies(ctx)
 }
 
 func (j *replicaJanitor) removeZombie(ctx context.Context, task zombieCleanupTask) (zombieCleanupAction, error) {
@@ -2695,12 +2708,9 @@ func (s *Store) usage(ctx context.Context) *rfpb.StoreUsage {
 	su.LeaseCount = s.leaseKeeper.LeaseCount(ctx)
 	s.replicas.Range(func(key, value any) bool {
 		r, _ := value.(*replica.Replica)
-		ru, err := r.Usage()
-		if err != nil {
-			return true // keep going
-		}
-		su.ReadQps += ru.GetReadQps()
-		su.RaftProposeQps += ru.GetRaftProposeQps()
+		readQPS, raftProposeQPS := r.QPS()
+		su.ReadQps += readQPS
+		su.RaftProposeQps += raftProposeQPS
 		return true
 	})
 
@@ -2735,17 +2745,19 @@ type replicaStatusWaiter struct {
 	mu         sync.RWMutex // protects allReady
 	allReady   bool
 
-	log       log.Logger
-	listener  *listener.RaftListener
-	nodeReady <-chan raftio.NodeInfo
-	quitChan  chan struct{}
+	log          log.Logger
+	listener     *listener.RaftListener
+	nodeReady    <-chan raftio.NodeInfo
+	nodeUnloaded <-chan raftio.NodeInfo
+	quitChan     chan struct{}
 }
 
 func newReplicaStatusWaiter(listener *listener.RaftListener, log log.Logger) *replicaStatusWaiter {
 	return &replicaStatusWaiter{
-		log:       log,
-		listener:  listener,
-		nodeReady: listener.AddNodeReadyListener(listenerID),
+		log:          log,
+		listener:     listener,
+		nodeReady:    listener.AddNodeReadyListener(listenerID),
+		nodeUnloaded: listener.AddNodeUnloadedListener(listenerID),
 	}
 }
 
@@ -2758,6 +2770,11 @@ func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
 
 	w.initStates.Store(key, replicaInitStatusStarted)
 	return nil
+}
+
+// StopWaiting stops waiting for a replica that was removed or unloaded.
+func (w *replicaStatusWaiter) StopWaiting(rangeID, replicaID uint64) {
+	w.initStates.Delete(replicaKey(rangeID, replicaID))
 }
 
 func (w *replicaStatusWaiter) InitStatus(rangeID, replicaID uint64) string {
@@ -2789,8 +2806,15 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 			if ok {
 				w.initStates.Store(key, replicaInitStatusCompleted)
 			}
+		case info, ok := <-w.nodeUnloaded:
+			if !ok {
+				// channel was closed and drained
+				continue
+			}
+			w.StopWaiting(info.ShardID, info.ReplicaID)
 		case <-ctx.Done():
 			w.listener.RemoveNodeReadyListener(listenerID)
+			w.listener.RemoveNodeUnloadedListener(listenerID)
 			return
 		}
 	}
@@ -3758,6 +3782,12 @@ func (s *Store) reserveIDs(ctx context.Context, key []byte, n int) ([]uint64, er
 func (s *Store) reserveReplicaIDs(ctx context.Context, rangeID uint64, n int) ([]uint64, error) {
 	key := keys.MakeKey(constants.LastReplicaIDKeyPrefix, []byte(fmt.Sprintf("%d", rangeID)))
 	return s.reserveIDs(ctx, key, n)
+}
+
+// ReserveReplicaIDsForTest reserves n replica IDs for rangeID, the way
+// SplitRange does for a new range.
+func (s *Store) ReserveReplicaIDsForTest(ctx context.Context, rangeID uint64, n int) ([]uint64, error) {
+	return s.reserveReplicaIDs(ctx, rangeID, n)
 }
 
 func (s *Store) ReserveRangeID(ctx context.Context) (uint64, error) {

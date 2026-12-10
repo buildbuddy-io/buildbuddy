@@ -311,6 +311,9 @@ const (
 	// The TreeCache split lookup status: hit/miss/failure
 	TreeCacheSplitLookupStatus = "status"
 
+	// Why GetTree's seen filter rotated: time/full
+	TreeCacheSeenFilterRotationReason = "reason"
+
 	// Where data was read from or written to, such as `filecache` (executor
 	// local filecache) or `remote` (remote cache).
 	CacheLocationLabel = "location"
@@ -1360,6 +1363,15 @@ var (
 		Subsystem: "remote_cache",
 		Name:      "tree_cache_split_write_count",
 		Help:      "Total number of splits written to TreeCache.",
+	})
+
+	TreeCacheSeenFilterRotationCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "tree_cache_seen_filter_rotation_count",
+		Help:      "Number of rotations of the filter of directories GetTree recently walked, by reason: `time` (on schedule) or `full` (early, because too many directories were added). Early rotations make the filter forget directories sooner, so fewer second walks lead to a TreeCache write.",
+	}, []string{
+		TreeCacheSeenFilterRotationReason,
 	})
 
 	TreeCacheSetCount = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -3968,6 +3980,17 @@ var (
 		Subsystem: "remote_cache",
 		Name:      "pebble_cache_eviction_samples",
 		Help:      "Number of samples produced, by status",
+	}, []string{
+		PartitionID,
+		CacheNameLabel,
+		StatusLabel,
+	})
+
+	PebbleCacheEvictionLookups = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "remote_cache",
+		Name:      "pebble_cache_eviction_lookups",
+		Help:      "Eviction candidates by whether eviction looked them up again: `skipped` (no key in the candidate's slot of the table of last write times was written since it was sampled, so the sampled metadata was used), `changed` (one was) or `untracked` (sampled before the table started). Only counted while `cache.pebble.eviction_last_write_slots` is set.",
 	}, []string{
 		PartitionID,
 		CacheNameLabel,

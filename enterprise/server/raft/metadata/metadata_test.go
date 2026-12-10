@@ -41,7 +41,7 @@ import (
 )
 
 var (
-	userMap = testauth.TestUsers("user1", "group1", "user2", "group2")
+	userMap = testauth.TestUsers("user1", "GR1", "user2", "GR2")
 )
 
 type testConfig struct {
@@ -86,7 +86,6 @@ func getCacheConfig(t testing.TB) *config.ServerConfig {
 			{
 				ID:           constants.DefaultPartitionID,
 				MaxSizeBytes: 10_000_000_000, /* 10 GB */
-				NumRanges:    1,
 			}},
 	}
 }
@@ -282,12 +281,12 @@ func TestFindReportsExpiredGCSObjectAbsent(t *testing.T) {
 	}
 
 	// A GCS object past the 7d TTL is reported absent though its record exists.
-	expired := gcsFileMetadata(t, "group1", clock.Now().Add(-8*24*time.Hour))
+	expired := gcsFileMetadata(t, "GR1", clock.Now().Add(-8*24*time.Hour))
 	set(expired)
 	require.False(t, present(expired), "past-TTL GCS record must report absent")
 
 	// Control: a fresh GCS record is still reported present.
-	fresh := gcsFileMetadata(t, "group1", clock.Now())
+	fresh := gcsFileMetadata(t, "GR1", clock.Now())
 	set(fresh)
 	require.True(t, present(fresh))
 }
@@ -309,7 +308,7 @@ func TestGetAndSet(t *testing.T) {
 	require.NoError(t, err)
 
 	for i := range 10 {
-		md := randomFileMetadata(t, 100, "group1")
+		md := randomFileMetadata(t, 100, "GR1")
 
 		// Should be able to Set a record.
 		_, err := rc1.Set(ctxUser1, &mdpb.SetRequest{
@@ -337,7 +336,7 @@ func TestGetAndSet(t *testing.T) {
 		// User 2 should not be able to fetch User 1's record even when setting to
 		// its own group id.
 		fr2 := md.GetFileRecord().CloneVT()
-		fr2.GetIsolation().GroupId = "group2"
+		fr2.GetIsolation().GroupId = "GR2"
 		getRsp, err = rc1.Get(ctxUser2, &mdpb.GetRequest{
 			FileRecords: []*sgpb.FileRecord{fr2},
 		})
@@ -571,7 +570,6 @@ func TestLRU(t *testing.T) {
 			{
 				ID:           "default",
 				MaxSizeBytes: maxSizeBytes,
-				NumRanges:    1,
 			},
 		}
 	}

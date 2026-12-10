@@ -959,6 +959,11 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	if err != nil {
 		return nil, err
 	}
+	if len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
+		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+			return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
+		}
+	}
 	executionTask.PlatformOverrides = &repb.Platform{
 		Properties: overrides,
 	}
@@ -1712,6 +1717,9 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			if err := s.env.GetSchedulerService().AuthorizeTaskWrites(ctx, op.GetName()); err != nil {
 				return err
 			}
+			if s.shouldGrantRBECacheWrite(ctx) {
+				ctx = claims.WithCapability(ctx, capability.Capability_CACHE_WRITE)
+			}
 			authorized = true
 			authorizedName = op.GetName()
 		} else if op.GetName() != authorizedName {
@@ -1870,6 +1878,34 @@ func recordResponseMetrics(rsp *repb.ExecuteResponse, auxMD *espb.ExecutionAuxil
 			metrics.GroupID: groupID,
 		}).Observe(float64(proto.Size(inputFetchMetadata)))
 	}
+}
+
+// shouldGrantRBECacheWrite reports whether the task's API key relies on
+// RBE_CACHE_WRITE and the PublishOperation caller presents a valid
+// REGISTER_EXECUTOR API key for the task's group or the shared executor pool.
+func (s *ExecutionServer) shouldGrantRBECacheWrite(ctx context.Context) bool {
+	c, err := claims.ClaimsFromContext(ctx)
+	if err != nil || c.HasCapability(capability.Capability_CACHE_WRITE) || !c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+		return false
+	}
+	vals := metadata.ValueFromIncomingContext(ctx, authutil.ExecutorAPIKeyHeader)
+	auth := s.env.GetAuthenticator()
+	if auth == nil || len(vals) != 1 || vals[0] == "" {
+		return false
+	}
+	execUser, err := auth.AuthenticatedUser(auth.AuthContextFromAPIKey(ctx, vals[0]))
+	if err != nil || !execUser.HasCapability(capability.Capability_REGISTER_EXECUTOR) {
+		return false
+	}
+	execGroup := execUser.GetGroupID()
+	if execGroup == "" {
+		return false
+	}
+	if execGroup == c.GetGroupID() {
+		return true
+	}
+	ss := s.env.GetSchedulerService()
+	return ss != nil && execGroup == ss.GetSharedExecutorPoolGroupID()
 }
 
 // cacheExecuteResponse caches the ExecuteResponse so that the client can see

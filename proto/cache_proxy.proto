@@ -60,6 +60,9 @@ message CacheProxySummary {
 
   // The last time this cache proxy checked in with the server.
   google.protobuf.Timestamp last_check_in_time = 12;
+
+  // Statistics about this cache proxy's performance, as of its last check-in.
+  Statistics statistics = 13;
 }
 
 // CacheProxyDetails contains details about a cache proxy's state. The summary
@@ -74,6 +77,7 @@ message CacheProxyDetails {
   repeated string configured_flags = 2;
 
   // Statistics about this cache proxy's performance.
+  // TODO(go/b/8433): remove, (use statistics "summary" instead)
   Statistics statistics = 3;
 
   // The profile requested via GetCacheProxyRequest.get_profile.
@@ -208,6 +212,7 @@ message GetCacheProxyRequest {
   bool include_configured_flags = 4;
 
   // Whether to include the cache proxy's statistics in the response.
+  // TODO(go/b/8433): remove this field.
   bool include_statistics = 5;
 
   // If set, the cache proxy collects the requested profile and returns it in

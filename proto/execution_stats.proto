@@ -227,6 +227,9 @@ message PostCompletionStats {
   // VM-based runners. Measured off the task's critical path, so it does not add
   // latency to task completion.
   int64 buildroot_disk_usage_bytes = 3;
+
+  // The digest of the TreeMask representing used input paths.
+  build.bazel.remote.execution.v2.Digest used_inputs_digest = 4;
 }
 
 message FirecrackerPostExecStats {

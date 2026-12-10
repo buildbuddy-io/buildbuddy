@@ -4,7 +4,10 @@ package(default_visibility = ["//enterprise:__subpackages__"])
 
 go_library(
     name = "filestore",
-    srcs = ["filestore.go"],
+    srcs = [
+        "filestore.go",
+        "raft_key.go",
+    ],
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/filestore",
     deps = [
         "//proto:remote_execution_go_proto",
@@ -23,7 +26,10 @@ go_library(
 
 go_test(
     name = "filestore_test",
-    srcs = ["filestore_test.go"],
+    srcs = [
+        "filestore_test.go",
+        "raft_key_test.go",
+    ],
     deps = [
         ":filestore",
         "//proto:remote_execution_go_proto",

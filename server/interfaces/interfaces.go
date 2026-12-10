@@ -1115,6 +1115,7 @@ type SchedulerService interface {
 	ReEnqueueTask(ctx context.Context, req *scpb.ReEnqueueTaskRequest) (*scpb.ReEnqueueTaskResponse, error)
 	TaskExists(ctx context.Context, req *scpb.TaskExistsRequest) (*scpb.TaskExistsResponse, error)
 	GetExecutionNodes(ctx context.Context, req *scpb.GetExecutionNodesRequest) (*scpb.GetExecutionNodesResponse, error)
+	GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error)
 	GetPoolInfo(ctx context.Context, os, arch, requestedPool, originalPool, workflowID string, poolType platform.PoolType) (*PoolInfo, error)
 	GetSharedExecutorPoolGroupID() string
 }
@@ -1413,6 +1414,11 @@ type CommandResult struct {
 	// command has executed.
 	DoNotRecycle bool
 
+	// AccessedPaths lists the execroot-relative paths of regular files that
+	// the command opened for reading. Only populated when file access
+	// recording is enabled for the isolation type.
+	AccessedPaths []string
+
 	// ExitCode is one of the following:
 	// * The exit code returned by the executed command
 	// * -1 if the process was killed or did not exit
@@ -1565,7 +1571,8 @@ type XcodeLocator interface {
 	// Finds the Xcode matching the given Xcode version selector. Returns the
 	// developer directory for that Xcode and the SDK root for the given SDK.
 	// An empty SDK selector returns only the developer directory.
-	PathsForVersionAndSDK(xcodeVersion string, sdk string) (string, string, error)
+	// With an SDK root override, validates the SDK without deriving its root.
+	PathsForVersionAndSDK(ctx context.Context, xcodeVersion, sdk string, sdkRootOverridden bool) (string, string, error)
 }
 
 // DistributedLock provides a way to serialize access to a resource, where the

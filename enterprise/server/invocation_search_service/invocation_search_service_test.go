@@ -333,3 +333,30 @@ func TestUnknownGenericFilterType(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
 }
+
+func TestQueryAppliesInvocationPermissions(t *testing.T) {
+	ctx := t.Context()
+	env := testenv.GetTestEnv(t)
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1", "US3", "GR1"))
+	env.SetAuthenticator(ta)
+	for i, owner := range []string{"US1", "US3"} {
+		err := env.GetDBHandle().NewQuery(ctx, "test").Create(&tables.Invocation{
+			InvocationID:     getUUIDString(byte(i)),
+			InvocationUUID:   getUUIDBytes(byte(i)),
+			UserID:           owner,
+			Perms:            perms.OWNER_READ,
+			InvocationStatus: 1, /* COMPLETE */
+			GroupID:          "GR1",
+		})
+		require.NoError(t, err)
+	}
+	service := invocation_search_service.NewInvocationSearchService(env, env.GetDBHandle(), env.GetOLAPDBHandle())
+
+	userCtx, err := ta.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	rsp, err := service.QueryInvocations(userCtx, &inpb.SearchInvocationRequest{
+		RequestContext: &ctxpb.RequestContext{GroupId: "GR1"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{getUUIDString(0)}, getInvocationIDSlice(rsp))
+}

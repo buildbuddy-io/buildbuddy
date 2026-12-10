@@ -117,7 +117,8 @@ func TestDeleteBatch(t *testing.T) {
 			candidates, keyMetas := testCandidates(3)
 			c := &fakeAPIClient{rsp: &rfpb.SyncProposeResponse{Batch: tc.rsp}}
 
-			res, err := pu.deleteBatch(context.Background(), c, &rfpb.Header{}, keyMetas)
+			h := &rfpb.Header{RangeId: 2, Generation: 3}
+			res, err := pu.deleteBatch(context.Background(), c, h, keyMetas)
 			require.NoError(t, err)
 
 			var wantEvicted, wantMissing []*evictionCandidate
@@ -133,6 +134,9 @@ func TestDeleteBatch(t *testing.T) {
 			if tc.wantNumFailed > 0 {
 				require.True(t, status.IsFailedPreconditionError(res.lastErr), "lastErr: %v", res.lastErr)
 			}
+
+			// The replica must validate the header when it applies the batch.
+			require.Equal(t, h, c.req.GetBatch().GetHeader())
 
 			// Deletes must match the candidates' atimes.
 			reqs := c.req.GetBatch().GetUnion()
@@ -220,16 +224,15 @@ func newAtimeIndexTestPU(t *testing.T) (*partitionUsage, pebble.IPebbleDB) {
 // writeRecord writes a file record and returns the key of its index entry.
 func writeRecord(t *testing.T, db pebble.IPebbleDB, atimeUsec int64, withEntry bool) []byte {
 	rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-	pk, err := filestore.New().PebbleKey(&sgpb.FileRecord{
+	fileKey, err := filestore.RaftKey(&sgpb.FileRecord{
 		Isolation: &sgpb.Isolation{
 			CacheType:   rspb.CacheType_CAS,
 			PartitionId: testPartition,
+			GroupId:     "GR123",
 		},
 		Digest:         rn.GetDigest(),
 		DigestFunction: rn.GetDigestFunction(),
 	})
-	require.NoError(t, err)
-	fileKey, err := pk.Bytes(filestore.Version5)
 	require.NoError(t, err)
 
 	val, err := (&sgpb.FileMetadata{LastAccessUsec: atimeUsec}).MarshalVT()
@@ -390,6 +393,8 @@ func TestScanAtimeIndex(t *testing.T) {
 	oldAtime := keys.AtimeIndexKey(testPartition, old+2, fileKey(second))
 	require.NoError(t, db.Set(oldAtime, nil, pebble.NoSync))
 	noRange := writeRecord(t, db, old+6, true /*=withEntry*/)
+	noRangeOldAtime := keys.AtimeIndexKey(testPartition, old+2, fileKey(noRange))
+	require.NoError(t, db.Set(noRangeOldAtime, nil, pebble.NoSync))
 	third := writeRecord(t, db, old+7, true /*=withEntry*/)
 	tooNew := writeRecord(t, db, time.Now().UnixMicro(), true /*=withEntry*/)
 	pu.hasLocalRange = func(key []byte) bool { return !bytes.Equal(key, fileKey(noRange)) }
@@ -407,8 +412,8 @@ func TestScanAtimeIndex(t *testing.T) {
 	}))
 	require.Equal(t, [][]byte{negativeAtime, first, second, third}, got)
 	require.ElementsMatch(t, [][]byte{negativeAtime, first, second, noRange, third, tooNew}, atimeIndexEntries(t, db))
-	// noRecord and oldAtime, but not evictedDuringScan.
-	require.Equal(t, 2.0, testutil.ToFloat64(pu.metrics.atimeIndexOrphansDeleted))
+	// noRecord, oldAtime and noRangeOldAtime, but not evictedDuringScan.
+	require.Equal(t, 3.0, testutil.ToFloat64(pu.metrics.atimeIndexOrphansDeleted))
 	require.Equal(t, 1.0, testutil.ToFloat64(pu.metrics.atimeIndexEntriesWithoutRange))
 
 	// The scan stops when fn returns false.

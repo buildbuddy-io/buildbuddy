@@ -1843,9 +1843,12 @@ func (s *BuildBuddyServer) GetExecutionNodes(ctx context.Context, req *scpb.GetE
 	return nil, status.UnimplementedError("Not implemented")
 }
 
-// TODO(go/b/8434): implement.
 func (s *BuildBuddyServer) GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error) {
-	return nil, status.UnimplementedError("Not implemented")
+	ss := s.env.GetSchedulerService()
+	if ss == nil {
+		return nil, status.UnimplementedError("Not implemented")
+	}
+	return ss.GetExecutor(ctx, req)
 }
 
 func (s *BuildBuddyServer) GetCacheProxies(ctx context.Context, req *cppb.GetCacheProxiesRequest) (*cppb.GetCacheProxiesResponse, error) {

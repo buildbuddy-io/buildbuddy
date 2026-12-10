@@ -314,6 +314,7 @@ func TestStreamHeartbeat_PersistsRegistration(t *testing.T) {
 	require.NoError(t, stream.Send(&cppb.RegisterCacheProxyRequest{
 		Summary: &cppb.CacheProxySummary{
 			Host: "proxy-1", ProxyId: "id-1", Version: "v1",
+			Statistics: &cppb.Statistics{CasReadHits: 7},
 		},
 	}))
 	require.NoError(t, closeAndWait(stream))
@@ -327,6 +328,7 @@ func TestStreamHeartbeat_PersistsRegistration(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, listResp.GetSummary(), 1)
 	assert.Equal(t, "id-1", listResp.GetSummary()[0].GetProxyId())
+	assert.Equal(t, int64(7), listResp.GetSummary()[0].GetStatistics().GetCasReadHits())
 
 	// The stored registration should record which app instance holds the
 	// stream, so other instances can route requests to it.

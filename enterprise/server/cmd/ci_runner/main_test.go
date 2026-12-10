@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -167,6 +168,81 @@ func (r *stallingReadCloser) Read(p []byte) (int, error) {
 	}
 	<-r.ctx.Done()
 	return 0, r.ctx.Err()
+}
+
+func newGitMaintenanceTestWorkspace(t *testing.T) (*workspace, string) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("HOME", t.TempDir()) // Older Git does not honor GIT_CONFIG_GLOBAL.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	rootDir := t.TempDir()
+	repoDir := filepath.Join(rootDir, repoDirName)
+	require.NoError(t, os.Mkdir(repoDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("first"), 0644))
+	testgit.Init(t, repoDir)
+	t.Chdir(repoDir)
+
+	// Two reachable packs exceed the test's auto-GC pack-count threshold.
+	testshell.Run(t, repoDir, "git config gc.auto 0 && git config gc.autoPackLimit 1 && git repack -d")
+	testgit.CommitFiles(t, repoDir, map[string]string{"README.md": "second"})
+	testshell.Run(t, repoDir, "git repack -d && git config gc.autoDetach false")
+	requireGitPackCount(t, repoDir, 2)
+
+	invocationLog := newInvocationLog(nil)
+	invocationLog.writer = io.Discard
+	return &workspace{rootDir: rootDir, log: &buildEventReporter{log: invocationLog}}, repoDir
+}
+
+func requireGitPackCount(t *testing.T, repoDir string, want int) {
+	t.Helper()
+	packs, err := filepath.Glob(filepath.Join(repoDir, ".git", "objects", "pack", "*.pack"))
+	require.NoError(t, err)
+	require.Len(t, packs, want)
+}
+
+func TestPrepareRunnerForNextInvocationRejectsInvalidBazelStartupOptions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Bazel lock probe fixture uses an executable shell script")
+	}
+	rootDir := t.TempDir()
+	repoDir := filepath.Join(rootDir, repoDirName)
+	require.NoError(t, os.Mkdir(repoDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "MODULE.bazel"), nil, 0644))
+	require.NoError(t, os.Mkdir(filepath.Join(rootDir, outputBaseDirName), 0755))
+	t.Chdir(repoDir)
+
+	flags.Set(t, "serialized_action", base64.StdEncoding.EncodeToString([]byte("name: test")))
+	flags.Set(t, "skip_auto_checkout", false)
+	bazelPath := filepath.Join(rootDir, "bazel")
+	probe := "#!/bin/sh\n[ \"$*\" = '--noblock_for_lock info workspace' ]\n"
+	require.NoError(t, os.WriteFile(bazelPath, []byte(probe), 0755))
+	flags.Set(t, "bazel_command", bazelPath)
+	var output bytes.Buffer
+	invocationLog := newInvocationLog(nil)
+	invocationLog.writer = &output
+	ws := &workspace{rootDir: rootDir, log: &buildEventReporter{log: invocationLog}}
+
+	// The probe can succeed, but it must not fall back to probing without
+	// startup options when the saved options are unreadable.
+	require.NoError(t, ws.checkBazelWorkspaceLock(t.Context()))
+	startupOptions := filepath.Join(rootDir, lastStartupOptionsFile)
+	require.NoError(t, os.WriteFile(startupOptions, []byte("[\"--bazelrc\""), 0644))
+
+	ws.prepareRunnerForNextInvocation(t.Context(), rootDir)
+	require.Contains(t, output.String(), "read Bazel startup options")
+	require.FileExists(t, filepath.Join(rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE"))
+}
+
+func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
+	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	testshell.Run(t, repoDir, "git gc --auto && git config gc.autoDetach true")
+	requireGitPackCount(t, repoDir, 2)
+
+	require.NoError(t, ws.runGitMaintenance(t.Context()))
+	requireGitPackCount(t, repoDir, 1)
+	require.Equal(t, "0", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.auto")))
+	require.Equal(t, "true", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.autoDetach")))
 }
 
 func TestGitFetchRetriesSlowTransfer(t *testing.T) {

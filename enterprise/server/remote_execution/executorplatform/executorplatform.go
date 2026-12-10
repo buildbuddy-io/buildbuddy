@@ -219,16 +219,18 @@ func registerSecretEnvVarNames(command *repb.Command, secretOverrides []string) 
 }
 
 // resolveXcode uses the effective selectors after environment overrides.
-func resolveXcode(command *repb.Command, locator interfaces.XcodeLocator, overrideStart int) error {
+func resolveXcode(ctx context.Context, command *repb.Command, locator interfaces.XcodeLocator, overrideStart int) error {
 	var version, sdk string
-	var hasVersion, hasSDK, hasDeveloperDir, secretSelector bool
-	for _, v := range command.EnvironmentVariables {
+	var hasVersion, hasSDK, hasDeveloperDir, hasSDKRootOverride, secretSelector bool
+	for i, v := range command.EnvironmentVariables {
 		switch v.Name {
 		case "APPLE_SDK_PLATFORM":
 			sdk = v.Value
 			hasSDK = true
 		case "DEVELOPER_DIR":
 			hasDeveloperDir = true
+		case "SDKROOT":
+			hasSDKRootOverride = hasSDKRootOverride || i >= overrideStart
 		case "XCODE_VERSION_OVERRIDE":
 			version = v.Value
 			hasVersion = true
@@ -250,16 +252,17 @@ func resolveXcode(command *repb.Command, locator interfaces.XcodeLocator, overri
 		if sdk == "" {
 			return status.FailedPreconditionError("APPLE_SDK_PLATFORM must not be empty when XCODE_VERSION_OVERRIDE is set")
 		}
-		developerDir, sdkRoot, err := locator.PathsForVersionAndSDK(version, sdk)
+		developerDir, sdkRoot, err := locator.PathsForVersionAndSDK(ctx, version, sdk, hasSDKRootOverride)
 		if err != nil {
 			return err
 		}
 		// Keep overrides of the derived paths ahead of them in precedence,
 		// even though we use the effective selectors to derive the paths.
-		command.EnvironmentVariables = slices.Insert(command.EnvironmentVariables, overrideStart,
-			&repb.Command_EnvironmentVariable{Name: "DEVELOPER_DIR", Value: developerDir},
-			&repb.Command_EnvironmentVariable{Name: "SDKROOT", Value: sdkRoot},
-		)
+		derived := []*repb.Command_EnvironmentVariable{{Name: "DEVELOPER_DIR", Value: developerDir}}
+		if !hasSDKRootOverride {
+			derived = append(derived, &repb.Command_EnvironmentVariable{Name: "SDKROOT", Value: sdkRoot})
+		}
+		command.EnvironmentVariables = slices.Insert(command.EnvironmentVariables, overrideStart, derived...)
 		return nil
 	}
 	if version == "" || hasDeveloperDir {
@@ -270,7 +273,7 @@ func resolveXcode(command *repb.Command, locator interfaces.XcodeLocator, overri
 	developerDir := version
 	if !strings.HasPrefix(version, "/") {
 		var err error
-		developerDir, _, err = locator.PathsForVersionAndSDK(version, "")
+		developerDir, _, err = locator.PathsForVersionAndSDK(ctx, version, "", false)
 		if err != nil {
 			if status.IsFailedPreconditionError(err) {
 				// Without an SDK, a lookup miss preserves the worker's default.
@@ -405,7 +408,7 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 		return err
 	}
 	if strings.EqualFold(platformProps.OS, platform.DarwinOperatingSystemName) {
-		if err := resolveXcode(command, env.GetXcodeLocator(), overrideStart); err != nil {
+		if err := resolveXcode(ctx, command, env.GetXcodeLocator(), overrideStart); err != nil {
 			return err
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -685,6 +686,9 @@ func (q *PriorityTaskScheduler) authenticate(ctx context.Context, tokenString st
 func (q *PriorityTaskScheduler) publishOperation(ctx context.Context, executionID string) (*operation.Publisher, error) {
 	if *region != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, "x-buildbuddy-executor-region", *region)
+	}
+	if apiKey := executor_auth.APIKey(); apiKey != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, authutil.ExecutorAPIKeyHeader, apiKey)
 	}
 	return operation.Publish(ctx, q.env.GetRemoteExecutionClient(), executionID)
 }

@@ -278,7 +278,7 @@ export default class GitHubAppImport extends React.Component<GitHubAppImportProp
 
     return (
       <Banner type="info" className="install-app-banner">
-        <div>BuildBuddy found GitHub app installations. Import an installation to continue linking a repository.</div>
+        <div>Import an existing BuildBuddy app installation or set up a new one.</div>
         {!this.props.user.canCall("linkGitHubAppInstallation") && (
           <div>You need admin access to import a GitHub app installation.</div>
         )}
@@ -304,6 +304,10 @@ export default class GitHubAppImport extends React.Component<GitHubAppImportProp
             );
           })}
         </div>
+        <OutlinedButton className="big-button" onClick={this.onClickInstallApp.bind(this)}>
+          Configure new installation on GitHub
+          <ExternalLink className="install-app-icon" size={16} aria-hidden="true" />
+        </OutlinedButton>
       </Banner>
     );
   }

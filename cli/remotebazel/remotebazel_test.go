@@ -946,8 +946,6 @@ func TestParseArgs(t *testing.T) {
 		"--config=remote_only",
 		// Remote headers should be preserved.
 		"--remote_header=x-custom=1",
-		// API key should be set.
-		"--remote_header=x-buildbuddy-api-key=test-api-key",
 		"//foo",
 	}, bazelArgs)
 	// Exec args should be preserved.
@@ -955,7 +953,6 @@ func TestParseArgs(t *testing.T) {
 }
 
 func TestParseArgs_RunAddsRemoteArgsBeforeExecutableArgs(t *testing.T) {
-	t.Setenv("BUILDBUDDY_API_KEY", "test-api-key")
 	originalRunRemotely := *runRemotely
 	*runRemotely = false
 	t.Cleanup(func() { *runRemotely = originalRunRemotely })

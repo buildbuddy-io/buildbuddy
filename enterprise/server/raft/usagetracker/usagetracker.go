@@ -146,6 +146,8 @@ type partitionUsage struct {
 	// hasLocalRange reports whether this node has a replica of the range that
 	// contains a key.
 	hasLocalRange func(key []byte) bool
+	// Limits the logging of records that have no local range.
+	noRangeLog rate.Sometimes
 
 	mu sync.RWMutex
 	// Global view of usage, keyed by Node Host ID.
@@ -212,9 +214,9 @@ func (pu *partitionUsage) updateLocalSizeBytes(ctx context.Context) {
 			return
 		case <-ticker.Chan():
 			sizeBytes := pu.LocalSizeBytes()
-			pu.mu.RLock()
+			pu.mu.Lock()
 			pu.sizeBytes = sizeBytes
-			pu.mu.RUnlock()
+			pu.mu.Unlock()
 			pu.metrics.cachePartitionSizeBytes.Set(float64(sizeBytes))
 			pu.metrics.cachePartitionCapacityBytes.Set(float64(pu.part.MaxSizeBytes))
 		}
@@ -263,7 +265,7 @@ type deleteBatchResult struct {
 // Per-key failures are returned in the result so successful deletes can still
 // update metrics and enqueue GCS cleanup.
 func (pu *partitionUsage) deleteBatch(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, keys []*evictionKeyMeta) (*deleteBatchResult, error) {
-	batch := rbuilder.NewBatchBuilder()
+	batch := rbuilder.NewBatchBuilder().SetHeader(h)
 	candidates := make([]*evictionCandidate, 0, len(keys))
 	for _, k := range keys {
 		candidate := k.Meta
@@ -490,11 +492,6 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 			// Every later entry is newer.
 			break
 		}
-		if !pu.hasLocalRange(objectKey) {
-			// A delete would not reach this node's copy of the record.
-			pu.metrics.atimeIndexEntriesWithoutRange.Inc()
-			continue
-		}
 		md, err := pu.recordForIndexEntry(db, indexKey, objectKey)
 		if err != nil {
 			log.Warningf("partition %q: skipping atime index entry %q: %s", pu.part.ID, indexKey, err)
@@ -504,6 +501,15 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 			if err := pu.deleteOrphanEntry(db, indexKey, objectKey); err != nil {
 				return err
 			}
+			continue
+		}
+		// Checked after the record: an orphan entry can outlive its range.
+		if !pu.hasLocalRange(objectKey) {
+			// A delete would not reach this node's copy of the record.
+			pu.metrics.atimeIndexEntriesWithoutRange.Inc()
+			pu.noRangeLog.Do(func() {
+				log.Warningf("partition %q: not evicting record %q: no local range", pu.part.ID, objectKey)
+			})
 			continue
 		}
 		candidate := &evictionCandidate{
@@ -821,6 +827,7 @@ func New(
 			nodes:                 make(map[string]*nodePartitionUsage),
 			dbGetter:              dbGetter,
 			hasLocalRange:         hasLocalRange,
+			noRangeLog:            rate.Sometimes{Interval: time.Minute},
 			gcsDeletes:            make(chan *sgpb.StorageMetadata_GCSMetadata, *gcsDeleteBufferSize),
 			evictionRateLimit:     *evictionRateLimit,
 			evictionSleepDuration: *evictionSleepDuration,
@@ -967,6 +974,7 @@ func (ut *Tracker) Statusz(ctx context.Context) string {
 
 		buf.WriteString(fmt.Sprintf("\t\tCapacity: %s / %s (%2.2f%% full)\n", units.BytesSize(float64(globalSizeBytes)), units.BytesSize(float64(p.MaxSizeBytes)), percentFull))
 
+		u.mu.RLock()
 		// Show nodes in a consistent order so that they don't jump around when
 		// refreshing the statusz page.
 		var nhids []string
@@ -982,6 +990,7 @@ func (ut *Tracker) Statusz(ctx context.Context) string {
 			}
 			buf.WriteString(fmt.Sprintf("\t\t\t%s: %s (last updated: %s)\n", nhid, units.BytesSize(float64(nu.sizeBytes)), nu.lastUpdate))
 		}
+		u.mu.RUnlock()
 	}
 	return buf.String()
 }
@@ -1057,9 +1066,9 @@ func (ut *Tracker) computeUsage() *rfpb.NodePartitionUsage {
 			PartitionId: p.ID,
 		}
 		if u, ok := ut.byPartition[p.ID]; ok {
-			u.mu.Lock()
+			u.mu.RLock()
 			up.SizeBytes = u.sizeBytes
-			u.mu.Unlock()
+			u.mu.RUnlock()
 		}
 		nu.PartitionUsage = append(nu.PartitionUsage, up)
 	}

@@ -78,12 +78,7 @@ func main() {
 		log.Fatal(err.Error())
 	}
 	statusz.AddSection("metadata-server", "Metadata Server", metadataServer)
-	env.GetHealthChecker().RegisterShutdownFunction(
-		func(ctx context.Context) error {
-			metadataServer.Stop(ctx)
-			return nil
-		},
-	)
+	env.GetHealthChecker().RegisterShutdownFunction(metadataServer.Stop)
 	env.GetHealthChecker().AddHealthCheck("metadata-server", metadataServer)
 
 	if err := startGRPCServers(env, metadataServer); err != nil {

@@ -33,6 +33,12 @@ const (
 
 	APIKeyHeader = "x-buildbuddy-api-key"
 
+	// ExecutorAPIKeyHeader carries an executor's REGISTER_EXECUTOR API key
+	// alongside the task JWT on PublishOperation so the server can verify the
+	// caller is an authenticated executor without overriding the task's
+	// primary user identity.
+	ExecutorAPIKeyHeader = "x-buildbuddy-executor-api-key"
+
 	// The key the JWT token string is stored under.
 	// NB: This value must match the value in
 	// bb/server/rpc/interceptors/interceptors.go which copies/reads this value

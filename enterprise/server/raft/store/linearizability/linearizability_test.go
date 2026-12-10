@@ -182,7 +182,6 @@ type testKey struct {
 // generateTestKeys creates numKeys file-record-style keys in the
 // "default" partition.
 func generateTestKeys(t *testing.T, numKeys int) []*testKey {
-	fs := filestore.New()
 	keys := make([]*testKey, numKeys)
 	for i := range numKeys {
 		r, _ := testdigest.RandomCASResourceBuf(t, 100)
@@ -190,13 +189,12 @@ func generateTestKeys(t *testing.T, numKeys int) []*testKey {
 			Isolation: &sgpb.Isolation{
 				CacheType:   r.GetCacheType(),
 				PartitionId: "default",
+				GroupId:     "GR123",
 			},
 			Digest:         r.GetDigest(),
 			DigestFunction: r.GetDigestFunction(),
 		}
-		pk, err := fs.PebbleKey(fr)
-		require.NoError(t, err)
-		keyBytes, err := pk.Bytes(filestore.Version5)
+		keyBytes, err := filestore.RaftKey(fr)
 		require.NoError(t, err)
 		keys[i] = &testKey{
 			pebbleKey: keyBytes,

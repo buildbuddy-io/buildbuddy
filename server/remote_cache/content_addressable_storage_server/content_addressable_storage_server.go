@@ -26,6 +26,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/background"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bytebufferpool"
+	"github.com/buildbuddy-io/buildbuddy/server/util/cacheopts"
 	"github.com/buildbuddy-io/buildbuddy/server/util/capabilities"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cdc"
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
@@ -38,6 +39,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/quota"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rotatingbloom"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 
@@ -61,11 +63,13 @@ var (
 	treeCacheSplittingMinSize = flag.Int("cache.tree_cache_splitting_min_size", 10000, "Minimum number of files in a subtree before we'll split it in the treecache.")
 	getTreeSubtreeMinDirCount = flag.Int("cache.get_tree_subtree_min_dir_count", 10, "The minimum number of directory children a subtree must have before we're willing to tell the client to cache it (inclusive).")
 
-	treeCacheSeed                 = flag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
-	getTreeSkipCachedSubtreeFetch = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
-	treeCacheWriteProbability     = expflag.Float64("cache.tree_cache_write_probability", .01, "Write to the tree cache with this probability")
-	treeCacheLegacyRewriteProb    = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
-	treeCacheDedupeEntries        = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
+	treeCacheSeed                      = flag.String("cache.tree_cache_seed", "treecache-09032024", "If set, hash this with digests before caching / reading from tree cache. Changing it starts a cold tree cache.")
+	getTreeSkipCachedSubtreeFetch      = expflag.Bool("cache.get_tree_skip_cached_subtree_fetch", false, "If true, GetTree doesn't read the contents of cached subtrees that it only sends to the client as a digest.")
+	treeCacheLegacyRewriteProb         = expflag.Float64("cache.tree_cache_legacy_rewrite_probability", 0, "On a hit on a tree cache entry in the legacy format, rewrite it in the current format with this probability.")
+	treeCacheWriteProbability          = expflag.Float64("cache.tree_cache_write_probability", .01, "Write to the tree cache with this probability")
+	treeCacheAdmitOnSecondWalk         = expflag.Bool("cache.tree_cache_admit_on_second_walk", false, "If true, GetTree writes a tree cache entry the second time this app walks a directory (within 30 to 90 minutes), instead of with cache.tree_cache_write_probability. No entry is written below one being written.")
+	treeCacheDedupeEntries             = expflag.Bool("cache.tree_cache_dedupe_entries", false, "If true, each tree cache entry stores a directory at most once, even if it appears at several paths.")
+	treeCachePointerNearestReplicaOnly = expflag.Bool("cache.tree_cache_pointer_nearest_replica_only", false, "If true, tree cache pointer lookups ask only the nearest replica, so a pointer held only by a farther replica reads as a miss.")
 
 	findMissingChunkFallbackConcurrency = expflag.Int64("cache.find_missing_chunk_fallback_concurrency", 8, "The maximum number of chunk manifest lookups that FindMissingBlobs performs in parallel, for missing blobs that may be stored as chunks. Values less than 1 are treated as 1.")
 )
@@ -84,6 +88,18 @@ var treeCacheBufPool = bytebufferpool.VariableSize(maxPooledTreeCacheBufSizeByte
 type ContentAddressableStorageServer struct {
 	env   environment.Env
 	cache interfaces.Cache
+
+	// Tree cache pointers this app recently missed on.
+	walked *rotatingbloom.Filter
+
+	treeCacheWritesDone func()
+}
+
+// SetTreeCacheWritesDoneHook sets a function that each GetTree calls once its
+// background tree cache writes have finished, even if it wrote nothing. For
+// tests.
+func (s *ContentAddressableStorageServer) SetTreeCacheWritesDoneHook(done func()) {
+	s.treeCacheWritesDone = done
 }
 
 func Register(env *real_environment.RealEnv) error {
@@ -115,6 +131,21 @@ func NewContentAddressableStorageServer(env environment.Env) (*ContentAddressabl
 	return &ContentAddressableStorageServer{
 		env:   env,
 		cache: cache,
+		walked: rotatingbloom.New(env.GetClock(), rotatingbloom.Options{
+			Bits:     1 << 28, // 32 MiB per filter
+			Hashes:   4,
+			Rotation: 30 * time.Minute,
+			Capacity: 15_000_000, // Keeps false positives capped near 0.3%.
+			OnRotate: func(full bool) {
+				reason := "time"
+				if full {
+					reason = "full"
+				}
+				metrics.TreeCacheSeenFilterRotationCount.With(prometheus.Labels{
+					metrics.TreeCacheSeenFilterRotationReason: reason,
+				}).Inc()
+			},
+		}),
 	}, nil
 }
 
@@ -828,8 +859,12 @@ func (s *ContentAddressableStorageServer) checkTreeCacheBlobsExist(ctx context.C
 
 // Reads a pointer (TreeCachePointer proto) from the cache.
 // Currently contains a fallback for legacy cache entries, which were stored as ActionResults.
-func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName) (*digest.ResourceName, *capb.TreeCachePointer, error) {
-	pointerBuf, err := s.cache.Get(ctx, treeCachePointer.ToProto())
+func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Context, treeCachePointer *digest.ResourceName, nearestReplicaOnly bool) (*digest.ResourceName, *capb.TreeCachePointer, error) {
+	pointerCtx := ctx
+	if nearestReplicaOnly {
+		pointerCtx = cacheopts.WithMaxReadReplicas(ctx, 1)
+	}
+	pointerBuf, err := s.cache.Get(pointerCtx, treeCachePointer.ToProto())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -855,7 +890,7 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 // If allowed (by skipReadAllowed), and if the cached directory is large enough, the contents are
 // not actually read, and a digest is returned instead. Otherwise, the blob is read and returned in
 // the hit.
-func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed bool) (*treeCacheHit, error) {
+func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, skipReadAllowed, nearestReplicaOnly bool) (*treeCacheHit, error) {
 	levelLabel := fmt.Sprintf("%d", min(level, 12))
 	miss := func() (*treeCacheHit, error) {
 		metrics.TreeCacheLookupCount.With(prometheus.Labels{
@@ -865,7 +900,7 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 		return nil, status.NotFoundErrorf("tree-cache-not-found")
 	}
 
-	treeCacheRN, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer)
+	treeCacheRN, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer, nearestReplicaOnly)
 	if err != nil {
 		return miss()
 	}
@@ -1053,6 +1088,9 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		go func() {
 			cacheEG.Wait()
 			cacheCancel()
+			if s.treeCacheWritesDone != nil {
+				s.treeCacheWritesDone()
+			}
 		}()
 	}()
 
@@ -1081,6 +1119,14 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	seed := *treeCacheSeed
 	legacyRewriteProbability := treeCacheLegacyRewriteProb.Get(ctx)
 	writeProbability := treeCacheWriteProbability.Get(ctx)
+	nearestReplicaOnly := treeCachePointerNearestReplicaOnly.Get(ctx)
+	admitOnSecondWalk := treeCacheAdmitOnSecondWalk.Get(ctx)
+	var groupPrefix string
+	if admitOnSecondWalk {
+		if groupPrefix, err = prefix.UserPrefixFromContext(ctx); err != nil {
+			return err
+		}
+	}
 
 	var fetch func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error)
 	fetch = func(ctx context.Context, dirWithDigest *capb.DirectoryWithDigest, level int, contentsNeeded bool) (*fetchResult, error) {
@@ -1098,7 +1144,7 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			// The root is never sent as a digest.
 			digestAllowed := subtreesRequested && level > 0
 			skipReadAllowed := digestAllowed && skipSubtreeFetch && !contentsNeeded
-			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, skipReadAllowed); err == nil {
+			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, skipReadAllowed, nearestReplicaOnly); err == nil {
 				if hit.legacy && rand.Float64() < legacyRewriteProbability {
 					treeCache := &capb.TreeCache{Children: hit.dirs}
 					dedupe := treeCacheDedupeEntries.Get(ctx)
@@ -1114,7 +1160,22 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			}
 		}
 
-		writeTreeCache := *enableTreeCaching && level >= *minTreeCacheLevel && rand.Float64() <= writeProbability
+		writeTreeCache := *enableTreeCaching && level >= *minTreeCacheLevel
+		if writeTreeCache {
+			if admitOnSecondWalk {
+				hash := treeCachePointer.GetDigest().GetHash()
+				key := make([]byte, 0, len(groupPrefix)+len(hash))
+				key = append(append(key, groupPrefix...), hash...)
+				// Record the walk even when an ancestor is being written
+				// (contentsNeeded): this directory can show up again under a
+				// different parent, and should be admitted then. It isn't written
+				// now, since the ancestor's entry already contains it.
+				walkedBefore := s.walked.TestAndAdd(key)
+				writeTreeCache = walkedBefore && !contentsNeeded
+			} else {
+				writeTreeCache = rand.Float64() <= writeProbability
+			}
+		}
 		childContentsNeeded := contentsNeeded || writeTreeCache
 
 		start := time.Now()
@@ -1179,7 +1240,10 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 		}
 		allDescendents = append(allDescendents, leaves...)
 
-		if writeTreeCache && (len(allDescendents)+len(allCachedSubtreeContents)) >= *minTreeCacheDescendents {
+		// Always write a directory that contains a cached subtree: writeTreeCache
+		// made us read the subtree, and skipping the write would repeat that read
+		// on every walk.
+		if writeTreeCache && (len(allCachedSubtrees) > 0 || len(allDescendents)+len(allCachedSubtreeContents) >= *minTreeCacheDescendents) {
 			treeCache := &capb.TreeCache{
 				Children: slices.Concat(allDescendents, allCachedSubtreeContents),
 			}

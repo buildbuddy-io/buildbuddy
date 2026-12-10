@@ -81,39 +81,28 @@ func TestLookupRangeDescriptorsForPartition(t *testing.T) {
 	// Start shard to set up meta range
 	stores := []*testutil.TestingStore{s1}
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
-	partitions := []disk.Partition{
-		{
-			ID:        "default",
-			NumRanges: 3,
-		},
-		{
-			ID:        "foo",
-			NumRanges: 2,
-		},
+	for _, id := range []string{"default", "foo"} {
+		sf.InitializeShardsForPartition(t, ctx, disk.Partition{ID: id}, s1)
 	}
 
-	for _, p := range partitions {
-		sf.InitializeShardsForPartition(t, ctx, p, s1)
-	}
-
-	for i := 1; i <= 6; i++ {
+	for i := 1; i <= 3; i++ {
 		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 	}
+	// Give "default" a second range.
+	newRangeID := testutil.SplitRange(t, ctx, stores, 2)
 
 	sender := s1.Sender()
 
 	res, err := sender.LookupRangeDescriptorsForPartition(ctx, "default")
 	require.NoError(t, err)
-	require.Equal(t, 3, len(res))
+	require.Equal(t, 2, len(res))
 	requireProtoEqual(t, s1.GetRange(2), res[0])
-	requireProtoEqual(t, s1.GetRange(3), res[1])
-	requireProtoEqual(t, s1.GetRange(4), res[2])
+	requireProtoEqual(t, s1.GetRange(newRangeID), res[1])
 
 	res, err = sender.LookupRangeDescriptorsForPartition(ctx, "foo")
 	require.NoError(t, err)
-	require.Equal(t, 2, len(res))
-	requireProtoEqual(t, s1.GetRange(5), res[0])
-	requireProtoEqual(t, s1.GetRange(6), res[1])
+	require.Equal(t, 1, len(res))
+	requireProtoEqual(t, s1.GetRange(3), res[0])
 
 	res, err = sender.LookupRangeDescriptorsForPartition(ctx, "bar")
 	require.NoError(t, err)
@@ -135,23 +124,12 @@ func TestFetchPartitionDescriptors(t *testing.T) {
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
 
 	// Set up two partitions
-	partitions := []disk.Partition{
-		{
-			ID:        "default",
-			NumRanges: 2,
-		},
-		{
-			ID:        "foo",
-			NumRanges: 1,
-		},
+	for _, id := range []string{"default", "foo"} {
+		sf.InitializeShardsForPartition(t, ctx, disk.Partition{ID: id}, s1)
 	}
 
-	for _, p := range partitions {
-		sf.InitializeShardsForPartition(t, ctx, p, s1)
-	}
-
-	// Wait for range leases (meta range + 2 + 1 = 4 ranges total)
-	for i := 1; i <= 4; i++ {
+	// Wait for range leases (the meta range and one range per partition)
+	for i := 1; i <= 3; i++ {
 		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 	}
 
@@ -163,13 +141,11 @@ func TestFetchPartitionDescriptors(t *testing.T) {
 
 	pd1 := partitionDescriptors[0]
 	require.Equal(t, "default", pd1.GetId())
-	require.Equal(t, int64(2), pd1.GetInitialNumRanges())
 	require.Equal(t, uint64(2), pd1.GetFirstRangeId())
 
 	pd2 := partitionDescriptors[1]
 	require.Equal(t, "foo", pd2.GetId())
-	require.Equal(t, int64(1), pd2.GetInitialNumRanges())
-	require.Equal(t, uint64(4), pd2.GetFirstRangeId())
+	require.Equal(t, uint64(3), pd2.GetFirstRangeId())
 }
 
 func TestSyncProposeIsIdempotentOnReplicaRetry(t *testing.T) {
@@ -372,7 +348,10 @@ func TestRunMultiKeyReturnsPartialResultsOnError(t *testing.T) {
 
 	stores := []*testutil.TestingStore{s1}
 	sf.InitializeShardsForMetaRange(t, ctx, stores...)
-	sf.InitializeShardsForPartition(t, ctx, disk.Partition{ID: "default", NumRanges: 2}, s1)
+	// Two partitions, for two ranges.
+	for _, id := range []string{"default", "foo"} {
+		sf.InitializeShardsForPartition(t, ctx, disk.Partition{ID: id}, s1)
+	}
 	for i := 1; i <= 3; i++ {
 		testutil.WaitForRangeLease(t, ctx, stores, uint64(i))
 	}
@@ -403,4 +382,50 @@ func TestRunMultiKeyReturnsPartialResultsOnError(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, status.IsInternalError(err), "expected Internal error, got: %s", err)
 	require.Equal(t, []string{"ok"}, rsps)
+}
+
+// If a range changes after the store accepts a batch, the replica rejects the
+// batch because of its header, and RunMultiKey retries.
+func TestRunMultiKeyRetriesOnStaleBatchHeader(t *testing.T) {
+	flags.Set(t, "cache.raft.enable_driver", false)
+	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
+	flags.Set(t, "cache.raft.zombie_node_scan_interval", 0)
+
+	sf := testutil.NewStoreFactory(t)
+	s1 := sf.NewStore(t, testutil.StoreOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+	stores := []*testutil.TestingStore{s1}
+	sf.StartShard(t, ctx, s1)
+	testutil.WaitForRangeLease(t, ctx, stores, 1)
+	testutil.WaitForRangeLease(t, ctx, stores, 2)
+
+	key := keys.MakeKey(constants.SystemPrefix, []byte("stale-header"))
+	rejected := false
+	rsps, err := s1.Sender().RunMultiKey(ctx, []*sender.KeyMeta[struct{}]{{Key: key}}, func(ctx context.Context, c rfspb.ApiClient, h *rfpb.Header, _ []*sender.KeyMeta[struct{}]) (uint64, error) {
+		// Use an old generation on the batch only. The store accepts the
+		// request, and the replica rejects the batch, as if the range changed
+		// in between.
+		batchHeader := h.CloneVT()
+		if !rejected {
+			batchHeader.Generation--
+		}
+		batch, err := rbuilder.NewBatchBuilder().SetHeader(batchHeader).Add(&rfpb.IncrementRequest{Key: key, Delta: 1}).ToProto()
+		if err != nil {
+			return 0, err
+		}
+		rsp, err := c.SyncPropose(ctx, &rfpb.SyncProposeRequest{Header: h, Batch: batch})
+		if err != nil {
+			if strings.Contains(err.Error(), constants.RangeNotCurrentMsg) {
+				rejected = true
+			}
+			return 0, err
+		}
+		incRsp, err := rbuilder.NewBatchResponseFromProto(rsp.GetBatch()).IncrementResponse(0)
+		return incRsp.GetValue(), err
+	})
+	require.NoError(t, err)
+	require.True(t, rejected)
+	// The rejected attempt didn't increment the value.
+	require.Equal(t, []uint64{1}, rsps)
 }

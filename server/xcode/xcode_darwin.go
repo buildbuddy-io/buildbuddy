@@ -12,6 +12,8 @@ import "C"
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -21,6 +23,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
@@ -47,6 +51,19 @@ type xcodeLocator struct {
 	// the client may target it via just the major version number, or a more
 	// specific version if desired.
 	versions map[string]*xcodeVersion
+
+	querySDKRoot func(developerDir, sdk string) (string, error)
+	sdkRoots     sync.Map // sdkRootKey -> *sdkRootEntry
+}
+
+type sdkRootKey struct {
+	developerDir string
+	sdk          string
+}
+
+type sdkRootEntry struct {
+	done chan struct{}
+	path string
 }
 
 type xcodeVersion struct {
@@ -71,7 +88,7 @@ type xcodePlist struct {
 }
 
 func NewXcodeLocator() *xcodeLocator {
-	xl := &xcodeLocator{}
+	xl := &xcodeLocator{querySDKRoot: xcrunSDKRoot}
 	xl.locate()
 	xl.verify()
 	return xl
@@ -101,7 +118,7 @@ func (x *xcodeLocator) Versions() []string {
 // Finds the Xcode that matches the given Xcode version.
 // Returns the developer directory for that Xcode and the SDK root for the given SDK.
 // An empty SDK selector returns only the developer directory.
-func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (string, string, error) {
+func (x *xcodeLocator) PathsForVersionAndSDK(ctx context.Context, xcodeVersion, sdk string, sdkRootOverridden bool) (string, string, error) {
 	if xcodeVersion == "" {
 		xcodeVersion = defaultXcodeVersion
 	}
@@ -119,12 +136,93 @@ func (x *xcodeLocator) PathsForVersionAndSDK(xcodeVersion string, sdk string) (s
 	if sdk == "" {
 		return xv.developerDirPath, "", nil
 	}
-	sdkPath, ok := xv.sdks[sdk]
+	discoveredPath, ok := xv.sdks[sdk]
 	if !ok {
 		return "", "", status.FailedPreconditionErrorf("SDK %s not available for Xcode %s. Available SDKs are %s", sdk, xcodeVersion, sdksString(xv.sdks))
 	}
-	sdkRoot := fmt.Sprintf("%s/%s", xv.developerDirPath, sdkPath)
+	if sdkRootOverridden {
+		return xv.developerDirPath, "", nil
+	}
+	sdkRoot, err := x.sdkRoot(ctx, xv.developerDirPath, sdk, filepath.Join(xv.developerDirPath, discoveredPath))
+	if err != nil {
+		return "", "", err
+	}
 	return xv.developerDirPath, sdkRoot, nil
+}
+
+func (x *xcodeLocator) sdkRoot(ctx context.Context, developerDir, sdk, discoveredPath string) (string, error) {
+	if ctx.Err() != nil {
+		return "", status.FromContextError(ctx)
+	}
+	key := sdkRootKey{developerDir: developerDir, sdk: sdk}
+	value, ok := x.sdkRoots.Load(key)
+	if !ok {
+		start := &sdkRootEntry{done: make(chan struct{})}
+		var loaded bool
+		value, loaded = x.sdkRoots.LoadOrStore(key, start)
+		if !loaded {
+			// A shared query has its own deadline; canceling one action
+			// should not cancel other actions waiting on the same lookup.
+			go x.queryAndCacheSDKRoot(start, key, discoveredPath)
+		}
+	}
+	entry := value.(*sdkRootEntry)
+	select {
+	case <-entry.done:
+		return entry.path, nil
+	case <-ctx.Done():
+		return "", status.FromContextError(ctx)
+	}
+}
+
+func (x *xcodeLocator) queryAndCacheSDKRoot(entry *sdkRootEntry, key sdkRootKey, discoveredPath string) {
+	defer close(entry.done)
+	path, err := x.querySDKRoot(key.developerDir, strings.ToLower(key.sdk))
+	if err == nil && (path == discoveredPath || sameSDKDirectory(path, discoveredPath)) {
+		entry.path = path
+		return
+	}
+	if err == nil {
+		err = fmt.Errorf("xcrun chose a different SDK at %q", path)
+	}
+	// Like SDK discovery, keep the result for the life of the executor.
+	// A failed spelling lookup must not reject an SDK that discovery found.
+	entry.path = discoveredPath
+	log.Warningf("Could not match xcrun path for SDK %q under %q; keeping %q: %s", key.sdk, key.developerDir, discoveredPath, err)
+}
+
+func sameSDKDirectory(a, b string) bool {
+	aInfo, err := os.Stat(a)
+	if err != nil || !aInfo.IsDir() {
+		return false
+	}
+	bInfo, err := os.Stat(b)
+	return err == nil && os.SameFile(aInfo, bInfo)
+}
+
+func xcrunSDKRoot(developerDir, sdk string) (string, error) {
+	// Bazel 8 and later query xcrun by platform name. Use the same lookup
+	// rather than assuming the discovered basename matches its spelling.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/xcrun", "--sdk", sdk, "--show-sdk-path")
+	cmd.Env = []string{"DEVELOPER_DIR=" + developerDir}
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", ctx.Err()
+		}
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return "", err
+	}
+	path := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("xcrun did not return an absolute SDK path")
+	}
+	return path, nil
 }
 
 // Locates all Xcode versions installed on the host machine.
