@@ -4060,3 +4060,114 @@ func TestPublishOperation_RBECacheWrite(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+func TestExecute_RBEOnlyKeyPlatformProperties(t *testing.T) {
+	prop := func(name, value string) *repb.Platform_Property {
+		return &repb.Platform_Property{Name: name, Value: value}
+	}
+	rbeOnly := []capability.Capability{capability.Capability_CAS_WRITE, capability.Capability_RBE_CACHE_WRITE}
+	for _, testCase := range []struct {
+		name            string
+		capabilities    []capability.Capability
+		platform        []*repb.Platform_Property
+		doNotCache      bool
+		headerOverrides []string
+		wantErr         string
+	}{
+		{
+			name:         "recycle-runner with read-write key is scheduled",
+			capabilities: []capability.Capability{capability.Capability_CACHE_WRITE},
+			platform:     []*repb.Platform_Property{prop("recycle-runner", "true")},
+			wantErr:      "",
+		},
+		{
+			name:         "recycle-runner with CAS-only key is scheduled",
+			capabilities: []capability.Capability{capability.Capability_CAS_WRITE},
+			platform:     []*repb.Platform_Property{prop("recycle-runner", "true")},
+			wantErr:      "",
+		},
+		{
+			name:         "recycle-runner with RBE-only key is rejected",
+			capabilities: rbeOnly,
+			platform:     []*repb.Platform_Property{prop("recycle-runner", "true")},
+			wantErr:      "runner recycling and persistent workers are not permitted",
+		},
+		{
+			name:         "dockerReuse with RBE-only key is rejected",
+			capabilities: rbeOnly,
+			platform:     []*repb.Platform_Property{prop("dockerReuse", "true")},
+			wantErr:      "runner recycling and persistent workers are not permitted",
+		},
+		{
+			name:         "persistent worker with RBE-only key is rejected",
+			capabilities: rbeOnly,
+			platform:     []*repb.Platform_Property{prop("persistentWorkerKey", "abc123")},
+			wantErr:      "runner recycling and persistent workers are not permitted",
+		},
+		{
+			name:         "recycle-runner on uncacheable action with RBE-only key is rejected",
+			capabilities: rbeOnly,
+			platform:     []*repb.Platform_Property{prop("recycle-runner", "true")},
+			doNotCache:   true,
+			wantErr:      "runner recycling and persistent workers are not permitted",
+		},
+		{
+			name:            "recycle-runner header on uncacheable action with RBE-only key is rejected",
+			capabilities:    rbeOnly,
+			doNotCache:      true,
+			headerOverrides: []string{"recycle-runner=true"},
+			wantErr:         "runner recycling and persistent workers are not permitted",
+		},
+		{
+			name:         "snapshot-key-override with RBE-only key is rejected",
+			capabilities: rbeOnly,
+			platform:     []*repb.Platform_Property{prop("snapshot-key-override", `{"snapshotId":"abc123"}`)},
+			wantErr:      `"snapshot-key-override" platform property is not permitted`,
+		},
+		{
+			name:         "persistent-volumes with RBE-only key is rejected",
+			capabilities: rbeOnly,
+			platform:     []*repb.Platform_Property{prop("persistent-volumes", "cache:/cache")},
+			wantErr:      `"persistent-volumes" platform property is not permitted`,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			env, conn, _ := setupEnv(t)
+			env.SetAuthenticator(testauth.NewTestAuthenticator(t, map[string]interfaces.UserInfo{
+				"key": apiKeyUser("AK1", testCase.capabilities...),
+			}))
+			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "key")
+			require.NoError(t, err)
+			action := &repb.Action{
+				Platform:   &repb.Platform{Properties: testCase.platform},
+				DoNotCache: testCase.doNotCache,
+			}
+			arn := uploadActionWithCommand(ctx, t, env, "", repb.DigestFunction_SHA256, action, &repb.Command{Arguments: []string{"test"}})
+			for _, override := range testCase.headerOverrides {
+				ctx = metadata.AppendToOutgoingContext(ctx, platform.OverrideHeader, override)
+			}
+
+			stream, err := repb.NewExecutionClient(conn).Execute(ctx, &repb.ExecuteRequest{
+				ActionDigest:   arn.GetDigest(),
+				DigestFunction: arn.GetDigestFunction(),
+			})
+			require.NoError(t, err)
+			_, err = stream.Recv()
+
+			scheduleReqs := env.GetSchedulerService().(*schedulerServerMock).getScheduleReqs()
+			if testCase.wantErr != "" {
+				require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDenied, got: %v", err)
+				require.Contains(t, err.Error(), testCase.wantErr)
+				require.Empty(t, scheduleReqs)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, scheduleReqs, 1)
+			task := &repb.ExecutionTask{}
+			err = proto.Unmarshal(scheduleReqs[0].GetSerializedTask(), task)
+			require.NoError(t, err)
+			recycling := platform.IsRecyclingEnabled(task)
+			require.True(t, recycling)
+		})
+	}
+}
