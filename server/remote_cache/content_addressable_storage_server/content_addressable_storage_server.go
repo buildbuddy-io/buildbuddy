@@ -1042,6 +1042,8 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 	// built, and writes it. p, if set, is resolved as soon as the entry is built.
 	buildEntry := func(pointer *digest.ResourceName, dirs []*capb.DirectoryWithDigest, refs []*rspb.ResourceName, pending []*pendingEntry, dirCount int64, p *pendingEntry) error {
 		entry, err := func() (*treeCacheEntry, error) {
+			// refs may share a backing array with the walk's results.
+			refs := slices.Clone(refs)
 			for _, dep := range pending {
 				select {
 				case <-dep.done:
