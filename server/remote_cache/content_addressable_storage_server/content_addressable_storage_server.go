@@ -731,7 +731,7 @@ func unmarshalTreeCache(data []byte) (*capb.TreeCache, int, error) {
 
 // readTreeCacheContents reads the entry and every entry it references. The
 // reference list is flat, so there is no recursion.
-func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Context, treeCacheRN *digest.ResourceName, ptr *capb.TreeCachePointer) ([]*capb.DirectoryWithDigest, int, error) {
+func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Context, treeCacheRN *digest.ResourceName, ptr *capb.TreeCachePointer) ([]*capb.DirectoryWithDigest, error) {
 	rns := append([]*rspb.ResourceName{treeCacheRN.ToProto()}, ptr.GetTreeCacheChildren()...)
 	var (
 		mu        sync.Mutex
@@ -753,21 +753,12 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return dirs, bytesRead, nil
-}
-
-type treeCacheHit struct {
-	// The entry's blob.
-	blob *digest.ResourceName
-	// Whether the entry is sent to the client as a subtree digest.
-	sendAsDigest bool
-	// The entry's directories. nil if they weren't read, which only happens
-	// when sendAsDigest is set.
-	dirs []*capb.DirectoryWithDigest
-	// The entry's pointer, for referencing it from an ancestor's entry.
-	ptr *capb.TreeCachePointer
+	metrics.TreeCacheBytesTransferred.With(prometheus.Labels{
+		metrics.TreeCacheOperation: "read",
+	}).Add(float64(bytesRead))
+	return dirs, nil
 }
 
 func worthSendingAsDigest(dirCount int) bool {
@@ -812,49 +803,11 @@ func (s *ContentAddressableStorageServer) readTreeCachePointer(ctx context.Conte
 	return treeCacheRN, ptr, nil
 }
 
-// Fetches a tree cache entry, returning a treeCacheHit if it (and all of its children) exist.
-// The contents are read only if the entry isn't sent as a digest.
-func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Context, level int, treeCachePointer *digest.ResourceName, digestAllowed, nearestReplicaOnly bool) (*treeCacheHit, error) {
-	levelLabel := fmt.Sprintf("%d", min(level, 12))
-	miss := func() (*treeCacheHit, error) {
-		metrics.TreeCacheLookupCount.With(prometheus.Labels{
-			metrics.TreeCacheLookupStatus: "miss",
-			metrics.TreeCacheLookupLevel:  levelLabel,
-		}).Inc()
-		return nil, status.NotFoundErrorf("tree-cache-not-found")
-	}
-
-	treeCacheRN, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer, nearestReplicaOnly)
-	if err != nil {
-		return miss()
-	}
-	hit := &treeCacheHit{
-		blob:         treeCacheRN,
-		sendAsDigest: digestAllowed && worthSendingAsDigest(int(ptr.GetDirCount())),
-		ptr:          ptr,
-	}
-	bytesRead := 0
-	contentsStatus := "skipped"
-	if !hit.sendAsDigest {
-		if hit.dirs, bytesRead, err = s.readTreeCacheContents(ctx, treeCacheRN, ptr); err != nil {
-			return miss()
-		}
-		contentsStatus = "read"
-	} else if err := s.checkTreeCacheBlobsExist(ctx, treeCacheRN, ptr); err != nil {
-		return miss()
-	}
-
-	metrics.TreeCacheHitContentsCount.With(prometheus.Labels{
-		metrics.TreeCacheContentsStatus: contentsStatus,
-	}).Inc()
+func recordTreeCacheLookup(level int, status string) {
 	metrics.TreeCacheLookupCount.With(prometheus.Labels{
-		metrics.TreeCacheLookupStatus: "hit",
-		metrics.TreeCacheLookupLevel:  levelLabel,
+		metrics.TreeCacheLookupStatus: status,
+		metrics.TreeCacheLookupLevel:  fmt.Sprintf("%d", min(level, 12)),
 	}).Inc()
-	metrics.TreeCacheBytesTransferred.With(prometheus.Labels{
-		metrics.TreeCacheOperation: "read",
-	}).Add(float64(bytesRead))
-	return hit, nil
 }
 
 // fetchDirectory returns dd's subdirectories, and for each whether it is named
@@ -1097,19 +1050,31 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 			if err != nil {
 				return nil, err
 			}
-			// The root is never sent as a digest.
-			digestAllowed := subtreesRequested && level > 0
-			if hit, err := s.lookupCachedTreeNode(ctx, level, treeCachePointer, digestAllowed, nearestReplicaOnly); err == nil {
+			// A hit is referenced from an ancestor's entry whether or not it is
+			// sent to the client as a digest. Any missing blob makes it a miss.
+			if blob, ptr, err := s.readTreeCachePointer(ctx, treeCachePointer, nearestReplicaOnly); err == nil {
 				result := &fetchResult{
-					mainDirectories: hit.dirs,
-					refs:            append([]*rspb.ResourceName{hit.blob.ToProto()}, hit.ptr.GetTreeCacheChildren()...),
-					refDirCount:     hit.ptr.GetDirCount(),
+					refs:        append([]*rspb.ResourceName{blob.ToProto()}, ptr.GetTreeCacheChildren()...),
+					refDirCount: ptr.GetDirCount(),
 				}
-				if hit.sendAsDigest {
-					result.cachedSubtrees = []*digest.ResourceName{hit.blob}
+				contentsStatus := "read"
+				// The root is never sent as a digest.
+				if subtreesRequested && level > 0 && worthSendingAsDigest(int(ptr.GetDirCount())) {
+					contentsStatus = "skipped"
+					result.cachedSubtrees = []*digest.ResourceName{blob}
+					err = s.checkTreeCacheBlobsExist(ctx, blob, ptr)
+				} else {
+					result.mainDirectories, err = s.readTreeCacheContents(ctx, blob, ptr)
 				}
-				return result, nil
+				if err == nil {
+					recordTreeCacheLookup(level, "hit")
+					metrics.TreeCacheHitContentsCount.With(prometheus.Labels{
+						metrics.TreeCacheContentsStatus: contentsStatus,
+					}).Inc()
+					return result, nil
+				}
 			}
+			recordTreeCacheLookup(level, "miss")
 			hash := treeCachePointer.GetDigest().GetHash()
 			key := make([]byte, 0, len(groupPrefix)+len(hash))
 			key = append(append(key, groupPrefix...), hash...)
