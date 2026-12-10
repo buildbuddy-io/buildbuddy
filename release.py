@@ -209,7 +209,7 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
         config = Config(**json.load(f))
     project = config.registry + '/' + config.repository
     tags = [tag for tag in config.tags if tag != 'latest']
-    if any(get_image(project, tag) for tag in tags):
+    if any(get_image(project, tag) == None for tag in tags):
         run_or_die(
             ' '.join(
                 [
