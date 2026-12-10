@@ -761,10 +761,10 @@ func (s *ContentAddressableStorageServer) readTreeCacheContents(ctx context.Cont
 type treeCacheHit struct {
 	// The entry's blob.
 	blob *digest.ResourceName
-	// Set only if the entry is sent to the client as a subtree digest.
-	subtree *digest.ResourceName
+	// Whether the entry is sent to the client as a subtree digest.
+	sendAsDigest bool
 	// The entry's directories. nil if they weren't read, which only happens
-	// when subtree is set.
+	// when sendAsDigest is set.
 	dirs []*capb.DirectoryWithDigest
 	// The entry's pointer, for referencing it from an ancestor's entry.
 	ptr *capb.TreeCachePointer
@@ -828,13 +828,14 @@ func (s *ContentAddressableStorageServer) lookupCachedTreeNode(ctx context.Conte
 	if err != nil {
 		return miss()
 	}
-	hit := &treeCacheHit{blob: treeCacheRN, ptr: ptr}
-	if digestAllowed && worthSendingAsDigest(int(ptr.GetDirCount())) {
-		hit.subtree = treeCacheRN
+	hit := &treeCacheHit{
+		blob:         treeCacheRN,
+		sendAsDigest: digestAllowed && worthSendingAsDigest(int(ptr.GetDirCount())),
+		ptr:          ptr,
 	}
 	bytesRead := 0
 	contentsStatus := "skipped"
-	if hit.subtree == nil {
+	if !hit.sendAsDigest {
 		if hit.dirs, bytesRead, err = s.readTreeCacheContents(ctx, treeCacheRN, ptr); err != nil {
 			return miss()
 		}
@@ -1104,8 +1105,8 @@ func (s *ContentAddressableStorageServer) GetTree(req *repb.GetTreeRequest, stre
 					refs:            append([]*rspb.ResourceName{hit.blob.ToProto()}, hit.ptr.GetTreeCacheChildren()...),
 					refDirCount:     hit.ptr.GetDirCount(),
 				}
-				if hit.subtree != nil {
-					result.cachedSubtrees = []*digest.ResourceName{hit.subtree}
+				if hit.sendAsDigest {
+					result.cachedSubtrees = []*digest.ResourceName{hit.blob}
 				}
 				return result, nil
 			}
