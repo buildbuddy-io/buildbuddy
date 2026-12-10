@@ -50,10 +50,18 @@ var (
 	// Tests lower this to exercise multi-batch restores.
 	snapshotBatchSizeBytes = 1 * gb
 
-	// Test hooks. All are nil outside tests.
-	saveSnapshotHook    atomic.Pointer[func(nhid string, rangeID, replicaID uint64, quit <-chan struct{})]
+	// Test hooks follow. All are nil outside tests. Tests set and restore them
+	// while replicas are running, so they're atomic.
+
+	// saveSnapshotHook runs before SaveSnapshot writes anything. See
+	// TestingSetSaveSnapshotHook.
+	saveSnapshotHook atomic.Pointer[SaveSnapshotHook]
+	// recoverSnapshotHook runs at each RecoverSnapshotStage of
+	// RecoverFromSnapshot. See TestingSetRecoverSnapshotHook.
 	recoverSnapshotHook atomic.Pointer[RecoverSnapshotHook]
-	postCommitHookAllow atomic.Pointer[func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool]
+	// postCommitHookAllow decides whether singleUpdate runs each post-commit
+	// hook. See TestingSetPostCommitHookFilter.
+	postCommitHookAllow atomic.Pointer[PostCommitHookFilter]
 
 	// Estimated disk usage will be re-computed when more than this many
 	// state machine updates have happened since the last check.
@@ -2428,10 +2436,11 @@ func (sm *Replica) SaveSnapshot(preparedSnap any, w io.Writer, quit <-chan struc
 
 	if hook := saveSnapshotHook.Load(); hook != nil {
 		(*hook)(sm.NHID, sm.rangeID, sm.replicaID, quit)
-		select {
-		case <-quit:
+		// The hook can return because the node stopped while it blocked. Don't
+		// send a snapshot then. Without a hook, SaveSnapshot ignores quit, as
+		// before the hooks were added.
+		if stopped(quit) {
 			return dbsm.ErrSnapshotStopped
-		default:
 		}
 	}
 
@@ -2514,12 +2523,27 @@ func TestingSetSnapshotBatchSizeBytes(n int) int {
 	return prev
 }
 
+// stopped reports whether quit, the channel Dragonboat closes when the node
+// stops, is closed.
+func stopped(quit <-chan struct{}) bool {
+	select {
+	case <-quit:
+		return true
+	default:
+		return false
+	}
+}
+
+// SaveSnapshotHook is called by SaveSnapshot. quit is closed when the node
+// stops.
+type SaveSnapshotHook func(nhid string, rangeID, replicaID uint64, quit <-chan struct{})
+
 // TestingSetSaveSnapshotHook sets a function that SaveSnapshot calls after the
 // snapshot is prepared and before anything is written. Blocking in the
 // function delays the snapshot's delivery. The function should return when
 // quit is closed; SaveSnapshot then stops. It returns a function that restores
 // the previous hook.
-func TestingSetSaveSnapshotHook(fn func(nhid string, rangeID, replicaID uint64, quit <-chan struct{})) func() {
+func TestingSetSaveSnapshotHook(fn SaveSnapshotHook) func() {
 	prev := saveSnapshotHook.Swap(&fn)
 	return func() { saveSnapshotHook.Store(prev) }
 }
@@ -2541,7 +2565,8 @@ const (
 	RecoverSnapshotBatchFlushed
 )
 
-// RecoverSnapshotHook is called at each stage of RecoverFromSnapshot.
+// RecoverSnapshotHook is called at each stage of RecoverFromSnapshot. quit is
+// closed when the node stops.
 type RecoverSnapshotHook func(stage RecoverSnapshotStage, nhid string, rangeID, replicaID uint64, quit <-chan struct{})
 
 // runRecoverSnapshotHook runs the test hook, if any. It returns an error if the
@@ -2552,12 +2577,12 @@ func (sm *Replica) runRecoverSnapshotHook(stage RecoverSnapshotStage, quit <-cha
 		return nil
 	}
 	(*hook)(stage, sm.NHID, sm.rangeID, sm.replicaID, quit)
-	select {
-	case <-quit:
+	// The hook can return because the node stopped while it blocked. Without a
+	// hook, recovery ignores quit, as before the hooks were added.
+	if stopped(quit) {
 		return dbsm.ErrSnapshotStopped
-	default:
-		return nil
 	}
+	return nil
 }
 
 // TestingSetRecoverSnapshotHook sets a function that RecoverFromSnapshot calls
@@ -2569,11 +2594,15 @@ func TestingSetRecoverSnapshotHook(fn RecoverSnapshotHook) func() {
 	return func() { recoverSnapshotHook.Store(prev) }
 }
 
+// PostCommitHookFilter reports whether the replica of rangeID on nhid runs
+// hook.
+type PostCommitHookFilter func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool
+
 // TestingSetPostCommitHookFilter sets a function that decides whether a
 // replica runs a post-commit hook. Skipping a hook models a node that crashed
 // after applying the entry but before running its hooks. It returns a function
 // that restores the previous filter.
-func TestingSetPostCommitHookFilter(allow func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool) func() {
+func TestingSetPostCommitHookFilter(allow PostCommitHookFilter) func() {
 	prev := postCommitHookAllow.Swap(&allow)
 	return func() { postCommitHookAllow.Store(prev) }
 }
