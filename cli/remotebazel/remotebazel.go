@@ -1269,11 +1269,22 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 	for {
 		inRsp, executeResponse, latestErr = attemptRun(ctx, bbClient, execClient, req)
 
-		if latestErr != nil && isUnrecoverableRunError(latestErr) {
-			return 1, nil
+		// Handle known error conditions.
+		if latestErr != nil {
+			if error_util.IsSnapshotNotFoundError(latestErr) {
+				log.Warnf("The requested snapshot was not found. It may have expired from the cache. Aborting...")
+				return 1, nil
+			} else if error_util.IsRequestedExecutorNotFoundError(latestErr) {
+				log.Warnf("The requested executor ID was not found. The executor may have been killed. Aborting...")
+				return 1, nil
+			}
 		}
 
-		if !isTransientRunError(ctx, latestErr) {
+		if latestErr == nil ||
+			!rexec.Retryable(latestErr) ||
+			status.IsPermissionDeniedError(latestErr) ||
+			status.IsDeadlineExceededError(latestErr) ||
+			ctx.Err() != nil {
 			retry = false
 		}
 
@@ -1284,9 +1295,11 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 		log.Warnf("Remote run failed due to a transient error. Retrying: %s", latestErr)
 		retryCount++
 	}
-	if len(inRsp.GetInvocation()) > 0 {
-		if err := writeInvocationIDFile(inRsp.GetInvocation()[0].GetInvocationId()); err != nil {
-			log.Warnf("%s", err)
+	if *invocationIDFile != "" && len(inRsp.GetInvocation()) > 0 && inRsp.GetInvocation()[0].GetInvocationId() != "" {
+		if err := os.WriteFile(*invocationIDFile, []byte(inRsp.GetInvocation()[0].GetInvocationId()), 0644); err != nil {
+			log.Warnf("Failed to write invocation_id_file: %s", err)
+		} else {
+			log.Debugf("Wrote invocation ID to %q", *invocationIDFile)
 		}
 	}
 
@@ -1416,41 +1429,6 @@ func parseWaitUntil(value string) (rnpb.WaitCondition, error) {
 	return rnpb.WaitCondition_UNKNOWN_CONDITION, status.InvalidArgumentErrorf("invalid --wait_until %q: want queued or completed", value)
 }
 
-// isUnrecoverableRunError logs a message and reports true for run errors that
-// retrying can't fix.
-func isUnrecoverableRunError(err error) bool {
-	if error_util.IsSnapshotNotFoundError(err) {
-		log.Warnf("The requested snapshot was not found. It may have expired from the cache. Aborting...")
-		return true
-	}
-	if error_util.IsRequestedExecutorNotFoundError(err) {
-		log.Warnf("The requested executor ID was not found. The executor may have been killed. Aborting...")
-		return true
-	}
-	return false
-}
-
-// isTransientRunError reports whether a failed remote run attempt may be
-// retried.
-func isTransientRunError(ctx context.Context, err error) bool {
-	return err != nil &&
-		rexec.Retryable(err) &&
-		!status.IsPermissionDeniedError(err) &&
-		!status.IsDeadlineExceededError(err) &&
-		ctx.Err() == nil
-}
-
-func writeInvocationIDFile(iid string) error {
-	if *invocationIDFile == "" || iid == "" {
-		return nil
-	}
-	if err := os.WriteFile(*invocationIDFile, []byte(iid), 0644); err != nil {
-		return fmt.Errorf("failed to write invocation_id_file: %w", err)
-	}
-	log.Debugf("Wrote invocation ID to %q", *invocationIDFile)
-	return nil
-}
-
 // startRunWithoutWaiting starts the remote run and returns once the server
 // has queued it. It prints the invocation ID to stdout, and doesn't stream
 // logs, wait for the result, fetch outputs or cancel the run when bb exits.
@@ -1460,17 +1438,29 @@ func startRunWithoutWaiting(ctx context.Context, bbClient bbspb.BuildBuddyServic
 		rsp, err := bbClient.Run(ctx, req)
 		if err == nil {
 			iid := rsp.GetInvocationId()
-			if err := writeInvocationIDFile(iid); err != nil {
-				return 1, err
+			if *invocationIDFile != "" {
+				if err := os.WriteFile(*invocationIDFile, []byte(iid), 0644); err != nil {
+					return 1, fmt.Errorf("write invocation_id_file: %w", err)
+				}
 			}
 			log.Printf("Remote run queued. Invocation ID:")
 			fmt.Println(iid)
 			return 0, nil
 		}
-		if isUnrecoverableRunError(err) {
+		// Same error handling as the retry loop in Run.
+		if error_util.IsSnapshotNotFoundError(err) {
+			log.Warnf("The requested snapshot was not found. It may have expired from the cache. Aborting...")
+			return 1, nil
+		} else if error_util.IsRequestedExecutorNotFoundError(err) {
+			log.Warnf("The requested executor ID was not found. The executor may have been killed. Aborting...")
 			return 1, nil
 		}
-		if *disableRetry || retryCount >= maxRetries || !isTransientRunError(ctx, err) {
+		if *disableRetry ||
+			retryCount >= maxRetries ||
+			!rexec.Retryable(err) ||
+			status.IsPermissionDeniedError(err) ||
+			status.IsDeadlineExceededError(err) ||
+			ctx.Err() != nil {
 			return 1, status.WrapError(err, "start remote run")
 		}
 		log.Warnf("Starting the remote run failed due to a transient error. Retrying: %s", err)
