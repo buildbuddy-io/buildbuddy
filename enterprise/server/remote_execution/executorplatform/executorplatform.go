@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_env"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -23,6 +24,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/usageutil"
 
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 )
 
@@ -302,6 +304,9 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 	// The persistent volumes experiment takes precedence over the
 	// persistent-volumes platform property.
 	if value := execution_experiments.PersistentVolumes.Get(ctx); value != "" {
+		if u, err := auth.UserFromTrustedJWT(ctx); err == nil && !u.HasCapability(cappb.Capability_CACHE_WRITE) && u.HasCapability(cappb.Capability_RBE_CACHE_WRITE) {
+			return status.PermissionDeniedErrorf("the %s experiment is not permitted with an RBE-only API key", execution_experiments.PersistentVolumes.Name())
+		}
 		var values []string
 		for v := range strings.SplitSeq(value, ",") {
 			if v := strings.TrimSpace(v); v != "" {

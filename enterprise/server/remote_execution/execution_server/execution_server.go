@@ -102,6 +102,8 @@ var (
 
 	enableWorkflowsQuota = expflag.Bool("remote_execution.enable_workflows_quota", false, "If true, enforce workflow quotas (such as snapshot saves) even if quota management is globally disabled.")
 
+	restrictRBEOnlyKeys = expflag.Bool("remote_execution.restrict_rbe_only_keys", true, "If true, reject tasks from RBE-only API keys that request behavior that can persist across actions, such as runner recycling or persistent volumes.")
+
 	teeInstanceNamePrefix = flag.String("remote_execution.tee_instance_name_prefix", "", "Instance name prefix used to identify tee'ed actions", flag.Internal)
 )
 
@@ -893,6 +895,23 @@ func validateRunnerSize(ctx context.Context, size *scpb.TaskSize, experimentOpts
 	return nil
 }
 
+// validateRBEOnlyKeyTask rejects tasks that share state with other tasks.
+// RBE-only keys help ensure that action results are a function of the action
+// digest (and not any other state), and these properties run counter to that
+// goal.
+func validateRBEOnlyKeyTask(props *platform.Properties) error {
+	if props.RecycleRunner {
+		return status.PermissionDeniedError("runner recycling and persistent workers are not permitted with an RBE-only API key")
+	}
+	if props.OverrideSnapshotKey != nil {
+		return status.PermissionDeniedErrorf("the %q platform property is not permitted with an RBE-only API key", platform.SnapshotKeyOverridePropertyName)
+	}
+	if len(props.PersistentVolumes) > 0 {
+		return status.PermissionDeniedErrorf("the %q platform property is not permitted with an RBE-only API key", platform.PersistentVolumesPropertyName)
+	}
+	return nil
+}
+
 func (s *ExecutionServer) Dispatch(ctx context.Context, req *repb.ExecuteRequest, action *repb.Action, executionID string) error {
 	pool, err := s.dispatch(ctx, req, action, executionID, &dispatchOpts{recordActionMergingState: true})
 	if err == nil && pool.IsShared && pool.Name == "" {
@@ -969,10 +988,14 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	if err != nil {
 		return nil, err
 	}
-	if len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
-		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) && !rbeOnlyAPIKeyPlatformOverridesAllowed(overrides) {
-			return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
-		}
+	rbeOnlyKey := false
+	if c, err := claims.ClaimsFromContext(ctx); err == nil {
+		rbeOnlyKey = !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE)
+	}
+	if rbeOnlyKey && !action.GetDoNotCache() && !opts.teedRequest && !rbeOnlyAPIKeyPlatformOverridesAllowed(overrides) {
+		// Overrides are not part of the action digest, and RBE keys are only
+		// safe if the output is deterministically computed from inputs.
+		return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
 	}
 	executionTask.PlatformOverrides = &repb.Platform{
 		Properties: overrides,
@@ -987,6 +1010,11 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	props, err := platform.ParseProperties(executionTask)
 	if err != nil {
 		return nil, err
+	}
+	if rbeOnlyKey && restrictRBEOnlyKeys.Get(ctx) {
+		if err := validateRBEOnlyKeyTask(props); err != nil {
+			return nil, err
+		}
 	}
 
 	pool, err := scheduler.GetPoolInfo(ctx, props.OS, props.Arch, props.Pool, props.OriginalPool, props.WorkflowID, props.PoolType)
