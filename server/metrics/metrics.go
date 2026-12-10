@@ -308,9 +308,6 @@ const (
 	// skipped/read
 	TreeCacheContentsStatus = "status"
 
-	// The TreeCache split lookup status: hit/miss/failure
-	TreeCacheSplitLookupStatus = "status"
-
 	// Why GetTree's seen filter rotated: time/full
 	TreeCacheSeenFilterRotationReason = "reason"
 
@@ -1340,22 +1337,6 @@ var (
 		Help:      "Total number of TreeCache hits, by whether their contents were read.",
 	}, []string{
 		TreeCacheContentsStatus,
-	})
-
-	TreeCacheSplitLookupCount = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: bbNamespace,
-		Subsystem: "remote_cache",
-		Name:      "tree_cache_split_lookup_count",
-		Help:      "Total number of TreeCache split lookups.",
-	}, []string{
-		TreeCacheSplitLookupStatus,
-	})
-
-	TreeCacheSplitWriteCount = promauto.NewCounter(prometheus.CounterOpts{
-		Namespace: bbNamespace,
-		Subsystem: "remote_cache",
-		Name:      "tree_cache_split_write_count",
-		Help:      "Total number of splits written to TreeCache.",
 	})
 
 	TreeCacheSeenFilterRotationCount = promauto.NewCounterVec(prometheus.CounterOpts{
