@@ -886,7 +886,7 @@ func run() error {
 	}
 	buildEventReporter.PublishFinishedEvent(result.exitCode, result.exitCodeName)
 
-	ws.prepareRunnerForNextInvocation(ctx, taskWorkspaceDir)
+	ws.prepareRunnerForNextInvocation(ctx, taskWorkspaceDir, ws.reclaimDiskSpace)
 
 	// Print an empty line to display the end time of the workflow
 	ws.log.Printf("\n%sRemote run completed at %s%s", ansiGray, formatNowUTC(), ansiReset)
@@ -903,7 +903,7 @@ func run() error {
 // Prepares the runner for the next invocation to be executed. This is intended
 // to be called after the current invocation has completed, to avoid blocking
 // the invocation status from being reported.
-func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWorkspaceDir string) {
+func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWorkspaceDir string, reclaimDiskSpace func(context.Context) error) {
 	//If we don't run our automatic GitHub setup, we can't guarantee the user
 	// cloned a git repo or that it's at the path we expect. These git cleanup
 	// and bazel checks will likely fail, so skip them. The user should run
@@ -918,18 +918,18 @@ func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWor
 
 	// After the invocation is complete, ensure that the bazel lock is not
 	// still held. If it is, avoid recycling.
-	lockErr := ws.checkBazelWorkspaceLock(ctx)
-	if lockErr != nil {
-		log.Printf("WARNING: command 'bazel --noblock_for_lock info workspace' failed: %s", lockErr)
+	if err := ws.checkBazelWorkspaceLock(ctx); err != nil {
+		log.Printf("WARNING: command 'bazel --noblock_for_lock info workspace' failed: %s", err)
 		log.Printf("WARNING: bazel workspace lock check failed. Runner will not be recycled")
 		marker := filepath.Join(taskWorkspaceDir, ".BUILDBUDDY_DO_NOT_RECYCLE")
 		if err := os.WriteFile(marker, nil, 0644); err != nil {
 			log.Printf("ERROR: failed to create %s: %s", marker, err)
 		}
+		return
 	}
 
 	// Try Git cleanup, then print diagnostics if disk usage is still high.
-	if err := ws.reclaimDiskSpace(ctx, lockErr == nil); err != nil {
+	if err := reclaimDiskSpace(ctx); err != nil {
 		log.Printf("WARNING: failed to reclaim disk space: %s", err)
 	}
 }
@@ -3244,11 +3244,10 @@ func cacheStartupOptions(bazelCmd []string, rootDir string) error {
 }
 
 // Attempts to free up disk space.
-func (ws *workspace) reclaimDiskSpace(ctx context.Context, recycle bool) error {
-	if recycle {
-		if err := ws.runGitMaintenance(ctx); err != nil {
-			ws.log.Printf("WARNING: git maintenance failed: %s", err)
-		}
+func (ws *workspace) reclaimDiskSpace(ctx context.Context) error {
+	// We should be in the git repo root at this point - run git gc.
+	if err := ws.runGitMaintenance(ctx); err != nil {
+		ws.log.Printf("WARNING: git maintenance failed: %s", err)
 	}
 
 	// TODO: attempt to clean up old bazel cache objects?
