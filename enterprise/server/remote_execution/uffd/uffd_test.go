@@ -3,13 +3,20 @@ package uffd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
@@ -660,4 +667,388 @@ func TestWaitReady(t *testing.T) {
 		h := &Handler{readyChan: make(chan struct{}), handleDoneChan: make(chan struct{})}
 		require.ErrorIs(t, h.WaitReady(ctx), context.Canceled)
 	})
+}
+
+func TestCopyDataFromMemorySnapshot_FaultPageFirst(t *testing.T) {
+	pageSize := uintptr(os.Getpagesize())
+	chunkSize := int64(copyWindowBytes)
+	store, err := copy_on_write.NewCOWStore(t.Context(), nil, "test", nil, copy_on_write.COWOptions{
+		ChunkSizeBytes:   chunkSize,
+		TotalSizeBytes:   chunkSize,
+		DataDir:          t.TempDir(),
+		MaxMmappedChunks: 2,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	_, err = store.WriteAt([]byte{1}, 0)
+	require.NoError(t, err)
+
+	chunkAddr, _, release, err := store.AcquireUFFDChunk(0)
+	require.NoError(t, err)
+	release()
+
+	baseAddr := uintptr(0x40000000)
+	mapping := &GuestRegionUFFDMapping{BaseHostVirtAddr: baseAddr, Size: uintptr(chunkSize)}
+	faultAddr := baseAddr + 10*pageSize
+
+	type copyCall struct{ dst, srcOff, length uint64 }
+	recordCalls := func(t *testing.T, m *GuestRegionUFFDMapping, addr uintptr) []copyCall {
+		t.Helper()
+		var calls []copyCall
+		h := newTestHandler(&fakeResolver{
+			onCopy: func(uffd uintptr, c *uffdioCopy) syscall.Errno {
+				calls = append(calls, copyCall{c.Dst, c.Src - uint64(chunkAddr), c.Len})
+				c.Copy = int64(c.Len)
+				return 0
+			},
+		})
+		require.NoError(t, h.copyDataFromMemorySnapshot(0 /*=uffd*/, store, m, addr))
+		return calls
+	}
+
+	t.Run("copies fault page then suffix then prefix", func(t *testing.T) {
+		require.Equal(t, []copyCall{
+			{uint64(faultAddr), uint64(10 * pageSize), uint64(pageSize)},
+			{uint64(faultAddr + pageSize), uint64(11 * pageSize), uint64(uintptr(chunkSize) - 11*pageSize)},
+			{uint64(baseAddr), 0, uint64(10 * pageSize)},
+		}, recordCalls(t, mapping, faultAddr))
+	})
+
+	t.Run("clamped to mapping start and end", func(t *testing.T) {
+		clamped := &GuestRegionUFFDMapping{
+			BaseHostVirtAddr: baseAddr,
+			Size:             16 * pageSize,
+			Offset:           4 * pageSize,
+		}
+		require.Equal(t, []copyCall{
+			{uint64(baseAddr + 6*pageSize), uint64(10 * pageSize), uint64(pageSize)},
+			{uint64(baseAddr + 7*pageSize), uint64(11 * pageSize), uint64(9 * pageSize)},
+			{uint64(baseAddr), uint64(4 * pageSize), uint64(6 * pageSize)},
+		}, recordCalls(t, clamped, baseAddr+6*pageSize))
+	})
+
+	t.Run("first and last page of window", func(t *testing.T) {
+		require.Equal(t, []copyCall{
+			{uint64(baseAddr), 0, uint64(pageSize)},
+			{uint64(baseAddr + pageSize), uint64(pageSize), uint64(uintptr(chunkSize) - pageSize)},
+		}, recordCalls(t, mapping, baseAddr))
+
+		lastAddr := baseAddr + uintptr(chunkSize) - pageSize
+		require.Equal(t, []copyCall{
+			{uint64(lastAddr), uint64(uintptr(chunkSize) - pageSize), uint64(pageSize)},
+			{uint64(baseAddr), 0, uint64(uintptr(chunkSize) - pageSize)},
+		}, recordCalls(t, mapping, lastAddr))
+	})
+
+	t.Run("EEXIST on fault page skips rest of window", func(t *testing.T) {
+		copyCalls := 0
+		h := newTestHandler(&fakeResolver{
+			onCopy: func(uffd uintptr, c *uffdioCopy) syscall.Errno {
+				copyCalls++
+				c.Copy = -int64(unix.EEXIST)
+				return unix.EEXIST
+			},
+		})
+		require.NoError(t, h.copyDataFromMemorySnapshot(0 /*=uffd*/, store, mapping, faultAddr))
+		require.Equal(t, 1, copyCalls)
+	})
+
+	t.Run("EAGAIN on fault page returns EAGAIN", func(t *testing.T) {
+		h := newTestHandler(&fakeResolver{
+			onCopy: func(uffd uintptr, c *uffdioCopy) syscall.Errno {
+				c.Copy = -int64(unix.EAGAIN)
+				return unix.EAGAIN
+			},
+		})
+		require.ErrorIs(t, h.copyDataFromMemorySnapshot(0 /*=uffd*/, store, mapping, faultAddr), unix.EAGAIN)
+	})
+
+	t.Run("EAGAIN on suffix stops prefetching without error", func(t *testing.T) {
+		copyCalls := 0
+		h := newTestHandler(&fakeResolver{
+			onCopy: func(uffd uintptr, c *uffdioCopy) syscall.Errno {
+				copyCalls++
+				if copyCalls == 1 {
+					c.Copy = int64(c.Len)
+					return 0
+				}
+				c.Copy = -int64(unix.EAGAIN)
+				return unix.EAGAIN
+			},
+		})
+		require.NoError(t, h.copyDataFromMemorySnapshot(0 /*=uffd*/, store, mapping, faultAddr))
+		require.Equal(t, 2, copyCalls)
+	})
+}
+
+func TestReadEvents_Batched(t *testing.T) {
+	var fds [2]int
+	require.NoError(t, unix.Pipe2(fds[:], unix.O_NONBLOCK|unix.O_CLOEXEC))
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	makeMsg := func(ev uint8, addr uint64) UffdMsg {
+		var m UffdMsg
+		*(*uint8)(unsafe.Pointer(&m.event)) = ev
+		if ev == 0x12 { // UFFD_EVENT_PAGEFAULT
+			*(*Pagefault)(unsafe.Pointer(&m.arg[0])) = Pagefault{Address: addr}
+		} else { // UFFD_EVENT_REMOVE (0x15)
+			*(*Remove)(unsafe.Pointer(&m.arg[0])) = Remove{Start: addr, End: addr + 4096}
+		}
+		return m
+	}
+
+	msgs := []UffdMsg{
+		makeMsg(0x12, 0x1000),
+		makeMsg(0x15, 0x2000),
+		makeMsg(0x12, 0x3000),
+	}
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(&msgs[0])), len(msgs)*int(unsafe.Sizeof(UffdMsg{})))
+	n, err := unix.Write(fds[1], raw)
+	require.NoError(t, err)
+	require.Equal(t, len(raw), n)
+
+	// Buffer smaller than total messages exercises draining across multiple reads.
+	var buf [2]UffdMsg
+	events, err := readEvents(uintptr(fds[0]), buf[:], nil)
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	require.NotNil(t, events[0].pagefault)
+	require.Equal(t, uint64(0x1000), events[0].pagefault.Address)
+	require.NotNil(t, events[1].remove)
+	require.Equal(t, uint64(0x2000), events[1].remove.Start)
+	require.NotNil(t, events[2].pagefault)
+	require.Equal(t, uint64(0x3000), events[2].pagefault.Address)
+}
+
+func BenchmarkUFFDHandler(b *testing.B) {
+	probeFD, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC|unix.O_NONBLOCK, 0, 0)
+	if errno == unix.EPERM || errno == unix.ENOSYS {
+		b.Skipf("userfaultfd unavailable: %s", errno)
+	}
+	require.Zero(b, errno)
+	unix.Close(int(probeFD))
+
+	const regionSize = 64 << 20
+	pageSize := os.Getpagesize()
+	chunkSize := int64(1000 * pageSize)
+	store, err := copy_on_write.NewCOWStore(b.Context(), nil, "bench", nil, copy_on_write.COWOptions{
+		ChunkSizeBytes:   chunkSize,
+		TotalSizeBytes:   regionSize,
+		DataDir:          b.TempDir(),
+		MaxMmappedChunks: 32,
+	})
+	require.NoError(b, err)
+	b.Cleanup(func() { require.NoError(b, store.Close()) })
+	for off := int64(0); off < regionSize; off += chunkSize {
+		_, err := store.WriteAt([]byte{byte(off/chunkSize) + 1}, off)
+		require.NoError(b, err)
+	}
+
+	busyWork := func(d time.Duration) {
+		deadline := time.Now().Add(d)
+		for time.Now().Before(deadline) {
+		}
+	}
+
+	runBench := func(b *testing.B, thp bool, fn func(dst []byte, faultNanos *atomic.Int64, faultCount *atomic.Int64)) {
+		var totalFaultNanos, totalFaults atomic.Int64
+		sockDir, err := os.MkdirTemp("/tmp", "uffd-*")
+		require.NoError(b, err)
+		b.Cleanup(func() { os.RemoveAll(sockDir) })
+		runOnce := func(measure bool) {
+			b.StopTimer()
+			dst, err := unix.Mmap(-1, 0, regionSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+			require.NoError(b, err)
+			if thp {
+				require.NoError(b, unix.Madvise(dst, unix.MADV_HUGEPAGE))
+			}
+			fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC|unix.O_NONBLOCK, 0, 0)
+			require.Zero(b, errno)
+			api := struct{ API, Features, Ioctls uint64 }{API: 0xAA}
+			_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, 0xc018aa3f, uintptr(unsafe.Pointer(&api)))
+			require.Zero(b, errno)
+			addr := uintptr(unsafe.Pointer(&dst[0]))
+			reg := struct{ Start, Len, Mode, Ioctls uint64 }{Start: uint64(addr), Len: regionSize, Mode: 1}
+			_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, 0xc020aa00, uintptr(unsafe.Pointer(&reg)))
+			require.Zero(b, errno)
+
+			h, err := NewHandler(nil, thp)
+			require.NoError(b, err)
+			sockPath := filepath.Join(sockDir, "uffd.sock")
+			_ = os.Remove(sockPath)
+			require.NoError(b, h.Start(b.Context(), sockPath, store))
+
+			conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+			require.NoError(b, err)
+			mappingsJSON, err := json.Marshal([]GuestRegionUFFDMapping{{BaseHostVirtAddr: addr, Size: regionSize, Offset: 0}})
+			require.NoError(b, err)
+			_, _, err = conn.WriteMsgUnix(mappingsJSON, syscall.UnixRights(int(fd)), nil)
+			require.NoError(b, err)
+			require.NoError(b, conn.Close())
+			require.NoError(b, unix.Close(int(fd)))
+			require.NoError(b, h.WaitReady(b.Context()))
+
+			var iterNanos, iterCount atomic.Int64
+			b.StartTimer()
+			fn(dst, &iterNanos, &iterCount)
+			b.StopTimer()
+			if measure {
+				totalFaultNanos.Add(iterNanos.Load())
+				totalFaults.Add(iterCount.Load())
+			}
+			require.NoError(b, h.Stop())
+			require.NoError(b, unix.Munmap(dst))
+			b.StartTimer()
+		}
+
+		runOnce(false) // warmup
+		for b.Loop() {
+			runOnce(true)
+		}
+		if faults := totalFaults.Load(); faults > 0 {
+			b.ReportMetric(float64(totalFaultNanos.Load())/float64(faults)/1e3, "fault-us/fault")
+		}
+	}
+
+	numWindows := regionSize / copyWindowBytes
+	var sink atomic.Uint32
+
+	b.Run("sequential_64MiB", func(b *testing.B) {
+		runBench(b, false, func(dst []byte, _, _ *atomic.Int64) {
+			var sum byte
+			for off := 0; off < regionSize; off += pageSize {
+				sum += dst[off]
+			}
+			sink.Add(uint32(sum))
+		})
+	})
+
+	b.Run("sparse_mid_window_30us_work", func(b *testing.B) {
+		runBench(b, false, func(dst []byte, faultNanos, faultCount *atomic.Int64) {
+			var sum byte
+			midOff := copyWindowBytes / 2
+			for w := range numWindows {
+				off := w*copyWindowBytes + midOff
+				t0 := time.Now()
+				sum += dst[off]
+				faultNanos.Add(time.Since(t0).Nanoseconds())
+				faultCount.Add(1)
+				busyWork(30 * time.Microsecond)
+			}
+			sink.Add(uint32(sum))
+		})
+	})
+
+	b.Run("4threads_same_windows", func(b *testing.B) {
+		if runtime.GOMAXPROCS(0) <= 4 {
+			b.Skip("need >4 CPUs so faulting goroutines don't starve the UFFD handler")
+		}
+		runBench(b, false, func(dst []byte, faultNanos, faultCount *atomic.Int64) {
+			var wg sync.WaitGroup
+			for tid := range 4 {
+				wg.Add(1)
+				go func(tid int) {
+					defer wg.Done()
+					var sum byte
+					inWindowOff := tid * (copyWindowBytes / 4)
+					for w := range numWindows {
+						off := w*copyWindowBytes + inWindowOff
+						t0 := time.Now()
+						sum += dst[off]
+						faultNanos.Add(time.Since(t0).Nanoseconds())
+						faultCount.Add(1)
+					}
+					sink.Add(uint32(sum))
+				}(tid)
+			}
+			wg.Wait()
+		})
+	})
+
+	b.Run("4threads_distinct_windows_30us_work", func(b *testing.B) {
+		if runtime.GOMAXPROCS(0) <= 4 {
+			b.Skip("need >4 CPUs so faulting goroutines don't starve the UFFD handler")
+		}
+		runBench(b, false, func(dst []byte, faultNanos, faultCount *atomic.Int64) {
+			var wg sync.WaitGroup
+			for tid := range 4 {
+				wg.Add(1)
+				go func(tid int) {
+					defer wg.Done()
+					var sum byte
+					midOff := copyWindowBytes / 2
+					for w := tid; w < numWindows; w += 4 {
+						off := w*copyWindowBytes + midOff
+						t0 := time.Now()
+						sum += dst[off]
+						faultNanos.Add(time.Since(t0).Nanoseconds())
+						faultCount.Add(1)
+						busyWork(30 * time.Microsecond)
+					}
+					sink.Add(uint32(sum))
+				}(tid)
+			}
+			wg.Wait()
+		})
+	})
+
+	// All threads fault on the same window at once, so several events queue
+	// per handler wakeup and all but the first are cheap EEXISTs.
+	barrierSameWindow := func(b *testing.B, threads int, samePage bool) {
+		if runtime.GOMAXPROCS(0) <= threads {
+			b.Skipf("need >%d CPUs so faulting goroutines don't starve the UFFD handler", threads)
+		}
+		runBench(b, false, func(dst []byte, faultNanos, faultCount *atomic.Int64) {
+			var arrived atomic.Int64
+			var wg sync.WaitGroup
+			for tid := range threads {
+				wg.Add(1)
+				go func(tid int) {
+					defer wg.Done()
+					var sum byte
+					inWindowOff := copyWindowBytes / 2
+					if !samePage {
+						inWindowOff = tid * (copyWindowBytes / threads)
+					}
+					for w := range numWindows {
+						arrived.Add(1)
+						for arrived.Load() < int64((w+1)*threads) {
+						}
+						off := w*copyWindowBytes + inWindowOff
+						t0 := time.Now()
+						sum += dst[off]
+						faultNanos.Add(time.Since(t0).Nanoseconds())
+						faultCount.Add(1)
+					}
+					sink.Add(uint32(sum))
+				}(tid)
+			}
+			wg.Wait()
+		})
+	}
+
+	b.Run("16threads_barrier_same_window", func(b *testing.B) {
+		barrierSameWindow(b, 16, false)
+	})
+
+	b.Run("16threads_barrier_same_page", func(b *testing.B) {
+		barrierSameWindow(b, 16, true)
+	})
+
+	b.Run("seeded_thp_mid_window_30us_work", func(b *testing.B) {
+		runBench(b, true, func(dst []byte, faultNanos, faultCount *atomic.Int64) {
+			midOff := copyWindowBytes / 2
+			for w := range numWindows {
+				off := w*copyWindowBytes + midOff
+				t0 := time.Now()
+				dst[off] = 1
+				faultNanos.Add(time.Since(t0).Nanoseconds())
+				faultCount.Add(1)
+				busyWork(30 * time.Microsecond)
+			}
+		})
+	})
+
+	_ = sink.Load()
 }
