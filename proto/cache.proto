@@ -261,12 +261,10 @@ message DirectoryWithDigest {
 message TreeCache {
   repeated DirectoryWithDigest children = 1;
 
-  // Some directories (node_modules, etc.) are so large that storing them
-  // directly inside of all cached trees is cost-prohibitive.  In those
-  // cases, we store a reference to another TreeCache in this list and fetch
-  // it as part of constructing a GetTree response.  There's nothing
-  // preventing it, but for performance reasons, these entries *should not*
-  // recursively specify tree_cache_children of their own.
+  // Other TreeCache entries holding directories below this one, which are
+  // read along with this entry. The list is flat and transitive: it includes
+  // the references of the referenced entries, and entries never need to be
+  // followed recursively.
   repeated resource.ResourceName tree_cache_children = 2;
 }
 
@@ -279,9 +277,8 @@ message TreeCachePointer {
   // all direct & transitive sub-directories.
   int64 dir_count = 2;
 
-  // The tree_cache_children of the pointed-to TreeCache blob (see the comment
-  // there for details on which directories qualify for this list).
-  // It is stored separately here so readers of the pointer can check for
+  // The tree_cache_children of the pointed-to TreeCache blob. It is stored
+  // separately here so readers of the pointer can check for
   // existence without reading the entire TreeCache blob, which may be large.
   repeated resource.ResourceName tree_cache_children = 3;
 }
