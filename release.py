@@ -240,7 +240,7 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
             ),
         )
     else:
-        print(f'Image gcr.io/{project}:{version_tag} already exists, skipping bazel build.')
+        print(f'Image gcr.io/{project}:{tags[0]} already exists, skipping bazel build.')
     update_latest_tag(project, tags[0], None, skip_update_latest_tag)
 
 def push_multi_platform_image_for_project(project, version_tag, bazel_target, skip_update_latest_tag):
