@@ -1398,6 +1398,9 @@ func TestCOW_SharedReadOnlyMmap_WriteCopiesToDirty(t *testing.T) {
 }
 
 func TestCOW_SharedReadOnlyMmap_MixedDirtyAndSharedUFFD(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("reading /proc/self/mem is not supported on %q", runtime.GOOS)
+	}
 	const chunkSize = 4096
 	h := newSharedMmapTestHarness(t, chunkSize, 4*chunkSize)
 	nsA := h.fc.WithSharedDirectory(h.ctx, "ns_a")
