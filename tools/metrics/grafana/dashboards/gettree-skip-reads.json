@@ -215,7 +215,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Time for GetTree calls. Sensitive to overall load, so compare at similar traffic.",
+      "description": "App handling time for GetTree. Moves with app load as well as tree cache coverage: check Go scheduler latency before blaming the tree cache. Compare at similar traffic.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -890,7 +890,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "About one directory fetch per miss, so this tracks the directory reads GetTree does. The main cost signal for admitting fewer entries: expect it to rise if fewer directories get cached.",
+      "description": "Lookups happen at level 1 and below, for directories that have subdirectories. Each miss means one directory read and a walk into its children, so this tracks the directory reads GetTree does. The main cost signal for admitting fewer entries.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1302,7 +1302,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Core-seconds of all app work, divided by GetTree calls. A rough check, not GetTree's own CPU; use a Parca profile for that.",
+      "description": "All app CPU divided by GetTree calls, so it moves with every other kind of traffic too. Prefer CPU per request; use a Parca profile for GetTree's own CPU.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1405,7 +1405,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Level 0 is the root. If admission is too sparse, the top levels lose hits first.",
+      "description": "Conditional: a level is looked up only when every ancestor missed, so each rate covers the leftovers at that level, not every directory there. If admission is too sparse, the top levels lose hits first. The root (level 0) is never looked up.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1590,7 +1590,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Overall, across levels. Can hide a cost: hits shift deeper as top levels miss. Read it with the per-level panels.",
+      "description": "Hits over lookups, all levels. Misleading on its own: a directory is only looked up when every ancestor missed, so with fewer entries the walk goes deeper and adds lookups, and this ratio can hold steady while directory reads grow. Use misses per GetTree for cost.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1692,7 +1692,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "More misses mean more directory reads.",
+      "description": "Absolute rates, which move with traffic and with how deep walks go. Misses per GetTree is the cost signal.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1817,7 +1817,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Expect about 10x fewer at 0.1% than at 1%.",
+      "description": "The 0.1% rollout on 12-10 cut writes per GetTree about 6-7x (about 100 to about 14 per 1000 GetTrees), not 10x.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1920,7 +1920,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Expected to rise at each ramp step.",
+      "description": "Falls with a lower write probability; rises with a higher one or a new seed.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2321,7 +2321,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Executors in this region. More inline directories and fewer cached subtrees can slow input fetches.",
+      "description": "Executors in this region. Mostly the executor's wait on GetTree: in the 12-10/11 incident the two tracked each other closely.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2446,7 +2446,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "All regions, since executors can call apps elsewhere. A new seed can send more through remote and uncached.",
+      "description": "All regions. Counts directories, not lookups, despite the metric name: filecache and remote add each cached subtree's directory count (found on the executor or fetched from the cache), and uncached counts directories the app sent in full.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2538,7 +2538,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "All regions, like the panel beside it. Fewer cached subtrees lower the totals there; this ratio is what matters.",
+      "description": "All regions. Share of input directories that came in subtrees the executor already had, weighted by directory count. Not the executor file cache hit rate (buildbuddy_remote_execution_file_cache_requests), which stayed at 98-99% in the 12-10/11 incident while this dipped. Falls when executors get unfamiliar subtrees or more directories arrive inline.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2745,7 +2745,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "All regions. Directories the app sent in full rather than inside a cached subtree, out of every input directory. Rises when the tree cache covers less of the trees.",
+      "description": "All regions. Directories the app sent in full rather than inside a cached subtree, out of every input directory. Includes small tree cache hits, which are sent inline too, so it is an upper bound on directories the app walked. About 3-7% at 1% write probability; 7-13% overnight after the 0.1% rollout.",
       "fieldConfig": {
         "defaults": {
           "color": {
