@@ -841,6 +841,10 @@ image_push(
         "version": "//:version",
     },
     image = ":index",
+    manifest_tags = select({
+        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}-{{.arch}}"],
+        "//conditions:default": ["enterprise-{{.version}}-{{.arch}}"],
+    }),
     registry = "gcr.io",
     repository = "flame-public/buildbuddy-executor-enterprise",
     stamp = select({
@@ -853,10 +857,6 @@ image_push(
     }) + select({
         "//images:update_latest_tag": ["latest"],
         "//conditions:default": [],
-    }),
-    manifest_tags = select({
-        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}-{{.arch}}"],
-        "//conditions:default": ["enterprise-{{.version}}-{{.arch}}"],
     }),
     tags = ["manual"],
     visibility = ["//visibility:public"],
