@@ -102,6 +102,8 @@ var (
 
 	enableWorkflowsQuota = expflag.Bool("remote_execution.enable_workflows_quota", false, "If true, enforce workflow quotas (such as snapshot saves) even if quota management is globally disabled.")
 
+	restrictCASOnlyKeys = expflag.Bool("remote_execution.restrict_cas_only_keys", false, "If true, reject tasks from CAS-only API keys that request behavior that can persist across actions, as is done for RBE-only API keys.")
+
 	teeInstanceNamePrefix = flag.String("remote_execution.tee_instance_name_prefix", "", "Instance name prefix used to identify tee'ed actions", flag.Internal)
 )
 
@@ -883,19 +885,19 @@ func validateRunnerSize(ctx context.Context, size *scpb.TaskSize, experimentOpts
 	return nil
 }
 
-// validateRBEOnlyKeyTask rejects tasks that share state with other tasks.
+// validateNoSharedState rejects tasks that share state with other tasks.
 // RBE-only keys help ensure that action results are a function of the action
 // digest (and not any other state), and these properties run counter to that
 // goal.
-func validateRBEOnlyKeyTask(props *platform.Properties) error {
+func validateNoSharedState(props *platform.Properties) error {
 	if props.RecycleRunner {
-		return status.PermissionDeniedError("runner recycling and persistent workers are not permitted with an RBE-only API key")
+		return status.PermissionDeniedError("runner recycling and persistent workers are not permitted with this API key type")
 	}
 	if props.OverrideSnapshotKey != nil {
-		return status.PermissionDeniedErrorf("the %q platform property is not permitted with an RBE-only API key", platform.SnapshotKeyOverridePropertyName)
+		return status.PermissionDeniedErrorf("the %q platform property is not permitted with this API key type", platform.SnapshotKeyOverridePropertyName)
 	}
 	if len(props.PersistentVolumes) > 0 {
-		return status.PermissionDeniedErrorf("the %q platform property is not permitted with an RBE-only API key", platform.PersistentVolumesPropertyName)
+		return status.PermissionDeniedErrorf("the %q platform property is not permitted with this API key type", platform.PersistentVolumesPropertyName)
 	}
 	return nil
 }
@@ -976,9 +978,10 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	if err != nil {
 		return nil, err
 	}
-	rbeOnlyKey := false
-	if c, err := claims.ClaimsFromContext(ctx); err == nil {
-		rbeOnlyKey = !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE)
+	rbeOnlyKey, casOnlyKey := false, false
+	if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) {
+		rbeOnlyKey = c.HasCapability(capability.Capability_RBE_CACHE_WRITE)
+		casOnlyKey = !rbeOnlyKey
 	}
 	if rbeOnlyKey && len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
 		return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
@@ -997,8 +1000,8 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	if err != nil {
 		return nil, err
 	}
-	if rbeOnlyKey {
-		if err := validateRBEOnlyKeyTask(props); err != nil {
+	if rbeOnlyKey || (casOnlyKey && restrictCASOnlyKeys.Get(ctx)) {
+		if err := validateNoSharedState(props); err != nil {
 			return nil, err
 		}
 	}

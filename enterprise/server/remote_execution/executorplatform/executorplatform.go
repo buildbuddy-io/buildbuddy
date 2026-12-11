@@ -301,8 +301,8 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 	// The persistent volumes experiment takes precedence over the
 	// persistent-volumes platform property.
 	if value := execution_experiments.PersistentVolumes.Get(ctx); value != "" {
-		if u, err := auth.UserFromTrustedJWT(ctx); err == nil && !u.HasCapability(cappb.Capability_CACHE_WRITE) && u.HasCapability(cappb.Capability_RBE_CACHE_WRITE) {
-			return status.PermissionDeniedErrorf("the %s experiment is not permitted with an RBE-only API key", execution_experiments.PersistentVolumes.Name())
+		if u, err := auth.UserFromTrustedJWT(ctx); err == nil && !u.HasCapability(cappb.Capability_CACHE_WRITE) {
+			return status.PermissionDeniedErrorf("the %s experiment is not permitted with RBE-only or CAS-only API keys", execution_experiments.PersistentVolumes.Name())
 		}
 		var values []string
 		for v := range strings.SplitSeq(value, ",") {
