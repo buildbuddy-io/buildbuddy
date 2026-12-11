@@ -339,6 +339,24 @@ func TestPreBazel_AddConfig(t *testing.T) {
 	require.Equal(t, []string{"--ignore_all_rc_files", "test", "--test_output=all", "//initial"}, args.Resolved())
 }
 
+func TestPreBazel_PluginMatchesNormalizedBoolean(t *testing.T) {
+	ws, _ := setup(t)
+	testfs.WriteAllFileContents(t, ws, map[string]string{
+		"plugins/stamp/pre_bazel.sh": `if grep -Fxq -- '--nostamp' "$RESOLVED_BAZEL_ARGS_FILE"; then
+  echo '--build_metadata=STAMP_DISABLED=true' >> "$FORWARDED_BAZEL_ARGS_FILE"
+fi
+`,
+	})
+	p := testPlugin(t, ws, "./plugins/stamp")
+	args, err := arg.NewBazelArgs([]string{"build", "--stamp=false", "//:initial"})
+	require.NoError(t, err)
+
+	args, _, err = p.PreBazel(args, nil)
+	require.NoError(t, err)
+	require.Contains(t, args.Forwarded(), "--build_metadata=STAMP_DISABLED=true",
+		"the plugin should see --nostamp in the resolved arguments")
+}
+
 func TestPreBazel_PreservesBBRC(t *testing.T) {
 	ws, _ := setup(t)
 	testfs.WriteAllFileContents(t, ws, map[string]string{
