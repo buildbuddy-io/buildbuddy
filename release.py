@@ -430,7 +430,7 @@ def main():
     parser.add_argument('--update_enterprise_app_image', default=False, action='store_true')
     parser.add_argument('--update_executor_image', default=False, action='store_true')
     parser.add_argument('--update_proxy_image', default=False, action='store_true')
-    parser.add_argument('--arch_specific_executor_tag', default=None, action='store_const', const=None, help='DEPRECATED: The executor now always builds and pushes a muilti-platform image index.')
+    parser.add_argument('--arch_specific_executor_tag', default=None, action='store_const', const=None, help='DEPRECATED: The executor now always builds and pushes a multi-platform image index.')
     parser.add_argument('--arch_specific_proxy_tag', default=False, action='store_true', help='Suffix the cache proxy image tag with the CPU architecture (amd64 or arm64)')
     parser.add_argument('--version', default='', help='Existing version tag to build docker images with, like v2.12.8. Skips looking up, bumping and tagging a version.')
     parser.add_argument('--skip_latest_tag', default=False, action='store_true')
