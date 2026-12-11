@@ -568,6 +568,109 @@
         "type": "prometheus",
         "uid": "vm"
       },
+      "description": "How long runnable goroutines wait for a CPU: the best sign the apps are saturated. Normally under about 1ms; 50-75ms while the apps were underwater on 12-10.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 19
+      },
+      "id": 57,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(go_sched_latencies_seconds_bucket{region=\"${region}\", job=\"buildbuddy-app\"}[${window}])))",
+          "legendFormat": "Now",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(go_sched_latencies_seconds_bucket{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare})))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "App Go scheduler latency p99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
       "description": "App CPU seconds per gRPC request handled, excluding app-to-app distributed cache calls (they are a side effect of other requests, and GetTree skipping shifts their mix).",
       "fieldConfig": {
         "defaults": {
@@ -619,8 +722,8 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 12,
-        "y": 19
+        "x": 0,
+        "y": 28
       },
       "id": 36,
       "options": {
@@ -664,6 +767,109 @@
         }
       ],
       "title": "App CPU per request, all traffic",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "description": "All app CPU divided by GetTree calls, so it also moves with other traffic. Read it with CPU per request: the request mix changes over time. Use a Parca profile for GetTree's own CPU.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "min": 0,
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "id": 21,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(process_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}])) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}]))",
+          "legendFormat": "Now",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(process_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare})) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "App CPU per GetTree",
       "type": "timeseries"
     },
     {
@@ -723,7 +929,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 28
+        "y": 37
       },
       "id": 37,
       "options": {
@@ -826,7 +1032,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 28
+        "y": 37
       },
       "id": 14,
       "options": {
@@ -878,7 +1084,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 37
+        "y": 46
       },
       "id": 49,
       "panels": [],
@@ -942,7 +1148,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 38
+        "y": 47
       },
       "id": 38,
       "options": {
@@ -986,109 +1192,6 @@
         }
       ],
       "title": "Tree cache misses per GetTree",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Absolute rate. Moves with GetTree volume; the panel to the left corrects for it.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 0,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            }
-          },
-          "min": 0,
-          "unit": "ops"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "/^Before/"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "#8e8e8e",
-                  "mode": "fixed"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "dash": [
-                    8,
-                    6
-                  ],
-                  "fill": "dash"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 12,
-        "x": 12,
-        "y": 38
-      },
-      "id": 53,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"miss\"}[${window}]))",
-          "legendFormat": "Now",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"miss\"}[${window}] offset ${compare}))",
-          "legendFormat": "Before (${compare} ago)",
-          "range": true,
-          "refId": "B"
-        }
-      ],
-      "title": "Tree cache misses",
       "type": "timeseries"
     },
     {
@@ -1147,7 +1250,7 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 47
       },
       "id": 54,
@@ -1192,212 +1295,6 @@
         }
       ],
       "title": "Peer GetWithMetadata calls per GetTree",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Served by apps for other apps. Tree cache pointer misses are about 70-80% of these (about 3 per miss).",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 0,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            }
-          },
-          "min": 0,
-          "unit": "ops"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "/^Before/"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "#8e8e8e",
-                  "mode": "fixed"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "dash": [
-                    8,
-                    6
-                  ],
-                  "fill": "dash"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 12,
-        "x": 12,
-        "y": 47
-      },
-      "id": 55,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_service=\"distributed_cache.DistributedCache\", grpc_method=\"GetWithMetadata\"}[${window}]))",
-          "legendFormat": "Now",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_service=\"distributed_cache.DistributedCache\", grpc_method=\"GetWithMetadata\"}[${window}] offset ${compare}))",
-          "legendFormat": "Before (${compare} ago)",
-          "range": true,
-          "refId": "B"
-        }
-      ],
-      "title": "Peer GetWithMetadata calls",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "All app CPU divided by GetTree calls, so it moves with every other kind of traffic too. Prefer CPU per request; use a Parca profile for GetTree's own CPU.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 0,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            }
-          },
-          "min": 0,
-          "unit": "short"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "/^Before/"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "#8e8e8e",
-                  "mode": "fixed"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "dash": [
-                    8,
-                    6
-                  ],
-                  "fill": "dash"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 12,
-        "x": 0,
-        "y": 56
-      },
-      "id": 21,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(process_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}])) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}]))",
-          "legendFormat": "Now",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(process_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare})) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}] offset ${compare}))",
-          "legendFormat": "Before (${compare} ago)",
-          "range": true,
-          "refId": "B"
-        }
-      ],
-      "title": "App CPU per GetTree",
       "type": "timeseries"
     },
     {
@@ -1457,7 +1354,7 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 12,
+        "x": 0,
         "y": 56
       },
       "id": 39,
@@ -1491,6 +1388,108 @@
         }
       ],
       "title": "Tree cache hit rate by level",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "description": "Hits over lookups, all levels. Misleading on its own: a directory is only looked up when every ancestor missed, so with fewer entries the walk goes deeper and adds lookups, and this ratio can hold steady while directory reads grow. Use misses per GetTree for cost. With nearest-replica-only lookups, pointers held only by a farther replica read as misses: expect a drop of about 0.3% at most.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "percentunit"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "id": 26,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}])) / sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
+          "legendFormat": "Now",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}] offset ${compare})) / sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Tree cache hit rate",
       "type": "timeseries"
     },
     {
@@ -1590,233 +1589,6 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Hits over lookups, all levels. Misleading on its own: a directory is only looked up when every ancestor missed, so with fewer entries the walk goes deeper and adds lookups, and this ratio can hold steady while directory reads grow. Use misses per GetTree for cost.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 0,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            }
-          },
-          "unit": "percentunit"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "/^Before/"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "#8e8e8e",
-                  "mode": "fixed"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "dash": [
-                    8,
-                    6
-                  ],
-                  "fill": "dash"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 12,
-        "x": 12,
-        "y": 65
-      },
-      "id": 26,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}])) / sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-          "legendFormat": "Now",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}] offset ${compare})) / sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare}))",
-          "legendFormat": "Before (${compare} ago)",
-          "range": true,
-          "refId": "B"
-        }
-      ],
-      "title": "Tree cache hit rate",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Absolute rates, which move with traffic and with how deep walks go. Misses per GetTree is the cost signal.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 0,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            }
-          },
-          "min": 0,
-          "unit": "ops"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "/^Before/"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "#8e8e8e",
-                  "mode": "fixed"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "dash": [
-                    8,
-                    6
-                  ],
-                  "fill": "dash"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 12,
-        "x": 0,
-        "y": 74
-      },
-      "id": 27,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}]))",
-          "legendFormat": "Now hit",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}] offset ${compare}))",
-          "legendFormat": "Before hit",
-          "range": true,
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"miss\"}[${window}]))",
-          "legendFormat": "Now miss",
-          "range": true,
-          "refId": "C"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"miss\"}[${window}] offset ${compare}))",
-          "legendFormat": "Before miss",
-          "range": true,
-          "refId": "D"
-        }
-      ],
-      "title": "Tree cache hits and misses",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
       "description": "The 0.1% rollout on 12-10 cut writes per GetTree about 6-7x (about 100 to about 14 per 1000 GetTrees), not 10x.",
       "fieldConfig": {
         "defaults": {
@@ -1869,7 +1641,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 74
+        "y": 65
       },
       "id": 28,
       "options": {
@@ -1972,7 +1744,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 83
+        "y": 74
       },
       "id": 29,
       "options": {
@@ -2075,7 +1847,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 83
+        "y": 74
       },
       "id": 19,
       "options": {
@@ -2178,7 +1950,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 92
+        "y": 83
       },
       "id": 20,
       "options": {
@@ -2281,7 +2053,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 92
+        "y": 83
       },
       "id": 31,
       "options": {
@@ -2373,7 +2145,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 101
+        "y": 92
       },
       "id": 41,
       "options": {
@@ -2498,7 +2270,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 101
+        "y": 92
       },
       "id": 32,
       "options": {
@@ -2591,7 +2363,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 110
+        "y": 101
       },
       "id": 42,
       "options": {
@@ -2694,7 +2466,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 110
+        "y": 101
       },
       "id": 33,
       "options": {
@@ -2797,7 +2569,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 119
+        "y": 110
       },
       "id": 56,
       "options": {
@@ -2849,7 +2621,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 128
+        "y": 119
       },
       "id": 50,
       "panels": [],
@@ -2913,7 +2685,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 129
+        "y": 120
       },
       "id": 43,
       "options": {
@@ -3005,7 +2777,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 129
+        "y": 120
       },
       "id": 44,
       "options": {
@@ -3057,7 +2829,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 138
+        "y": 129
       },
       "id": 51,
       "panels": [],
@@ -3121,7 +2893,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 139
+        "y": 130
       },
       "id": 45,
       "options": {
@@ -3224,7 +2996,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 139
+        "y": 130
       },
       "id": 46,
       "options": {
@@ -3349,7 +3121,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 148
+        "y": 139
       },
       "id": 23,
       "options": {
@@ -3416,604 +3188,6 @@
       ],
       "title": "App-to-app calls",
       "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "vm"
-      },
-      "description": "Pointers held only by a farther replica now read as misses. Expect a drop of about 0.3% at most.",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 0,
-            "lineWidth": 2,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            }
-          },
-          "unit": "percentunit"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "/^Before/"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "#8e8e8e",
-                  "mode": "fixed"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "dash": [
-                    8,
-                    6
-                  ],
-                  "fill": "dash"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 12,
-        "x": 12,
-        "y": 148
-      },
-      "id": 47,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "max",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}])) / sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-          "legendFormat": "Now",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "editorMode": "code",
-          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"hit\"}[${window}] offset ${compare})) / sum(rate(buildbuddy_remote_cache_tree_cache_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare}))",
-          "legendFormat": "Before (${compare} ago)",
-          "range": true,
-          "refId": "B"
-        }
-      ],
-      "title": "Tree cache hit rate",
-      "type": "timeseries"
-    },
-    {
-      "collapsed": true,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 157
-      },
-      "id": 52,
-      "panels": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "description": "skipped: did not read. read: had to read. read_no_metadata: could have skipped, but the entry is old. The last needs the skip flag on.",
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "fillOpacity": 25,
-                "lineWidth": 1,
-                "showPoints": "never",
-                "spanNulls": false,
-                "stacking": {
-                  "group": "A",
-                  "mode": "normal"
-                }
-              },
-              "min": 0,
-              "unit": "ops"
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byRegexp",
-                  "options": "/^Before/"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "fixedColor": "#8e8e8e",
-                      "mode": "fixed"
-                    }
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "dash": [
-                        8,
-                        6
-                      ],
-                      "fill": "dash"
-                    }
-                  }
-                ]
-              }
-            ]
-          },
-          "gridPos": {
-            "h": 9,
-            "w": 12,
-            "x": 0,
-            "y": 149
-          },
-          "id": 17,
-          "options": {
-            "legend": {
-              "calcs": [
-                "mean",
-                "max",
-                "lastNotNull"
-              ],
-              "displayMode": "table",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "vm"
-              },
-              "editorMode": "code",
-              "expr": "sum by (status) (rate(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-              "legendFormat": "{{status}}",
-              "range": true,
-              "refId": "A"
-            }
-          ],
-          "title": "What happened on a hit",
-          "type": "timeseries"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "description": "skipped / (skipped + read_no_metadata), over 15 minutes. Only counts requests with skipping turned on. Rises as old-format entries are replaced. Blank when there are no such hits.",
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "fillOpacity": 0,
-                "lineWidth": 2,
-                "showPoints": "never",
-                "spanNulls": false,
-                "stacking": {
-                  "group": "A",
-                  "mode": "none"
-                }
-              },
-              "min": 0,
-              "unit": "percentunit"
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byRegexp",
-                  "options": "/^Before/"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "fixedColor": "#8e8e8e",
-                      "mode": "fixed"
-                    }
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "dash": [
-                        8,
-                        6
-                      ],
-                      "fill": "dash"
-                    }
-                  }
-                ]
-              }
-            ]
-          },
-          "gridPos": {
-            "h": 9,
-            "w": 12,
-            "x": 12,
-            "y": 149
-          },
-          "id": 18,
-          "options": {
-            "legend": {
-              "calcs": [
-                "mean",
-                "max",
-                "lastNotNull"
-              ],
-              "displayMode": "table",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "vm"
-              },
-              "editorMode": "code",
-              "expr": "(sum(increase(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=\"skipped\"}[15m])) or vector(0)) / (sum(increase(buildbuddy_remote_cache_tree_cache_hit_contents_count{region=\"${region}\", job=\"buildbuddy-app\", status=~\"skipped|read_no_metadata\"}[15m])) > 0)",
-              "legendFormat": "Skipped, share of skippable hits",
-              "range": true,
-              "refId": "A"
-            }
-          ],
-          "title": "Ramp progress: share of skippable hits that were skipped",
-          "type": "timeseries"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "description": "Large entries are stored in pieces. Failures or misses mean a piece was lost.",
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "fillOpacity": 0,
-                "lineWidth": 2,
-                "showPoints": "never",
-                "spanNulls": false,
-                "stacking": {
-                  "group": "A",
-                  "mode": "none"
-                }
-              },
-              "min": 0,
-              "unit": "ops"
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byRegexp",
-                  "options": "/^Before/"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "fixedColor": "#8e8e8e",
-                      "mode": "fixed"
-                    }
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "dash": [
-                        8,
-                        6
-                      ],
-                      "fill": "dash"
-                    }
-                  }
-                ]
-              }
-            ]
-          },
-          "gridPos": {
-            "h": 9,
-            "w": 12,
-            "x": 0,
-            "y": 158
-          },
-          "id": 30,
-          "options": {
-            "legend": {
-              "calcs": [
-                "mean",
-                "max",
-                "lastNotNull"
-              ],
-              "displayMode": "table",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "vm"
-              },
-              "editorMode": "code",
-              "expr": "sum by (status) (rate(buildbuddy_remote_cache_tree_cache_split_lookup_count{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-              "legendFormat": "{{status}}",
-              "range": true,
-              "refId": "A"
-            }
-          ],
-          "title": "Split subtree reads by result",
-          "type": "timeseries"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "description": "Skipping adds existence checks here, but so do other callers.",
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "fillOpacity": 0,
-                "lineWidth": 2,
-                "showPoints": "never",
-                "spanNulls": false,
-                "stacking": {
-                  "group": "A",
-                  "mode": "none"
-                }
-              },
-              "min": 0,
-              "unit": "ops"
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byRegexp",
-                  "options": "/^Before/"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "fixedColor": "#8e8e8e",
-                      "mode": "fixed"
-                    }
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "dash": [
-                        8,
-                        6
-                      ],
-                      "fill": "dash"
-                    }
-                  }
-                ]
-              }
-            ]
-          },
-          "gridPos": {
-            "h": 9,
-            "w": 12,
-            "x": 12,
-            "y": 158
-          },
-          "id": 24,
-          "options": {
-            "legend": {
-              "calcs": [
-                "mean",
-                "max",
-                "lastNotNull"
-              ],
-              "displayMode": "table",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "vm"
-              },
-              "editorMode": "code",
-              "expr": "sum by (status) (rate(buildbuddy_remote_cache_distributed_cache_find_missing_blob_status_count{region=\"${region}\", job=\"buildbuddy-app\", purpose=\"UNKNOWN\"}[${window}]))",
-              "legendFormat": "{{status}}",
-              "range": true,
-              "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "vm"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(buildbuddy_remote_cache_distributed_cache_find_missing_blob_status_count{region=\"${region}\", job=\"buildbuddy-app\", purpose=\"UNKNOWN\"}[${window}] offset ${compare}))",
-              "legendFormat": "Before (${compare} ago, total)",
-              "range": true,
-              "refId": "B"
-            }
-          ],
-          "title": "FindMissing digests with no stated reason",
-          "type": "timeseries"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "vm"
-          },
-          "description": "Share of app CPU used by the Go garbage collector. Expected to fall.",
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "fillOpacity": 0,
-                "lineWidth": 2,
-                "showPoints": "never",
-                "spanNulls": false,
-                "stacking": {
-                  "group": "A",
-                  "mode": "none"
-                }
-              },
-              "min": 0,
-              "unit": "percentunit"
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byRegexp",
-                  "options": "/^Before/"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "fixedColor": "#8e8e8e",
-                      "mode": "fixed"
-                    }
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "dash": [
-                        8,
-                        6
-                      ],
-                      "fill": "dash"
-                    }
-                  }
-                ]
-              }
-            ]
-          },
-          "gridPos": {
-            "h": 9,
-            "w": 12,
-            "x": 0,
-            "y": 167
-          },
-          "id": 22,
-          "options": {
-            "legend": {
-              "calcs": [
-                "mean",
-                "max",
-                "lastNotNull"
-              ],
-              "displayMode": "table",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "vm"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(go_cpu_classes_gc_total_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}])) / sum(rate(go_cpu_classes_total_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}]))",
-              "legendFormat": "Now",
-              "range": true,
-              "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "vm"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(go_cpu_classes_gc_total_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare})) / sum(rate(go_cpu_classes_total_cpu_seconds_total{region=\"${region}\", job=\"buildbuddy-app\"}[${window}] offset ${compare}))",
-              "legendFormat": "Before (${compare} ago)",
-              "range": true,
-              "refId": "B"
-            }
-          ],
-          "title": "Time spent on garbage collection",
-          "type": "timeseries"
-        }
-      ],
-      "title": "Rolled out: skip reads on tree cache hits",
-      "type": "row"
     }
   ],
   "refresh": "1m",
