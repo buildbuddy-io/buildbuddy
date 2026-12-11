@@ -186,6 +186,17 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
         index_release_args.append(f'--//:version={version_tag}')
     if not skip_update_latest_tag:
         index_release_args.append(f'--//images:enable_update_latest_tag')
+    run_or_die(
+        ' '.join(
+            [
+                'bazel',
+                'build',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
+                '--output_groups=load_config'
+                '--output_groups=manifest_tags',
+            ] + index_release_args,
+        )
+    )
     config_path = run_or_die(
         ' '.join(
             [
@@ -198,19 +209,9 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
         ),
         capture_stdout=True,
     ).stdout.strip()
-    run_or_die(
-        ' '.join(
-            [
-                'bazel',
-                'build',
-                '--aspects=//images:common.bzl%deploy_config_aspect',
-                '--output_groups=load_config'
-            ] + index_release_args,
-        )
-    )
     with open(config_path) as f:
         config = ImageConfig(**json.load(f))
-    project = config.registry + '/' + config.repository
+    project = config.repository
     tags = [tag for tag in config.tags if tag != 'latest']
 
     manifest_tags_paths = run_or_die(
@@ -220,21 +221,10 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
                 'cquery',
                 '--output=files',
                 '--aspects=//images:common.bzl%deploy_config_aspect',
-                '--output_groups=manifest_tags',
             ] + index_release_args,
         ),
         capture_stdout=True,
     ).stdout.strip().split(sep="\n")
-    run_or_die(
-        ' '.join(
-            [
-                'bazel',
-                'build',
-                '--aspects=//images:common.bzl%deploy_config_aspect',
-                '--output_groups=manifest_tags'
-            ] + index_release_args,
-        )
-    )
     for manifest_tags_path in manifest_tags_paths:
         with open(manifest_tags_path) as f:
             tags.extend(ManifestTagsConfig(**json.load(f)).manifest_tags)
@@ -250,7 +240,7 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
         )
     else:
         print(f'Image gcr.io/{project}:{version_tag} already exists, skipping bazel build.')
-        update_latest_tag(project, tags[0], None, skip_update_latest_tag)
+    update_latest_tag(project, tags[0], None, skip_update_latest_tag)
 
 def push_multi_platform_image_for_project(project, version_tag, bazel_target, skip_update_latest_tag):
     version_image = get_image(project, version_tag)
