@@ -7,7 +7,9 @@ package oidc_trust
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -20,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
 )
 
@@ -157,23 +160,91 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 	return &opb.CreateTrustRuleResponse{TrustRule: created}, nil
 }
 
-// validateTrustRule checks that a rule is safe to store.
+// validateTrustRule checks that a rule is safe to store, and normalizes its
+// fields in place.
 func validateTrustRule(rule *opb.TrustRule) error {
 	if rule == nil {
 		return status.InvalidArgumentError("trust_rule is required")
 	}
-	// TODO: Validate the rule before it is stored:
-	// - Normalize issuer_url and require HTTPS.
+	issuerURL, err := normalizeIssuerURL(rule.GetIssuerUrl())
+	if err != nil {
+		return err
+	}
+	rule.IssuerUrl = issuerURL
+	if err := validateConditions(rule.GetConditions()); err != nil {
+		return err
+	}
+	if err := validateCapabilities(rule.GetCapabilities()); err != nil {
+		return err
+	}
+	// TODO: Validate the rest of the rule before it is stored:
 	// - Check that the issuer is reachable and serves a valid discovery
 	//   document (or that jwks_url serves valid keys), using an HTTP client
 	//   that blocks private and internal IPs.
-	// - Require at least one condition, each with a non-empty claim, a known
-	//   operator, and at least one value.
 	// - Apply issuer-specific safeguards. For example, for shared issuers like
 	//   GitHub Actions, require an IN condition on repository_owner_id or
 	//   repository_id, and check the format of ref values.
-	// - Reject unknown values for capabilities. Otherwise passing -1 or 255 would grant
-	//   all capabilities.
+	return nil
+}
+
+// normalizeIssuerURL checks that an issuer URL has the form OIDC requires:
+// HTTPS, with a host, and no query, fragment or user info. Tokens are matched
+// on an exact comparison with their iss claim, so it only trims whitespace and
+// lowercases the scheme and host. Everything else, including any trailing
+// slash, is kept as given, since some issuers include one in iss.
+func normalizeIssuerURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", status.InvalidArgumentError("issuer_url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", status.InvalidArgumentErrorf("invalid issuer_url %q: %s", raw, err)
+	}
+	if u.Scheme != "https" {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must use https", raw)
+	}
+	if u.Host == "" {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must include a host", raw)
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must not include user info, a query or a fragment", raw)
+	}
+	u.Host = strings.ToLower(u.Host)
+	return u.String(), nil
+}
+
+func validateConditions(conditions []*opb.Condition) error {
+	// Require at least one condition, so that a rule never accepts every token
+	// from its issuer.
+	if len(conditions) == 0 {
+		return status.InvalidArgumentError("at least one condition is required")
+	}
+	for i, c := range conditions {
+		if len(c.GetClaim()) == 0 || slices.Contains(c.GetClaim(), "") {
+			return status.InvalidArgumentErrorf("condition %d: claim must be a non-empty path with no empty keys", i)
+		}
+		switch c.GetOperator() {
+		case opb.ConditionOperator_IN, opb.ConditionOperator_NOT_IN, opb.ConditionOperator_MATCHES_ANY:
+		default:
+			return status.InvalidArgumentErrorf("condition %d: unknown operator %d", i, c.GetOperator())
+		}
+		if len(c.GetValues()) == 0 {
+			return status.InvalidArgumentErrorf("condition %d: at least one value is required", i)
+		}
+	}
+	return nil
+}
+
+// validateCapabilities rejects values that aren't known capabilities.
+// Capabilities are stored as a bitmask, so an unknown value like -1 or 255
+// would set the bits of every capability.
+func validateCapabilities(caps []cappb.Capability) error {
+	for _, c := range caps {
+		if _, ok := cappb.Capability_name[int32(c)]; !ok || c == cappb.Capability_UNKNOWN_CAPABILITY {
+			return status.InvalidArgumentErrorf("unknown capability %d", c)
+		}
+	}
 	return nil
 }
 

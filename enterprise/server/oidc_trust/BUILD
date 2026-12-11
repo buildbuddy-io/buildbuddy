@@ -7,6 +7,7 @@ go_library(
     srcs = ["oidc_trust.go"],
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust",
     deps = [
+        "//proto:capability_go_proto",
         "//proto:oidc_go_proto",
         "//server/environment",
         "//server/interfaces",
