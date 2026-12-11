@@ -3,7 +3,6 @@ package action_cache_server
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
@@ -31,6 +30,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
@@ -262,14 +262,14 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 		rsp.GetExecutionMetadata().GetUsageStats().Timeline = nil
 	}
 
-	// Measure the ActionResult before inlining output files: inlined files are
+	// Measure the ActionResult before inlining outputs: inlined outputs are
 	// tracked as individual CAS downloads, so their bytes must not also count
 	// towards the ActionResult download.
 	resultSizeBytes := int64(proto.Size(rsp))
 
 	// The default limit on incoming gRPC messages is 4MB and Bazel doesn't
 	// change it.
-	if err := s.maybeInlineOutputFiles(ctx, req, rsp, 4*1024*1024); err != nil {
+	if err := s.maybeInlineOutputs(ctx, req, rsp, 4*1024*1024); err != nil {
 		return nil, nil, 0, err
 	}
 
@@ -304,12 +304,13 @@ func (s *ActionCacheServer) fetchActionResult(ctx context.Context, rn *digest.AC
 const minInlinedBytesToCompress = 100
 
 // MaybeCompressInlinedOutputs compresses the GetActionResult response if
-// it contains enough inlined output file contents to make that worthwhile.
+// it contains enough inlined stdout, stderr and output file contents to make
+// that worthwhile.
 //
 // REAPI doesn't support compression for inlined outputs, so this uses gRPC's
 // per-message compression instead.
 func MaybeCompressInlinedOutputs(ctx context.Context, ar *repb.ActionResult) {
-	inlinedBytes := int64(0)
+	inlinedBytes := int64(len(ar.GetStdoutRaw()) + len(ar.GetStderrRaw()))
 	for _, f := range ar.GetOutputFiles() {
 		inlinedBytes += int64(len(f.GetContents()))
 	}
@@ -446,55 +447,89 @@ func (s *ActionCacheServer) UpdateActionResult(ctx context.Context, req *repb.Up
 	return req.ActionResult, nil
 }
 
-// Inlines the contents of output files requested to be inlined as long as the
-// total size of the ActionResult is below maxResultSize.
-func (s *ActionCacheServer) maybeInlineOutputFiles(ctx context.Context, req *repb.GetActionResultRequest, ar *repb.ActionResult, maxResultSize int) error {
-	if ar == nil || len(req.InlineOutputFiles) == 0 {
+// Field numbers of the bytes fields that hold inlined contents.
+const (
+	actionResultStdoutRawFieldNumber protowire.Number = 5
+	actionResultStderrRawFieldNumber protowire.Number = 7
+	outputFileContentsFieldNumber    protowire.Number = 5
+)
+
+func bytesFieldSize(num protowire.Number, length int64) int64 {
+	return int64(protowire.SizeTag(num) + protowire.SizeBytes(int(length)))
+}
+
+type inlineCandidate struct {
+	digest      *repb.Digest
+	setContents func([]byte)
+}
+
+// Inlines the contents of stdout, stderr and output files requested to be
+// inlined as long as the total size of the ActionResult is below
+// maxResultSize. Stdout and stderr are considered first, followed by output
+// files in the order in which they appear in the ActionResult.
+func (s *ActionCacheServer) maybeInlineOutputs(ctx context.Context, req *repb.GetActionResultRequest, ar *repb.ActionResult, maxResultSize int) error {
+	if ar == nil || (!req.GetInlineStdout() && !req.GetInlineStderr() && len(req.GetInlineOutputFiles()) == 0) {
 		return nil
-	}
-	requestedFiles := make(map[string]struct{}, len(req.InlineOutputFiles))
-	for _, f := range req.InlineOutputFiles {
-		requestedFiles[f] = struct{}{}
 	}
 
 	budget := int64(max(0, maxResultSize-proto.Size(ar)))
-	var filesToInline []*repb.OutputFile
+	var candidates []inlineCandidate
 	inlinedBytes := int64(0)
-	for _, f := range ar.OutputFiles {
-		if _, ok := requestedFiles[f.Path]; !ok {
-			continue
+	// maybeAdd inlines the blob with the given digest if doing so increases
+	// the size of the ActionResult by at most the remaining budget.
+	maybeAdd := func(d *repb.Digest, sizeIncrease int64, setContents func([]byte)) {
+		if budget < sizeIncrease {
+			return
 		}
-		contentsSize := f.GetDigest().GetSizeBytes()
-		if contentsSize == 0 {
-			// Empty files don't need to be inlined as they can be recognized
-			// by their size.
-			continue
-		}
+		budget -= sizeIncrease
+		inlinedBytes += d.GetSizeBytes()
+		candidates = append(candidates, inlineCandidate{digest: d, setContents: setContents})
+	}
 
-		// An additional "contents" field requires 1 byte for the tag field
-		// (5:LEN), the bytes for the varint encoding of the length of the
-		// contents and the contents themselves.
-		totalSize := 1 + int64(len(binary.AppendUvarint(nil, uint64(contentsSize)))) + contentsSize
-		if budget < totalSize {
-			continue
+	// Empty blobs don't need to be inlined as they can be recognized by their
+	// size. Contents that are already inline are already accounted for in the
+	// size of the ActionResult.
+	if stdoutSize := ar.GetStdoutDigest().GetSizeBytes(); req.GetInlineStdout() && stdoutSize > 0 && len(ar.GetStdoutRaw()) == 0 {
+		maybeAdd(ar.GetStdoutDigest(), bytesFieldSize(actionResultStdoutRawFieldNumber, stdoutSize), func(b []byte) { ar.StdoutRaw = b })
+	}
+	if stderrSize := ar.GetStderrDigest().GetSizeBytes(); req.GetInlineStderr() && stderrSize > 0 && len(ar.GetStderrRaw()) == 0 {
+		maybeAdd(ar.GetStderrDigest(), bytesFieldSize(actionResultStderrRawFieldNumber, stderrSize), func(b []byte) { ar.StderrRaw = b })
+	}
+	if len(req.GetInlineOutputFiles()) > 0 {
+		requestedFiles := make(map[string]struct{}, len(req.GetInlineOutputFiles()))
+		for _, f := range req.GetInlineOutputFiles() {
+			requestedFiles[f] = struct{}{}
 		}
-		inlinedBytes += contentsSize
-		budget -= totalSize
-		filesToInline = append(filesToInline, f)
+		for _, f := range ar.GetOutputFiles() {
+			if _, ok := requestedFiles[f.GetPath()]; !ok {
+				continue
+			}
+			contentsSize := f.GetDigest().GetSizeBytes()
+			if contentsSize == 0 || len(f.GetContents()) > 0 {
+				continue
+			}
+			// The contents are added to the OutputFile message, which is
+			// embedded in the ActionResult with a length prefix that may grow
+			// as well.
+			oldSize := proto.Size(f)
+			newSize := int64(oldSize) + bytesFieldSize(outputFileContentsFieldNumber, contentsSize)
+			sizeIncrease := int64(protowire.SizeBytes(int(newSize)) - protowire.SizeBytes(oldSize))
+			maybeAdd(f.GetDigest(), sizeIncrease, func(b []byte) { f.Contents = b })
+		}
 	}
 
 	metrics.CacheRequestedInlineSizeBytes.With(prometheus.Labels{}).Observe(float64(inlinedBytes))
 
-	if len(filesToInline) == 0 {
+	if len(candidates) == 0 {
 		return nil
 	}
 
 	ht := s.env.GetHitTrackerFactory().NewCASHitTracker(ctx, bazel_request.GetRequestMetadata(ctx))
-	resourcesToInline := make([]*rspb.ResourceName, 0, len(filesToInline))
-	downloadTrackers := make([]interfaces.TransferTimer, 0, len(filesToInline))
-	for _, f := range filesToInline {
-		resourcesToInline = append(resourcesToInline, digest.NewResourceName(f.GetDigest(), req.GetInstanceName(), rspb.CacheType_CAS, req.GetDigestFunction()).ToProto())
-		downloadTrackers = append(downloadTrackers, ht.TrackDownload(f.GetDigest()))
+	resourcesToInline := make([]*rspb.ResourceName, 0, len(candidates))
+	downloadTrackers := make([]interfaces.TransferTimer, 0, len(candidates))
+	for _, c := range candidates {
+		resourcesToInline = append(resourcesToInline, digest.NewResourceName(c.digest, req.GetInstanceName(), rspb.CacheType_CAS, req.GetDigestFunction()).ToProto())
+		downloadTrackers = append(downloadTrackers, ht.TrackDownload(c.digest))
 	}
 	blobs, err := s.cache.GetMulti(ctx, resourcesToInline)
 	if err != nil {
@@ -506,9 +541,9 @@ func (s *ActionCacheServer) maybeInlineOutputFiles(ctx context.Context, req *rep
 		// were missing.
 		return status.NotFoundErrorf("Not all requested CAS entries (%s) were found: %s", strings.Join(resourcesStr, ", "), err)
 	}
-	for i, f := range filesToInline {
+	for i, c := range candidates {
 		blob := blobs[resourcesToInline[i].Digest]
-		f.Contents = blob
+		c.setContents(blob)
 		if err := downloadTrackers[i].CloseWithBytesTransferred(int64(len(blob)), int64(len(blob)), repb.Compressor_IDENTITY, "ac_server"); err != nil {
 			log.Debugf("GetActionResult: download tracker error: %s", err)
 		}

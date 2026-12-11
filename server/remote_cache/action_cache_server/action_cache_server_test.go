@@ -375,6 +375,265 @@ func TestInlineWithClientSideCacheMismatch(t *testing.T) {
 	)))
 }
 
+func TestInlineStdoutAndStderr(t *testing.T) {
+	resetMetrics()
+
+	ctx := context.Background()
+	te := testenv.GetTestEnv(t)
+
+	clientConn := runACServer(ctx, t, te)
+	acClient := repb.NewActionCacheClient(clientConn)
+	bsClient := bspb.NewByteStreamClient(clientConn)
+
+	stdoutDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, []byte("hello stdout"))
+	require.NoError(t, err)
+	stderrDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, []byte("hello stderr"))
+	require.NoError(t, err)
+	fileDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, []byte("hello world"))
+	require.NoError(t, err)
+
+	updateActionResult(t, ctx, acClient, &repb.ActionResult{
+		StdoutDigest: stdoutDigest,
+		StderrDigest: stderrDigest,
+		OutputFiles: []*repb.OutputFile{
+			{
+				Path:   "my/pkg/file",
+				Digest: fileDigest,
+			},
+		},
+	})
+
+	// Nothing is inlined unless requested.
+	actionResult := get(t, ctx, acClient, &repb.GetActionResultRequest{})
+	assert.Equal(t, stdoutDigest, actionResult.GetStdoutDigest())
+	assert.Empty(t, actionResult.GetStdoutRaw())
+	assert.Equal(t, stderrDigest, actionResult.GetStderrDigest())
+	assert.Empty(t, actionResult.GetStderrRaw())
+	require.Len(t, actionResult.GetOutputFiles(), 1)
+	assert.Empty(t, actionResult.GetOutputFiles()[0].GetContents())
+
+	actionResult = get(t, ctx, acClient, &repb.GetActionResultRequest{InlineStdout: true})
+	assert.Equal(t, stdoutDigest, actionResult.GetStdoutDigest())
+	assert.Equal(t, []byte("hello stdout"), actionResult.GetStdoutRaw())
+	assert.Equal(t, stderrDigest, actionResult.GetStderrDigest())
+	assert.Empty(t, actionResult.GetStderrRaw())
+	require.Len(t, actionResult.GetOutputFiles(), 1)
+	assert.Empty(t, actionResult.GetOutputFiles()[0].GetContents())
+
+	actionResult = get(t, ctx, acClient, &repb.GetActionResultRequest{InlineStderr: true})
+	assert.Equal(t, stdoutDigest, actionResult.GetStdoutDigest())
+	assert.Empty(t, actionResult.GetStdoutRaw())
+	assert.Equal(t, stderrDigest, actionResult.GetStderrDigest())
+	assert.Equal(t, []byte("hello stderr"), actionResult.GetStderrRaw())
+	require.Len(t, actionResult.GetOutputFiles(), 1)
+	assert.Empty(t, actionResult.GetOutputFiles()[0].GetContents())
+
+	resetMetrics()
+	actionResult = get(t, ctx, acClient, &repb.GetActionResultRequest{
+		InlineStdout:      true,
+		InlineStderr:      true,
+		InlineOutputFiles: []string{"my/pkg/file"},
+	})
+	assert.Equal(t, stdoutDigest, actionResult.GetStdoutDigest())
+	assert.Equal(t, []byte("hello stdout"), actionResult.GetStdoutRaw())
+	assert.Equal(t, stderrDigest, actionResult.GetStderrDigest())
+	assert.Equal(t, []byte("hello stderr"), actionResult.GetStderrRaw())
+	require.Len(t, actionResult.GetOutputFiles(), 1)
+	assert.Equal(t, fileDigest, actionResult.GetOutputFiles()[0].GetDigest())
+	assert.Equal(t, []byte("hello world"), actionResult.GetOutputFiles()[0].GetContents())
+
+	testmetrics.AssertHistogramSamples(t, metrics.CacheRequestedInlineSizeBytes, float64(len("hello stdout")+len("hello stderr")+len("hello world")))
+	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.CacheEvents.With(
+		prometheus.Labels{
+			metrics.CacheTypeLabel:      "action_cache",
+			metrics.CacheEventTypeLabel: "hit",
+			metrics.GroupID:             interfaces.AuthAnonymousUser,
+			metrics.UsageTracked:        "true",
+		},
+	)))
+	assert.Equal(t, float64(3), testutil.ToFloat64(metrics.CacheEvents.With(
+		prometheus.Labels{
+			metrics.CacheTypeLabel:      "cas",
+			metrics.CacheEventTypeLabel: "hit",
+			metrics.GroupID:             interfaces.AuthAnonymousUser,
+			metrics.UsageTracked:        "true",
+		},
+	)))
+}
+
+func TestInlineStdoutAndStderrCompression(t *testing.T) {
+	ctx := context.Background()
+	te := testenv.GetTestEnv(t)
+	recorder := &testgrpc.EncodingRecorder{}
+	clientConn := runACServer(ctx, t, te, grpc.WithStatsHandler(recorder))
+	acClient := repb.NewActionCacheClient(clientConn)
+	bsClient := bspb.NewByteStreamClient(clientConn)
+
+	stdoutDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, bytes.Repeat([]byte("o"), 60))
+	require.NoError(t, err)
+	stderrDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, bytes.Repeat([]byte("e"), 40))
+	require.NoError(t, err)
+	updateActionResult(t, ctx, acClient, &repb.ActionResult{
+		StdoutDigest: stdoutDigest,
+		StderrDigest: stderrDigest,
+	})
+
+	get(t, ctx, acClient, &repb.GetActionResultRequest{})
+	assert.Equal(t, "", recorder.Encoding)
+
+	get(t, ctx, acClient, &repb.GetActionResultRequest{InlineStdout: true})
+	assert.Equal(t, "", recorder.Encoding)
+
+	get(t, ctx, acClient, &repb.GetActionResultRequest{InlineStderr: true})
+	assert.Equal(t, "", recorder.Encoding)
+
+	// Inlined stdout and stderr together reach the threshold.
+	get(t, ctx, acClient, &repb.GetActionResultRequest{InlineStdout: true, InlineStderr: true})
+	assert.Equal(t, "zstd", recorder.Encoding)
+}
+
+func TestInlineStdoutAndStderrShareBudgetWithOutputFiles(t *testing.T) {
+	resetMetrics()
+
+	ctx := context.Background()
+	te := testenv.GetTestEnv(t)
+
+	clientConn := runACServer(ctx, t, te)
+	acClient := repb.NewActionCacheClient(clientConn)
+	bsClient := bspb.NewByteStreamClient(clientConn)
+
+	stdout := []byte(strings.Repeat("o", 3*1024*1024))
+	stdoutDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, stdout)
+	require.NoError(t, err)
+	stderrDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, []byte(strings.Repeat("e", 2*1024*1024)))
+	require.NoError(t, err)
+	fileDigest, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, []byte("hello world"))
+	require.NoError(t, err)
+
+	updateActionResult(t, ctx, acClient, &repb.ActionResult{
+		StdoutDigest: stdoutDigest,
+		StderrDigest: stderrDigest,
+		OutputFiles: []*repb.OutputFile{
+			{
+				Path:   "my/pkg/file",
+				Digest: fileDigest,
+			},
+		},
+	})
+
+	// Stdout is inlined first, which leaves too little room for stderr, but
+	// enough for the small output file.
+	actionResult := get(t, ctx, acClient, &repb.GetActionResultRequest{
+		InlineStdout:      true,
+		InlineStderr:      true,
+		InlineOutputFiles: []string{"my/pkg/file"},
+	})
+	assert.Equal(t, stdout, actionResult.GetStdoutRaw())
+	assert.Empty(t, actionResult.GetStderrRaw())
+	assert.Equal(t, stderrDigest, actionResult.GetStderrDigest())
+	require.Len(t, actionResult.GetOutputFiles(), 1)
+	assert.Equal(t, []byte("hello world"), actionResult.GetOutputFiles()[0].GetContents())
+	assert.LessOrEqual(t, proto.Size(actionResult), 4*1024*1024)
+
+	testmetrics.AssertHistogramSamples(t, metrics.CacheRequestedInlineSizeBytes, float64(len(stdout)+len("hello world")))
+}
+
+// TestInlineRespectsMaxResultSizeExactly verifies that inlined contents are
+// accounted for precisely, including the growth of length prefixes of
+// embedded messages, by checking the largest blob that still fits as well as
+// the smallest that doesn't.
+func TestInlineRespectsMaxResultSizeExactly(t *testing.T) {
+	const maxResultSize = 4 * 1024 * 1024
+	for _, test := range []struct {
+		name string
+		// Returns an action result referencing a blob with the given digest.
+		actionResult func(d *repb.Digest) *repb.ActionResult
+		// Sets the given contents as inlined on the given action result.
+		inline  func(ar *repb.ActionResult, contents []byte)
+		request *repb.GetActionResultRequest
+		// Returns the inlined contents of the given action result.
+		inlined func(ar *repb.ActionResult) []byte
+	}{
+		{
+			name: "Stdout",
+			actionResult: func(d *repb.Digest) *repb.ActionResult {
+				return &repb.ActionResult{StdoutDigest: d}
+			},
+			inline: func(ar *repb.ActionResult, contents []byte) {
+				ar.StdoutRaw = contents
+			},
+			request: &repb.GetActionResultRequest{InlineStdout: true},
+			inlined: func(ar *repb.ActionResult) []byte {
+				return ar.GetStdoutRaw()
+			},
+		},
+		{
+			name: "Stderr",
+			actionResult: func(d *repb.Digest) *repb.ActionResult {
+				return &repb.ActionResult{StderrDigest: d}
+			},
+			inline: func(ar *repb.ActionResult, contents []byte) {
+				ar.StderrRaw = contents
+			},
+			request: &repb.GetActionResultRequest{InlineStderr: true},
+			inlined: func(ar *repb.ActionResult) []byte {
+				return ar.GetStderrRaw()
+			},
+		},
+		{
+			name: "OutputFile",
+			actionResult: func(d *repb.Digest) *repb.ActionResult {
+				return &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "my/pkg/file", Digest: d}}}
+			},
+			inline: func(ar *repb.ActionResult, contents []byte) {
+				ar.GetOutputFiles()[0].Contents = contents
+			},
+			request: &repb.GetActionResultRequest{InlineOutputFiles: []string{"my/pkg/file"}},
+			inlined: func(ar *repb.ActionResult) []byte {
+				return ar.GetOutputFiles()[0].GetContents()
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			te := testenv.GetTestEnv(t)
+
+			clientConn := runACServer(ctx, t, te)
+			acClient := repb.NewActionCacheClient(clientConn)
+			bsClient := bspb.NewByteStreamClient(clientConn)
+
+			// Find the largest blob size for which the action result with
+			// inlined contents doesn't exceed the limit. The serialized size
+			// only depends on the length of the hash, not its value.
+			contents := bytes.Repeat([]byte("a"), maxResultSize)
+			fitsSize := func(size int) bool {
+				ar := test.actionResult(&repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: int64(size)})
+				ar.ExecutionMetadata = testExecutionMetadata()
+				test.inline(ar, contents[:size])
+				return proto.Size(ar) <= maxResultSize
+			}
+			maxSize := maxResultSize
+			for !fitsSize(maxSize) {
+				maxSize--
+			}
+
+			for _, size := range []int{maxSize, maxSize + 1} {
+				d, err := cachetools.UploadBlobToCAS(ctx, bsClient, "", repb.DigestFunction_SHA256, contents[:size])
+				require.NoError(t, err)
+				updateActionResult(t, ctx, acClient, test.actionResult(d))
+
+				actionResult := get(t, ctx, acClient, test.request.CloneVT())
+				if size == maxSize {
+					assert.Equal(t, contents[:size], test.inlined(actionResult), "size %d should be inlined", size)
+					assert.LessOrEqual(t, proto.Size(actionResult), maxResultSize)
+				} else {
+					assert.Empty(t, test.inlined(actionResult), "size %d should not be inlined", size)
+				}
+			}
+		})
+	}
+}
+
 func TestHitTracking(t *testing.T) {
 	for _, test := range []struct {
 		name                     string
@@ -592,33 +851,44 @@ func TestInlineHitTrackingDoesNotDoubleCountInlinedBytes(t *testing.T) {
 }
 
 func update(t *testing.T, ctx context.Context, client repb.ActionCacheClient, outputFiles []*repb.OutputFile) {
+	updateActionResult(t, ctx, client, &repb.ActionResult{OutputFiles: outputFiles})
+}
+
+func testExecutionMetadata() *repb.ExecutedActionMetadata {
+	return &repb.ExecutedActionMetadata{
+		Worker: "c089b1ff-48c4-4464-b956-ad40a3d9c217",
+	}
+}
+
+func updateActionResult(t *testing.T, ctx context.Context, client repb.ActionCacheClient, ar *repb.ActionResult) {
+	ar.ExecutionMetadata = testExecutionMetadata()
 	req := repb.UpdateActionResultRequest{
 		ActionDigest: &repb.Digest{
 			Hash:      strings.Repeat("a", 64),
 			SizeBytes: 1024,
 		},
 		DigestFunction: repb.DigestFunction_SHA256,
-		ActionResult: &repb.ActionResult{
-			OutputFiles: outputFiles,
-			ExecutionMetadata: &repb.ExecutedActionMetadata{
-				Worker: "c089b1ff-48c4-4464-b956-ad40a3d9c217",
-			},
-		},
+		ActionResult:   ar,
 	}
 	_, err := client.UpdateActionResult(ctx, &req)
 	require.NoError(t, err)
 }
 
 func getWithInlining(t *testing.T, ctx context.Context, client repb.ActionCacheClient, inline []string, cachedDigest *repb.Digest) *repb.ActionResult {
-	req := &repb.GetActionResultRequest{
-		ActionDigest: &repb.Digest{
-			Hash:      strings.Repeat("a", 64),
-			SizeBytes: 1024,
-		},
-		DigestFunction:           repb.DigestFunction_SHA256,
+	return get(t, ctx, client, &repb.GetActionResultRequest{
 		InlineOutputFiles:        inline,
 		CachedActionResultDigest: cachedDigest,
+	})
+}
+
+// get fetches the action result written by update or updateActionResult with
+// the options set on req.
+func get(t *testing.T, ctx context.Context, client repb.ActionCacheClient, req *repb.GetActionResultRequest) *repb.ActionResult {
+	req.ActionDigest = &repb.Digest{
+		Hash:      strings.Repeat("a", 64),
+		SizeBytes: 1024,
 	}
+	req.DigestFunction = repb.DigestFunction_SHA256
 	resp, err := client.GetActionResult(ctx, req)
 	require.NoError(t, err)
 	return resp
