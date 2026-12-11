@@ -62,6 +62,7 @@ go_library(
         "//enterprise/server/notification",
         "//enterprise/server/oci/ocifetcher",
         "//enterprise/server/oci/ociregistry",
+        "//enterprise/server/oidc_trust",
         "//enterprise/server/quota",
         "//enterprise/server/registry",
         "//enterprise/server/remote_execution/execution_server",

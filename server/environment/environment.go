@@ -133,6 +133,7 @@ type Env interface {
 	GetAuditLogger() interfaces.AuditLogger
 	GetIPRulesEnforcer() interfaces.IPRulesEnforcer
 	GetIPRulesService() interfaces.IPRulesService
+	GetOIDCTrustService() interfaces.OIDCTrustService
 	GetClientIdentityService() interfaces.ClientIdentityService
 	GetImageCacheAuthenticator() interfaces.ImageCacheAuthenticator
 	GetServerNotificationService() interfaces.ServerNotificationService

@@ -43,6 +43,7 @@ import (
 	inpb "github.com/buildbuddy-io/buildbuddy/proto/invocation"
 	irpb "github.com/buildbuddy-io/buildbuddy/proto/iprules"
 	npb "github.com/buildbuddy-io/buildbuddy/proto/notification"
+	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
 	pepb "github.com/buildbuddy-io/buildbuddy/proto/publish_build_event"
 	refpb "github.com/buildbuddy-io/buildbuddy/proto/reference"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
@@ -1846,6 +1847,16 @@ type IPRulesService interface {
 	AddRule(ctx context.Context, req *irpb.AddRuleRequest) (*irpb.AddRuleResponse, error)
 	UpdateRule(ctx context.Context, req *irpb.UpdateRuleRequest) (*irpb.UpdateRuleResponse, error)
 	DeleteRule(ctx context.Context, req *irpb.DeleteRuleRequest) (*irpb.DeleteRuleResponse, error)
+}
+
+// OIDCTrustService decides which OIDC tokens from external issuers are
+// accepted. It manages each group's OIDC trust rules, which let matching
+// tokens be exchanged for short-lived BuildBuddy credentials.
+type OIDCTrustService interface {
+	ListTrustRules(ctx context.Context, req *opb.ListTrustRulesRequest) (*opb.ListTrustRulesResponse, error)
+	CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleRequest) (*opb.CreateTrustRuleResponse, error)
+	UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleRequest) (*opb.UpdateTrustRuleResponse, error)
+	DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleRequest) (*opb.DeleteTrustRuleResponse, error)
 }
 
 type ClientIdentity struct {

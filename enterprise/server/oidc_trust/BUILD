@@ -1,0 +1,41 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+package(default_visibility = ["//enterprise:__subpackages__"])
+
+go_library(
+    name = "oidc_trust",
+    srcs = ["oidc_trust.go"],
+    importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust",
+    deps = [
+        "//proto:oidc_go_proto",
+        "//server/environment",
+        "//server/interfaces",
+        "//server/real_environment",
+        "//server/tables",
+        "//server/util/authutil",
+        "//server/util/capabilities",
+        "//server/util/db",
+        "//server/util/flag",
+        "//server/util/status",
+        "@org_golang_google_protobuf//encoding/protojson",
+    ],
+)
+
+go_test(
+    name = "oidc_trust_test",
+    srcs = ["oidc_trust_test.go"],
+    deps = [
+        ":oidc_trust",
+        "//enterprise/server/testutil/enterprise_testauth",
+        "//enterprise/server/testutil/enterprise_testenv",
+        "//proto:capability_go_proto",
+        "//proto:oidc_go_proto",
+        "//server/environment",
+        "//server/tables",
+        "//server/testutil/testauth",
+        "//server/util/status",
+        "@com_github_google_go_cmp//cmp",
+        "@com_github_stretchr_testify//require",
+        "@org_golang_google_protobuf//testing/protocmp",
+    ],
+)

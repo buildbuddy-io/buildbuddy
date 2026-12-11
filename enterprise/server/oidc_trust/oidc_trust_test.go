@@ -1,0 +1,190 @@
+package oidc_trust_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testauth"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testenv"
+	"github.com/buildbuddy-io/buildbuddy/server/environment"
+	"github.com/buildbuddy-io/buildbuddy/server/tables"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
+	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/testing/protocmp"
+
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
+	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
+)
+
+func TestCreateListUpdateDelete(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	require.Empty(t, listRules(t, ctx, svc))
+
+	prRule := &opb.TrustRule{
+		Label:     "PR builds",
+		IssuerUrl: oidc_trust.GitHubActionsIssuer,
+		JwksUrl:   "https://example.com/jwks.json",
+		Conditions: []*opb.Condition{
+			{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
+			{Claim: []string{"ref"}, Operator: opb.ConditionOperator_NOT_IN, Values: []string{"refs/heads/main"}},
+		},
+		Capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE},
+	}
+	for _, r := range []*opb.TrustRule{prRule, mainBranchRule()} {
+		_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: r})
+		require.NoError(t, err)
+	}
+
+	// Rules are listed by label, and every field round-trips.
+	rules := listRules(t, ctx, svc)
+	require.Len(t, rules, 2)
+	for _, r := range rules {
+		require.NotEmpty(t, r.GetTrustRuleId())
+	}
+	ignoreID := protocmp.IgnoreFields(&opb.TrustRule{}, "trust_rule_id")
+	require.Empty(t, cmp.Diff(mainBranchRule(), rules[0], protocmp.Transform(), ignoreID))
+	require.Empty(t, cmp.Diff(prRule, rules[1], protocmp.Transform(), ignoreID))
+
+	// Update the main branch rule.
+	updated := mainBranchRule()
+	updated.TrustRuleId = rules[0].GetTrustRuleId()
+	updated.Label = "Main and release branches"
+	updated.Conditions[1] = &opb.Condition{
+		Claim:    []string{"ref"},
+		Operator: opb.ConditionOperator_MATCHES_ANY,
+		Values:   []string{"refs/heads/main", "refs/heads/release-*"},
+	}
+	updated.Capabilities = []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability_CAS_WRITE}
+	_, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: updated})
+	require.NoError(t, err)
+
+	rules = listRules(t, ctx, svc)
+	require.Len(t, rules, 2)
+	require.Empty(t, cmp.Diff(updated, rules[0], protocmp.Transform()))
+
+	// Delete it.
+	_, err = svc.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: updated.GetTrustRuleId()})
+	require.NoError(t, err)
+
+	rules = listRules(t, ctx, svc)
+	require.Len(t, rules, 1)
+	require.Equal(t, "PR builds", rules[0].GetLabel())
+}
+
+func setup(t *testing.T) (*oidc_trust.Service, environment.Env) {
+	env := enterprise_testenv.New(t)
+	enterprise_testauth.Configure(t, env)
+	return oidc_trust.New(env), env
+}
+
+// authenticatedAdmin creates a user who is an admin of a new group, and
+// returns a context authenticated as that user along with the group ID.
+func authenticatedAdmin(t *testing.T, env environment.Env, domain string) (context.Context, string) {
+	u := enterprise_testauth.CreateRandomUser(t, env, domain)
+	return authenticate(t, env, u.UserID), u.Groups[0].Group.GroupID
+}
+
+func authenticate(t *testing.T, env environment.Env, userID string) context.Context {
+	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), userID)
+	require.NoError(t, err)
+	return ctx
+}
+
+func listRules(t *testing.T, ctx context.Context, svc *oidc_trust.Service) []*opb.TrustRule {
+	rsp, err := svc.ListTrustRules(ctx, &opb.ListTrustRulesRequest{})
+	require.NoError(t, err)
+	return rsp.GetTrustRules()
+}
+
+func mainBranchRule() *opb.TrustRule {
+	return &opb.TrustRule{
+		Label:     "Main branch CI",
+		IssuerUrl: oidc_trust.GitHubActionsIssuer,
+		Conditions: []*opb.Condition{
+			{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
+			{Claim: []string{"ref"}, Operator: opb.ConditionOperator_IN, Values: []string{"refs/heads/main"}},
+		},
+		Capabilities: []cappb.Capability{cappb.Capability_CACHE_WRITE},
+	}
+}
+
+func TestUpdateAndDeleteMissingRule(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	missing := mainBranchRule()
+	missing.TrustRuleId = "OT123"
+	_, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: missing})
+	require.True(t, status.IsNotFoundError(err), "got %v", err)
+
+	_, err = svc.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: "OT123"})
+	require.True(t, status.IsNotFoundError(err), "got %v", err)
+
+	_, err = svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+
+	_, err = svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{})
+	require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+}
+
+func TestNonAdminCannotAccessRules(t *testing.T) {
+	svc, env := setup(t)
+	adminCtx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	_, err := svc.CreateTrustRule(adminCtx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	rule := listRules(t, adminCtx, svc)[0]
+
+	// Users with the group's email domain join it as non-admin members.
+	_, err = env.GetUserDB().UpdateGroup(adminCtx, &tables.Group{
+		GroupID:       groupID,
+		URLIdentifier: "org1",
+		OwnedDomain:   "org1.invalid",
+	})
+	require.NoError(t, err)
+	member := enterprise_testauth.CreateRandomUser(t, env, "org1.invalid")
+	require.Equal(t, groupID, member.Groups[0].Group.GroupID)
+	ctx := authenticate(t, env, member.UserID)
+
+	_, err = svc.ListTrustRules(ctx, &opb.ListTrustRulesRequest{})
+	require.True(t, status.IsPermissionDeniedError(err), "got %v", err)
+	_, err = svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.True(t, status.IsPermissionDeniedError(err), "got %v", err)
+	_, err = svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+	require.True(t, status.IsPermissionDeniedError(err), "got %v", err)
+	_, err = svc.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: rule.GetTrustRuleId()})
+	require.True(t, status.IsPermissionDeniedError(err), "got %v", err)
+
+	require.Len(t, listRules(t, adminCtx, svc), 1)
+}
+
+func TestOtherGroupCannotAccessRules(t *testing.T) {
+	svc, env := setup(t)
+	ctx1, _ := authenticatedAdmin(t, env, "org1.invalid")
+	ctx2, _ := authenticatedAdmin(t, env, "org2.invalid")
+
+	_, err := svc.CreateTrustRule(ctx1, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	rule := listRules(t, ctx1, svc)[0]
+
+	// An admin of another group can't see, update or delete the rule.
+	require.Empty(t, listRules(t, ctx2, svc))
+	_, err = svc.UpdateTrustRule(ctx2, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+	require.True(t, status.IsNotFoundError(err), "got %v", err)
+	_, err = svc.DeleteTrustRule(ctx2, &opb.DeleteTrustRuleRequest{TrustRuleId: rule.GetTrustRuleId()})
+	require.True(t, status.IsNotFoundError(err), "got %v", err)
+
+	// Rules they create go in their own group.
+	_, err = svc.CreateTrustRule(ctx2, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	require.Len(t, listRules(t, ctx2, svc), 1)
+
+	// The first group's rule is unchanged.
+	rules := listRules(t, ctx1, svc)
+	require.Len(t, rules, 1)
+	require.Empty(t, cmp.Diff(rule, rules[0], protocmp.Transform()))
+}

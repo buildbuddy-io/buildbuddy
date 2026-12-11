@@ -3243,19 +3243,38 @@ func (s *BuildBuddyServer) SetIPRulesConfig(ctx context.Context, request *irpb.S
 }
 
 func (s *BuildBuddyServer) ListOidcTrustRules(ctx context.Context, request *opb.ListTrustRulesRequest) (*opb.ListTrustRulesResponse, error) {
-	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
+	ots := s.env.GetOIDCTrustService()
+	if ots == nil {
+		return nil, status.UnimplementedError("OIDC trust rules are not enabled")
+	}
+	return ots.ListTrustRules(ctx, request)
 }
 
+// TODO: Audit log trust rule changes. This needs an OIDC trust rule resource
+// type and request fields in auditlog.proto.
+
 func (s *BuildBuddyServer) CreateOidcTrustRule(ctx context.Context, request *opb.CreateTrustRuleRequest) (*opb.CreateTrustRuleResponse, error) {
-	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
+	ots := s.env.GetOIDCTrustService()
+	if ots == nil {
+		return nil, status.UnimplementedError("OIDC trust rules are not enabled")
+	}
+	return ots.CreateTrustRule(ctx, request)
 }
 
 func (s *BuildBuddyServer) UpdateOidcTrustRule(ctx context.Context, request *opb.UpdateTrustRuleRequest) (*opb.UpdateTrustRuleResponse, error) {
-	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
+	ots := s.env.GetOIDCTrustService()
+	if ots == nil {
+		return nil, status.UnimplementedError("OIDC trust rules are not enabled")
+	}
+	return ots.UpdateTrustRule(ctx, request)
 }
 
 func (s *BuildBuddyServer) DeleteOidcTrustRule(ctx context.Context, request *opb.DeleteTrustRuleRequest) (*opb.DeleteTrustRuleResponse, error) {
-	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
+	ots := s.env.GetOIDCTrustService()
+	if ots == nil {
+		return nil, status.UnimplementedError("OIDC trust rules are not enabled")
+	}
+	return ots.DeleteTrustRule(ctx, request)
 }
 
 func (s *BuildBuddyServer) GetIPRulesConfig(ctx context.Context, request *irpb.GetRulesConfigRequest) (*irpb.GetRulesConfigResponse, error) {

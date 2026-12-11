@@ -131,6 +131,7 @@ type RealEnv struct {
 	auditLog                             interfaces.AuditLogger
 	ipRulesEnforcer                      interfaces.IPRulesEnforcer
 	ipRulesService                       interfaces.IPRulesService
+	oidcTrustService                     interfaces.OIDCTrustService
 	serverIdentityService                interfaces.ClientIdentityService
 	imageCacheAuthenticator              interfaces.ImageCacheAuthenticator
 	serverNotificationService            interfaces.ServerNotificationService
@@ -798,6 +799,14 @@ func (r *RealEnv) GetIPRulesService() interfaces.IPRulesService {
 
 func (r *RealEnv) SetIPRulesService(s interfaces.IPRulesService) {
 	r.ipRulesService = s
+}
+
+func (r *RealEnv) GetOIDCTrustService() interfaces.OIDCTrustService {
+	return r.oidcTrustService
+}
+
+func (r *RealEnv) SetOIDCTrustService(s interfaces.OIDCTrustService) {
+	r.oidcTrustService = s
 }
 
 func (r *RealEnv) GetClientIdentityService() interfaces.ClientIdentityService {

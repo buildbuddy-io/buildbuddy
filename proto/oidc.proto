@@ -96,7 +96,7 @@ message UpdateTrustRuleResponse {
 message DeleteTrustRuleRequest {
   context.RequestContext request_context = 1;
 
-  string rule_id = 2;
+  string trust_rule_id = 2;
 }
 
 message DeleteTrustRuleResponse {
