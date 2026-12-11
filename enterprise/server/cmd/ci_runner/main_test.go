@@ -925,3 +925,16 @@ func TestCredentialHelper_EmbedRepoTokenInRemoteURLFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(remoteURL), c.remote.AccessToken())
 }
+
+func TestOptionsDescription(t *testing.T) {
+	flags.Set(t, "bes_backend", "grpcs://bes.example")
+	r := &buildEventReporter{apiKey: "test-key"}
+	require.Equal(t,
+		"--bes_backend='grpcs://bes.example' --remote_header='x-buildbuddy-api-key=test-key'",
+		r.runnerOptionsDescription())
+
+	flags.Set(t, "extra_runner_options", "--curses=no --build_metadata='TAG=a b'")
+	require.Equal(t,
+		"--bes_backend='grpcs://bes.example' --remote_header='x-buildbuddy-api-key=test-key' --curses=no --build_metadata='TAG=a b'",
+		r.runnerOptionsDescription())
+}

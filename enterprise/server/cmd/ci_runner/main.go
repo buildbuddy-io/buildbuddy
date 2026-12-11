@@ -224,10 +224,11 @@ var (
 
 	shutdownAndExit = flag.Bool("shutdown_and_exit", false, "If set, runs bazel shutdown with the configured bazel_command, and exits. No other commands are run.")
 
-	bazelCommand      = flag.String("bazel_command", "", "Bazel command to use.")
-	bazelStartupFlags = flag.String("bazel_startup_flags", "", "Startup flags to pass to bazel. The value can include spaces and will be properly tokenized.")
-	extraBazelArgs    = flag.String("extra_bazel_args", "", "Extra flags to pass to the bazel command. The value can include spaces and will be properly tokenized.")
-	debug             = flag.Bool("debug", false, "Print additional debug information in the action logs.")
+	bazelCommand       = flag.String("bazel_command", "", "Bazel command to use.")
+	bazelStartupFlags  = flag.String("bazel_startup_flags", "", "Startup flags to pass to bazel. The value can include spaces and will be properly tokenized.")
+	extraBazelArgs     = flag.String("extra_bazel_args", "", "Extra flags to pass to the bazel command. The value can include spaces and will be properly tokenized.")
+	extraRunnerOptions = flag.String("extra_runner_options", "", "Extra options to report in the runner invocation's started event.")
+	debug              = flag.Bool("debug", false, "Print additional debug information in the action logs.")
 
 	ptyRows = flag.Int("pty_rows", 20, "Terminal height, in rows")
 	ptyCols = flag.Int("pty_cols", 114, "Terminal width, in columns")
@@ -430,15 +431,7 @@ func (r *buildEventReporter) Start(startTime time.Time) error {
 	}
 	r.startTime = startTime
 
-	options := []string{}
-	if *besBackend != "" {
-		options = append(options, fmt.Sprintf("--bes_backend='%s'", *besBackend))
-	}
-	if r.apiKey != "" {
-		options = append(options, fmt.Sprintf("--remote_header='x-buildbuddy-api-key=%s'", r.apiKey))
-	}
-
-	optionsDescription := strings.Join(options, " ")
+	optionsDescription := r.runnerOptionsDescription()
 	cmd := ""
 
 	// Set the `command` for the outer invocation
@@ -511,6 +504,25 @@ func (r *buildEventReporter) Start(startTime time.Time) error {
 	stopFlushingProgress := r.startBackgroundProgressFlush()
 	r.cancelBackgroundFlush = stopFlushingProgress
 	return nil
+}
+
+// runnerOptionsDescription returns the options reported in the runner invocation's
+// started event.
+//
+// The server uses them to authenticate the outer invocation
+// API key and to decide how to display its logs.
+func (r *buildEventReporter) runnerOptionsDescription() string {
+	options := []string{}
+	if *besBackend != "" {
+		options = append(options, fmt.Sprintf("--bes_backend='%s'", *besBackend))
+	}
+	if r.apiKey != "" {
+		options = append(options, fmt.Sprintf("--remote_header='x-buildbuddy-api-key=%s'", r.apiKey))
+	}
+	if extras, err := shlex.Split(*extraRunnerOptions); err == nil && len(extras) > 0 {
+		options = append(options, bbshlex.Quote(extras...))
+	}
+	return strings.Join(options, " ")
 }
 
 func (r *buildEventReporter) PublishFinishedEvent(exitCode int, exitCodeName string) {
