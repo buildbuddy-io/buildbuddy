@@ -192,7 +192,7 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
                 'bazel',
                 'build',
                 '--aspects=//images:common.bzl%deploy_config_aspect',
-                '--output_groups=load_config'
+                '--output_groups=load_config',
                 '--output_groups=manifest_tags',
             ] + index_release_args,
         )
@@ -221,6 +221,7 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
                 'cquery',
                 '--output=files',
                 '--aspects=//images:common.bzl%deploy_config_aspect',
+                '--output_groups=manifest_tags',
             ] + index_release_args,
         ),
         capture_stdout=True,
