@@ -240,3 +240,100 @@ func TestValidation_IssuerURL(t *testing.T) {
 		})
 	}
 }
+
+func TestValidation_Conditions(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name       string
+		conditions []*opb.Condition
+		valid      bool
+	}{
+		{
+			name: "nested claim",
+			conditions: []*opb.Condition{
+				{Claim: []string{"kubernetes.io", "namespace"}, Operator: opb.ConditionOperator_IN, Values: []string{"ci"}},
+			},
+			valid: true,
+		},
+		{
+			name: "every operator",
+			conditions: []*opb.Condition{
+				{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
+				{Claim: []string{"ref"}, Operator: opb.ConditionOperator_NOT_IN, Values: []string{"refs/heads/main", "refs/heads/dev"}},
+				{Claim: []string{"workflow_ref"}, Operator: opb.ConditionOperator_MATCHES_ANY, Values: []string{"org/repo/*"}},
+			},
+			valid: true,
+		},
+		{name: "no conditions"},
+		{
+			name:       "no claim",
+			conditions: []*opb.Condition{{Operator: opb.ConditionOperator_IN, Values: []string{"12345"}}},
+		},
+		{
+			name:       "empty claim key",
+			conditions: []*opb.Condition{{Claim: []string{"kubernetes.io", ""}, Operator: opb.ConditionOperator_IN, Values: []string{"ci"}}},
+		},
+		{
+			name:       "unset operator",
+			conditions: []*opb.Condition{{Claim: []string{"sub"}, Values: []string{"12345"}}},
+		},
+		{
+			name:       "unrecognized operator",
+			conditions: []*opb.Condition{{Claim: []string{"sub"}, Operator: opb.ConditionOperator(99), Values: []string{"12345"}}},
+		},
+		{
+			name:       "no values",
+			conditions: []*opb.Condition{{Claim: []string{"sub"}, Operator: opb.ConditionOperator_IN}},
+		},
+		{
+			name: "one bad condition among good ones",
+			conditions: []*opb.Condition{
+				{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
+				{Claim: []string{"ref"}, Operator: opb.ConditionOperator_NOT_IN},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.Conditions = tc.conditions
+			_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidation_Capabilities(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name  string
+		caps  []cappb.Capability
+		valid bool
+	}{
+		{name: "no capabilities", valid: true},
+		{name: "known capabilities", caps: []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability_CAS_WRITE}, valid: true},
+		{name: "unknown capability", caps: []cappb.Capability{cappb.Capability_UNKNOWN_CAPABILITY}},
+		{name: "all bits set", caps: []cappb.Capability{cappb.Capability(-1)}},
+		{name: "several bits set", caps: []cappb.Capability{cappb.Capability(255)}},
+		{name: "unassigned bit", caps: []cappb.Capability{cappb.Capability(1 << 20)}},
+		{name: "one bad capability among good ones", caps: []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability(-1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.Capabilities = tc.caps
+			_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+			}
+		})
+	}
+}
