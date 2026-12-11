@@ -164,6 +164,10 @@ type Store struct {
 	clock clockwork.Clock
 
 	replicaInitStatusWaiter *replicaStatusWaiter
+	// existingReplicasStarted is closed once New finishes starting all
+	// replicas already present on disk. StartShard waits on it so hooks
+	// re-run during Open don't race with startup's StartOnDiskReplica loop.
+	existingReplicasStarted chan struct{}
 
 	oldMetrics       pebble.Metrics
 	metricsCollector *pebble.MetricsCollector
@@ -412,14 +416,14 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 		metaRangeMu:   sync.Mutex{},
 		metaRangeData: make([]byte, 0),
 
-		db:                 db,
-		leaser:             leaser,
-		clock:              clock,
-		metricsCollector:   mc,
-		maxSingleOpTimeout: raftConfig.SingleRaftOpTimeout(),
+		db:                      db,
+		leaser:                  leaser,
+		clock:                   clock,
+		replicaInitStatusWaiter: newReplicaStatusWaiter(raftListener, nhLog),
+		existingReplicasStarted: make(chan struct{}),
+		metricsCollector:        mc,
+		maxSingleOpTimeout:      raftConfig.SingleRaftOpTimeout(),
 	}
-
-	s.replicaInitStatusWaiter = newReplicaStatusWaiter(raftListener, nhLog)
 
 	updateTagsWorker := &updateTagsWorker{
 		store:          s,
@@ -510,6 +514,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	}
 
 	err = egStarter.Wait()
+	close(s.existingReplicasStarted)
 
 	ctx = context.Background()
 	if *enableRegistryPreload {
@@ -1769,6 +1774,14 @@ func (s *Store) getLeasedReplicas(ctx context.Context) []*replica.Replica {
 }
 
 func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
+	select {
+	case <-s.existingReplicasStarted:
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx)
+	}
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx)
+	}
 	s.log.Infof("Starting new raft node c%dn%d", req.GetRangeId(), req.GetReplicaId())
 	rc := raftConfig.GetRaftConfig(req.GetRangeId(), req.GetReplicaId())
 	rc.IsNonVoting = req.GetIsNonVoting()

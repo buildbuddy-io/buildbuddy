@@ -30,6 +30,7 @@ import (
 
 	"github.com/docker/go-units"
 	"github.com/jonboulle/clockwork"
+	"github.com/lni/dragonboat/v4"
 	"github.com/prometheus/client_golang/prometheus"
 
 	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
@@ -665,7 +666,7 @@ func (sm *Replica) deleteTxnRollbackMarkersBefore(wb pebble.Batch, req *rfpb.Del
 	return &rfpb.DeleteTxnRollbackMarkersBeforeResponse{}, nil
 }
 
-func (sm *Replica) loadInflightTransactions(db ReplicaReader) error {
+func (sm *Replica) loadInflightTransactions(db ReplicaReader) ([]*rfpb.PostCommitHook, error) {
 	start, end := keys.Range(sm.replicaPrefix())
 	iterOpts := &pebble.IterOptions{
 		LowerBound: start,
@@ -673,10 +674,11 @@ func (sm *Replica) loadInflightTransactions(db ReplicaReader) error {
 	}
 	iter, err := db.NewIter(iterOpts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer iter.Close()
 
+	var startShardHooks []*rfpb.PostCommitHook
 	prefix := sm.replicaPrefix()
 	for iter.First(); iter.Valid(); iter.Next() {
 		if !bytes.HasPrefix(iter.Key(), prefix) {
@@ -692,14 +694,19 @@ func (sm *Replica) loadInflightTransactions(db ReplicaReader) error {
 
 		batchReq := &rfpb.BatchCmdRequest{}
 		if err := proto.Unmarshal(iter.Value(), batchReq); err != nil {
-			return err
+			return nil, err
 		}
 		sm.log.Warningf("txid: %q, batchReq: %+v", txid, batchReq)
 		if err := sm.loadTxnIntoMemory(txid, batchReq); err != nil {
-			return err
+			return nil, err
+		}
+		for _, hook := range batchReq.GetPostCommitHooks() {
+			if hook.GetStartShard() != nil {
+				startShardHooks = append(startShardHooks, hook)
+			}
 		}
 	}
-	return nil
+	return startShardHooks, nil
 }
 
 func (sm *Replica) loadRangeDescriptor(db ReplicaReader) error {
@@ -778,7 +785,8 @@ func (sm *Replica) loadReplicaState(db ReplicaReader) error {
 	if err := sm.loadRangeLease(db); err != nil {
 		return err
 	}
-	if err := sm.loadInflightTransactions(db); err != nil {
+	startShardHooks, err := sm.loadInflightTransactions(db)
+	if err != nil {
 		return err
 	}
 	lastStoredIndex, err := sm.getLastAppliedIndex(db)
@@ -790,6 +798,17 @@ func (sm *Replica) loadReplicaState(db ReplicaReader) error {
 	}
 	sm.lastAppliedIndex = lastStoredIndex
 	sm.log.Infof("[%s] loaded replica state, lastAppliedIndex=%d", sm.name(), sm.lastAppliedIndex)
+
+	// Re-run StartShard hooks for prepared split transactions in case this
+	// node crashed before running the one-shot post-commit hook or recovered
+	// the prepared state from a snapshot. If the split already rolled back
+	// before this replica applied the rollback, StartShard either returns
+	// ErrReplicaRemoved (if the shard was already removed with a tombstone)
+	// or starts a transient zombie shard that the janitor cleans up once
+	// this replica catches up.
+	for _, hook := range startShardHooks {
+		sm.handlePostCommit(hook)
+	}
 	return nil
 }
 
@@ -1465,7 +1484,7 @@ func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook) {
 			}
 		}
 		if targetReplicaID == 0 {
-			sm.log.Errorf("Error processing start shard post-commit hook: cannot find replica id for nhid %q in initial members %v", localNHID, initialMember)
+			sm.log.Infof("Skipping start shard post-commit hook for range %d: local nhid %q not in initial members %v", startShard.GetRangeId(), localNHID, initialMember)
 		} else {
 			req := &rfpb.StartShardRequest{
 				RangeId:       startShard.GetRangeId(),
@@ -1474,6 +1493,13 @@ func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook) {
 			}
 			go func() {
 				if _, err := sm.store.StartShard(sm.bgCtx, req); err != nil {
+					if status.IsAlreadyExistsError(err) || sm.bgCtx.Err() != nil {
+						return
+					}
+					if errors.Is(err, dragonboat.ErrReplicaRemoved) {
+						sm.log.Infof("Skipping start shard post-commit hook for c%dn%d: replica was already removed", req.GetRangeId(), req.GetReplicaId())
+						return
+					}
 					sm.log.Errorf("Error processing start shard post-commit hook: %s", err)
 				}
 			}()
