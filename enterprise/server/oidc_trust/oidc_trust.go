@@ -7,7 +7,9 @@ package oidc_trust
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -157,13 +159,18 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 	return &opb.CreateTrustRuleResponse{TrustRule: created}, nil
 }
 
-// validateTrustRule checks that a rule is safe to store.
+// validateTrustRule checks that a rule is safe to store, and normalizes its
+// fields in place.
 func validateTrustRule(rule *opb.TrustRule) error {
 	if rule == nil {
 		return status.InvalidArgumentError("trust_rule is required")
 	}
-	// TODO: Validate the rule before it is stored:
-	// - Normalize issuer_url and require HTTPS.
+	issuerURL, err := normalizeIssuerURL(rule.GetIssuerUrl())
+	if err != nil {
+		return err
+	}
+	rule.IssuerUrl = issuerURL
+	// TODO: Validate the rest of the rule before it is stored:
 	// - Check that the issuer is reachable and serves a valid discovery
 	//   document (or that jwks_url serves valid keys), using an HTTP client
 	//   that blocks private and internal IPs.
@@ -175,6 +182,33 @@ func validateTrustRule(rule *opb.TrustRule) error {
 	// - Reject unknown values for capabilities. Otherwise passing -1 or 255 would grant
 	//   all capabilities.
 	return nil
+}
+
+// normalizeIssuerURL checks that an issuer URL has the form OIDC requires:
+// HTTPS, with a host, and no query, fragment or user info. Tokens are matched
+// on an exact comparison with their iss claim, so it only trims whitespace and
+// lowercases the scheme and host. Everything else, including any trailing
+// slash, is kept as given, since some issuers include one in iss.
+func normalizeIssuerURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", status.InvalidArgumentError("issuer_url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", status.InvalidArgumentErrorf("invalid issuer_url %q: %s", raw, err)
+	}
+	if u.Scheme != "https" {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must use https", raw)
+	}
+	if u.Host == "" {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must include a host", raw)
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must not include user info, a query or a fragment", raw)
+	}
+	u.Host = strings.ToLower(u.Host)
+	return u.String(), nil
 }
 
 // marshalConditions encodes conditions as a JSON list of oidc.Condition protos.

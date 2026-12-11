@@ -191,3 +191,52 @@ func TestOtherGroupCannotAccessRules(t *testing.T) {
 	require.Len(t, rules, 1)
 	require.Empty(t, cmp.Diff(rule, rules[0], protocmp.Transform()))
 }
+
+func TestValidation_IssuerURL(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name      string
+		issuerURL string
+		// want is the stored issuer URL, or empty if the URL is invalid.
+		want string
+	}{
+		{name: "unchanged", issuerURL: oidc_trust.GitHubActionsIssuer, want: oidc_trust.GitHubActionsIssuer},
+		{name: "trims whitespace", issuerURL: " https://issuer.example.com\n", want: "https://issuer.example.com"},
+		{name: "lowercases scheme and host", issuerURL: "HTTPS://Issuer.Example.COM/Tenant", want: "https://issuer.example.com/Tenant"},
+		{name: "keeps trailing slash", issuerURL: "https://tenant.example.com/", want: "https://tenant.example.com/"},
+		{name: "keeps path and port", issuerURL: "https://issuer.example.com:8443/a/b", want: "https://issuer.example.com:8443/a/b"},
+		{name: "empty", issuerURL: "  "},
+		{name: "http", issuerURL: "http://issuer.example.com"},
+		{name: "no scheme", issuerURL: "issuer.example.com"},
+		{name: "no host", issuerURL: "https:///path"},
+		{name: "query", issuerURL: "https://issuer.example.com?tenant=1"},
+		{name: "empty query", issuerURL: "https://issuer.example.com?"},
+		{name: "fragment", issuerURL: "https://issuer.example.com#frag"},
+		{name: "empty fragment", issuerURL: "https://issuer.example.com#"},
+		{name: "user info", issuerURL: "https://user:pass@issuer.example.com"},
+		{name: "unparseable", issuerURL: "https://issuer.example.com/%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.IssuerUrl = tc.issuerURL
+			rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if tc.want == "" {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, rsp.GetTrustRule().GetIssuerUrl())
+
+			// Updates are normalized the same way. Create normalized rule in
+			// place, so send a fresh one.
+			rule = mainBranchRule()
+			rule.IssuerUrl = tc.issuerURL
+			rule.TrustRuleId = rsp.GetTrustRule().GetTrustRuleId()
+			updateRsp, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, updateRsp.GetTrustRule().GetIssuerUrl())
+		})
+	}
+}
