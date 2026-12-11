@@ -401,7 +401,7 @@
   "moduleExtensions": {
     "@@aspect_rules_esbuild+//esbuild:extensions.bzl%esbuild": {
       "general": {
-        "bzlTransitiveDigest": "xH/IcD8KPycme+pgwnSeJgy3euw7GUdbH5Jldtzo9Wk=",
+        "bzlTransitiveDigest": "XzxTmA3Kkr3caZkfYpY4pyqmOqdpHAZK1rt0WCf7VmA=",
         "usagesDigest": "6We6zwGoawD9YXqMI0KPaxEKJTnamXBsuOekhFS2D40=",
         "recordedInputs": [
           "REPO_MAPPING:aspect_rules_esbuild+,aspect_rules_js aspect_rules_js+",
