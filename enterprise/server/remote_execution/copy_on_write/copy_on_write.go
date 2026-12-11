@@ -831,7 +831,7 @@ func (s *COWStore) initDirtyChunk(offset int64, size int64) (ogChunk *Mmap, newC
 			return nil, nil, err
 		}
 	}
-	newChunk, err = NewMmapFd(s.ctx, s.env, s.DataDir(), true /*=dirty*/, fd, int(size), offset, chunkSource, s.remoteInstanceName, s.remoteEnabled, mmapLRU)
+	newChunk, err = NewMmapFd(s.ctx, s.env, s.DataDir(), true /*=dirty*/, fd, int(size), syscall.PROT_WRITE, offset, chunkSource, s.remoteInstanceName, s.remoteEnabled, mmapLRU)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1212,12 +1212,12 @@ func NewLazyMmap(ctx context.Context, env environment.Env, dataDir string, offse
 	}, nil
 }
 
-// NewMmapFd returns an eagerly mmapped, writable instance from the given fd.
-func NewMmapFd(ctx context.Context, env environment.Env, dataDir string, dirty bool, fd, size int, offset int64, source snaputil.ChunkSource, remoteInstanceName string, remoteEnabled bool, lru *MmapLRU) (*Mmap, error) {
+// NewMmapFd returns an eagerly mmapped instance from the given fd.
+func NewMmapFd(ctx context.Context, env environment.Env, dataDir string, dirty bool, fd, size, prot int, offset int64, source snaputil.ChunkSource, remoteInstanceName string, remoteEnabled bool, lru *MmapLRU) (*Mmap, error) {
 	if source == snaputil.ChunkSourceUnmapped {
 		return nil, status.InvalidArgumentError("ChunkSourceUnmapped is not a valid source when initializing a chunk from a fd")
 	}
-	data, err := mmapDataFromFd(fd, size, syscall.PROT_WRITE, filepath.Base(dataDir))
+	data, err := mmapDataFromFd(fd, size, prot, filepath.Base(dataDir))
 	if err != nil {
 		return nil, err
 	}

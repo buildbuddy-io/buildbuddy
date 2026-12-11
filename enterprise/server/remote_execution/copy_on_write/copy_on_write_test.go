@@ -985,7 +985,7 @@ func newMmap(t *testing.T) (*copy_on_write.Mmap, string) {
 
 	sharedLRU, err := copy_on_write.GetSharedMmapLRU(root)
 	require.NoError(t, err)
-	mmap, err := copy_on_write.NewMmapFd(ctx, env, root, false /*=dirty*/, int(f.Fd()), int(s.Size()), offset, snaputil.ChunkSourceLocalFile, "", false, sharedLRU)
+	mmap, err := copy_on_write.NewMmapFd(ctx, env, root, false /*=dirty*/, int(f.Fd()), int(s.Size()), syscall.PROT_WRITE, offset, snaputil.ChunkSourceLocalFile, "", false, sharedLRU)
 	require.NoError(t, err)
 	return mmap, path
 }
