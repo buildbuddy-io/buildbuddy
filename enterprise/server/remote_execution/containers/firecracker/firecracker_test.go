@@ -6425,3 +6425,80 @@ func TestFirecrackerExec_VMRecycled_GuestSeesNewWorkspace(t *testing.T) {
 
 	require.Equal(t, "second\n", string(res.Stdout))
 }
+
+func TestFirecrackerProviderDockerRunAsRoot(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+	setExecutorSize(t, 1000, 64e9)
+	env := getTestEnv(ctx, t, envOpts{})
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	root := executorRootDir(t)
+	p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name               string
+		useGenericSnapshot bool
+		dockerUser         string
+		dockerRunAsRoot    bool
+		wantUIDPattern     string
+	}{
+		{
+			name:           "dockerUser without dockerRunAsRoot",
+			dockerUser:     "nobody",
+			wantUIDPattern: `uid=[0-9]+\(nobody\)`,
+		},
+		{
+			name:            "dockerRunAsRoot overrides dockerUser",
+			dockerUser:      "nobody",
+			dockerRunAsRoot: true,
+			wantUIDPattern:  `uid=0\(root\)`,
+		},
+		{
+			name:               "generic snapshot dockerRunAsRoot overrides dockerUser",
+			useGenericSnapshot: true,
+			dockerUser:         "nobody",
+			dockerRunAsRoot:    true,
+			wantUIDPattern:     `uid=0\(root\)`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := testfs.MakeTempDir(t)
+			props := &platform.Properties{
+				ContainerImage:     busyboxImage,
+				DockerUser:         tc.dockerUser,
+				DockerForceRoot:    tc.dockerRunAsRoot,
+				Network:            "off",
+				UseGenericSnapshot: tc.useGenericSnapshot,
+			}
+			cmd := &repb.Command{Arguments: []string{"id"}}
+			c, err := p.New(ctx, &container.Init{
+				WorkDir: workDir,
+				Task: &repb.ScheduledTask{
+					ExecutionTask: &repb.ExecutionTask{Command: cmd},
+					SchedulingMetadata: &scpb.SchedulingMetadata{
+						TaskSize: &scpb.TaskSize{
+							EstimatedMilliCpu:      1000,
+							EstimatedMemoryBytes:   1e9,
+							EstimatedFreeDiskBytes: 1e8,
+						},
+					},
+				},
+				Props: props,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+
+			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+			require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
+			require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
+			require.Regexp(t, regexp.MustCompile(tc.wantUIDPattern), string(res.Stdout))
+			if tc.useGenericSnapshot {
+				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+			}
+		})
+	}
+}
