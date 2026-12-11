@@ -225,7 +225,7 @@ def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
             ] + index_release_args,
         ),
         capture_stdout=True,
-    ).stdout.strip().split(sep="\n")
+    ).stdout.strip().splitlines()
     for manifest_tags_path in manifest_tags_paths:
         with open(manifest_tags_path) as f:
             tags.extend(ManifestTagsConfig(**json.load(f)).manifest_tags)
