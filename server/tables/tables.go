@@ -1046,6 +1046,35 @@ func (*IPRule) TableName() string {
 	return "IPRules"
 }
 
+// OIDCTrustRules let OIDC tokens from an issuer be exchanged for a short-lived
+// BuildBuddy credential, if the token's claims match the rule's
+// conditions.
+type OIDCTrustRule struct {
+	Model
+
+	TrustRuleID string `gorm:"primaryKey"`
+	// Human-readable name for the rule.
+	Label   string
+	GroupID string `gorm:"index:oidc_trust_rule_group_id_index"`
+	// The issuer that tokens must come from. Normalized before saving, since it
+	// is compared exactly against the token's "iss" claim.
+	IssuerURL string `gorm:"column:issuer_url"`
+	// Optional. Where to fetch the issuer's public keys. If empty, the keys are
+	// discovered from the issuer's /.well-known/openid-configuration.
+	JWKSURL string `gorm:"column:jwks_url;default:''"`
+	// The rule's conditions, as a JSON list of oidc.Condition protos.
+	Conditions string `gorm:"type:text"`
+	// Capabilities granted to API keys issued by this rule. Like with APIKeys, this
+	// is a bitmask of capability.Capability values.
+	Capabilities int32 `gorm:"default:0"`
+	// The ID of the user who created this rule.
+	CreatedByUserID string `gorm:"default:''"`
+}
+
+func (*OIDCTrustRule) TableName() string {
+	return "OIDCTrustRules"
+}
+
 // MetronomeBillingExportDestination is the BillingExportState primary key used
 // by the Metronome usage export cron.
 const MetronomeBillingExportDestination = "metronome"
@@ -1628,6 +1657,7 @@ func RegisterTables() {
 	registerTable("IE", &InvocationExecution{})
 	registerTable("IN", &Invocation{})
 	registerTable("IR", &IPRule{})
+	registerTable("OT", &OIDCTrustRule{})
 	registerTable("QB", &QuotaBucket{})
 	registerTable("QG", &QuotaGroup{})
 	registerTable("RE", &GitRepository{})

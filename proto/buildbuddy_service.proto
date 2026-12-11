@@ -14,6 +14,7 @@ import "proto/index.proto";
 import "proto/invocation.proto";
 import "proto/iprules.proto";
 import "proto/notification.proto";
+import "proto/oidc.proto";
 import "proto/runner.proto";
 import "proto/stats.proto";
 import "proto/target.proto";
@@ -311,6 +312,16 @@ service BuildBuddyService {
       returns (iprules.GetRulesConfigResponse);
   rpc SetIPRulesConfig(iprules.SetRulesConfigRequest)
       returns (iprules.SetRulesConfigResponse);
+
+  // OIDC trust rule API.
+  rpc ListOidcTrustRules(oidc.ListTrustRulesRequest)
+      returns (oidc.ListTrustRulesResponse);
+  rpc CreateOidcTrustRule(oidc.CreateTrustRuleRequest)
+      returns (oidc.CreateTrustRuleResponse);
+  rpc UpdateOidcTrustRule(oidc.UpdateTrustRuleRequest)
+      returns (oidc.UpdateTrustRuleResponse);
+  rpc DeleteOidcTrustRule(oidc.DeleteTrustRuleRequest)
+      returns (oidc.DeleteTrustRuleResponse);
 
   // Repo API.
   rpc CreateRepo(repo.CreateRepoRequest) returns (repo.CreateRepoResponse);

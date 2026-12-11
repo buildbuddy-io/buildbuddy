@@ -1,0 +1,104 @@
+syntax = "proto3";
+
+import "proto/capability.proto";
+import "proto/context.proto";
+
+package oidc;
+
+// A rule that lets OIDC tokens from an issuer be exchanged for a short-lived
+// BuildBuddy credential.
+message TrustRule {
+  string trust_rule_id = 1;
+
+  // Human-readable name for the rule.
+  // ex: "Main branch CI"
+  string label = 2;
+
+  // The issuer that tokens must come from. Must exactly match the token's
+  // "iss" claim.
+  // ex: "https://token.actions.githubusercontent.com"
+  string issuer_url = 3;
+
+  // Optional. Where to fetch the issuer's public keys. If unset, the keys are
+  // discovered from <issuer_url>/.well-known/openid-configuration.
+  string jwks_url = 4;
+
+  // All of the conditions that must be satisfied for the requested capabilities to be granted
+  // (i.e. the conditions are ANDed).
+  // At least one condition is required.
+  repeated Condition conditions = 5;
+
+  // Capabilities granted to credentials issued by this rule.
+  repeated capability.Capability capabilities = 6;
+}
+
+// A check on a single claim of an OIDC token.
+//
+// These tokens are issued by OIDC providers - GitHub Actions, Google, etc. -
+// and accepted by BuildBuddy to grant short-lived BuildBuddy credentials.
+message Condition {
+  // Path to the claim within the token's claims object.
+  // Nested keys can be represented as a list of strings.
+  // ex: ["repo_url"] or ["kubernetes.io", "namespace"] for a nested key 
+  repeated string claim = 1;
+
+  ConditionOperator operator = 2;
+
+  // The values to compare the claim against. See ConditionOperator for how
+  // each operator uses them.
+  // ex: ["refs/heads/main", "refs/heads/release-*"]
+  repeated string values = 3;
+}
+
+
+// How a condition compares a claim to its values.
+enum ConditionOperator {
+  UNKNOWN_CONDITION_OPERATOR = 0;
+  // The claim must equal one of the values.
+  IN = 1;
+  // The claim must be present and must not equal any of the values.
+  NOT_IN = 2;
+  // The claim must match at least one of the values as a glob pattern.
+  // ex: "refs/heads/release-*"
+  MATCHES_ANY = 3;
+}
+
+message ListTrustRulesRequest {
+  context.RequestContext request_context = 1;
+}
+
+message ListTrustRulesResponse {
+  context.ResponseContext response_context = 1;
+
+  repeated TrustRule trust_rules = 2;
+}
+
+message CreateTrustRuleRequest {
+  context.RequestContext request_context = 1;
+
+  TrustRule trust_rule = 2;
+}
+
+message CreateTrustRuleResponse {
+  context.ResponseContext response_context = 1;
+}
+
+message UpdateTrustRuleRequest {
+  context.RequestContext request_context = 1;
+
+  TrustRule trust_rule = 2;
+}
+
+message UpdateTrustRuleResponse {
+  context.ResponseContext response_context = 1;
+}
+
+message DeleteTrustRuleRequest {
+  context.RequestContext request_context = 1;
+
+  string rule_id = 2;
+}
+
+message DeleteTrustRuleResponse {
+  context.ResponseContext response_context = 1;
+}

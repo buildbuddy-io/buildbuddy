@@ -76,6 +76,7 @@ import (
 	inspb "github.com/buildbuddy-io/buildbuddy/proto/invocation_status"
 	irpb "github.com/buildbuddy-io/buildbuddy/proto/iprules"
 	npb "github.com/buildbuddy-io/buildbuddy/proto/notification"
+	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
 	qpb "github.com/buildbuddy-io/buildbuddy/proto/quota"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rppb "github.com/buildbuddy-io/buildbuddy/proto/repo"
@@ -3239,6 +3240,22 @@ func (s *BuildBuddyServer) SetIPRulesConfig(ctx context.Context, request *irpb.S
 		al.LogForGroup(ctx, request.GetRequestContext().GetGroupId(), alpb.Action_UPDATE_IP_RULES_CONFIG, request)
 	}
 	return rsp, err
+}
+
+func (s *BuildBuddyServer) ListOidcTrustRules(ctx context.Context, request *opb.ListTrustRulesRequest) (*opb.ListTrustRulesResponse, error) {
+	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
+}
+
+func (s *BuildBuddyServer) CreateOidcTrustRule(ctx context.Context, request *opb.CreateTrustRuleRequest) (*opb.CreateTrustRuleResponse, error) {
+	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
+}
+
+func (s *BuildBuddyServer) UpdateOidcTrustRule(ctx context.Context, request *opb.UpdateTrustRuleRequest) (*opb.UpdateTrustRuleResponse, error) {
+	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
+}
+
+func (s *BuildBuddyServer) DeleteOidcTrustRule(ctx context.Context, request *opb.DeleteTrustRuleRequest) (*opb.DeleteTrustRuleResponse, error) {
+	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
 }
 
 func (s *BuildBuddyServer) GetIPRulesConfig(ctx context.Context, request *irpb.GetRulesConfigRequest) (*irpb.GetRulesConfigResponse, error) {
