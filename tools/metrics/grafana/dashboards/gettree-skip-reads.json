@@ -1,4 +1,33 @@
 {
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      },
+      {
+        "datasource": {
+          "type": "prometheus",
+          "uid": "vm"
+        },
+        "enable": true,
+        "expr": "label_replace((vector(time()) >= 1796947463) < 1796947463 + step(), \"flip\", \"Write probability 1% -> 0.1% (#9328)\", \"\", \"\") or label_replace((vector(time()) >= 1797012971) < 1797012971 + step(), \"flip\", \"Nearest-replica-only pointer reads: BuildBuddy group + 1% (#9335)\", \"\", \"\") or label_replace((vector(time()) >= 1797013822) < 1797013822 + step(), \"flip\", \"Write probability back to 1% (#9337)\", \"\", \"\") or label_replace((vector(time()) >= 1797014716) < 1797014716 + step(), \"flip\", \"Nearest-replica-only pointer reads: 100% (#9339)\", \"\", \"\") or label_replace((vector(time()) >= 1797017090) < 1797017090 + step(), \"flip\", \"Second-walk admission: BuildBuddy group (#9340)\", \"\", \"\") or label_replace((vector(time()) >= 1797025670) < 1797025670 + step(), \"flip\", \"Second-walk admission: GR1444 (#9345)\", \"\", \"\")",
+        "iconColor": "#FF9830",
+        "name": "Experiment flag flips",
+        "step": "60s",
+        "textFormat": "Time is when the prod experiment config was pushed; a marker can land up to one query step late.",
+        "titleFormat": "{{flip}}"
+      }
+    ]
+  },
   "editable": true,
   "graphTooltip": 1,
   "panels": [
@@ -1319,9 +1348,9 @@
               "mode": "none"
             }
           },
+          "max": 1,
           "min": 0,
-          "unit": "percentunit",
-          "max": 1
+          "unit": "percentunit"
         },
         "overrides": [
           {
@@ -2327,9 +2356,9 @@
               "mode": "none"
             }
           },
+          "max": 1,
           "min": 0,
-          "unit": "percentunit",
-          "max": 1
+          "unit": "percentunit"
         },
         "overrides": [
           {
@@ -3295,3 +3324,4 @@
   "title": "TEMP: GetTree tree cache rollouts",
   "uid": "tmp-gettree-skip-reads"
 }
+
