@@ -416,15 +416,14 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 		metaRangeMu:   sync.Mutex{},
 		metaRangeData: make([]byte, 0),
 
-		db:                 db,
-		leaser:             leaser,
-		clock:              clock,
-		metricsCollector:   mc,
-		maxSingleOpTimeout: raftConfig.SingleRaftOpTimeout(),
+		db:                      db,
+		leaser:                  leaser,
+		clock:                   clock,
+		replicaInitStatusWaiter: newReplicaStatusWaiter(raftListener, nhLog),
+		existingReplicasStarted: make(chan struct{}),
+		metricsCollector:        mc,
+		maxSingleOpTimeout:      raftConfig.SingleRaftOpTimeout(),
 	}
-
-	s.replicaInitStatusWaiter = newReplicaStatusWaiter(raftListener, nhLog)
-	s.existingReplicasStarted = make(chan struct{})
 
 	updateTagsWorker := &updateTagsWorker{
 		store:          s,
@@ -1775,12 +1774,10 @@ func (s *Store) getLeasedReplicas(ctx context.Context) []*replica.Replica {
 }
 
 func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
-	if s.existingReplicasStarted != nil {
-		select {
-		case <-s.existingReplicasStarted:
-		case <-ctx.Done():
-			return nil, status.FromContextError(ctx)
-		}
+	select {
+	case <-s.existingReplicasStarted:
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx)
 	}
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx)
