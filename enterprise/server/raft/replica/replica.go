@@ -1904,13 +1904,16 @@ func (sm *Replica) singleUpdate(db pebble.IPebbleDB, entry dbsm.Entry) (dbsm.Ent
 			preparedTxn = nil // Ownership transferred to sm.prepared.
 		}
 	}
-	// Run post commit hooks, if any are set.
-	for _, hook := range batchReq.GetPostCommitHooks() {
-		if allow := postCommitHookAllow.Load(); allow != nil && !(*allow)(sm.NHID, sm.rangeID, hook) {
-			sm.log.Infof("Skipping post-commit hook %+v for test", hook)
-			continue
+	// Run post commit hooks only if the batch succeeded, so a rejected split
+	// prepare doesn't start the new shard.
+	if batchRsp.GetStatus().GetCode() == 0 {
+		for _, hook := range batchReq.GetPostCommitHooks() {
+			if allow := postCommitHookAllow.Load(); allow != nil && !(*allow)(sm.NHID, sm.rangeID, hook) {
+				sm.log.Infof("Skipping post-commit hook %+v for test", hook)
+				continue
+			}
+			sm.handlePostCommit(hook)
 		}
-		sm.handlePostCommit(hook)
 	}
 
 	return entry, nil

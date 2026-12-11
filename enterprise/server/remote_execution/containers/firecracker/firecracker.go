@@ -826,6 +826,13 @@ func (p *Provider) rebuildGenericSnapshot(c *FirecrackerContainer, cgroupParent 
 	})
 }
 
+func containerUser(props *platform.Properties) string {
+	if props.DockerForceRoot {
+		return ""
+	}
+	return props.DockerUser
+}
+
 func (p *Provider) New(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
 	if c, err := p.newFromGenericSnapshot(ctx, args); err == nil {
 		return c, nil
@@ -858,7 +865,7 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 	opts := ContainerOpts{
 		VMConfiguration:        vmConfig,
 		ContainerImage:         args.Props.ContainerImage,
-		User:                   args.Props.DockerUser,
+		User:                   containerUser(args.Props),
 		ActionWorkingDirectory: args.WorkDir,
 		CgroupParent:           args.CgroupParent,
 		CgroupSettings:         args.Task.GetSchedulingMetadata().GetCgroupSettings(),
@@ -917,7 +924,7 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 		GenericSnapshot:        true,
 		GuestMemoryLimitBytes:  sizeEstimate.GetEstimatedMemoryBytes(),
 		ContainerImage:         props.ContainerImage,
-		User:                   props.DockerUser,
+		User:                   containerUser(props),
 		ActionWorkingDirectory: args.WorkDir,
 		CgroupParent:           args.CgroupParent,
 		CgroupSettings:         cgroupSettings,

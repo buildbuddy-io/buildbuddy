@@ -312,7 +312,19 @@ func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, r
 	if m == nil {
 		return memoryAddress(c.zeroBuf), size, unlock, nil
 	}
-	// Holding m.mu keeps the chunk from being unmapped mid-copy.
+	// Use a shared read-only mapping when eligible; otherwise fall back to a
+	// private mapping whose LRU residency is managed under m.mu below.
+	if data, unpin, ok, err := m.pinShared(); err != nil {
+		unlock()
+		return 0, 0, nil, err
+	} else if ok {
+		return memoryAddress(data), size, func() {
+			unpin()
+			unlock()
+		}, nil
+	}
+	// Private mapping: hold m.mu so the chunk isn't unmapped mid-copy, and
+	// manage its LRU residency here.
 	m.mu.Lock()
 	if err := m.initMap(); err != nil {
 		m.mu.Unlock()
@@ -811,12 +823,15 @@ func (s *COWStore) initDirtyChunk(offset int64, size int64) (ogChunk *Mmap, newC
 	s.storeLock.RUnlock()
 	chunkSource := snaputil.ChunkSourceHole
 	if ogChunk != nil {
-		if err := ogChunk.initMap(); err != nil {
+		ogChunk.mu.Lock()
+		err = ogChunk.fetchIfLazyLocked()
+		chunkSource = ogChunk.source
+		ogChunk.mu.Unlock()
+		if err != nil {
 			return nil, nil, err
 		}
-		chunkSource = ogChunk.source
 	}
-	newChunk, err = NewMmapFd(s.ctx, s.env, s.DataDir(), true /*=dirty*/, fd, int(size), offset, chunkSource, s.remoteInstanceName, s.remoteEnabled, mmapLRU)
+	newChunk, err = NewMmapFd(s.ctx, s.env, s.DataDir(), true /*=dirty*/, fd, int(size), syscall.PROT_WRITE, offset, chunkSource, s.remoteInstanceName, s.remoteEnabled, mmapLRU)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1198,11 +1213,11 @@ func NewLazyMmap(ctx context.Context, env environment.Env, dataDir string, offse
 }
 
 // NewMmapFd returns an eagerly mmapped instance from the given fd.
-func NewMmapFd(ctx context.Context, env environment.Env, dataDir string, dirty bool, fd, size int, offset int64, source snaputil.ChunkSource, remoteInstanceName string, remoteEnabled bool, lru *MmapLRU) (*Mmap, error) {
+func NewMmapFd(ctx context.Context, env environment.Env, dataDir string, dirty bool, fd, size, prot int, offset int64, source snaputil.ChunkSource, remoteInstanceName string, remoteEnabled bool, lru *MmapLRU) (*Mmap, error) {
 	if source == snaputil.ChunkSourceUnmapped {
 		return nil, status.InvalidArgumentError("ChunkSourceUnmapped is not a valid source when initializing a chunk from a fd")
 	}
-	data, err := mmapDataFromFd(fd, size, filepath.Base(dataDir))
+	data, err := mmapDataFromFd(fd, size, prot, filepath.Base(dataDir))
 	if err != nil {
 		return nil, err
 	}
@@ -1247,13 +1262,16 @@ func NewMmapLocalFile(ctx context.Context, env environment.Env, dataDir string, 
 }
 
 // mmapDataFromPath memory maps a file and returns the data
-func mmapDataFromPath(path string, sizeBytes int64, fileNameLabel string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+func mmapDataFromPath(path string, sizeBytes int64, readOnly bool, fileNameLabel string) ([]byte, error) {
+	openFlags, prot := os.O_RDWR, syscall.PROT_WRITE
+	if readOnly {
+		openFlags, prot = os.O_RDONLY, syscall.PROT_READ
+	}
+	f, err := os.OpenFile(path, openFlags, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-
 	if *debugValidateMmapFileSize {
 		stat, err := f.Stat()
 		if err != nil {
@@ -1265,18 +1283,65 @@ func mmapDataFromPath(path string, sizeBytes int64, fileNameLabel string) ([]byt
 			return nil, status.InternalErrorf("mmap %q: file size %d != provided size %d", path, stat.Size(), sizeBytes)
 		}
 	}
-
-	return mmapDataFromFd(int(f.Fd()), int(sizeBytes), fileNameLabel)
+	return mmapDataFromFd(int(f.Fd()), int(sizeBytes), prot, fileNameLabel)
 }
 
 // mmapDataFromFd memory maps a file descriptor and returns the data
-func mmapDataFromFd(fd, size int, fileNameLabel string) ([]byte, error) {
-	data, err := syscall.Mmap(fd, 0, size, syscall.PROT_WRITE, syscall.MAP_SHARED)
+func mmapDataFromFd(fd, size, prot int, fileNameLabel string) ([]byte, error) {
+	data, err := syscall.Mmap(fd, 0, size, prot, syscall.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("mmap: %s", err)
 	}
 	updateMmappedBytesMetric(+int64(size), fileNameLabel)
 	return data, nil
+}
+
+func munmapData(data []byte, fileNameLabel string) error {
+	if err := syscall.Munmap(data); err != nil {
+		return err
+	}
+	updateMmappedBytesMetric(-int64(len(data)), fileNameLabel)
+	return nil
+}
+
+// canShareROLocked reports whether m can be served from a shared read-only
+// mapping in its LRU: it must be clean, have a known content digest, not
+// already hold a private mapping, and fit within a shared LRU.
+func (m *Mmap) canShareROLocked() bool {
+	return !m.dirty && m.lazyDigest != nil && m.lazyDigest.GetHash() != "" &&
+		m.data == nil && m.lru != nil && m.lru.isShared &&
+		m.sizeBytes > 0 && m.sizeBytes <= m.lru.maxSize
+}
+
+// pinShared pins a shared read-only mapping for an immutable chunk, returning
+// ok=false if this chunk must use a private per-store mapping.
+func (m *Mmap) pinShared() (data []byte, unpin func(), ok bool, err error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, nil, false, status.InternalError("store is closed")
+	}
+	if !m.canShareROLocked() {
+		m.mu.Unlock()
+		return nil, nil, false, nil
+	}
+	if !m.fetched {
+		// Fetching into dataDir pins the chunk for this store's lifetime and
+		// acts as a namespace access check before sharing by content hash.
+		if err := m.fetch(m.path()); err != nil {
+			m.mu.Unlock()
+			return nil, nil, false, err
+		}
+	}
+	hash := m.lazyDigest.GetHash()
+	lru := m.lru
+	m.mu.Unlock()
+
+	data, unpin, err = lru.pinShared(m, hash)
+	if err != nil {
+		return nil, nil, false, status.WrapErrorf(err, "create shared mmap for path %s", m.path())
+	}
+	return data, unpin, true, nil
 }
 
 // NOTE: This function should be executed atomically. Callers should manage locking
@@ -1293,7 +1358,7 @@ func (m *Mmap) initMap() (err error) {
 			return err
 		}
 	}
-	data, err := mmapDataFromPath(path, m.sizeBytes, filepath.Base(m.dataDir))
+	data, err := mmapDataFromPath(path, m.sizeBytes, false /*=readOnly*/, filepath.Base(m.dataDir))
 	if err != nil {
 		return status.WrapErrorf(err, "create mmap for path %s", path)
 	}
@@ -1305,6 +1370,18 @@ func (m *Mmap) initMap() (err error) {
 	return nil
 }
 
+// fetchIfLazyLocked ensures a lazy chunk has been fetched to disk without
+// mapping it. Caller must hold m.mu.
+func (m *Mmap) fetchIfLazyLocked() error {
+	if m.closed {
+		return status.InternalError("store is closed")
+	}
+	if m.lazyDigest != nil {
+		return m.fetch(m.path())
+	}
+	return nil
+}
+
 // copyTo copies the chunk into dst through buf, which must be the size of the
 // chunk. It skips blocks of blockSize that are all zero, so that they stay
 // holes in dst. It uses pread and pwrite rather than the mmaps, which would
@@ -1312,7 +1389,7 @@ func (m *Mmap) initMap() (err error) {
 func (m *Mmap) copyTo(dst *Mmap, buf []byte, blockSize int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.initMap(); err != nil {
+	if err := m.fetchIfLazyLocked(); err != nil {
 		return err
 	}
 	src, err := os.Open(m.path())
@@ -1385,6 +1462,17 @@ func (m *Mmap) fetch(path string) error {
 }
 
 func (m *Mmap) ReadAt(p []byte, off int64) (n int, err error) {
+	if data, unpin, ok, err := m.pinShared(); err != nil {
+		return 0, err
+	} else if ok {
+		defer unpin()
+		if err := checkBounds("read", int64(len(data)), p, off); err != nil {
+			return 0, err
+		}
+		copy(p, data[int(off):int(off)+len(p)])
+		return len(p), nil
+	}
+	// Unable to use a shared mapping; fall back to a private per-store mapping.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1470,12 +1558,10 @@ func (m *Mmap) unmap() (unmapped bool, err error) {
 	if m.data == nil {
 		return false, nil
 	}
-	n := len(m.data)
-	if err := syscall.Munmap(m.data); err != nil {
+	if err := munmapData(m.data, filepath.Base(m.dataDir)); err != nil {
 		return false, err
 	}
 	m.data = nil
-	updateMmappedBytesMetric(-int64(n), filepath.Base(m.dataDir))
 	return true, nil
 }
 
@@ -1541,16 +1627,62 @@ func (m *Mmap) Digest() (*repb.Digest, error) {
 	return d, nil
 }
 
+// lruEntry holds either a private per-store Mmap or a shared read-only mapping
+// tracked under the same MmapLRU memory budget.
+type lruEntry struct {
+	mmap   *Mmap
+	shared *sharedMmap
+}
+
+// sharedMmap holds a read-only mmap of an immutable chunk shared across
+// COWStores within the same MmapLRU, keyed by content hash.
+//
+// Each sharedMmap is published already mapped (data != nil) and transitions at
+// most once to unmapped (data == nil) on eviction or Close.
+type sharedMmap struct {
+	hash      string
+	fileName  string
+	sizeBytes int64
+	// lastSeq records ml.insertSeq as of this entry's last LRU promotion so
+	// steady-state hits skip ml.mu until a new entry is inserted into the LRU.
+	lastSeq atomic.Uint64
+
+	// Readers hold RLock while accessing data (e.g. during UFFDIO_COPY or
+	// ReadAt); eviction and Close hold Lock to unmap and clear data to nil.
+	// Lock order: s.mu before ml.mu.
+	mu   sync.RWMutex
+	data []byte
+}
+
+func (s *sharedMmap) unmapLocked() error {
+	if s.data == nil {
+		return nil
+	}
+	if err := munmapData(s.data, s.fileName); err != nil {
+		return err
+	}
+	s.data = nil
+	return nil
+}
+
 // MmapLRU limits the number of Mmap instances that can be mapped in memory at
 // once.
 type MmapLRU struct {
 	// Evictions that happened during Add() which need to be processed.
-	evictions chan *Mmap
+	evictions chan lruEntry
 	// Goroutines processing evictions.
 	evictorGroup errgroup.Group
 
-	mu  sync.Mutex
-	lru lru.LRU[*Mmap]
+	maxSize int64
+	// Lock-free lookup on hits (hash -> *sharedMmap); all mutations hold mu.
+	// Invariant: every entry in shared is live (data != nil) until removed.
+	shared sync.Map
+	// Monotonic counter incremented when a new entry is inserted into lru.
+	insertSeq atomic.Uint64
+
+	mu     sync.Mutex
+	lru    lru.LRU[lruEntry]
+	closed bool
 
 	// Whether this is the shared LRU instance for all mmapped chunks on an executor.
 	isShared bool
@@ -1560,10 +1692,18 @@ func NewMmapLRU(maxSize int64) (*MmapLRU, error) {
 	if maxSize <= 0 {
 		return nil, status.InvalidArgumentErrorf("max size must be positive")
 	}
-	ml := &MmapLRU{evictions: make(chan *Mmap, 1024)}
-	l, err := lru.New(&lru.Config[*Mmap]{
-		SizeFn: func(m *Mmap) int64 { return m.sizeBytes },
-		OnEvict: func(key string, m *Mmap, reason lru.EvictionReason) {
+	ml := &MmapLRU{
+		evictions: make(chan lruEntry, 1024),
+		maxSize:   maxSize,
+	}
+	l, err := lru.New(&lru.Config[lruEntry]{
+		SizeFn: func(e lruEntry) int64 {
+			if e.shared != nil {
+				return e.shared.sizeBytes
+			}
+			return e.mmap.sizeBytes
+		},
+		OnEvict: func(key string, e lruEntry, reason lru.EvictionReason) {
 			// Manual evictions are triggered by calling Unmap(), so there's
 			// no need to unmap again.
 			if reason == lru.ManualEviction {
@@ -1578,10 +1718,10 @@ func NewMmapLRU(maxSize int64) (*MmapLRU, error) {
 			// If the evictors are not keeping up, start our own goroutine to
 			// ensure the eviction still happens.
 			select {
-			case ml.evictions <- m:
+			case ml.evictions <- e:
 			default:
 				alert.UnexpectedEvent("mmap_lru_eviction_channel_full", "MmapLRU eviction channel is full. This can lead to degraded performance.")
-				go ml.processEviction(m)
+				go ml.processEviction(e)
 			}
 		},
 		MaxSize: maxSize,
@@ -1630,16 +1770,25 @@ func ResetSharedLRUForTest() {
 }
 
 func (ml *MmapLRU) key(m *Mmap) string {
-	// There will be multiple Mmaps with the same offset across different COW
-	// instances, so use the pointer identity of the Mmap to disambiguate.
-	// dataDir would also work, but would use more memory for LRU keys.
-	return fmt.Sprintf("%p:%x", m, m.Offset)
+	// Use pointer identity so distinct private Mmap instances never collide.
+	return fmt.Sprintf("%p", m)
+}
+
+func sharedLRUKey(hash string) string {
+	return "shared:" + hash
 }
 
 func (ml *MmapLRU) Add(m *Mmap) {
 	ml.mu.Lock()
 	defer ml.mu.Unlock()
-	ml.lru.Add(ml.key(m), m)
+	if ml.closed {
+		return
+	}
+	key := ml.key(m)
+	if !ml.lru.Contains(key) {
+		ml.insertSeq.Add(1)
+	}
+	ml.lru.Add(key, lruEntry{mmap: m})
 }
 
 // Remove proactively removes the given mmap from the LRU.
@@ -1656,19 +1805,125 @@ func (ml *MmapLRU) contains(m *Mmap) bool {
 	return ml.lru.Contains(ml.key(m))
 }
 
+// touchShared promotes s to the MRU head after any new entry has been inserted
+// into the LRU. When no new inserts have happened since s was last promoted,
+// steady-state reads skip ml.mu entirely.
+func (ml *MmapLRU) touchShared(s *sharedMmap) {
+	seq := ml.insertSeq.Load()
+	if s.lastSeq.Load() == seq {
+		return
+	}
+	ml.mu.Lock()
+	if !ml.closed {
+		// Contains promotes s to MRU if it is still in the LRU; if it was
+		// already evicted, leave it for its pending eviction.
+		ml.lru.Contains(sharedLRUKey(s.hash))
+		s.lastSeq.Store(ml.insertSeq.Load())
+	}
+	ml.mu.Unlock()
+}
+
+func (ml *MmapLRU) pinShared(m *Mmap, hash string) ([]byte, func(), error) {
+	for {
+		if v, ok := ml.shared.Load(hash); ok {
+			s := v.(*sharedMmap)
+			s.mu.RLock()
+			if s.data != nil {
+				ml.touchShared(s)
+				return s.data, s.mu.RUnlock, nil
+			}
+			s.mu.RUnlock()
+		}
+
+		fileName := filepath.Base(m.dataDir)
+		data, err := mmapDataFromPath(m.path(), m.sizeBytes, true /*=readOnly*/, fileName)
+		if err != nil {
+			return nil, nil, err
+		}
+		s := &sharedMmap{
+			hash:      hash,
+			fileName:  fileName,
+			sizeBytes: m.sizeBytes,
+			data:      data,
+		}
+		// Pin before publishing so an immediate eviction cannot unmap s before
+		// this caller finishes reading.
+		s.mu.RLock()
+
+		ml.mu.Lock()
+		if ml.closed {
+			ml.mu.Unlock()
+			s.mu.RUnlock()
+			_ = munmapData(data, fileName)
+			return nil, nil, status.InternalError("mmap LRU is closed")
+		}
+		if _, ok := ml.shared.Load(hash); ok {
+			ml.mu.Unlock()
+			s.mu.RUnlock()
+			_ = munmapData(data, fileName)
+			continue
+		}
+		ml.shared.Store(hash, s)
+		ml.lru.Add(sharedLRUKey(hash), lruEntry{shared: s})
+		s.lastSeq.Store(ml.insertSeq.Add(1))
+		ml.mu.Unlock()
+		return s.data, s.mu.RUnlock, nil
+	}
+}
+
 func (ml *MmapLRU) Close() error {
+	ml.mu.Lock()
+	if ml.closed {
+		ml.mu.Unlock()
+		return nil
+	}
+	ml.closed = true
 	close(ml.evictions)
-	return ml.evictorGroup.Wait()
+	ml.mu.Unlock()
+
+	err := ml.evictorGroup.Wait()
+
+	ml.mu.Lock()
+	var toUnmap []*sharedMmap
+	ml.shared.Range(func(k, v any) bool {
+		toUnmap = append(toUnmap, v.(*sharedMmap))
+		ml.shared.Delete(k)
+		return true
+	})
+	ml.mu.Unlock()
+
+	for _, s := range toUnmap {
+		s.mu.Lock()
+		if uerr := s.unmapLocked(); uerr != nil && err == nil {
+			err = uerr
+		}
+		s.mu.Unlock()
+	}
+	return err
 }
 
 func (ml *MmapLRU) processEvictions() error {
-	for m := range ml.evictions {
-		ml.processEviction(m)
+	for e := range ml.evictions {
+		ml.processEviction(e)
 	}
 	return nil
 }
 
-func (ml *MmapLRU) processEviction(m *Mmap) {
+func (ml *MmapLRU) processEviction(e lruEntry) {
+	if e.shared != nil {
+		s := e.shared
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		ml.mu.Lock()
+		ml.shared.CompareAndDelete(s.hash, s)
+		ml.mu.Unlock()
+		if err := s.unmapLocked(); err != nil {
+			log.Errorf("Failed to unmap shared chunk: %s", err)
+		}
+		return
+	}
+
+	m := e.mmap
 	// Note, order matters here - we always acquire the Mmap lock first, then
 	// the LRU lock, in order to avoid deadlocks.
 	m.mu.Lock()
