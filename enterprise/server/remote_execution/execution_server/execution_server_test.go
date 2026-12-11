@@ -4061,18 +4061,20 @@ func TestPublishOperation_RBECacheWrite(t *testing.T) {
 	})
 }
 
-func TestExecute_RBEOnlyKeyPlatformProperties(t *testing.T) {
+func TestExecute_SharedStatePlatformProperties(t *testing.T) {
 	prop := func(name, value string) *repb.Platform_Property {
 		return &repb.Platform_Property{Name: name, Value: value}
 	}
 	rbeOnly := []capability.Capability{capability.Capability_CAS_WRITE, capability.Capability_RBE_CACHE_WRITE}
+	casOnly := []capability.Capability{capability.Capability_CAS_WRITE}
 	for _, testCase := range []struct {
-		name            string
-		capabilities    []capability.Capability
-		platform        []*repb.Platform_Property
-		doNotCache      bool
-		headerOverrides []string
-		wantErr         string
+		name                string
+		capabilities        []capability.Capability
+		restrictCASOnlyKeys bool
+		platform            []*repb.Platform_Property
+		doNotCache          bool
+		headerOverrides     []string
+		wantErr             string
 	}{
 		{
 			name:         "recycle-runner with read-write key is scheduled",
@@ -4081,10 +4083,31 @@ func TestExecute_RBEOnlyKeyPlatformProperties(t *testing.T) {
 			wantErr:      "",
 		},
 		{
+			name:                "recycle-runner with read-write key is permitted when CAS-only keys are restricted",
+			capabilities:        []capability.Capability{capability.Capability_CACHE_WRITE},
+			restrictCASOnlyKeys: true,
+			platform:            []*repb.Platform_Property{prop("recycle-runner", "true")},
+			wantErr:             "",
+		},
+		{
 			name:         "recycle-runner with CAS-only key is scheduled",
-			capabilities: []capability.Capability{capability.Capability_CAS_WRITE},
+			capabilities: casOnly,
 			platform:     []*repb.Platform_Property{prop("recycle-runner", "true")},
 			wantErr:      "",
+		},
+		{
+			name:                "recycle-runner with restricted CAS-only key is rejected",
+			capabilities:        casOnly,
+			restrictCASOnlyKeys: true,
+			platform:            []*repb.Platform_Property{prop("recycle-runner", "true")},
+			wantErr:             "runner recycling and persistent workers are not permitted",
+		},
+		{
+			name:                "persistent-volumes with restricted CAS-only key is rejected",
+			capabilities:        casOnly,
+			restrictCASOnlyKeys: true,
+			platform:            []*repb.Platform_Property{prop("persistent-volumes", "cache:/cache")},
+			wantErr:             `"persistent-volumes" platform property is not permitted`,
 		},
 		{
 			name:         "recycle-runner with RBE-only key is rejected",
@@ -4132,6 +4155,7 @@ func TestExecute_RBEOnlyKeyPlatformProperties(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
+			flags.Set(t, "remote_execution.restrict_cas_only_keys", testCase.restrictCASOnlyKeys)
 			env, conn, _ := setupEnv(t)
 			env.SetAuthenticator(testauth.NewTestAuthenticator(t, map[string]interfaces.UserInfo{
 				"key": apiKeyUser("AK1", testCase.capabilities...),
