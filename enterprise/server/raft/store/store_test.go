@@ -3346,7 +3346,6 @@ const (
 	skipOldSnapshot   = "known bug: a replica of LeftRange that is behind the split installs an old snapshot over RightRange's newer data"
 	skipLogReplay     = "known bug: a replica of LeftRange that is behind the split replays old writes over RightRange's newer data"
 	skipInheritedData = "known bug: a replica of RightRange started by the janitor never gets the data RightRange inherited from LeftRange"
-	skipLostStartHook = "known bug: nothing starts RightRange on a node that lost the start hook until the meta range commits, so a split that needs that node is stuck"
 )
 
 // deletedValue stands for a key that doesn't exist, for example in
@@ -4928,19 +4927,21 @@ func TestAbandonedSplit(t *testing.T) {
 				nReplicaID = c.stopReplica(t, n, leftRangeID)
 			}
 
-			// N gets the prepared split from a snapshot, and X from its disk.
+			// N gets the prepared split from a snapshot (which also starts
+			// RightRange via the prepared StartShardHook), and X from its disk.
 			c.compactLog(t, leftRangeID)
 			c.restartReplica(t, n, leftRangeID, nReplicaID)
 			c.waitForCatchUp(t, n, leftRangeID)
+			require.Eventually(t, func() bool {
+				return c.isOpen(n, rightRangeID)
+			}, settleTimeout, 50*time.Millisecond)
 			c.stopStore(t, x)
 			c.restartStore(t, x)
 			c.waitForCatchUp(t, x, leftRangeID)
 
 			// The janitor must leave RightRange alone while the split may still
-			// commit: it neither removes it nor starts it.
-			c.requireJanitorKeeps(t, rightRangeID, x)
-			require.NotContains(t, c.scanJanitor(t, n), rightRangeID)
-			require.Equal(t, tc.nAppliesPrepare, c.isOpen(n, rightRangeID))
+			// commit: it neither removes it nor queues work for it.
+			c.requireJanitorKeeps(t, rightRangeID, x, n)
 			c.requireAcknowledgedWrites(t)
 			// LeftRange is still locked.
 			require.Error(t, c.tryWriteNew(t, true, "while-prepared"))
@@ -5062,7 +5063,6 @@ func TestLostStartHookBlocksQuorum(t *testing.T) {
 	// N and X apply LeftRange's prepare, but crash before they start
 	// RightRange. RightRange can't be prepared, so the split must roll back.
 	t.Run("rollback", func(t *testing.T) {
-		t.Skip(skipLostStartHook)
 		c := newSplitCluster(t)
 		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
 		c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
@@ -5104,7 +5104,6 @@ func TestLostStartHookBlocksQuorum(t *testing.T) {
 	// RightRange and the split is decided, but X goes down before anything
 	// commits. Two of three nodes are up, so the split must commit.
 	t.Run("commit", func(t *testing.T) {
-		t.Skip(skipLostStartHook)
 		c := newSplitCluster(t)
 		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
 		c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
@@ -5118,6 +5117,36 @@ func TestLostStartHookBlocksQuorum(t *testing.T) {
 		c.restartStore(t, n)
 		restore()
 		c.waitForCatchUp(t, n, leftRangeID)
+		sp.decide(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+		c.stopStore(t, x)
+
+		c.waitForTxnRecovery(t, sp)
+		c.mustWriteAll(t, c.newKeys(t, false, 3), "after")
+		c.requireAcknowledgedWrites(t)
+
+		c.restartStore(t, x)
+		c.runJanitor()
+		c.checkInvariants(t)
+	})
+
+	// N misses LeftRange's prepare and catches up through a prepared-state
+	// snapshot instead of log replay. Then the split is decided and X goes
+	// down before anything commits. Two of three nodes are up, so RightRange
+	// must start from the recovered prepared split on N and commit.
+	t.Run("prepared_snapshot_commit", func(t *testing.T) {
+		c := newSplitCluster(t)
+		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
+		c.mustWriteAll(t, c.newKeys(t, false, 3), "before")
+
+		n, x := c.followers(t, leftRangeID)
+		nReplicaID := c.stopReplica(t, n, leftRangeID)
+		sp := c.prepareSplit(t, leftRangeID)
+		require.False(t, c.isOpen(n, sp.right.GetRangeId()))
+
+		c.compactLog(t, leftRangeID)
+		c.restartReplica(t, n, leftRangeID, nReplicaID)
+		c.waitForCatchUp(t, n, leftRangeID)
+
 		sp.decide(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
 		c.stopStore(t, x)
 

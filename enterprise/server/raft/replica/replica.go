@@ -665,7 +665,7 @@ func (sm *Replica) deleteTxnRollbackMarkersBefore(wb pebble.Batch, req *rfpb.Del
 	return &rfpb.DeleteTxnRollbackMarkersBeforeResponse{}, nil
 }
 
-func (sm *Replica) loadInflightTransactions(db ReplicaReader) error {
+func (sm *Replica) loadInflightTransactions(db ReplicaReader) ([]*rfpb.PostCommitHook, error) {
 	start, end := keys.Range(sm.replicaPrefix())
 	iterOpts := &pebble.IterOptions{
 		LowerBound: start,
@@ -673,10 +673,11 @@ func (sm *Replica) loadInflightTransactions(db ReplicaReader) error {
 	}
 	iter, err := db.NewIter(iterOpts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer iter.Close()
 
+	var startShardHooks []*rfpb.PostCommitHook
 	prefix := sm.replicaPrefix()
 	for iter.First(); iter.Valid(); iter.Next() {
 		if !bytes.HasPrefix(iter.Key(), prefix) {
@@ -692,14 +693,19 @@ func (sm *Replica) loadInflightTransactions(db ReplicaReader) error {
 
 		batchReq := &rfpb.BatchCmdRequest{}
 		if err := proto.Unmarshal(iter.Value(), batchReq); err != nil {
-			return err
+			return nil, err
 		}
 		sm.log.Warningf("txid: %q, batchReq: %+v", txid, batchReq)
 		if err := sm.loadTxnIntoMemory(txid, batchReq); err != nil {
-			return err
+			return nil, err
+		}
+		for _, hook := range batchReq.GetPostCommitHooks() {
+			if hook.GetStartShard() != nil {
+				startShardHooks = append(startShardHooks, hook)
+			}
 		}
 	}
-	return nil
+	return startShardHooks, nil
 }
 
 func (sm *Replica) loadRangeDescriptor(db ReplicaReader) error {
@@ -778,7 +784,8 @@ func (sm *Replica) loadReplicaState(db ReplicaReader) error {
 	if err := sm.loadRangeLease(db); err != nil {
 		return err
 	}
-	if err := sm.loadInflightTransactions(db); err != nil {
+	startShardHooks, err := sm.loadInflightTransactions(db)
+	if err != nil {
 		return err
 	}
 	lastStoredIndex, err := sm.getLastAppliedIndex(db)
@@ -790,6 +797,13 @@ func (sm *Replica) loadReplicaState(db ReplicaReader) error {
 	}
 	sm.lastAppliedIndex = lastStoredIndex
 	sm.log.Infof("[%s] loaded replica state, lastAppliedIndex=%d", sm.name(), sm.lastAppliedIndex)
+
+	// Re-run StartShard hooks for prepared split transactions in case this
+	// node crashed before running the one-shot post-commit hook or recovered
+	// the prepared state from a snapshot.
+	for _, hook := range startShardHooks {
+		sm.handlePostCommit(hook)
+	}
 	return nil
 }
 
@@ -1473,7 +1487,7 @@ func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook) {
 				InitialMember: initialMember,
 			}
 			go func() {
-				if _, err := sm.store.StartShard(sm.bgCtx, req); err != nil {
+				if _, err := sm.store.StartShard(sm.bgCtx, req); err != nil && !status.IsAlreadyExistsError(err) && sm.bgCtx.Err() == nil {
 					sm.log.Errorf("Error processing start shard post-commit hook: %s", err)
 				}
 			}()

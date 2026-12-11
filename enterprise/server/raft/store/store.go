@@ -164,6 +164,10 @@ type Store struct {
 	clock clockwork.Clock
 
 	replicaInitStatusWaiter *replicaStatusWaiter
+	// existingReplicasStarted is closed once New finishes starting all
+	// replicas already present on disk. StartShard waits on it so hooks
+	// re-run during Open don't race with startup's StartOnDiskReplica loop.
+	existingReplicasStarted chan struct{}
 
 	oldMetrics       pebble.Metrics
 	metricsCollector *pebble.MetricsCollector
@@ -420,6 +424,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	}
 
 	s.replicaInitStatusWaiter = newReplicaStatusWaiter(raftListener, nhLog)
+	s.existingReplicasStarted = make(chan struct{})
 
 	updateTagsWorker := &updateTagsWorker{
 		store:          s,
@@ -510,6 +515,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	}
 
 	err = egStarter.Wait()
+	close(s.existingReplicasStarted)
 
 	ctx = context.Background()
 	if *enableRegistryPreload {
@@ -1769,6 +1775,13 @@ func (s *Store) getLeasedReplicas(ctx context.Context) []*replica.Replica {
 }
 
 func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
+	if s.existingReplicasStarted != nil {
+		select {
+		case <-s.existingReplicasStarted:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	s.log.Infof("Starting new raft node c%dn%d", req.GetRangeId(), req.GetReplicaId())
 	rc := raftConfig.GetRaftConfig(req.GetRangeId(), req.GetReplicaId())
 	rc.IsNonVoting = req.GetIsNonVoting()

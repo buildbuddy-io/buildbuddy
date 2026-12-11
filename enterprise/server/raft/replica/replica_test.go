@@ -3730,3 +3730,126 @@ func TestDeleteRangeDataAndAtimeIndexEntries(t *testing.T) {
 		atime(n - 1): string(recordKeys[n-1]),
 	}, readAtimeIndex(t, repl))
 }
+
+type startShardRecordingStore struct {
+	testutil.FakeStore
+	nhid string
+	reqs chan *rfpb.StartShardRequest
+}
+
+func (s *startShardRecordingStore) NHID() string {
+	return s.nhid
+}
+
+func (s *startShardRecordingStore) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
+	s.reqs <- req
+	return &rfpb.StartShardResponse{}, nil
+}
+
+func TestLoadPreparedTransactionRerunsStartShardHook(t *testing.T) {
+	const (
+		leftRangeID    = uint64(2)
+		leftReplicaID  = uint64(1)
+		rightRangeID   = uint64(3)
+		rightReplicaID = uint64(4)
+		localNHID      = "nhid-local"
+	)
+	initialMembers := map[uint64]string{
+		rightReplicaID: localNHID,
+		5:              "nhid-other",
+	}
+
+	// Prepare a split transaction with a StartShardHook, skipping the hook
+	// during Update to model a crash right after persisting prepare.
+	restore := replica.TestingSetPostCommitHookFilter(func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+		return hook.GetStartShard() == nil
+	})
+	t.Cleanup(restore)
+
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, "test", &pebble.Options{})
+	require.NoError(t, err)
+	leaser := pebble.NewDBLeaser(db)
+	t.Cleanup(func() {
+		leaser.Close()
+		db.Close()
+	})
+
+	srcStore := &startShardRecordingStore{nhid: localNHID, reqs: make(chan *rfpb.StartShardRequest, 4)}
+	src := replica.New(leaser, leftRangeID, leftReplicaID, srcStore, nil /*=broadcast*/)
+	_, err = src.Open(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, src.Close()) })
+
+	em := newEntryMaker(t)
+	rd := &rfpb.RangeDescriptor{
+		RangeId:    leftRangeID,
+		Start:      keys.Key{constants.UnsplittableMaxByte},
+		End:        keys.MaxByte,
+		Generation: 1,
+	}
+	writeLocalRangeDescriptor(t, em, src, rd)
+
+	updatedRD := rd.CloneVT()
+	updatedRD.End = []byte{constants.UnsplittableMaxByte + 1}
+	updatedRD.Generation++
+	updatedRDBuf, err := proto.Marshal(updatedRD)
+	require.NoError(t, err)
+
+	txid := []byte("split-txn-1")
+	prepareCmd := rbuilder.NewBatchBuilder().
+		SetTransactionID(txid).
+		SetLockMappedRange(true).
+		Add(&rfpb.DirectWriteRequest{Kv: &rfpb.KV{Key: constants.LocalRangeKey, Value: updatedRDBuf}}).
+		AddPostCommitHook(&rfpb.StartShardHook{
+			RangeId:       rightRangeID,
+			InitialMember: initialMembers,
+		})
+	res, err := src.Update([]dbsm.Entry{em.makeEntry(prepareCmd)})
+	require.NoError(t, err)
+	require.NoError(t, rbuilder.NewBatchResponse(res[0].Result.Data).AnyError())
+	require.Empty(t, srcStore.reqs, "hook should have been skipped during Update")
+
+	assertStarted := func(t *testing.T, reqs <-chan *rfpb.StartShardRequest) {
+		t.Helper()
+		select {
+		case req := <-reqs:
+			require.Equal(t, rightRangeID, req.GetRangeId())
+			require.Equal(t, rightReplicaID, req.GetReplicaId())
+			require.Equal(t, initialMembers, req.GetInitialMember())
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "expected StartShard to be called")
+		}
+	}
+
+	// Reopening the replica on the same DB must re-run StartShardHook even
+	// while the Update post-commit hook filter is still installed.
+	reopenStore := &startShardRecordingStore{nhid: localNHID, reqs: make(chan *rfpb.StartShardRequest, 4)}
+	reopened := replica.New(leaser, leftRangeID, leftReplicaID, reopenStore, nil /*=broadcast*/)
+	_, err = reopened.Open(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	assertStarted(t, reopenStore.reqs)
+
+	// Recovering the prepared state from a snapshot must also run StartShardHook.
+	snapI, err := src.PrepareSnapshot()
+	require.NoError(t, err)
+	var snapBuf bytes.Buffer
+	require.NoError(t, src.SaveSnapshot(snapI, &snapBuf, nil))
+
+	dstDB, err := pebble.Open(t.TempDir(), "test", &pebble.Options{})
+	require.NoError(t, err)
+	dstLeaser := pebble.NewDBLeaser(dstDB)
+	t.Cleanup(func() {
+		dstLeaser.Close()
+		dstDB.Close()
+	})
+
+	dstStore := &startShardRecordingStore{nhid: localNHID, reqs: make(chan *rfpb.StartShardRequest, 4)}
+	dst := replica.New(dstLeaser, leftRangeID, leftReplicaID, dstStore, nil /*=broadcast*/)
+	_, err = dst.Open(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dst.Close()) })
+	require.NoError(t, dst.RecoverFromSnapshot(&snapBuf, nil))
+	assertStarted(t, dstStore.reqs)
+}
