@@ -1779,8 +1779,11 @@ func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*r
 		select {
 		case <-s.existingReplicasStarted:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, status.FromContextError(ctx)
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx)
 	}
 	s.log.Infof("Starting new raft node c%dn%d", req.GetRangeId(), req.GetReplicaId())
 	rc := raftConfig.GetRaftConfig(req.GetRangeId(), req.GetReplicaId())

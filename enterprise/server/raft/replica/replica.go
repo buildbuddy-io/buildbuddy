@@ -30,6 +30,7 @@ import (
 
 	"github.com/docker/go-units"
 	"github.com/jonboulle/clockwork"
+	"github.com/lni/dragonboat/v4"
 	"github.com/prometheus/client_golang/prometheus"
 
 	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
@@ -800,7 +801,11 @@ func (sm *Replica) loadReplicaState(db ReplicaReader) error {
 
 	// Re-run StartShard hooks for prepared split transactions in case this
 	// node crashed before running the one-shot post-commit hook or recovered
-	// the prepared state from a snapshot.
+	// the prepared state from a snapshot. If the split already rolled back
+	// before this replica applied the rollback, StartShard either returns
+	// ErrReplicaRemoved (if the shard was already removed with a tombstone)
+	// or starts a transient zombie shard that the janitor cleans up once
+	// this replica catches up.
 	for _, hook := range startShardHooks {
 		sm.handlePostCommit(hook)
 	}
@@ -1479,7 +1484,7 @@ func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook) {
 			}
 		}
 		if targetReplicaID == 0 {
-			sm.log.Errorf("Error processing start shard post-commit hook: cannot find replica id for nhid %q in initial members %v", localNHID, initialMember)
+			sm.log.Infof("Skipping start shard post-commit hook for range %d: local nhid %q not in initial members %v", startShard.GetRangeId(), localNHID, initialMember)
 		} else {
 			req := &rfpb.StartShardRequest{
 				RangeId:       startShard.GetRangeId(),
@@ -1487,7 +1492,14 @@ func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook) {
 				InitialMember: initialMember,
 			}
 			go func() {
-				if _, err := sm.store.StartShard(sm.bgCtx, req); err != nil && !status.IsAlreadyExistsError(err) && sm.bgCtx.Err() == nil {
+				if _, err := sm.store.StartShard(sm.bgCtx, req); err != nil {
+					if status.IsAlreadyExistsError(err) || sm.bgCtx.Err() != nil {
+						return
+					}
+					if errors.Is(err, dragonboat.ErrReplicaRemoved) {
+						sm.log.Infof("Skipping start shard post-commit hook for c%dn%d: replica was already removed", req.GetRangeId(), req.GetReplicaId())
+						return
+					}
 					sm.log.Errorf("Error processing start shard post-commit hook: %s", err)
 				}
 			}()

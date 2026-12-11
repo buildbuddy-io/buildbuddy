@@ -4895,8 +4895,8 @@ func TestAbandonedSplit(t *testing.T) {
 		// prepared is how many of the split's three statements are prepared.
 		prepared int
 		// nAppliesPrepare stops N's LeftRange after it applies the prepare and
-		// starts RightRange. Otherwise N never starts RightRange, and only the
-		// snapshot tells N's LeftRange about the split.
+		// starts RightRange. Otherwise N misses the prepare and only starts
+		// RightRange when it installs the prepared-state snapshot.
 		nAppliesPrepare bool
 	}{
 		{name: "left_prepared", prepared: 1},
@@ -4927,8 +4927,9 @@ func TestAbandonedSplit(t *testing.T) {
 				nReplicaID = c.stopReplica(t, n, leftRangeID)
 			}
 
-			// N gets the prepared split from a snapshot (which also starts
-			// RightRange via the prepared StartShardHook), and X from its disk.
+			// N catches up via a prepared-state snapshot (starting RightRange
+			// via its StartShardHook if N didn't already apply prepare), and X
+			// restarts from disk.
 			c.compactLog(t, leftRangeID)
 			c.restartReplica(t, n, leftRangeID, nReplicaID)
 			c.waitForCatchUp(t, n, leftRangeID)

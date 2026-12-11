@@ -3779,7 +3779,12 @@ func TestLoadPreparedTransactionRerunsStartShardHook(t *testing.T) {
 	src := replica.New(leaser, leftRangeID, leftReplicaID, srcStore, nil /*=broadcast*/)
 	_, err = src.Open(nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, src.Close()) })
+	srcClosed := false
+	t.Cleanup(func() {
+		if !srcClosed {
+			require.NoError(t, src.Close())
+		}
+	})
 
 	em := newEntryMaker(t)
 	rd := &rfpb.RangeDescriptor{
@@ -3822,6 +3827,14 @@ func TestLoadPreparedTransactionRerunsStartShardHook(t *testing.T) {
 		}
 	}
 
+	// Capture a snapshot of the prepared state before closing src for restart.
+	snapI, err := src.PrepareSnapshot()
+	require.NoError(t, err)
+	var snapBuf bytes.Buffer
+	require.NoError(t, src.SaveSnapshot(snapI, &snapBuf, nil))
+	require.NoError(t, src.Close())
+	srcClosed = true
+
 	// Reopening the replica on the same DB must re-run StartShardHook even
 	// while the Update post-commit hook filter is still installed.
 	reopenStore := &startShardRecordingStore{nhid: localNHID, reqs: make(chan *rfpb.StartShardRequest, 4)}
@@ -3832,11 +3845,6 @@ func TestLoadPreparedTransactionRerunsStartShardHook(t *testing.T) {
 	assertStarted(t, reopenStore.reqs)
 
 	// Recovering the prepared state from a snapshot must also run StartShardHook.
-	snapI, err := src.PrepareSnapshot()
-	require.NoError(t, err)
-	var snapBuf bytes.Buffer
-	require.NoError(t, src.SaveSnapshot(snapI, &snapBuf, nil))
-
 	dstDB, err := pebble.Open(t.TempDir(), "test", &pebble.Options{})
 	require.NoError(t, err)
 	dstLeaser := pebble.NewDBLeaser(dstDB)
