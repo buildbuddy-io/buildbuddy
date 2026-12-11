@@ -147,7 +147,9 @@ func TestPull(t *testing.T) {
 	upstreamCounter := atomic.Int32{}
 	testreg := testregistry.Run(t, testregistry.Opts{
 		HttpInterceptor: func(w http.ResponseWriter, r *http.Request) bool {
-			upstreamCounter.Add(1)
+			if r.URL.Path != "/v2/" {
+				upstreamCounter.Add(1)
+			}
 			return true
 		},
 	})
@@ -478,6 +480,8 @@ func TestPull(t *testing.T) {
 }
 
 func TestTagDigestCacheBypassedWithAuth(t *testing.T) {
+	// Client Authorization headers are only honored with server-side auth off.
+	flags.Set(t, "ociregistry.server_side_auth", false)
 	te := testenv.GetTestEnv(t)
 	flags.Set(t, "app.client_identity.client", interfaces.ClientIdentityApp)
 	key, err := random.RandomString(16)
@@ -900,6 +904,8 @@ func TestFetchDeduplication(t *testing.T) {
 	})
 
 	t.Run("concurrent authenticated blob fetches bypass deduplication", func(t *testing.T) {
+		// Client Authorization headers are only honored with server-side auth off.
+		flags.Set(t, "ociregistry.server_side_auth", false)
 		numConcurrent := int32(3)
 		var upstreamGetCount atomic.Int32
 		var upstreamGetPaths []string
@@ -989,7 +995,10 @@ func TestFetchDeduplication(t *testing.T) {
 func TestServerSideAuth(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
-			flags.Set(t, "ociregistry.server_side_auth", enabled)
+			if !enabled {
+				// Client Authorization headers are only honored with server-side auth off.
+				flags.Set(t, "ociregistry.server_side_auth", false)
+			}
 			flags.Set(t, "http.client.allow_localhost", true)
 			te := testenv.GetTestEnv(t)
 			flags.Set(t, "app.client_identity.client", interfaces.ClientIdentityApp)
@@ -1047,6 +1056,9 @@ func TestServerSideAuth(t *testing.T) {
 					})
 				}
 				wg.Wait()
+				if enabled {
+					require.Zero(t, forwarded.Load())
+				}
 				for _, rsp := range responses {
 					require.Equal(t, http.StatusOK, rsp.Code, rsp.Body.String())
 				}
@@ -1068,7 +1080,6 @@ func TestServerSideAuth(t *testing.T) {
 }
 
 func TestServerSideAuthV2(t *testing.T) {
-	flags.Set(t, "ociregistry.server_side_auth", true)
 	mirror, err := ociregistry.New(testenv.GetTestEnv(t))
 	require.NoError(t, err)
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
