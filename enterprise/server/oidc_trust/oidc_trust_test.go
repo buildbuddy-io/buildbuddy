@@ -35,16 +35,18 @@ func TestCreateListUpdateDelete(t *testing.T) {
 		},
 		Capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE},
 	}
+	createdByID := map[string]*opb.TrustRule{}
 	for _, r := range []*opb.TrustRule{prRule, mainBranchRule()} {
-		_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: r})
+		rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: r})
 		require.NoError(t, err)
+		createdByID[rsp.GetTrustRule().GetTrustRuleId()] = rsp.GetTrustRule()
 	}
 
-	// Rules are listed by label, and every field round-trips.
 	rules := listRules(t, ctx, svc)
 	require.Len(t, rules, 2)
 	for _, r := range rules {
 		require.NotEmpty(t, r.GetTrustRuleId())
+		require.Empty(t, cmp.Diff(r, createdByID[r.GetTrustRuleId()], protocmp.Transform()))
 	}
 	ignoreID := protocmp.IgnoreFields(&opb.TrustRule{}, "trust_rule_id")
 	require.Empty(t, cmp.Diff(mainBranchRule(), rules[0], protocmp.Transform(), ignoreID))
@@ -60,8 +62,9 @@ func TestCreateListUpdateDelete(t *testing.T) {
 		Values:   []string{"refs/heads/main", "refs/heads/release-*"},
 	}
 	updated.Capabilities = []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability_CAS_WRITE}
-	_, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: updated})
+	updateRsp, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: updated})
 	require.NoError(t, err)
+	require.Empty(t, cmp.Diff(updated, updateRsp.GetTrustRule(), protocmp.Transform()))
 
 	rules = listRules(t, ctx, svc)
 	require.Len(t, rules, 2)

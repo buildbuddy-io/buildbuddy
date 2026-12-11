@@ -27,7 +27,7 @@ import (
 // to workflow runs.
 const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
 
-var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables managing OIDC trust rules, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
+var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables OIDC trust, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
 
 type Service struct {
 	env environment.Env
@@ -150,7 +150,11 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 	if err := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_create").Create(row); err != nil {
 		return nil, err
 	}
-	return &opb.CreateTrustRuleResponse{}, nil
+	created, err := toProto(row)
+	if err != nil {
+		return nil, err
+	}
+	return &opb.CreateTrustRuleResponse{TrustRule: created}, nil
 }
 
 // validateTrustRule checks that a rule is safe to store.
@@ -168,6 +172,8 @@ func validateTrustRule(rule *opb.TrustRule) error {
 	// - Apply issuer-specific safeguards. For example, for shared issuers like
 	//   GitHub Actions, require an IN condition on repository_owner_id or
 	//   repository_id, and check the format of ref values.
+	// - Reject unknown values for capabilities. Otherwise passing -1 or 255 would grant
+	//   all capabilities.
 	return nil
 }
 
@@ -204,13 +210,21 @@ func (s *Service) UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleR
 	if err != nil {
 		return nil, err
 	}
+	row := &tables.OIDCTrustRule{
+		TrustRuleID:  rule.GetTrustRuleId(),
+		Label:        rule.GetLabel(),
+		GroupID:      u.GetGroupID(),
+		IssuerURL:    rule.GetIssuerUrl(),
+		JWKSURL:      rule.GetJwksUrl(),
+		Conditions:   conditions,
+		Capabilities: capabilities.ToInt(rule.GetCapabilities()),
+	}
 	q := `UPDATE "OIDCTrustRules"
 		SET label = ?, issuer_url = ?, jwks_url = ?, conditions = ?, capabilities = ?, updated_at_usec = ?
 		WHERE group_id = ? AND trust_rule_id = ?`
 	res := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_update").Raw(q,
-		rule.GetLabel(), rule.GetIssuerUrl(), rule.GetJwksUrl(), conditions,
-		capabilities.ToInt(rule.GetCapabilities()), s.env.GetClock().Now().UnixMicro(),
-		u.GetGroupID(), rule.GetTrustRuleId(),
+		row.Label, row.IssuerURL, row.JWKSURL, row.Conditions, row.Capabilities,
+		s.env.GetClock().Now().UnixMicro(), row.GroupID, row.TrustRuleID,
 	).Exec()
 	if res.Error != nil {
 		return nil, res.Error
@@ -218,7 +232,11 @@ func (s *Service) UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleR
 	if res.RowsAffected == 0 {
 		return nil, status.NotFoundErrorf("trust rule %q not found", rule.GetTrustRuleId())
 	}
-	return &opb.UpdateTrustRuleResponse{}, nil
+	updated, err := toProto(row)
+	if err != nil {
+		return nil, err
+	}
+	return &opb.UpdateTrustRuleResponse{TrustRule: updated}, nil
 }
 
 func (s *Service) DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleRequest) (*opb.DeleteTrustRuleResponse, error) {

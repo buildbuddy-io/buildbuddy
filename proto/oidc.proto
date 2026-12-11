@@ -81,6 +81,9 @@ message CreateTrustRuleRequest {
 
 message CreateTrustRuleResponse {
   context.ResponseContext response_context = 1;
+
+  // The rule that was created.
+  TrustRule trust_rule = 2;
 }
 
 message UpdateTrustRuleRequest {
@@ -91,6 +94,9 @@ message UpdateTrustRuleRequest {
 
 message UpdateTrustRuleResponse {
   context.ResponseContext response_context = 1;
+
+  // The rule after the update.
+  TrustRule trust_rule = 2;
 }
 
 message DeleteTrustRuleRequest {
