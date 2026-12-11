@@ -1117,7 +1117,7 @@
       },
       "id": 49,
       "panels": [],
-      "title": "Tree cache write probability 0.1%: what does writing less cost?",
+      "title": "Tree cache admission: what does writing less cost?",
       "type": "row"
     },
     {
@@ -2757,7 +2757,7 @@
       },
       "id": 50,
       "panels": [],
-      "title": "Second-walk admission (not on in prod yet; read with the 0.1% panels above)",
+      "title": "Second-walk admission (on for BuildBuddy and GR1444 since 12-11; read with the admission panels above)",
       "type": "row"
     },
     {
@@ -2965,7 +2965,7 @@
       },
       "id": 51,
       "panels": [],
-      "title": "Skip peer reads on pointer misses: nearest replica only (not on in prod yet)",
+      "title": "Skip peer reads on pointer misses: nearest replica only (100% since 12-11)",
       "type": "row"
     },
     {
