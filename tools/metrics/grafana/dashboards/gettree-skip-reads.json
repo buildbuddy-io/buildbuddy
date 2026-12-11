@@ -1927,7 +1927,7 @@
         "type": "prometheus",
         "uid": "vm"
       },
-      "description": "Same as the left panel, per GetTree. Falls when hits get rarer or shallower.",
+      "description": "Same as the panel above, per GetTree, so traffic changes cancel out. us-west1 on 12-11: about 140 KB at 1% random, about 90 KB in the first half hour of second-walk admission for GR1444.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1979,6 +1979,109 @@
         "h": 9,
         "w": 12,
         "x": 0,
+        "y": 83
+      },
+      "id": 58,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_bytes_transferred{region=\"${region}\", job=\"buildbuddy-app\", op=\"write\"}[${window}])) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}]))",
+          "legendFormat": "Now",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(buildbuddy_remote_cache_tree_cache_bytes_transferred{region=\"${region}\", job=\"buildbuddy-app\", op=\"write\"}[${window}] offset ${compare})) / sum(rate(grpc_server_handled_total{region=\"${region}\", job=\"buildbuddy-app\", grpc_method=\"GetTree\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Tree cache bytes written per GetTree",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "description": "Same as the panel above, per GetTree. Falls when hits get rarer or shallower.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "min": 0,
+          "unit": "bytes"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
         "y": 83
       },
       "id": 20,
@@ -2081,8 +2184,8 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 12,
-        "y": 83
+        "x": 0,
+        "y": 92
       },
       "id": 31,
       "options": {
@@ -2173,7 +2276,7 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 92
       },
       "id": 41,
@@ -2298,8 +2401,8 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 12,
-        "y": 92
+        "x": 0,
+        "y": 101
       },
       "id": 32,
       "options": {
@@ -2391,7 +2494,7 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 101
       },
       "id": 42,
@@ -2494,8 +2597,8 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 12,
-        "y": 101
+        "x": 0,
+        "y": 110
       },
       "id": 33,
       "options": {
@@ -2597,7 +2700,7 @@
       "gridPos": {
         "h": 9,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 110
       },
       "id": 56,
