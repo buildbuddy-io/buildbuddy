@@ -3381,6 +3381,10 @@ type splitCluster struct {
 }
 
 func newSplitCluster(t *testing.T) *splitCluster {
+	return newSplitClusterWithStoreOptions(t, testutil.StoreOptions{})
+}
+
+func newSplitClusterWithStoreOptions(t *testing.T, opts testutil.StoreOptions) *splitCluster {
 	flags.Set(t, "cache.raft.target_range_size_bytes", 0)
 	flags.Set(t, "cache.raft.enable_driver", false)
 	flags.Set(t, "cache.raft.op_timeout", 3*time.Second)
@@ -3398,7 +3402,7 @@ func newSplitCluster(t *testing.T) *splitCluster {
 		records: make(map[string]*sgpb.FileRecord),
 	}
 	for range 3 {
-		c.stores = append(c.stores, sf.NewStore(t, testutil.StoreOptions{}))
+		c.stores = append(c.stores, sf.NewStore(t, opts))
 	}
 	sf.StartShard(t, c.ctx, c.stores...)
 	testutil.WaitForRangeLease(t, c.ctx, c.stores, constants.MetaRangeID)
@@ -5770,5 +5774,54 @@ func TestStartShardWithIngestGuard(t *testing.T) {
 	_, ok, err = tryLocalValueForReplica(n, rightRangeID, nReplicaID, rightKeys[0])
 	require.NoError(t, err)
 	require.False(t, ok, "ingested key left orphaned after ErrReplicaRemoved")
+	c.checkInvariants(t)
+}
+
+// TestSplitShrinkReplayAfterCrash verifies that if a node crashes and loses
+// unsynced Pebble writes from a split commit, replaying the Raft log on restart
+// re-runs deleteShrunkRangeData and leaves no orphaned data or atime entries.
+func TestSplitShrinkReplayAfterCrash(t *testing.T) {
+	c := newSplitClusterWithStoreOptions(t, testutil.StoreOptions{CrashablePebble: true})
+	skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
+		return isSnapshotHook(hook) && rangeID == leftRangeID
+	})
+
+	leftKeys := c.newKeys(t, true, 3)
+	rightKeys := c.newKeys(t, false, 3)
+	c.mustWriteAll(t, leftKeys, "before")
+	c.mustWriteAll(t, rightKeys, "before")
+
+	// Flush pre-split data and LocalRangeKey on follower N so they survive a
+	// crash even when the subsequent unsynced split-commit writes are lost.
+	n := c.follower(t, leftRangeID)
+	c.waitForCatchUp(t, n, leftRangeID)
+	db, err := n.LeaserForTest().DB()
+	require.NoError(t, err)
+	require.NoError(t, db.Flush())
+	db.Close()
+
+	sp := c.prepareSplit(t, leftRangeID)
+	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+	c.waitForCatchUp(t, n, leftRangeID)
+	c.waitForCatchUp(t, n, sp.right.GetRangeId())
+
+	// Write an unsynced sentinel before crashing to confirm Crash dropped
+	// unsynced NoSync writes (including LeftRange's split-commit batch).
+	sentinel, sentinelEnd := []byte("shrink-crash-sentinel"), []byte("shrink-crash-sentinel\x00")
+	db, err = n.LeaserForTest().DB()
+	require.NoError(t, err)
+	require.NoError(t, db.Set(sentinel, []byte("v"), pebble.NoSync))
+	db.Close()
+
+	// Crash N without flushing Pebble so unsynced NoSync writes from the split
+	// commit (deleteShrunkRangeData and LocalRangeKey/LastAppliedIndexKey) are
+	// dropped while Dragonboat's Raft log retains the committed split entry.
+	n.Crash()
+	c.down[n] = true
+	c.restartStore(t, n)
+
+	require.Empty(t, scanKeys(t, n, sentinel, sentinelEnd), "crash kept an unsynced write")
+	c.waitForCatchUp(t, n, leftRangeID)
+	c.waitForCatchUp(t, n, sp.right.GetRangeId())
 	c.checkInvariants(t)
 }

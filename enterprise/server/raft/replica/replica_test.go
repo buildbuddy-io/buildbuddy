@@ -3821,6 +3821,10 @@ func (s *startShardRecordingStore) StartShard(ctx context.Context, req *rfpb.Sta
 	return &rfpb.StartShardResponse{}, nil
 }
 
+func (s *startShardRecordingStore) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (*rfpb.StartShardResponse, error) {
+	return s.StartShard(ctx, req)
+}
+
 func TestLoadPreparedTransactionRerunsStartShardHook(t *testing.T) {
 	const (
 		leftRangeID    = uint64(2)
@@ -3935,4 +3939,66 @@ func TestLoadPreparedTransactionRerunsStartShardHook(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, dst.Close()) })
 	require.NoError(t, dst.RecoverFromSnapshot(&snapBuf, nil))
 	assertStarted(t, dstStore.reqs)
+}
+
+func TestDeleteShrunkRangeDataReplayAfterCrash(t *testing.T) {
+	first := testutil.NewTestingReplica(t, 1, 1)
+	leaser := first.Leaser()
+	records, recordKeys := testRecords(t, 4)
+	atime := func(i int) int64 { return int64(1_000_000 + i) }
+	em := newEntryMaker(t)
+	var preShrinkIndex uint64
+
+	{
+		stopc := make(chan struct{})
+		_, err := first.Open(stopc)
+		require.NoError(t, err)
+		writeDefaultRangeDescriptor(t, em, first.Replica)
+		for i := range records {
+			applyRequests(t, em, first, setRequest(records[i], recordKeys[i], atime(i)))
+		}
+		preShrinkIndex = em.index
+
+		// Simulate a crash partway through deleteShrunkRangeData before
+		// wb.Commit persists LocalRangeKey and LastAppliedIndexKey: remove
+		// recordKeys[2] while leaving recordKeys[3], its atime entry, and the
+		// pre-shrink descriptor intact.
+		delLower, delUpper := keys.ReplicaDataBounds(first.RangeID(), first.ReplicaID(), recordKeys[2], recordKeys[3])
+		require.NoError(t, replica.DeleteRangeDataAndAtimeIndexEntries(first.DB(), delLower, delUpper, pebble.Sync))
+		require.NoError(t, first.Close())
+	}
+
+	// Reopen on the same DB and replay the split-commit shrink entry.
+	repl := testutil.NewTestingReplicaWithLeaser(t, 1, 1, leaser)
+	t.Cleanup(func() { require.NoError(t, repl.Close()) })
+	lastApplied, err := repl.Open(make(chan struct{}))
+	require.NoError(t, err)
+	require.Equal(t, preShrinkIndex, lastApplied)
+
+	// Replay shrinking the right bound to recordKeys[2].
+	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+		Start:      keys.Key{constants.UnsplittableMaxByte},
+		End:        recordKeys[2],
+		RangeId:    1,
+		Generation: 2,
+	})
+	require.Equal(t, 2, countPresentKeys(t, repl, recordKeys[:2]))
+	require.Equal(t, 0, countPresentKeys(t, repl, recordKeys[2:]))
+	require.Equal(t, map[int64]string{
+		atime(0): string(recordKeys[0]),
+		atime(1): string(recordKeys[1]),
+	}, readAtimeIndex(t, repl))
+
+	// Also verify shrinking the left bound drops keys below the new start.
+	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+		Start:      recordKeys[1],
+		End:        recordKeys[2],
+		RangeId:    1,
+		Generation: 3,
+	})
+	require.Equal(t, 0, countPresentKeys(t, repl, [][]byte{recordKeys[0]}))
+	require.Equal(t, 1, countPresentKeys(t, repl, [][]byte{recordKeys[1]}))
+	require.Equal(t, map[int64]string{
+		atime(1): string(recordKeys[1]),
+	}, readAtimeIndex(t, repl))
 }

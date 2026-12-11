@@ -175,6 +175,7 @@ type Store struct {
 	mu      sync.Mutex // protects stopped
 	stopped bool
 
+	pebbleFS    pebble.FS
 	splitSSTDir string
 
 	rangeOpMu    sync.Mutex
@@ -350,16 +351,16 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	if pebbleOpts.Cache != nil {
 		defer pebbleOpts.Cache.Unref()
 	}
+	pebbleFS := pebbleOpts.FS
+	if pebbleFS == nil {
+		pebbleFS = pebble.DefaultFS
+	}
 	if *enableAutoRatchet {
 		pebbleOpts.FormatMajorVersion = ratchetFormat
-		fs := pebbleOpts.FS
-		if fs == nil {
-			fs = pebble.DefaultFS
-		}
 		// Peek requires RootDir to exist. Callers create it before New, and
 		// dragonboat.NewNodeHost creates subdirectories under it.
 		// Peek is only used for logging; pebble.Open reports real errors.
-		if desc, err := pebble.Peek(cfg.RootDir, fs); err != nil {
+		if desc, err := pebble.Peek(cfg.RootDir, pebbleFS); err != nil {
 			log.Warningf("Raft store: failed to read pebble format before open: %s", err)
 		} else if desc.Exists && desc.FormatMajorVersion < pebbleOpts.FormatMajorVersion {
 			log.Infof("Raft store: upgrading pebble format from %s to %s", desc.FormatMajorVersion, pebbleOpts.FormatMajorVersion)
@@ -390,17 +391,18 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 			zone = "local"
 		}
 	}
-	splitSSTDir := filepath.Join(cfg.RootDir, "split_sst_tmp")
-	if err := os.RemoveAll(splitSSTDir); err != nil {
+	splitSSTDir := pebbleFS.PathJoin(cfg.RootDir, "split_sst_tmp")
+	if err := pebbleFS.RemoveAll(splitSSTDir); err != nil {
 		return nil, status.WrapErrorf(err, "failed to clear split SST temp dir %q", splitSSTDir)
 	}
-	if err := os.MkdirAll(splitSSTDir, 0o755); err != nil {
+	if err := pebbleFS.MkdirAll(splitSSTDir, 0o755); err != nil {
 		return nil, status.WrapErrorf(err, "failed to create split SST temp dir %q", splitSSTDir)
 	}
 
 	s := &Store{
 		env:                 env,
 		rootDir:             cfg.RootDir,
+		pebbleFS:            pebbleFS,
 		splitSSTDir:         splitSSTDir,
 		rangeOpLocks:        make(map[uint64]*rangeOpLock),
 		grpcAddr:            cfg.GRPCAddr,
@@ -1855,9 +1857,9 @@ func (s *Store) lockRangeOp(rangeID uint64) func() {
 	}
 }
 
-func removeSSTFiles(paths []string) {
+func (s *Store) removeSSTFiles(paths []string) {
 	for _, p := range paths {
-		_ = os.Remove(p)
+		_ = s.pebbleFS.Remove(p)
 	}
 }
 
@@ -1913,7 +1915,7 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 	ingested := false
 	defer func() {
 		if !ingested {
-			removeSSTFiles(sstPaths)
+			s.removeSSTFiles(sstPaths)
 		}
 	}()
 
