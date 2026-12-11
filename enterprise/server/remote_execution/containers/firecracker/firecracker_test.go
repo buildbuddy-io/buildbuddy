@@ -6425,3 +6425,170 @@ func TestFirecrackerExec_VMRecycled_GuestSeesNewWorkspace(t *testing.T) {
 
 	require.Equal(t, "second\n", string(res.Stdout))
 }
+
+func TestFirecrackerProviderNetworkMode(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+	setExecutorSize(t, 1000, 64e9)
+	env := getTestEnv(ctx, t, envOpts{})
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	root := executorRootDir(t)
+
+	p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name               string
+		isolationProp      string
+		networkProp        string
+		dockerNetworkProp  string
+		initDockerd        bool
+		useGenericSnapshot bool
+		wantMode           fcpb.NetworkMode
+		wantErr            bool
+	}{
+		// Explicit workload-isolation-type=firecracker preserves existing behavior.
+		{
+			name:              "explicit firecracker defaults to external and ignores dockerNetwork=off",
+			isolationProp:     "firecracker",
+			dockerNetworkProp: "off",
+			wantMode:          fcpb.NetworkMode_NETWORK_MODE_EXTERNAL,
+		},
+		{
+			name:          "explicit firecracker defaults to external when unset",
+			isolationProp: "firecracker",
+			wantMode:      fcpb.NetworkMode_NETWORK_MODE_EXTERNAL,
+		},
+		{
+			name:          "explicit firecracker network=off",
+			isolationProp: "firecracker",
+			networkProp:   "off",
+			wantMode:      fcpb.NetworkMode_NETWORK_MODE_OFF,
+		},
+		{
+			name:          "explicit firecracker network=off with initDockerd",
+			isolationProp: "firecracker",
+			networkProp:   "off",
+			initDockerd:   true,
+			wantMode:      fcpb.NetworkMode_NETWORK_MODE_LOCAL,
+		},
+		{
+			name:          "explicit firecracker network=external",
+			isolationProp: "firecracker",
+			networkProp:   "external",
+			wantMode:      fcpb.NetworkMode_NETWORK_MODE_EXTERNAL,
+		},
+		// Unset workload-isolation-type defaults to off and honors network/dockerNetwork.
+		{
+			name:     "unset isolation defaults to off",
+			wantMode: fcpb.NetworkMode_NETWORK_MODE_OFF,
+		},
+		{
+			name:        "unset isolation defaults to local with initDockerd",
+			initDockerd: true,
+			wantMode:    fcpb.NetworkMode_NETWORK_MODE_LOCAL,
+		},
+		{
+			name:              "unset isolation respects dockerNetwork=off",
+			dockerNetworkProp: "off",
+			wantMode:          fcpb.NetworkMode_NETWORK_MODE_OFF,
+		},
+		{
+			name:              "unset isolation respects dockerNetwork=none",
+			dockerNetworkProp: "none",
+			wantMode:          fcpb.NetworkMode_NETWORK_MODE_OFF,
+		},
+		{
+			name:              "unset isolation respects dockerNetwork=off with initDockerd",
+			dockerNetworkProp: "off",
+			initDockerd:       true,
+			wantMode:          fcpb.NetworkMode_NETWORK_MODE_LOCAL,
+		},
+		{
+			name:              "unset isolation dockerNetwork=bridge enables external",
+			dockerNetworkProp: "bridge",
+			wantMode:          fcpb.NetworkMode_NETWORK_MODE_EXTERNAL,
+		},
+		{
+			name:              "unset isolation network=off overrides dockerNetwork=bridge",
+			networkProp:       "off",
+			dockerNetworkProp: "bridge",
+			wantMode:          fcpb.NetworkMode_NETWORK_MODE_OFF,
+		},
+		{
+			name:              "unset isolation network=external overrides dockerNetwork=off",
+			networkProp:       "external",
+			dockerNetworkProp: "off",
+			wantMode:          fcpb.NetworkMode_NETWORK_MODE_EXTERNAL,
+		},
+		{
+			name:              "unset isolation rejects dockerNetwork=host",
+			dockerNetworkProp: "host",
+			wantErr:           true,
+		},
+		{
+			name:              "unset isolation rejects invalid dockerNetwork",
+			dockerNetworkProp: "bogus",
+			wantErr:           true,
+		},
+		{
+			name:               "generic snapshot with unset isolation defaults to local",
+			useGenericSnapshot: true,
+			wantMode:           fcpb.NetworkMode_NETWORK_MODE_LOCAL,
+		},
+		{
+			name:               "generic snapshot with unset isolation and dockerNetwork=bridge uses external",
+			dockerNetworkProp:  "bridge",
+			useGenericSnapshot: true,
+			wantMode:           fcpb.NetworkMode_NETWORK_MODE_EXTERNAL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var platProps []*repb.Platform_Property
+			if tc.isolationProp != "" {
+				platProps = append(platProps, &repb.Platform_Property{
+					Name:  platform.WorkloadIsolationPropertyName,
+					Value: tc.isolationProp,
+				})
+			}
+			task := &repb.ExecutionTask{
+				Command: &repb.Command{
+					Platform: &repb.Platform{Properties: platProps},
+				},
+			}
+			props := &platform.Properties{
+				ContainerImage:        busyboxImage,
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				Network:               tc.networkProp,
+				DockerNetwork:         tc.dockerNetworkProp,
+				InitDockerd:           tc.initDockerd,
+				UseGenericSnapshot:    tc.useGenericSnapshot,
+			}
+			c, err := p.New(ctx, &container.Init{
+				WorkDir: testfs.MakeTempDir(t),
+				Task: &repb.ScheduledTask{
+					ExecutionTask: task,
+					SchedulingMetadata: &scpb.SchedulingMetadata{
+						TaskSize: &scpb.TaskSize{
+							EstimatedMilliCpu:      1000,
+							EstimatedMemoryBytes:   1e9,
+							EstimatedFreeDiskBytes: 1e8,
+						},
+					},
+				},
+				Props: props,
+			})
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.True(t, status.IsInvalidArgumentError(err), "got err: %v", err)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+			assert.Equal(t, tc.wantMode, c.(*firecracker.FirecrackerContainer).VMConfig().GetNetworkMode())
+		})
+	}
+}

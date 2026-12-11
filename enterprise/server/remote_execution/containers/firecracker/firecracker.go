@@ -285,9 +285,39 @@ var (
 	slowInterruptWarningPattern = regexp.MustCompile(`hrtimer: interrupt took \d+ ns`)
 )
 
-// Derives the desired Firecracker NetworkMode from the provided network and
-// init-dockerd platform properties enum.
-func networkMode(network string, initDockerd bool) (fcpb.NetworkMode, error) {
+func isExplicitFirecracker(task *repb.ExecutionTask) bool {
+	return platform.FindEffectiveValue(task, platform.WorkloadIsolationPropertyName) == string(platform.FirecrackerContainerType)
+}
+
+// networkMode derives the desired Firecracker NetworkMode from the task's
+// platform properties.
+//
+// Tasks that explicitly request workload-isolation-type=firecracker preserve
+// existing Firecracker semantics (only "network" is consulted, defaulting to
+// external). Tasks without an explicit firecracker isolation type follow
+// OCI/Docker networking semantics and default to off.
+func networkMode(props *platform.Properties, explicitFirecracker bool) (fcpb.NetworkMode, error) {
+	if explicitFirecracker {
+		return firecrackerNetworkMode(props.Network, props.InitDockerd)
+	}
+	effective, err := platform.GetEffectiveDockerNetwork(props.Network, props.DockerNetwork)
+	if err != nil {
+		return fcpb.NetworkMode_NETWORK_MODE_UNSPECIFIED, err
+	}
+	switch effective {
+	case "", "off", "none":
+		if props.InitDockerd {
+			return fcpb.NetworkMode_NETWORK_MODE_LOCAL, nil
+		}
+		return fcpb.NetworkMode_NETWORK_MODE_OFF, nil
+	case "bridge":
+		return fcpb.NetworkMode_NETWORK_MODE_EXTERNAL, nil
+	default:
+		return fcpb.NetworkMode_NETWORK_MODE_UNSPECIFIED, status.InvalidArgumentErrorf("unsupported network option %q", effective)
+	}
+}
+
+func firecrackerNetworkMode(network string, initDockerd bool) (fcpb.NetworkMode, error) {
 	if network == "external" || network == "" {
 		return fcpb.NetworkMode_NETWORK_MODE_EXTERNAL, nil
 	}
@@ -801,7 +831,7 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		return c, nil
 	}
 	sizeEstimate := args.Task.GetSchedulingMetadata().GetTaskSize()
-	networkMode, err := networkMode(args.Props.Network, args.Props.InitDockerd)
+	networkMode, err := networkMode(args.Props, isExplicitFirecracker(args.Task.GetExecutionTask()))
 	if err != nil {
 		return nil, err
 	}
@@ -867,7 +897,7 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	if shape == nil {
 		return nil, status.FailedPreconditionError("no generic snapshot shape fits the task")
 	}
-	networkMode, err := networkMode(props.Network, props.InitDockerd)
+	networkMode, err := networkMode(props, isExplicitFirecracker(args.Task.GetExecutionTask()))
 	if err != nil {
 		return nil, err
 	}
