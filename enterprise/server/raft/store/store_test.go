@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -346,7 +348,7 @@ func TestCleanupZombieReplicaNotInRangeDescriptor(t *testing.T) {
 
 	s := testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
 	rd := s.GetRange(2)
-	start, end := rd.GetStart(), rd.GetEnd()
+	start, end := keys.ReplicaDataBounds(2, 4, rd.GetStart(), rd.GetEnd())
 
 	addNode(t, s, ctx, 2, 4, s4.NHID())
 
@@ -1248,7 +1250,7 @@ func TestRemoveDataIsDurableAcrossCrash(t *testing.T) {
 	}
 	require.NotNil(t, target)
 
-	start, end := rd.GetStart(), rd.GetEnd()
+	start, end := keys.ReplicaDataBounds(2, replicaToRemove.GetReplicaId(), rd.GetStart(), rd.GetEnd())
 	localStart, localEnd := keys.Range(replica.LocalKeyPrefix(2, replicaToRemove.GetReplicaId()))
 
 	// Persist the data so lost deletes bring it back.
@@ -2588,11 +2590,14 @@ func TestDownReplicate(t *testing.T) {
 
 	s = testutil.GetStoreWithRangeLease(t, ctx, stores, 2)
 	writeNRecords(ctx, t, s, 10)
+	sRepl, err := s.GetReplica(2)
+	require.NoError(t, err)
 	db := s.DB()
 	db.Flush()
+	dataLower, dataUpper := keys.ReplicaDataBounds(2, sRepl.ReplicaID(), rd.GetStart(), rd.GetEnd())
 	iter1, err := db.NewIter(&pebble.IterOptions{
-		LowerBound: rd.GetStart(),
-		UpperBound: rd.GetEnd(),
+		LowerBound: dataLower,
+		UpperBound: dataUpper,
 	})
 	require.NoError(t, err)
 	defer iter1.Close()
@@ -2650,12 +2655,13 @@ func TestDownReplicate(t *testing.T) {
 	require.NotNil(t, removed)
 	db = removed.DB()
 
+	remLower, remUpper := keys.ReplicaDataPrefixBounds(2, removedReplicaID)
 	for {
 		clock.Advance(3 * time.Second)
 		db.Flush()
 		iter2, err := db.NewIter(&pebble.IterOptions{
-			LowerBound: rd.GetStart(),
-			UpperBound: rd.GetEnd(),
+			LowerBound: remLower,
+			UpperBound: remUpper,
 		})
 		require.NoError(t, err)
 		keysSeen = 0
@@ -3343,8 +3349,6 @@ const (
 // Reasons for skipping tests that fail because of known bugs. Remove a skip
 // when its bug is fixed.
 const (
-	skipOldSnapshot   = "known bug: a replica of LeftRange that is behind the split installs an old snapshot over RightRange's newer data"
-	skipLogReplay     = "known bug: a replica of LeftRange that is behind the split replays old writes over RightRange's newer data"
 	skipInheritedData = "known bug: a replica of RightRange started by the janitor never gets the data RightRange inherited from LeftRange"
 )
 
@@ -3648,15 +3652,15 @@ func inlineData(t testing.TB, buf []byte) string {
 	return string(md.GetStorageMetadata().GetInlineMetadata().GetData())
 }
 
-// tryLocalValue reads key from s's Pebble database, bypassing Raft. It can be
-// called from any goroutine.
-func tryLocalValue(s *testutil.TestingStore, key []byte) (string, bool, error) {
+// tryLocalValueForReplica reads logical key from replica (rangeID, replicaID)
+// in s's Pebble database, bypassing Raft. It can be called from any goroutine.
+func tryLocalValueForReplica(s *testutil.TestingStore, rangeID, replicaID uint64, key []byte) (string, bool, error) {
 	db, err := s.LeaserForTest().DB()
 	if err != nil {
 		return "", false, err
 	}
 	defer db.Close()
-	buf, closer, err := db.Get(key)
+	buf, closer, err := db.Get(keys.ReplicaDataKey(rangeID, replicaID, key))
 	if err == pebble.ErrNotFound {
 		return "", false, nil
 	}
@@ -3671,11 +3675,16 @@ func tryLocalValue(s *testutil.TestingStore, key []byte) (string, bool, error) {
 	return string(md.GetStorageMetadata().GetInlineMetadata().GetData()), true, nil
 }
 
-// hasLocalValues reports whether every key has value in s's Pebble database.
-// It can be called from any goroutine, for example in require.Eventually.
-func hasLocalValues(t testing.TB, s *testutil.TestingStore, keys [][]byte, value string) bool {
-	for _, key := range keys {
-		got, ok, err := tryLocalValue(s, key)
+// hasLocalValues reports whether every logical key has value in s's open
+// replica of rangeID in Pebble. It can be called from any goroutine, for
+// example in require.Eventually.
+func hasLocalValues(t testing.TB, s *testutil.TestingStore, rangeID uint64, logicalKeys [][]byte, value string) bool {
+	repl, err := s.GetReplica(rangeID)
+	if err != nil {
+		return false
+	}
+	for _, key := range logicalKeys {
+		got, ok, err := tryLocalValueForReplica(s, rangeID, repl.ReplicaID(), key)
 		if err != nil {
 			t.Logf("failed to read key %q on %s: %s", key, s.NHID(), err)
 			return false
@@ -3687,17 +3696,21 @@ func hasLocalValues(t testing.TB, s *testutil.TestingStore, keys [][]byte, value
 	return true
 }
 
-// localData returns the data in [start, end) in s's Pebble database.
-func localData(t testing.TB, s *testutil.TestingStore, start, end []byte) map[string]string {
+// localData returns the logical data in [start, end) for replica (rangeID,
+// replicaID) in s's Pebble database.
+func localData(t testing.TB, s *testutil.TestingStore, rangeID, replicaID uint64, start, end []byte) map[string]string {
 	db, err := s.LeaserForTest().DB()
 	require.NoError(t, err)
 	defer db.Close()
-	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: start, UpperBound: end})
+	lower, upper := keys.ReplicaDataBounds(rangeID, replicaID, start, end)
+	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
 	require.NoError(t, err)
 	defer iter.Close()
+	prefix := keys.ReplicaDataPrefix(rangeID, replicaID)
 	data := make(map[string]string)
 	for iter.First(); iter.Valid(); iter.Next() {
-		data[string(iter.Key())] = string(iter.Value())
+		logicalKey := bytes.TrimPrefix(iter.Key(), prefix)
+		data[string(logicalKey)] = string(iter.Value())
 	}
 	return data
 }
@@ -4326,7 +4339,7 @@ func (c *splitCluster) replicaDiff(t testing.TB, rd *rfpb.RangeDescriptor) strin
 		if !bytes.Equal(local.GetStart(), rd.GetStart()) || !bytes.Equal(local.GetEnd(), rd.GetEnd()) {
 			return fmt.Sprintf("range %d on %s has rangeSpan [%q, %q)", rd.GetRangeId(), r.GetNhid(), local.GetStart(), local.GetEnd())
 		}
-		all = append(all, replicaData{r.GetNhid(), localData(t, s, rd.GetStart(), rd.GetEnd())})
+		all = append(all, replicaData{r.GetNhid(), localData(t, s, rd.GetRangeId(), r.GetReplicaId(), rd.GetStart(), rd.GetEnd())})
 	}
 	var diffs []string
 	for _, other := range all[1:] {
@@ -4370,6 +4383,7 @@ func describeValue(t testing.TB, value string, ok bool) string {
 
 type rangeSpan struct {
 	rangeID    uint64
+	replicaID  uint64
 	start, end []byte
 }
 
@@ -4381,7 +4395,7 @@ func openSpans(s *testutil.TestingStore) []rangeSpan {
 			continue
 		}
 		if rd := s.GetRange(r.GetRangeId()); rd != nil {
-			spans = append(spans, rangeSpan{rd.GetRangeId(), rd.GetStart(), rd.GetEnd()})
+			spans = append(spans, rangeSpan{rd.GetRangeId(), r.GetReplicaId(), rd.GetStart(), rd.GetEnd()})
 		}
 	}
 	sort.Slice(spans, func(i, j int) bool { return bytes.Compare(spans[i].start, spans[j].start) < 0 })
@@ -4411,8 +4425,9 @@ func (c *splitCluster) requireNoOverlaps(t *testing.T) {
 	}
 }
 
-// requireNoOrphans checks that each store only has data in the spans of the
-// data ranges open on it.
+// requireNoOrphans checks that each store only has replica-prefixed data keys
+// belonging to open replicas within their current spans, and that every atime
+// index entry in the partition points to an existing data key.
 func (c *splitCluster) requireNoOrphans(t *testing.T) {
 	t.Helper()
 	for _, s := range c.stores {
@@ -4420,18 +4435,69 @@ func (c *splitCluster) requireNoOrphans(t *testing.T) {
 		ok := waitUpTo(settleTimeout, func() bool {
 			orphan = ""
 			spans := openSpans(s)
-			for key := range localData(t, s, c.dataStart, c.dataEnd) {
+			db, err := s.LeaserForTest().DB()
+			if err != nil {
+				orphan = err.Error()
+				return false
+			}
+			defer db.Close()
+
+			// Check every replica-prefixed data key ("c..." < "d").
+			iter, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte("c"), UpperBound: []byte("d")})
+			if err != nil {
+				orphan = err.Error()
+				return false
+			}
+			for iter.First(); iter.Valid(); iter.Next() {
+				rid, nid, logicalKey, ok := keys.ParseReplicaDataKey(iter.Key())
+				if !ok {
+					continue
+				}
 				covered := slices.ContainsFunc(spans, func(sp rangeSpan) bool {
-					return bytes.Compare(sp.start, []byte(key)) <= 0 && bytes.Compare([]byte(key), sp.end) < 0
+					return sp.rangeID == rid && sp.replicaID == nid &&
+						bytes.Compare(sp.start, logicalKey) <= 0 && bytes.Compare(logicalKey, sp.end) < 0
 				})
 				if !covered {
-					orphan = key
+					orphan = fmt.Sprintf("data key %q", iter.Key())
+					iter.Close()
 					return false
 				}
 			}
+			if err := iter.Error(); err != nil {
+				orphan = err.Error()
+				iter.Close()
+				return false
+			}
+			iter.Close()
+
+			// Check every atime index entry points to a live data key.
+			aStart, aEnd := keys.AtimeIndexPartitionRange(keys.PartitionIDFromRangeStart(c.dataStart))
+			aIter, err := db.NewIter(&pebble.IterOptions{LowerBound: aStart, UpperBound: aEnd})
+			if err != nil {
+				orphan = err.Error()
+				return false
+			}
+			defer aIter.Close()
+			for aIter.First(); aIter.Valid(); aIter.Next() {
+				_, _, objectKey, err := keys.ParseAtimeIndexKey(aIter.Key())
+				if err != nil {
+					orphan = fmt.Sprintf("malformed atime key %q: %s", aIter.Key(), err)
+					return false
+				}
+				_, closer, err := db.Get(objectKey)
+				if err != nil {
+					orphan = fmt.Sprintf("orphan atime key %q -> %q (%v)", aIter.Key(), objectKey, err)
+					return false
+				}
+				closer.Close()
+			}
+			if err := aIter.Error(); err != nil {
+				orphan = err.Error()
+				return false
+			}
 			return true
 		})
-		require.True(t, ok, "%s has key %q outside its open ranges %v", s.NHID(), orphan, openSpans(s))
+		require.True(t, ok, "%s has %s outside its open ranges %v", s.NHID(), orphan, openSpans(s))
 	}
 }
 
@@ -4496,7 +4562,6 @@ func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
 	// LeftRange then falls behind and is sent a snapshot taken between prepare
 	// and commit.
 	t.Run("prepare_hook", func(t *testing.T) {
-		t.Skip(skipOldSnapshot)
 		c := newSplitCluster(t)
 		rightKeys := c.newKeys(t, false, 3)
 		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
@@ -4520,7 +4585,7 @@ func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
 		c.mustDelete(t, deletedKey)
 		// N's RightRange has been running since prepare, so it applies the new
 		// writes. Give it the lease, so that reads go through N.
-		require.Eventually(t, func() bool { return hasLocalValues(t, n, rightKeys, "after") }, settleTimeout, 100*time.Millisecond)
+		require.Eventually(t, func() bool { return hasLocalValues(t, n, sp.right.GetRangeId(), rightKeys, "after") }, settleTimeout, 100*time.Millisecond)
 		require.True(t, c.moveLeadership(t, sp.right.GetRangeId(), n))
 		c.requireAcknowledgedWrites(t)
 
@@ -4532,7 +4597,6 @@ func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
 	// N's LeftRange misses the split while it waits for a snapshot taken before
 	// prepare. The janitor may start RightRange on N in the meantime.
 	t.Run("janitor", func(t *testing.T) {
-		t.Skip(skipOldSnapshot)
 		c := newSplitCluster(t)
 		rightKeys := c.newKeys(t, false, 3)
 		c.mustWriteAll(t, c.newKeys(t, true, 3), "before")
@@ -4553,7 +4617,7 @@ func TestOldSnapshotDeliveredAfterSplit(t *testing.T) {
 		c.mustWriteAll(t, rightKeys, "after")
 		c.mustDelete(t, deletedKey)
 
-		c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, rightKeys, "after") })
+		c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, sp.right.GetRangeId(), rightKeys, "after") })
 		c.requireAcknowledgedWrites(t)
 
 		gate.Release()
@@ -4596,14 +4660,10 @@ func TestMissedSplit(t *testing.T) {
 		// skip is why the case is skipped, if it is.
 		skip string
 	}{
-		// Remove this case once the overwrite case below isn't skipped.
-		{name: "replay/janitor_first", keepLeftLog: true, janitorFirst: true},
-		{name: "replay/overwrite/janitor_first", keepLeftLog: true, overwrite: true, janitorFirst: true, skip: skipLogReplay},
+		{name: "replay/overwrite/janitor_first", keepLeftLog: true, overwrite: true, janitorFirst: true},
 		{name: "replay/overwrite/janitor_during", keepLeftLog: true, overwrite: true, janitorDuring: true},
 		{name: "replay/overwrite/janitor_after", keepLeftLog: true, overwrite: true},
-		// Fails only if N's LeftRange stopped before applying its last
-		// committed entries.
-		{name: "snapshot/overwrite/janitor_first", overwrite: true, janitorFirst: true, skip: skipLogReplay},
+		{name: "snapshot/overwrite/janitor_first", overwrite: true, janitorFirst: true},
 		{name: "snapshot/overwrite/janitor_after", overwrite: true},
 		{name: "snapshot/keep_right_log/janitor_first/n_leads", keepRightLog: true, overwrite: true, janitorFirst: true, nLeads: true, skip: skipInheritedData},
 		{name: "snapshot/keep_right_log/janitor_after", keepRightLog: true, overwrite: true, skip: skipInheritedData},
@@ -4666,7 +4726,7 @@ func TestMissedSplit(t *testing.T) {
 			}
 
 			if tc.janitorFirst {
-				c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, newRight, "post") })
+				c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, sp.right.GetRangeId(), newRight, "post") })
 			}
 
 			rightRangeID := sp.right.GetRangeId()
@@ -4677,7 +4737,7 @@ func TestMissedSplit(t *testing.T) {
 				case <-time.After(settleTimeout):
 					require.FailNow(t, "N's LeftRange didn't replay the prepare")
 				}
-				c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, newRight, "post") })
+				c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, sp.right.GetRangeId(), newRight, "post") })
 				// The hook then tries to start RightRange again.
 				resumeHook()
 			}
@@ -5176,9 +5236,9 @@ func TestSnapshotsRecoverConcurrently(t *testing.T) {
 		// skip is why the case is skipped, if it is.
 		skip string
 	}{
-		{name: "right_starts_during_left_recovery", skip: skipOldSnapshot},
+		{name: "right_starts_during_left_recovery"},
 		{name: "both_recover/left_finishes_first", pauseRight: true},
-		{name: "both_recover/right_finishes_first", pauseRight: true, releaseRightFirst: true, skip: skipOldSnapshot},
+		{name: "both_recover/right_finishes_first", pauseRight: true, releaseRightFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.skip != "" {
@@ -5212,7 +5272,7 @@ func TestSnapshotsRecoverConcurrently(t *testing.T) {
 			if tc.pauseRight {
 				c.requireJanitorStarts(t, n, rightRangeID, rightGate.hasStarted)
 			} else {
-				c.requireJanitorStarts(t, n, rightRangeID, func() bool { return hasLocalValues(t, n, rightKeys, "after") })
+				c.requireJanitorStarts(t, n, rightRangeID, func() bool { return hasLocalValues(t, n, rightRangeID, rightKeys, "after") })
 			}
 			c.requireAcknowledgedWrites(t)
 
@@ -5267,7 +5327,7 @@ func TestInterruptedSnapshotRecovery(t *testing.T) {
 			countLeft := func() int {
 				count := 0
 				for _, key := range leftKeys {
-					_, ok, err := tryLocalValue(n, key)
+					_, ok, err := tryLocalValueForReplica(n, leftRangeID, nReplicaID, key)
 					if err != nil {
 						t.Errorf("failed to read key %q on N: %s", key, err)
 					}
@@ -5374,7 +5434,7 @@ func TestRemoveStaleLeftReplica(t *testing.T) {
 		skip string
 	}{
 		{name: "stopped"},
-		{name: "open_with_stale_descriptor", openStale: true, skip: skipLogReplay},
+		{name: "open_with_stale_descriptor", openStale: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.skip != "" {
@@ -5392,7 +5452,7 @@ func TestRemoveStaleLeftReplica(t *testing.T) {
 			sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
 			c.mustWriteAll(t, rightKeys, "after")
 
-			c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, rightKeys, "after") })
+			c.requireJanitorStarts(t, n, sp.right.GetRangeId(), func() bool { return hasLocalValues(t, n, sp.right.GetRangeId(), rightKeys, "after") })
 
 			var gate *snapshotGate
 			if tc.openStale {
@@ -5475,7 +5535,6 @@ func TestRepeatedSplits(t *testing.T) {
 	// N's LeftRange is sent a snapshot taken before the first split, and it
 	// arrives after RightRange and ThirdRange have newer writes.
 	t.Run("old_snapshot", func(t *testing.T) {
-		t.Skip(skipOldSnapshot)
 		c := newSplitCluster(t)
 		midKeys := c.newKeysWithPrefix(t, rightHashPrefix, 3)
 		farKeys := c.newKeysWithPrefix(t, farRightHashPrefix, 3)
@@ -5496,7 +5555,7 @@ func TestRepeatedSplits(t *testing.T) {
 		c.mustWriteAll(t, midKeys, "after")
 		c.mustWriteAll(t, farKeys, "after")
 
-		c.requireJanitorStarts(t, n, second.right.GetRangeId(), func() bool { return hasLocalValues(t, n, farKeys, "after") })
+		c.requireJanitorStarts(t, n, second.right.GetRangeId(), func() bool { return hasLocalValues(t, n, second.right.GetRangeId(), farKeys, "after") })
 		c.requireAcknowledgedWrites(t)
 		gate.Release()
 		c.waitForCatchUp(t, n, leftRangeID)
@@ -5508,15 +5567,11 @@ func TestRepeatedSplits(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		janitorFirst bool
-		skip         string
 	}{
-		{name: "replay/janitor_first", janitorFirst: true, skip: skipLogReplay},
+		{name: "replay/janitor_first", janitorFirst: true},
 		{name: "replay/janitor_after"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.skip != "" {
-				t.Skip(tc.skip)
-			}
 			c := newSplitCluster(t)
 			skipPostCommitHooks(t, func(nhid string, rangeID uint64, hook *rfpb.PostCommitHook) bool {
 				return isSnapshotHook(hook) && rangeID == leftRangeID
@@ -5534,7 +5589,7 @@ func TestRepeatedSplits(t *testing.T) {
 			second.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
 			c.mustWriteAll(t, farKeys, "overwritten")
 
-			thirdStarted := func() bool { return hasLocalValues(t, n, farKeys, "overwritten") }
+			thirdStarted := func() bool { return hasLocalValues(t, n, second.right.GetRangeId(), farKeys, "overwritten") }
 			if tc.janitorFirst {
 				c.requireJanitorStarts(t, n, second.right.GetRangeId(), thirdStarted)
 			}
@@ -5615,4 +5670,86 @@ func TestSplitEdgeCases(t *testing.T) {
 		sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
 		c.checkInvariants(t)
 	})
+}
+
+// TestStartShardWithIngestGuard verifies that pre-built split SSTs are
+// discarded instead of overwriting an already-started replica or leaving
+// orphan keys after a replica has been removed.
+func TestStartShardWithIngestGuard(t *testing.T) {
+	c := newSplitCluster(t)
+	rightKeys := c.newKeys(t, false, 2)
+	c.mustWriteAll(t, rightKeys, "early")
+	sp := c.prepareSplit(t, leftRangeID)
+	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+	c.mustWriteAll(t, rightKeys, "live")
+	rightRangeID := sp.right.GetRangeId()
+
+	n := c.follower(t, rightRangeID)
+	c.waitForCatchUp(t, n, rightRangeID)
+	nRepl, err := n.GetReplica(rightRangeID)
+	require.NoError(t, err)
+	nReplicaID := nRepl.ReplicaID()
+
+	buildStaleSST := func(name string, logicalKey []byte) string {
+		db, err := n.LeaserForTest().DB()
+		require.NoError(t, err)
+		defer db.Close()
+		sstPath := filepath.Join(n.SSTTempDir(), name)
+		w, err := db.NewSSTWriter(sstPath)
+		require.NoError(t, err)
+		defer w.Abort()
+		md := &sgpb.FileMetadata{
+			StorageMetadata: &sgpb.StorageMetadata{
+				InlineMetadata: &sgpb.StorageMetadata_InlineMetadata{Data: []byte("stale")},
+			},
+			LastAccessUsec: 1234,
+		}
+		buf, err := proto.Marshal(md)
+		require.NoError(t, err)
+		require.NoError(t, w.Set(keys.ReplicaDataKey(rightRangeID, nReplicaID, logicalKey), buf))
+		require.NoError(t, w.Close())
+		return sstPath
+	}
+
+	initialMembers := make(map[uint64]string, len(sp.right.GetReplicas()))
+	for _, r := range sp.right.GetReplicas() {
+		initialMembers[r.GetReplicaId()] = r.GetNhid()
+	}
+
+	// 1. Live shard: StartShardWithIngest must skip Ingest and remove the SST.
+	liveSST := buildStaleSST("live-stale.sst", rightKeys[0])
+	_, err = n.StartShardWithIngest(c.ctx, &rfpb.StartShardRequest{
+		RangeId:       rightRangeID,
+		ReplicaId:     nReplicaID,
+		InitialMember: initialMembers,
+	}, []string{liveSST})
+	require.True(t, status.IsAlreadyExistsError(err), "expected AlreadyExists, got %v", err)
+	_, statErr := os.Stat(liveSST)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+	got, ok, err := tryLocalValueForReplica(n, rightRangeID, nReplicaID, rightKeys[0])
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "live", got)
+
+	// 2. Removed shard: StartShardWithIngest fails with ErrReplicaRemoved and
+	// must leave zero orphan keys in Pebble.
+	c.removeReplica(t, rightRangeID, n)
+	c.runJanitor()
+	require.Eventually(t, func() bool {
+		return !n.NodeHost().HasNodeInfo(rightRangeID, nReplicaID)
+	}, settleTimeout, 100*time.Millisecond)
+
+	removedSST := buildStaleSST("removed-stale.sst", rightKeys[0])
+	_, err = n.StartShardWithIngest(c.ctx, &rfpb.StartShardRequest{
+		RangeId:       rightRangeID,
+		ReplicaId:     nReplicaID,
+		InitialMember: initialMembers,
+	}, []string{removedSST})
+	require.ErrorIs(t, err, dragonboat.ErrReplicaRemoved)
+	_, statErr = os.Stat(removedSST)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+	_, ok, err = tryLocalValueForReplica(n, rightRangeID, nReplicaID, rightKeys[0])
+	require.NoError(t, err)
+	require.False(t, ok, "ingested key left orphaned after ErrReplicaRemoved")
+	c.checkInvariants(t)
 }
