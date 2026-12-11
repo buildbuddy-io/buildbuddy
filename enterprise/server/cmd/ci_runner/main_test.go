@@ -925,3 +925,25 @@ func TestCredentialHelper_EmbedRepoTokenInRemoteURLFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(remoteURL), c.remote.AccessToken())
 }
+
+func TestOptionsDescription(t *testing.T) {
+	flags.Set(t, "bes_backend", "grpcs://bes.example")
+	r := &buildEventReporter{apiKey: "test-key"}
+	options, err := r.runnerOptionsDescription()
+	require.NoError(t, err)
+	require.Equal(t,
+		"--bes_backend='grpcs://bes.example' --remote_header='x-buildbuddy-api-key=test-key'",
+		options)
+
+	flags.Set(t, "extra_runner_options", "--curses=no --build_metadata='TAG=a b'")
+	options, err = r.runnerOptionsDescription()
+	require.NoError(t, err)
+	require.Equal(t,
+		"--bes_backend='grpcs://bes.example' --remote_header='x-buildbuddy-api-key=test-key' --curses=no --build_metadata='TAG=a b'",
+		options)
+
+	// Malformed options fail the run instead of being dropped.
+	flags.Set(t, "extra_runner_options", "--build_metadata='unterminated")
+	_, err = r.runnerOptionsDescription()
+	require.ErrorContains(t, err, "--extra_runner_options")
+}
