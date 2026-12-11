@@ -1694,17 +1694,17 @@ func TestClearStateBeforeApplySnapshot(t *testing.T) {
 
 	// Verify that "foo" should exist in repl2; this should be written from snapshot.
 	{
-		buf, closer, err := repl2.DB().Get([]byte("foo"))
+		buf, closer, err := repl2.DB().Get(keys.ReplicaDataKey(repl2.RangeID(), repl2.ReplicaID(), []byte("foo")))
 		require.NoError(t, err)
 		closer.Close()
 		require.Equal(t, []byte("bar"), buf)
 	}
-	// Verify that "zoo" is not cleared.
+	// Verify that "zoo" in repl2's own keyspace is cleared by snapshot recovery
+	// (each replica has an isolated keyspace, so "zoo" is not shared with any
+	// other replica).
 	{
-		buf, closer, err := repl2.DB().Get([]byte("zoo"))
-		require.NoError(t, err)
-		closer.Close()
-		require.Equal(t, []byte("bar"), buf)
+		_, _, err := repl2.DB().Get(keys.ReplicaDataKey(repl2.RangeID(), repl2.ReplicaID(), []byte("zoo")))
+		require.ErrorIs(t, err, pebble.ErrNotFound)
 	}
 
 	// Verify that we can commit the txn in the snapshot.
@@ -1887,13 +1887,23 @@ func TestWriteOutOfRange(t *testing.T) {
 			applyRequests(t, em, repl, setRequest(fr, key, 1 /*=atimeUsec*/))
 
 			// Update the range to end right before the key, like a split does.
-			// The record stays on disk, where it now belongs to another range.
+			// Shrinking deletes the key from this replica's isolated keyspace;
+			// any other range owns its own replica-prefixed copy.
 			writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
 				Start:      keys.Key{constants.UnsplittableMaxByte},
 				End:        key,
 				RangeId:    1,
 				Generation: 2,
 			})
+			_, err := directRead(t, repl, key)
+			require.True(t, status.IsNotFoundError(err), "expected shrunk key to be deleted, got %v", err)
+
+			// Seed the same logical key under another replica's prefix in the
+			// same DB to verify out-of-range writes cannot touch it either.
+			otherKey := keys.ReplicaDataKey(2, 1, key)
+			otherVal, err := proto.Marshal(&sgpb.FileMetadata{LastAccessUsec: 1})
+			require.NoError(t, err)
+			require.NoError(t, repl.DB().Set(otherKey, otherVal, pebble.Sync))
 
 			// The batch has no header, so the replica skips the generation
 			// check. Only the range check can reject the write.
@@ -1902,11 +1912,15 @@ func TestWriteOutOfRange(t *testing.T) {
 			err = rbuilder.NewBatchResponse(rsp[0].Result.Data).AnyError()
 			require.True(t, status.IsOutOfRangeError(err), "got %v", err)
 
-			// The other range's record is unchanged.
-			read, err := directRead(t, repl, key)
+			// This replica still does not have the key, and the other replica's
+			// record is unchanged.
+			_, err = directRead(t, repl, key)
+			require.True(t, status.IsNotFoundError(err), "expected NotFound, got %v", err)
+			gotVal, closer, err := repl.DB().Get(otherKey)
 			require.NoError(t, err)
+			defer closer.Close()
 			md := &sgpb.FileMetadata{}
-			require.NoError(t, proto.Unmarshal(read.GetKv().GetValue(), md))
+			require.NoError(t, proto.Unmarshal(gotVal, md))
 			require.Equal(t, int64(1), md.GetLastAccessUsec())
 		})
 	}
@@ -2236,7 +2250,8 @@ func TestUsage(t *testing.T) {
 	// Delete a single record and verify updated usage.
 	rt.delete(frDefault)
 	repl.DB().Flush()
-	repl.DB().Compact(rd.GetStart(), rd.GetEnd(), true)
+	lower, upper := keys.ReplicaDataBounds(repl.RangeID(), repl.ReplicaID(), rd.GetStart(), rd.GetEnd())
+	repl.DB().Compact(lower, upper, true)
 
 	{
 		ru, err := repl.Usage()
@@ -2829,7 +2844,7 @@ func TestTransactionPrepareAndCommit(t *testing.T) {
 	err = applyTransaction(t, em, repl.Replica, txid, &rfpb.BatchCmdRequest{FinalizeOperation: rfpb.FinalizeOperation_COMMIT.Enum()})
 	require.NoError(t, err)
 
-	buf, closer, err := repl.DB().Get([]byte("foo"))
+	buf, closer, err := repl.DB().Get(keys.ReplicaDataKey(repl.RangeID(), repl.ReplicaID(), []byte("foo")))
 	require.NoError(t, err)
 	defer closer.Close()
 	require.Equal(t, []byte("bar"), buf)
@@ -2960,7 +2975,7 @@ func TestTransactionPrepareAndRollback(t *testing.T) {
 	err = applyTransaction(t, em, repl.Replica, txid, &rfpb.BatchCmdRequest{FinalizeOperation: rfpb.FinalizeOperation_ROLLBACK.Enum(), TxnFinalizedAtUsec: time.Now().UnixMicro()})
 	require.NoError(t, err)
 
-	buf, _, err := repl.DB().Get([]byte("foo"))
+	buf, _, err := repl.DB().Get(keys.ReplicaDataKey(repl.RangeID(), repl.ReplicaID(), []byte("foo")))
 	require.Error(t, err)
 	require.Nil(t, buf)
 }
@@ -3165,7 +3180,7 @@ func TestTransactionsSurviveRestart(t *testing.T) {
 		err = applyTransaction(t, em, repl.Replica, txid, &rfpb.BatchCmdRequest{FinalizeOperation: rfpb.FinalizeOperation_COMMIT.Enum()})
 		require.NoError(t, err)
 
-		buf, closer, err := repl.DB().Get([]byte("foo"))
+		buf, closer, err := repl.DB().Get(keys.ReplicaDataKey(repl.RangeID(), repl.ReplicaID(), []byte("foo")))
 		require.NoError(t, err)
 		defer closer.Close()
 		require.Equal(t, []byte("bar"), buf)
@@ -3694,7 +3709,7 @@ func applyRequests(t testing.TB, em *entryMaker, repl *testutil.TestingReplica, 
 }
 
 // readAtimeIndex returns the default partition's atime-index entries as
-// atime->fileKey.
+// atime->logicalFileKey, asserting every entry carries repl's replica prefix.
 func readAtimeIndex(t testing.TB, repl *testutil.TestingReplica) map[int64]string {
 	start, end := keys.AtimeIndexPartitionRange(defaultPartition)
 	iter, err := repl.DB().NewIter(&pebble.IterOptions{LowerBound: start, UpperBound: end})
@@ -3702,9 +3717,13 @@ func readAtimeIndex(t testing.TB, repl *testutil.TestingReplica) map[int64]strin
 	defer iter.Close()
 	entries := map[int64]string{}
 	for valid := iter.First(); valid; valid = iter.Next() {
-		_, atime, fileKey, err := keys.ParseAtimeIndexKey(iter.Key())
+		_, atime, objectKey, err := keys.ParseAtimeIndexKey(iter.Key())
 		require.NoError(t, err)
-		entries[atime] = string(fileKey)
+		rid, nid, logicalKey, ok := keys.ParseReplicaDataKey(objectKey)
+		require.True(t, ok, "expected replica-prefixed atime key, got %q", objectKey)
+		require.Equal(t, repl.RangeID(), rid)
+		require.Equal(t, repl.ReplicaID(), nid)
+		entries[atime] = string(logicalKey)
 	}
 	return entries
 }
@@ -3772,10 +3791,11 @@ func TestDeleteRangeDataAndAtimeIndexEntries(t *testing.T) {
 	applyRequests(t, em, repl, reqs...)
 
 	// Delete all but the first and last record.
-	err := replica.DeleteRangeDataAndAtimeIndexEntries(repl.DB(), recordKeys[1], recordKeys[n-1], pebble.NoSync)
+	delLower, delUpper := keys.ReplicaDataBounds(repl.RangeID(), repl.ReplicaID(), recordKeys[1], recordKeys[n-1])
+	err := replica.DeleteRangeDataAndAtimeIndexEntries(repl.DB(), delLower, delUpper, pebble.NoSync)
 	require.NoError(t, err)
 
-	iter, err := repl.DB().NewIter(&pebble.IterOptions{LowerBound: recordKeys[1], UpperBound: recordKeys[n-1]})
+	iter, err := repl.DB().NewIter(&pebble.IterOptions{LowerBound: delLower, UpperBound: delUpper})
 	require.NoError(t, err)
 	defer iter.Close()
 	require.False(t, iter.First(), "records left in the deleted span")
