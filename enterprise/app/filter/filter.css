@@ -5,6 +5,12 @@
   border-radius: 8px;
   font-size: 15px;
   margin-left: auto;
+  flex: 1 1 0;
+  min-width: min(240px, 100%);
+  max-width: max-content;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 
   --row-height: 40px;
 }
@@ -93,6 +99,7 @@
 }
 
 .global-filter .status-block {
+  flex-shrink: 0;
   width: 16px;
   height: 16px;
   border-radius: 4px;
@@ -129,12 +136,14 @@
   opacity: 0.5;
 }
 
-.global-filter > :not(:last-child) {
-  margin-right: 8px;
-}
-
 .global-filter .popup-wrapper {
   position: relative;
+}
+
+.global-filter .popup-wrapper:has(> .filter-menu-button) {
+  flex: 1 1 min(320px, 100% - var(--row-height) - 8px);
+  max-width: max-content;
+  min-width: 0;
 }
 
 .global-filter .icon-text-button {
@@ -146,8 +155,7 @@
 }
 
 .global-filter .filter-menu-button {
-  max-width: 400px;
-  flex-shrink: 1;
+  max-width: 100%;
 }
 
 .global-filter .filter-menu-button .role-badge {
@@ -156,9 +164,6 @@
 }
 
 .global-filter .advanced-badge {
-  max-width: 100px;
-  overflow: hidden;
-  text-overflow: ellipsis;
   font-size: 14px;
   font-weight: 500;
   background-color: var(--color-filter-advanced-badge-bg);
@@ -167,15 +172,16 @@
   border-radius: 20px;
   padding: 2px 8px;
   white-space: nowrap;
-  display: flex;
-  align-items: center;
+  flex: 1 1 0;
+  max-width: max-content;
+  min-width: 64px;
 }
 
 .global-filter .advanced-badge svg {
   width: 12px;
   opacity: 0.5;
   margin-right: 4px;
-  flex-shrink: 0;
+  vertical-align: middle;
 }
 
 .global-filter .filter-menu-button-label {
