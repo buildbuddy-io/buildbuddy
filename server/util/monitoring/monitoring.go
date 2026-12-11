@@ -15,6 +15,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/flagz"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/statusz"
 	"github.com/prometheus/client_golang/prometheus"
@@ -87,6 +88,10 @@ func RegisterMonitoringHandlers(env environment.Env, mux *http.ServeMux) {
 		handle("/debug/requests", http.HandlerFunc(trace.Traces))
 		handle("/debug/events", http.HandlerFunc(trace.Events))
 		handle("/rpcz", http.RedirectHandler("/debug/requests", http.StatusFound))
+	}
+
+	if rpcz.Enabled() {
+		handle("/debug/rpcz", rpcz.Default().Handler())
 	}
 
 	// Statusz page

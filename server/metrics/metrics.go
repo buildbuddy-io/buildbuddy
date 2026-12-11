@@ -5114,6 +5114,38 @@ var (
 		DestinationRegionLabel,
 	})
 
+	// ## RPC tracker metrics
+	//
+	// Exported by the `/debug/rpcz` in-flight RPC tracker (`--rpcz.enabled`).
+	// These are defined in `server/util/rpcz` rather than in this file.
+	// Series exist for every method that has been called at least once and
+	// are 0 while the method is idle.
+	//
+	// ### `buildbuddy_rpc_inflight`
+	//
+	// **Type:** gauge. Number of in-flight RPCs.
+	//
+	// **Labels:**
+	//
+	// - `side`: `server` for RPCs this process is serving, `client` for RPCs it is making.
+	// - `grpc_service`: gRPC service name.
+	// - `grpc_method`: gRPC method name.
+	//
+	// ### `buildbuddy_rpc_inflight_max_stalled_seconds`
+	//
+	// **Type:** gauge. Longest time since any in-flight RPC of the method made
+	// progress (sent or received a message, or changed phase). Streams blocked
+	// waiting on the client are not stalled. Long-lived streams that wait on
+	// something other than the client read high, so alerts should filter to
+	// methods where this is meaningful (mostly unary). Same labels as above.
+	//
+	// #### Examples
+	//
+	// ```promql
+	// # Unary RPCs that have made no progress for over a minute
+	// buildbuddy_rpc_inflight_max_stalled_seconds{side="server"} > 60
+	// ```
+
 	// ## DNS server metrics
 
 	DNSServerRequestCount = promauto.NewCounterVec(prometheus.CounterOpts{

@@ -13,6 +13,7 @@ go_library(
         "//server/util/flag",
         "//server/util/log",
         "//server/util/rpcutil",
+        "//server/util/rpcz",
         "//server/util/status",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_prometheus_client_golang//prometheus",

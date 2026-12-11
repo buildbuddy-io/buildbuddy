@@ -1,0 +1,199 @@
+package rpcz
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/buildbuddy-io/buildbuddy/server/util/log"
+	"github.com/jonboulle/clockwork"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
+)
+
+func newTestRecord(clock clockwork.Clock) *Record {
+	return &Record{tracker: New(clock)}
+}
+
+func endRPC(h stats.Handler, method string, err error) {
+	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
+	h.HandleRPC(ctx, &stats.Begin{})
+	h.HandleRPC(ctx, &stats.End{Error: err})
+}
+
+func TestSeenSkipsUnimplementedMethods(t *testing.T) {
+	tr := New(clockwork.NewFakeClock())
+	h := tr.StatsHandler()
+	endRPC(h, "/a.B/Real", status.Error(codes.NotFound, "not found"))
+	endRPC(h, "/a.B/MadeUp", status.Error(codes.Unimplemented, "unknown method"))
+
+	require.Equal(t, map[methodKey]struct{}{{SideServer, "/a.B/Real"}: {}}, *tr.seen.Load())
+}
+
+func TestSeenIsCapped(t *testing.T) {
+	tr := New(clockwork.NewFakeClock())
+	h := tr.StatsHandler()
+	for i := range maxSeen + 10 {
+		endRPC(h, fmt.Sprintf("/a.B/M%d", i), nil)
+	}
+	require.Len(t, *tr.seen.Load(), maxSeen)
+
+	// Active RPCs of methods past the cap are still summarized.
+	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/a.B/Late"})
+	h.HandleRPC(ctx, &stats.Begin{})
+	require.Equal(t, 1, tr.summarize()[methodKey{SideServer, "/a.B/Late"}].Active)
+}
+
+func TestLogRingOverflow(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	r := newTestRecord(clock)
+	t0 := clock.Now()
+	for i := 1; i <= 20; i++ {
+		r.appendLog(zerolog.InfoLevel, fmt.Sprintf("line %d", i))
+		clock.Advance(time.Second)
+	}
+	lines, dropped, first := r.logLines()
+	require.Len(t, lines, 16)
+	for i, l := range lines {
+		require.Equal(t, fmt.Sprintf("line %d", i+5), l.Msg)
+		require.Equal(t, "info", l.Level)
+	}
+	require.EqualValues(t, 4, dropped)
+	require.True(t, t0.Equal(first))
+	require.True(t, t0.Add(4*time.Second).Equal(lines[0].Time))
+}
+
+// The mirror hook is installed by TestMain.
+func TestMirrorIgnoresFilteredLevelsAndMissingRecord(t *testing.T) {
+	prev := zlog.Logger
+	zlog.Logger = zerolog.New(io.Discard).Level(zerolog.InfoLevel)
+	t.Cleanup(func() { zlog.Logger = prev })
+	r := newTestRecord(nil)
+	ctx := context.WithValue(context.Background(), recordKey{}, r)
+
+	// Debug is below the logger's level, so the hook never runs.
+	log.CtxDebugf(ctx, "filtered")
+	require.Nil(t, r.logs.Load())
+
+	log.CtxInfof(ctx, "mirrored %d", 1)
+	require.NotNil(t, r.logs.Load())
+
+	// No record in ctx: nothing to mirror to, and no panic.
+	log.CtxInfof(context.Background(), "no record")
+}
+
+func TestLogLineTruncated(t *testing.T) {
+	r := newTestRecord(nil)
+	r.appendLog(zerolog.InfoLevel, strings.Repeat("x", 5000))
+	lines, _, _ := r.logLines()
+	require.Len(t, lines, 1)
+	require.Equal(t, strings.Repeat("x", maxLogBytes)+"...", lines[0].Msg)
+}
+
+func TestLogRingConcurrent(t *testing.T) {
+	r := newTestRecord(nil)
+	const writers, perWriter = 8, 500
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				r.info(time.Now())
+			}
+		}
+	}()
+	for range writers {
+		wg.Go(func() {
+			for i := range perWriter {
+				r.appendLog(zerolog.InfoLevel, fmt.Sprint(i))
+			}
+		})
+	}
+	wg.Wait()
+	close(stop)
+	<-readerDone
+	require.EqualValues(t, writers*perWriter, r.logs.Load().total.Load())
+	lines, dropped, _ := r.logLines()
+	require.Len(t, lines, logRingSize)
+	require.EqualValues(t, writers*perWriter-logRingSize, dropped)
+}
+
+func BenchmarkCtxInfof(b *testing.B) {
+	prev := zlog.Logger
+	zlog.Logger = zerolog.New(io.Discard)
+	b.Cleanup(func() { zlog.Logger = prev; log.SetCtxLogHook(mirrorLog) })
+
+	withRecord := context.WithValue(context.Background(), recordKey{}, newTestRecord(nil))
+	for _, tc := range []struct {
+		name string
+		hook log.CtxLogHook
+		ctx  context.Context
+	}{
+		{"NoHook", nil, withRecord},
+		{"HookNoRecord", mirrorLog, context.Background()},
+		{"HookWithRecord", mirrorLog, withRecord},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			log.SetCtxLogHook(tc.hook)
+			b.ReportAllocs()
+			for b.Loop() {
+				log.CtxInfof(tc.ctx, "step %d", 1)
+			}
+		})
+	}
+}
+
+// trackRecords starts n server RPCs of method, appending a log line to those
+// for which withLogs returns true.
+func trackRecords(tr *Tracker, method string, n int, withLogs func(i int) bool) {
+	h := tr.StatsHandler()
+	for i := range n {
+		ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
+		h.HandleRPC(ctx, &stats.Begin{})
+		if withLogs(i) {
+			FromContext(ctx).appendLog(zerolog.InfoLevel, "line")
+		}
+	}
+}
+
+func TestCollectWithPopulatedLogRings(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	tr := New(clock)
+	trackRecords(tr, "/a.B/C", 3, func(int) bool { return true })
+	clock.Advance(time.Minute)
+
+	require.NoError(t, testutil.CollectAndCompare(tr, strings.NewReader(`
+# HELP buildbuddy_rpc_inflight Number of in-flight RPCs.
+# TYPE buildbuddy_rpc_inflight gauge
+buildbuddy_rpc_inflight{grpc_method="C",grpc_service="a.B",side="server"} 3
+# HELP buildbuddy_rpc_inflight_max_stalled_seconds Longest time since any in-flight RPC made progress. Streams blocked waiting on the client are not stalled.
+# TYPE buildbuddy_rpc_inflight_max_stalled_seconds gauge
+buildbuddy_rpc_inflight_max_stalled_seconds{grpc_method="C",grpc_service="a.B",side="server"} 60
+`)))
+}
+
+func BenchmarkCollect(b *testing.B) {
+	// 4000 in-flight RPCs, 1% with log rings.
+	tr := New(nil)
+	trackRecords(tr, "/a.B/C", 4000, func(i int) bool { return i%100 == 0 })
+	b.Run("summarizeActive", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			tr.summarizeActive()
+		}
+	})
+}
