@@ -827,18 +827,7 @@ func (sm *Replica) loadReplicaState(db ReplicaReader) error {
 	// or starts a transient zombie shard that the janitor cleans up once
 	// this replica catches up.
 	for _, hook := range startShardHooks {
-		var hookDB pebble.IPebbleDB
-		var copySnap *pebble.Snapshot
-		if ss := hook.GetStartShard(); ss != nil && (len(ss.GetCopyStart()) > 0 || len(ss.GetCopyEnd()) > 0) {
-			var dbErr error
-			hookDB, dbErr = sm.leaser.DB()
-			if dbErr != nil {
-				sm.log.Errorf("Failed to lease DB for split copy snapshot: %s", dbErr)
-				continue
-			}
-			copySnap = hookDB.NewSnapshot()
-		}
-		sm.handlePostCommit(hook, hookDB, copySnap)
+		sm.handlePostCommit(hook)
 	}
 	return nil
 }
@@ -1582,17 +1571,8 @@ func (sm *Replica) buildSplitData(db pebble.IPebbleDB, snap *pebble.Snapshot, tm
 	return dataPath, atimeKeys, nil
 }
 
-func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook, hookDB pebble.IPebbleDB, copySnap *pebble.Snapshot) {
-	releaseCopy := func() {
-		if copySnap != nil {
-			copySnap.Close()
-		}
-		if hookDB != nil {
-			hookDB.Close()
-		}
-	}
+func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook) {
 	if snap := hook.GetSnapshotCluster(); snap != nil {
-		releaseCopy()
 		go func() {
 			if err := sm.store.SnapshotCluster(sm.bgCtx, sm.rangeID); err != nil {
 				sm.log.Errorf("Error processing snapshotCluster post-commit hook: %s", err)
@@ -1600,82 +1580,108 @@ func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook, hookDB pebble.IPe
 		}()
 		return
 	}
-
 	if startShard := hook.GetStartShard(); startShard != nil {
-		localNHID := sm.store.NHID()
-		targetReplicaID := uint64(0)
-		initialMember := startShard.GetInitialMember()
-		for replicaID, nhid := range initialMember {
-			if nhid == localNHID {
-				targetReplicaID = replicaID
-			}
+		sm.handleStartShardHook(startShard)
+	}
+}
+
+func (sm *Replica) handleStartShardHook(startShard *rfpb.StartShardHook) {
+	localNHID := sm.store.NHID()
+	targetReplicaID := uint64(0)
+	initialMember := startShard.GetInitialMember()
+	for replicaID, nhid := range initialMember {
+		if nhid == localNHID {
+			targetReplicaID = replicaID
 		}
-		if targetReplicaID == 0 {
-			releaseCopy()
-			sm.log.Infof("Skipping start shard post-commit hook for range %d: local nhid %q not in initial members %v", startShard.GetRangeId(), localNHID, initialMember)
-		} else {
-			req := &rfpb.StartShardRequest{
-				RangeId:       startShard.GetRangeId(),
-				ReplicaId:     targetReplicaID,
-				InitialMember: initialMember,
-			}
-			copyStart := startShard.GetCopyStart()
-			copyEnd := startShard.GetCopyEnd()
-			go func() {
-				if sm.bgCtx.Err() != nil {
-					releaseCopy()
-					return
-				}
-				var sstPaths []string
-				var atimeKeys [][]byte
-				if len(copyStart) > 0 || len(copyEnd) > 0 {
-					if copySnap == nil || hookDB == nil {
-						releaseCopy()
-						err := status.InternalError("missing snapshot for split copy")
-						recordSplitCopyError(err)
-						sm.log.Errorf("Error copying split data for c%dn%d: %s", req.GetRangeId(), targetReplicaID, err)
-						return
-					}
-					tmpDir := sm.store.SSTTempDir()
-					if tmpDir == "" {
-						releaseCopy()
-						err := status.InternalError("SST temp dir is not configured")
-						recordSplitCopyError(err)
-						sm.log.Errorf("Error copying split data for c%dn%d: %s", req.GetRangeId(), targetReplicaID, err)
-						return
-					}
-					dataPath, keys, err := sm.buildSplitData(hookDB, copySnap, tmpDir, req.GetRangeId(), targetReplicaID, copyStart, copyEnd)
-					releaseCopy()
-					if err != nil {
-						recordSplitCopyError(err)
-						sm.log.Errorf("Error building split SST for c%dn%d: %s", req.GetRangeId(), targetReplicaID, err)
-						return
-					}
-					if dataPath != "" {
-						sstPaths = []string{dataPath}
-						atimeKeys = keys
-					}
-				} else {
-					releaseCopy()
-				}
-				if _, err := sm.store.StartShardWithIngest(sm.bgCtx, req, sstPaths, atimeKeys); err != nil {
-					if status.IsAlreadyExistsError(err) || sm.bgCtx.Err() != nil {
-						return
-					}
-					if errors.Is(err, dragonboat.ErrReplicaRemoved) {
-						sm.log.Infof("Skipping start shard post-commit hook for c%dn%d: replica was already removed", req.GetRangeId(), req.GetReplicaId())
-						return
-					}
-					if len(sstPaths) > 0 && !errors.Is(err, context.Canceled) {
-						recordSplitCopyError(err)
-					}
-					sm.log.Errorf("Error processing start shard post-commit hook: %s", err)
-				}
-			}()
-		}
+	}
+	if targetReplicaID == 0 {
+		sm.log.Infof("Skipping start shard post-commit hook for range %d: local nhid %q not in initial members %v", startShard.GetRangeId(), localNHID, initialMember)
 		return
 	}
-	releaseCopy()
+
+	req := &rfpb.StartShardRequest{
+		RangeId:       startShard.GetRangeId(),
+		ReplicaId:     targetReplicaID,
+		InitialMember: initialMember,
+	}
+	copyStart, copyEnd := startShard.GetCopyStart(), startShard.GetCopyEnd()
+	needsCopy := len(copyStart) > 0 || len(copyEnd) > 0
+
+	var hookDB pebble.IPebbleDB
+	var copySnap *pebble.Snapshot
+	if needsCopy {
+		// Take the snapshot synchronously before any subsequent entry in this
+		// Update batch can commit the split and delete [copyStart, copyEnd).
+		// Hold a DB lease so Shutdown waits for the snapshot.
+		var err error
+		hookDB, err = sm.leaser.DB()
+		if err != nil {
+			recordSplitCopyError(err)
+			sm.log.Errorf("Failed to lease DB for split copy snapshot: %s", err)
+			return
+		}
+		copySnap = hookDB.NewSnapshot()
+	}
+
+	go sm.runStartShardHook(req, copyStart, copyEnd, hookDB, copySnap)
+}
+
+func (sm *Replica) runStartShardHook(req *rfpb.StartShardRequest, copyStart, copyEnd []byte, hookDB pebble.IPebbleDB, copySnap *pebble.Snapshot) {
+	released := false
+	releaseCopy := func() {
+		if released {
+			return
+		}
+		released = true
+		if copySnap != nil {
+			copySnap.Close()
+		}
+		if hookDB != nil {
+			hookDB.Close()
+		}
+	}
+	defer releaseCopy()
+
+	if sm.bgCtx.Err() != nil {
+		return
+	}
+
+	var sstPaths []string
+	var atimeKeys [][]byte
+	if len(copyStart) > 0 || len(copyEnd) > 0 {
+		tmpDir := sm.store.SSTTempDir()
+		if tmpDir == "" {
+			err := status.InternalError("SST temp dir is not configured")
+			recordSplitCopyError(err)
+			sm.log.Errorf("Error copying split data for c%dn%d: %s", req.GetRangeId(), req.GetReplicaId(), err)
+			return
+		}
+		dataPath, keys, err := sm.buildSplitData(hookDB, copySnap, tmpDir, req.GetRangeId(), req.GetReplicaId(), copyStart, copyEnd)
+		releaseCopy()
+		if err != nil {
+			recordSplitCopyError(err)
+			sm.log.Errorf("Error building split SST for c%dn%d: %s", req.GetRangeId(), req.GetReplicaId(), err)
+			return
+		}
+		if dataPath != "" {
+			sstPaths = []string{dataPath}
+			atimeKeys = keys
+		}
+	}
+
+	if _, err := sm.store.StartShardWithIngest(sm.bgCtx, req, sstPaths, atimeKeys); err != nil {
+		if status.IsAlreadyExistsError(err) || sm.bgCtx.Err() != nil {
+			return
+		}
+		if errors.Is(err, dragonboat.ErrReplicaRemoved) {
+			sm.log.Infof("Skipping start shard post-commit hook for c%dn%d: replica was already removed", req.GetRangeId(), req.GetReplicaId())
+			return
+		}
+		if len(sstPaths) > 0 && !errors.Is(err, context.Canceled) {
+			recordSplitCopyError(err)
+		}
+		sm.log.Errorf("Error processing start shard post-commit hook: %s", err)
+	}
 }
 
 // handlePropose returns request errors in the response. It returns any other
@@ -2143,22 +2149,7 @@ func (sm *Replica) singleUpdate(db pebble.IPebbleDB, entry dbsm.Entry) (dbsm.Ent
 				sm.log.Infof("Skipping post-commit hook %+v for test", hook)
 				continue
 			}
-			var hookDB pebble.IPebbleDB
-			var copySnap *pebble.Snapshot
-			if ss := hook.GetStartShard(); ss != nil && (len(ss.GetCopyStart()) > 0 || len(ss.GetCopyEnd()) > 0) {
-				// Take the snapshot synchronously before any subsequent entry in
-				// this Update batch can commit the split and delete [copyStart,
-				// copyEnd). Hold a DB lease so Shutdown waits for the snapshot.
-				var dbErr error
-				hookDB, dbErr = sm.leaser.DB()
-				if dbErr != nil {
-					recordSplitCopyError(dbErr)
-					sm.log.Errorf("Failed to lease DB for split copy snapshot: %s", dbErr)
-					continue
-				}
-				copySnap = hookDB.NewSnapshot()
-			}
-			sm.handlePostCommit(hook, hookDB, copySnap)
+			sm.handlePostCommit(hook)
 		}
 	}
 
