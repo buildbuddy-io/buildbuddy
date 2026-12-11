@@ -154,6 +154,9 @@ type partitionUsage struct {
 	// hasLocalReplica reports whether this node hosts open replica (rangeID,
 	// replicaID) and its current descriptor contains logicalKey.
 	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) bool
+	// replicasReady, if non-nil, is closed once all replicas present at startup
+	// have finished opening so an atime index build pass won't miss them.
+	replicasReady <-chan struct{}
 	// Limits the logging of records that have no local range.
 	noRangeLog rate.Sometimes
 
@@ -630,6 +633,14 @@ func (pu *partitionUsage) maintainAtimeIndex(ctx context.Context) {
 }
 
 func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
+	if pu.replicasReady != nil {
+		select {
+		case <-pu.replicasReady:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	db, err := pu.dbGetter.DB()
 	if err != nil {
 		return err
@@ -793,6 +804,7 @@ func New(
 	fileStorer filestore.Store,
 	localReplicas func(partitionID string) []LocalReplica,
 	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) bool,
+	replicasReady <-chan struct{},
 ) (*Tracker, error) {
 	if *atimeIndexBuildRateLimit <= 0 {
 		return nil, status.FailedPreconditionErrorf("cache.raft.atime_index_build_rate_limit must be positive, got %d", *atimeIndexBuildRateLimit)
@@ -840,6 +852,7 @@ func New(
 			dbGetter:              dbGetter,
 			localReplicas:         localReplicas,
 			hasLocalReplica:       hasLocalReplica,
+			replicasReady:         replicasReady,
 			noRangeLog:            rate.Sometimes{Interval: time.Minute},
 			gcsDeletes:            make(chan *sgpb.StorageMetadata_GCSMetadata, *gcsDeleteBufferSize),
 			evictionRateLimit:     *evictionRateLimit,

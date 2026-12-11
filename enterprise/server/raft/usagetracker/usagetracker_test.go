@@ -437,3 +437,34 @@ func TestScanAtimeIndex(t *testing.T) {
 	}))
 	require.Equal(t, 1, calls)
 }
+
+func TestAtimeIndexPassWaitsForReplicasReady(t *testing.T) {
+	pu, db := newAtimeIndexTestPU(t)
+	readyCh := make(chan struct{})
+	pu.replicasReady = readyCh
+
+	want := writeRecord(t, db, 100, false /*=withEntry*/)
+	var replicas []LocalReplica
+	pu.localReplicas = func(string) []LocalReplica { return replicas }
+
+	done := make(chan error, 1)
+	go func() {
+		done <- pu.atimeIndexPass(context.Background())
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("atimeIndexPass returned before replicasReady closed: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	_, _, err := db.Get(keys.AtimeIndexBuiltKey(testPartition))
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+
+	// Simulate startup replicas finishing Open, then closing readyCh.
+	replicas = []LocalReplica{{RangeID: testRangeID, ReplicaID: testReplicaID}}
+	close(readyCh)
+
+	require.NoError(t, <-done)
+	require.Equal(t, [][]byte{want}, atimeIndexEntries(t, db))
+	require.Equal(t, 0.0, testutil.ToFloat64(pu.metrics.atimeIndexRepairs))
+}

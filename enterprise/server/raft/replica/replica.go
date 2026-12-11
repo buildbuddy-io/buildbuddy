@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -85,7 +84,7 @@ type IStore interface {
 	RemoveRange(rd *rfpb.RangeDescriptor, r *Replica)
 	SnapshotCluster(ctx context.Context, rangeID uint64) error
 	StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error)
-	StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string) (*rfpb.StartShardResponse, error)
+	StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (*rfpb.StartShardResponse, error)
 	SSTTempDir() string
 	NHID() string
 	Zone() string
@@ -1523,26 +1522,33 @@ func statusProto(err error) *statuspb.Status {
 	return s.Proto()
 }
 
-// buildSplitSSTs scans this replica's [copyStart, copyEnd) data from snap and
-// writes re-prefixed data and atime-index SST files for (dstRangeID,
-// dstReplicaID) into tmpDir. Returns nil paths if the span is empty.
-func (sm *Replica) buildSplitSSTs(db pebble.IPebbleDB, snap *pebble.Snapshot, tmpDir string, dstRangeID, dstReplicaID uint64, copyStart, copyEnd []byte) ([]string, error) {
+func recordSplitCopyError(err error) {
+	metrics.RaftSplitCopyErrors.With(prometheus.Labels{
+		metrics.StatusHumanReadableLabel: status.MetricsLabel(err),
+	}).Inc()
+}
+
+// buildSplitData scans this replica's [copyStart, copyEnd) data from snap,
+// writes a re-prefixed data SST file for (dstRangeID, dstReplicaID) into
+// tmpDir, and returns the atime index keys to write in a normal batch (avoiding
+// a memtable flush from ingesting an SST that overlaps the partition's atime
+// index). Returns an empty path if the span is empty.
+func (sm *Replica) buildSplitData(db pebble.IPebbleDB, snap *pebble.Snapshot, tmpDir string, dstRangeID, dstReplicaID uint64, copyStart, copyEnd []byte) (string, [][]byte, error) {
 	srcLower, srcUpper := keys.ReplicaDataBounds(sm.rangeID, sm.replicaID, copyStart, copyEnd)
 	iter, err := snap.NewIter(&pebble.IterOptions{
 		LowerBound: srcLower,
 		UpperBound: srcUpper,
 	})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	defer iter.Close()
 
 	seq := splitSSTSeq.Add(1)
-	base := fmt.Sprintf("split-c%dn%d-to-c%dn%d-%d", sm.rangeID, sm.replicaID, dstRangeID, dstReplicaID, seq)
-	dataPath := filepath.Join(tmpDir, base+"-data.sst")
+	dataPath := filepath.Join(tmpDir, fmt.Sprintf("split-c%dn%d-to-c%dn%d-%d-data.sst", sm.rangeID, sm.replicaID, dstRangeID, dstReplicaID, seq))
 	dataWriter, err := db.NewSSTWriter(dataPath)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	defer dataWriter.Abort()
 
@@ -1552,7 +1558,7 @@ func (sm *Replica) buildSplitSSTs(db pebble.IPebbleDB, snap *pebble.Snapshot, tm
 		logicalKey := bytes.TrimPrefix(iter.Key(), srcPrefix)
 		dstKey := keys.ReplicaDataKey(dstRangeID, dstReplicaID, logicalKey)
 		if err := dataWriter.Set(dstKey, iter.Value()); err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		if partID := keys.PartitionIDFromRangeStart(logicalKey); partID != "" {
 			atimeUsec, err := recordAtimeUsec(iter.Value())
@@ -1564,40 +1570,16 @@ func (sm *Replica) buildSplitSSTs(db pebble.IPebbleDB, snap *pebble.Snapshot, tm
 		}
 	}
 	if err := iter.Error(); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if dataWriter.Count() == 0 {
 		// Nothing to ingest; defer dataWriter.Abort() removes the empty file.
-		return nil, nil
+		return "", nil, nil
 	}
 	if err := dataWriter.Close(); err != nil {
-		return nil, err
+		return "", nil, err
 	}
-
-	if len(atimeKeys) == 0 {
-		return []string{dataPath}, nil
-	}
-
-	slices.SortFunc(atimeKeys, bytes.Compare)
-	atimePath := filepath.Join(tmpDir, base+"-atime.sst")
-	atimeWriter, err := db.NewSSTWriter(atimePath)
-	if err != nil {
-		_ = os.Remove(dataPath)
-		return nil, err
-	}
-	defer atimeWriter.Abort()
-	for _, k := range atimeKeys {
-		if err := atimeWriter.Set(k, nil); err != nil {
-			_ = os.Remove(dataPath)
-			return nil, err
-		}
-	}
-	if err := atimeWriter.Close(); err != nil {
-		_ = os.Remove(dataPath)
-		return nil, err
-	}
-	// atime keys (\x01atidx/...) and data keys (c<id>n<rid>-...) are disjoint.
-	return []string{atimePath, dataPath}, nil
+	return dataPath, atimeKeys, nil
 }
 
 func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook, hookDB pebble.IPebbleDB, copySnap *pebble.Snapshot) {
@@ -1645,29 +1627,47 @@ func (sm *Replica) handlePostCommit(hook *rfpb.PostCommitHook, hookDB pebble.IPe
 					return
 				}
 				var sstPaths []string
-				if copySnap != nil && hookDB != nil && (len(copyStart) > 0 || len(copyEnd) > 0) {
+				var atimeKeys [][]byte
+				if len(copyStart) > 0 || len(copyEnd) > 0 {
+					if copySnap == nil || hookDB == nil {
+						releaseCopy()
+						err := status.InternalError("missing snapshot for split copy")
+						recordSplitCopyError(err)
+						sm.log.Errorf("Error copying split data for c%dn%d: %s", req.GetRangeId(), targetReplicaID, err)
+						return
+					}
 					tmpDir := sm.store.SSTTempDir()
-					if tmpDir != "" {
-						var err error
-						sstPaths, err = sm.buildSplitSSTs(hookDB, copySnap, tmpDir, req.GetRangeId(), targetReplicaID, copyStart, copyEnd)
+					if tmpDir == "" {
 						releaseCopy()
-						if err != nil {
-							sm.log.Errorf("Error building split SSTs for c%dn%d: %s", req.GetRangeId(), targetReplicaID, err)
-							return
-						}
-					} else {
-						releaseCopy()
+						err := status.InternalError("SST temp dir is not configured")
+						recordSplitCopyError(err)
+						sm.log.Errorf("Error copying split data for c%dn%d: %s", req.GetRangeId(), targetReplicaID, err)
+						return
+					}
+					dataPath, keys, err := sm.buildSplitData(hookDB, copySnap, tmpDir, req.GetRangeId(), targetReplicaID, copyStart, copyEnd)
+					releaseCopy()
+					if err != nil {
+						recordSplitCopyError(err)
+						sm.log.Errorf("Error building split SST for c%dn%d: %s", req.GetRangeId(), targetReplicaID, err)
+						return
+					}
+					if dataPath != "" {
+						sstPaths = []string{dataPath}
+						atimeKeys = keys
 					}
 				} else {
 					releaseCopy()
 				}
-				if _, err := sm.store.StartShardWithIngest(sm.bgCtx, req, sstPaths); err != nil {
+				if _, err := sm.store.StartShardWithIngest(sm.bgCtx, req, sstPaths, atimeKeys); err != nil {
 					if status.IsAlreadyExistsError(err) || sm.bgCtx.Err() != nil {
 						return
 					}
 					if errors.Is(err, dragonboat.ErrReplicaRemoved) {
 						sm.log.Infof("Skipping start shard post-commit hook for c%dn%d: replica was already removed", req.GetRangeId(), req.GetReplicaId())
 						return
+					}
+					if len(sstPaths) > 0 && !errors.Is(err, context.Canceled) {
+						recordSplitCopyError(err)
 					}
 					sm.log.Errorf("Error processing start shard post-commit hook: %s", err)
 				}
@@ -2152,6 +2152,7 @@ func (sm *Replica) singleUpdate(db pebble.IPebbleDB, entry dbsm.Entry) (dbsm.Ent
 				var dbErr error
 				hookDB, dbErr = sm.leaser.DB()
 				if dbErr != nil {
+					recordSplitCopyError(dbErr)
 					sm.log.Errorf("Failed to lease DB for split copy snapshot: %s", dbErr)
 					continue
 				}
