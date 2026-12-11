@@ -45,6 +45,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/notification"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ocifetcher"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ociregistry"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/quota"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/registry"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_server"
@@ -310,6 +311,9 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 	if err := ip_rules_service.Register(realEnv); err != nil {
+		log.Fatalf("%v", err)
+	}
+	if err := oidc_trust.Register(realEnv); err != nil {
 		log.Fatalf("%v", err)
 	}
 	if err := clientidentity.Register(realEnv); err != nil {

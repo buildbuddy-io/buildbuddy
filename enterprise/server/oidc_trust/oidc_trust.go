@@ -1,0 +1,258 @@
+// Package oidc_trust decides which OIDC tokens from external issuers (such as
+// GitHub Actions) BuildBuddy accepts. It manages each group's OIDC trust
+// rules, which let matching tokens be exchanged for short-lived BuildBuddy
+// credentials.
+package oidc_trust
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+
+	"github.com/buildbuddy-io/buildbuddy/server/environment"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
+	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
+	"github.com/buildbuddy-io/buildbuddy/server/tables"
+	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/capabilities"
+	"github.com/buildbuddy-io/buildbuddy/server/util/db"
+	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
+	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
+)
+
+// GitHubActionsIssuer is the issuer of the OIDC tokens GitHub Actions gives
+// to workflow runs.
+const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
+
+var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables OIDC trust, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
+
+type Service struct {
+	env environment.Env
+}
+
+func New(env environment.Env) *Service {
+	return &Service{env: env}
+}
+
+func Register(env *real_environment.RealEnv) error {
+	if !*enabled {
+		return nil
+	}
+	env.SetOIDCTrustService(New(env))
+	return nil
+}
+
+func (s *Service) ListTrustRules(ctx context.Context, req *opb.ListTrustRulesRequest) (*opb.ListTrustRulesResponse, error) {
+	u, err := s.checkAccess(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rq := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_list").Raw(
+		`SELECT * FROM "OIDCTrustRules" WHERE group_id = ? ORDER BY label`, u.GetGroupID())
+	rows, err := db.ScanAll(rq, &tables.OIDCTrustRule{})
+	if err != nil {
+		return nil, err
+	}
+	rsp := &opb.ListTrustRulesResponse{}
+	for _, r := range rows {
+		rule, err := toProto(r)
+		if err != nil {
+			return nil, err
+		}
+		rsp.TrustRules = append(rsp.TrustRules, rule)
+	}
+	return rsp, nil
+}
+
+// checkAccess returns the authenticated user if they are an admin of their
+// selected group. Rules are always read and written in that group (from
+// u.GetGroupID()), which the authenticator only sets to a group the caller can
+// access.
+func (s *Service) checkAccess(ctx context.Context) (interfaces.UserInfo, error) {
+	u, err := s.env.GetAuthenticator().AuthenticatedUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := authutil.AuthorizeOrgAdmin(u, u.GetGroupID()); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func toProto(r *tables.OIDCTrustRule) (*opb.TrustRule, error) {
+	conditions, err := unmarshalConditions(r.Conditions)
+	if err != nil {
+		return nil, err
+	}
+	// FromInt returns capabilities in random order; sort them so responses
+	// are stable.
+	caps := capabilities.FromInt(r.Capabilities)
+	slices.Sort(caps)
+	return &opb.TrustRule{
+		TrustRuleId:  r.TrustRuleID,
+		Label:        r.Label,
+		IssuerUrl:    r.IssuerURL,
+		JwksUrl:      r.JWKSURL,
+		Conditions:   conditions,
+		Capabilities: caps,
+	}, nil
+}
+
+func unmarshalConditions(s string) ([]*opb.Condition, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var raw []json.RawMessage
+	if err := json.Unmarshal([]byte(s), &raw); err != nil {
+		return nil, status.InternalErrorf("unmarshal conditions: %s", err)
+	}
+	conditions := make([]*opb.Condition, 0, len(raw))
+	for _, r := range raw {
+		c := &opb.Condition{}
+		if err := protojson.Unmarshal(r, c); err != nil {
+			return nil, status.InternalErrorf("unmarshal condition: %s", err)
+		}
+		conditions = append(conditions, c)
+	}
+	return conditions, nil
+}
+
+func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleRequest) (*opb.CreateTrustRuleResponse, error) {
+	u, err := s.checkAccess(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rule := req.GetTrustRule()
+	if err := validateTrustRule(rule); err != nil {
+		return nil, err
+	}
+	conditions, err := marshalConditions(rule.GetConditions())
+	if err != nil {
+		return nil, err
+	}
+	id, err := tables.PrimaryKeyForTable("OIDCTrustRules")
+	if err != nil {
+		return nil, err
+	}
+	row := &tables.OIDCTrustRule{
+		TrustRuleID:     id,
+		Label:           rule.GetLabel(),
+		GroupID:         u.GetGroupID(),
+		IssuerURL:       rule.GetIssuerUrl(),
+		JWKSURL:         rule.GetJwksUrl(),
+		Conditions:      conditions,
+		Capabilities:    capabilities.ToInt(rule.GetCapabilities()),
+		CreatedByUserID: u.GetUserID(),
+	}
+	if err := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_create").Create(row); err != nil {
+		return nil, err
+	}
+	created, err := toProto(row)
+	if err != nil {
+		return nil, err
+	}
+	return &opb.CreateTrustRuleResponse{TrustRule: created}, nil
+}
+
+// validateTrustRule checks that a rule is safe to store.
+func validateTrustRule(rule *opb.TrustRule) error {
+	if rule == nil {
+		return status.InvalidArgumentError("trust_rule is required")
+	}
+	// TODO: Validate the rule before it is stored:
+	// - Normalize issuer_url and require HTTPS.
+	// - Check that the issuer is reachable and serves a valid discovery
+	//   document (or that jwks_url serves valid keys), using an HTTP client
+	//   that blocks private and internal IPs.
+	// - Require at least one condition, each with a non-empty claim, a known
+	//   operator, and at least one value.
+	// - Apply issuer-specific safeguards. For example, for shared issuers like
+	//   GitHub Actions, require an IN condition on repository_owner_id or
+	//   repository_id, and check the format of ref values.
+	// - Reject unknown values for capabilities. Otherwise passing -1 or 255 would grant
+	//   all capabilities.
+	return nil
+}
+
+// marshalConditions encodes conditions as a JSON list of oidc.Condition protos.
+func marshalConditions(conditions []*opb.Condition) (string, error) {
+	raw := make([]json.RawMessage, 0, len(conditions))
+	for _, c := range conditions {
+		b, err := protojson.Marshal(c)
+		if err != nil {
+			return "", status.InternalErrorf("marshal condition: %s", err)
+		}
+		raw = append(raw, b)
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return "", status.InternalErrorf("marshal conditions: %s", err)
+	}
+	return string(b), nil
+}
+
+func (s *Service) UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleRequest) (*opb.UpdateTrustRuleResponse, error) {
+	u, err := s.checkAccess(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rule := req.GetTrustRule()
+	if err := validateTrustRule(rule); err != nil {
+		return nil, err
+	}
+	if rule.GetTrustRuleId() == "" {
+		return nil, status.InvalidArgumentError("trust_rule_id is required")
+	}
+	conditions, err := marshalConditions(rule.GetConditions())
+	if err != nil {
+		return nil, err
+	}
+	row := &tables.OIDCTrustRule{
+		TrustRuleID:  rule.GetTrustRuleId(),
+		Label:        rule.GetLabel(),
+		GroupID:      u.GetGroupID(),
+		IssuerURL:    rule.GetIssuerUrl(),
+		JWKSURL:      rule.GetJwksUrl(),
+		Conditions:   conditions,
+		Capabilities: capabilities.ToInt(rule.GetCapabilities()),
+	}
+	q := `UPDATE "OIDCTrustRules"
+		SET label = ?, issuer_url = ?, jwks_url = ?, conditions = ?, capabilities = ?, updated_at_usec = ?
+		WHERE group_id = ? AND trust_rule_id = ?`
+	res := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_update").Raw(q,
+		row.Label, row.IssuerURL, row.JWKSURL, row.Conditions, row.Capabilities,
+		s.env.GetClock().Now().UnixMicro(), row.GroupID, row.TrustRuleID,
+	).Exec()
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, status.NotFoundErrorf("trust rule %q not found", rule.GetTrustRuleId())
+	}
+	updated, err := toProto(row)
+	if err != nil {
+		return nil, err
+	}
+	return &opb.UpdateTrustRuleResponse{TrustRule: updated}, nil
+}
+
+func (s *Service) DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleRequest) (*opb.DeleteTrustRuleResponse, error) {
+	u, err := s.checkAccess(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_delete").Raw(
+		`DELETE FROM "OIDCTrustRules" WHERE group_id = ? AND trust_rule_id = ?`,
+		u.GetGroupID(), req.GetTrustRuleId(),
+	).Exec()
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, status.NotFoundErrorf("trust rule %q not found", req.GetTrustRuleId())
+	}
+	return &opb.DeleteTrustRuleResponse{}, nil
+}
