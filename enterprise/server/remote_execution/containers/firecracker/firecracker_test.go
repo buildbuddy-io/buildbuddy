@@ -718,6 +718,63 @@ func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T
 	require.Contains(t, string(res.Stderr), "Input/output error")
 }
 
+func TestFirecrackerRun_LazyInputs_ReportsAccessedPaths(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	// The command only reads the first input. When the guest reads from the
+	// image, the host can read ahead into the files that come next in the
+	// image. A large input that the command doesn't read separates the two
+	// small inputs, so that the host never reads the last one.
+	readResource, readContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, readResource, readContents)
+	require.NoError(t, err)
+	paddingResource, paddingContents := testdigest.RandomCASResourceBuf(t, 1<<20)
+	err = env.GetCache().Set(ctx, paddingResource, paddingContents)
+	require.NoError(t, err)
+	unreadResource, unreadContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, unreadResource, unreadContents)
+	require.NoError(t, err)
+	cmd := &repb.Command{Arguments: []string{"cat", "a_read.txt"}}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+			{Name: "a_read.txt", Digest: readResource.GetDigest()},
+			{Name: "b_padding.bin", Digest: paddingResource.GetDigest()},
+			{Name: "c_unread.txt", Digest: unreadResource.GetDigest()},
+		}}},
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, res.Error)
+	require.Equal(t, readContents, res.Stdout)
+	require.Contains(t, res.AccessedPaths, "a_read.txt")
+	require.NotContains(t, res.AccessedPaths, "c_unread.txt")
+}
+
 func TestFirecrackerExec_LazyInputsExecCanceled_CopiesUnreadInputDeclaredAsOutput(t *testing.T) {
 	ctx := t.Context()
 	env := getTestEnv(ctx, t, envOpts{})
