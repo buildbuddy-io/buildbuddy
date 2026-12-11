@@ -5690,7 +5690,7 @@ func TestStartShardWithIngestGuard(t *testing.T) {
 	require.NoError(t, err)
 	nReplicaID := nRepl.ReplicaID()
 
-	buildStaleSST := func(name string, logicalKey []byte) string {
+	buildStaleCopy := func(name string, logicalKey []byte) (string, []byte) {
 		db, err := n.LeaserForTest().DB()
 		require.NoError(t, err)
 		defer db.Close()
@@ -5698,17 +5698,33 @@ func TestStartShardWithIngestGuard(t *testing.T) {
 		w, err := db.NewSSTWriter(sstPath)
 		require.NoError(t, err)
 		defer w.Abort()
+		const staleAtime = int64(1234)
 		md := &sgpb.FileMetadata{
 			StorageMetadata: &sgpb.StorageMetadata{
 				InlineMetadata: &sgpb.StorageMetadata_InlineMetadata{Data: []byte("stale")},
 			},
-			LastAccessUsec: 1234,
+			LastAccessUsec: staleAtime,
 		}
 		buf, err := proto.Marshal(md)
 		require.NoError(t, err)
-		require.NoError(t, w.Set(keys.ReplicaDataKey(rightRangeID, nReplicaID, logicalKey), buf))
+		dstKey := keys.ReplicaDataKey(rightRangeID, nReplicaID, logicalKey)
+		require.NoError(t, w.Set(dstKey, buf))
 		require.NoError(t, w.Close())
-		return sstPath
+		partID := keys.PartitionIDFromRangeStart(logicalKey)
+		return sstPath, keys.AtimeIndexKey(partID, staleAtime, dstKey)
+	}
+
+	hasKey := func(k []byte) bool {
+		db, err := n.LeaserForTest().DB()
+		require.NoError(t, err)
+		defer db.Close()
+		_, closer, err := db.Get(k)
+		if err == pebble.ErrNotFound {
+			return false
+		}
+		require.NoError(t, err)
+		closer.Close()
+		return true
 	}
 
 	initialMembers := make(map[uint64]string, len(sp.right.GetReplicas()))
@@ -5716,38 +5732,41 @@ func TestStartShardWithIngestGuard(t *testing.T) {
 		initialMembers[r.GetReplicaId()] = r.GetNhid()
 	}
 
-	// 1. Live shard: StartShardWithIngest must skip Ingest and remove the SST.
-	liveSST := buildStaleSST("live-stale.sst", rightKeys[0])
+	// 1. Live shard: StartShardWithIngest must skip Ingest/atime writes and
+	// remove the SST.
+	liveSST, liveAtime := buildStaleCopy("live-stale.sst", rightKeys[0])
 	_, err = n.StartShardWithIngest(c.ctx, &rfpb.StartShardRequest{
 		RangeId:       rightRangeID,
 		ReplicaId:     nReplicaID,
 		InitialMember: initialMembers,
-	}, []string{liveSST})
+	}, []string{liveSST}, [][]byte{liveAtime})
 	require.True(t, status.IsAlreadyExistsError(err), "expected AlreadyExists, got %v", err)
 	_, statErr := os.Stat(liveSST)
 	require.ErrorIs(t, statErr, os.ErrNotExist)
+	require.False(t, hasKey(liveAtime), "stale atime key written for already-started shard")
 	got, ok, err := tryLocalValueForReplica(n, rightRangeID, nReplicaID, rightKeys[0])
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, "live", got)
 
 	// 2. Removed shard: StartShardWithIngest fails with ErrReplicaRemoved and
-	// must leave zero orphan keys in Pebble.
+	// must leave zero orphan data or atime keys in Pebble.
 	c.removeReplica(t, rightRangeID, n)
 	c.runJanitor()
 	require.Eventually(t, func() bool {
 		return !n.NodeHost().HasNodeInfo(rightRangeID, nReplicaID)
 	}, settleTimeout, 100*time.Millisecond)
 
-	removedSST := buildStaleSST("removed-stale.sst", rightKeys[0])
+	removedSST, removedAtime := buildStaleCopy("removed-stale.sst", rightKeys[0])
 	_, err = n.StartShardWithIngest(c.ctx, &rfpb.StartShardRequest{
 		RangeId:       rightRangeID,
 		ReplicaId:     nReplicaID,
 		InitialMember: initialMembers,
-	}, []string{removedSST})
+	}, []string{removedSST}, [][]byte{removedAtime})
 	require.ErrorIs(t, err, dragonboat.ErrReplicaRemoved)
 	_, statErr = os.Stat(removedSST)
 	require.ErrorIs(t, statErr, os.ErrNotExist)
+	require.False(t, hasKey(removedAtime), "atime key left orphaned after ErrReplicaRemoved")
 	_, ok, err = tryLocalValueForReplica(n, rightRangeID, nReplicaID, rightKeys[0])
 	require.NoError(t, err)
 	require.False(t, ok, "ingested key left orphaned after ErrReplicaRemoved")

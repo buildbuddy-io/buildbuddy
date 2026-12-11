@@ -178,7 +178,7 @@ type Store struct {
 	splitSSTDir string
 
 	rangeOpMu    sync.Mutex
-	rangeOpLocks map[uint64]*sync.Mutex
+	rangeOpLocks map[uint64]*rangeOpLock
 
 	maxSingleOpTimeout time.Duration
 
@@ -402,7 +402,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 		env:                 env,
 		rootDir:             cfg.RootDir,
 		splitSSTDir:         splitSSTDir,
-		rangeOpLocks:        make(map[uint64]*sync.Mutex),
+		rangeOpLocks:        make(map[uint64]*rangeOpLock),
 		grpcAddr:            cfg.GRPCAddr,
 		zone:                zone,
 		nodeHost:            nodeHost,
@@ -451,7 +451,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	txnCoordinator := txn.NewCoordinator(s, apiClient, clock)
 	s.txnCoordinator = txnCoordinator
 
-	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer, s.localPartitionReplicas, s.hasLocalReplica)
+	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer, s.localPartitionReplicas, s.hasLocalReplica, s.replicaInitStatusWaiter.ReadyCh())
 
 	if *enableDriver {
 		s.driverQueue = driver.NewQueue(s, s.sender, cfg.GossipManager, nhLog, apiClient, clock, env.GetExperimentFlagProvider())
@@ -531,6 +531,9 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	}
 
 	err = egStarter.Wait()
+	if err == nil {
+		s.replicaInitStatusWaiter.MarkAllScheduled()
+	}
 	close(s.existingReplicasStarted)
 
 	ctx = context.Background()
@@ -1823,20 +1826,35 @@ func (s *Store) getLeasedReplicas(ctx context.Context) []*replica.Replica {
 	return res
 }
 
+type rangeOpLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 func (s *Store) SSTTempDir() string {
 	return s.splitSSTDir
 }
 
 func (s *Store) lockRangeOp(rangeID uint64) func() {
 	s.rangeOpMu.Lock()
-	mu, ok := s.rangeOpLocks[rangeID]
+	l, ok := s.rangeOpLocks[rangeID]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.rangeOpLocks[rangeID] = mu
+		l = &rangeOpLock{}
+		s.rangeOpLocks[rangeID] = l
 	}
+	l.refs++
 	s.rangeOpMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		s.rangeOpMu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(s.rangeOpLocks, rangeID)
+		}
+		s.rangeOpMu.Unlock()
+	}
 }
 
 func removeSSTFiles(paths []string) {
@@ -1845,14 +1863,55 @@ func removeSSTFiles(paths []string) {
 	}
 }
 
-func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
-	return s.StartShardWithIngest(ctx, req, nil)
+const splitAtimeBatchSize = 4096
+
+func writeAtimeIndexKeys(db pebble.IPebbleDB, atimeKeys [][]byte) error {
+	for i := 0; i < len(atimeKeys); i += splitAtimeBatchSize {
+		end := min(i+splitAtimeBatchSize, len(atimeKeys))
+		wb := db.NewBatch()
+		for _, k := range atimeKeys[i:end] {
+			if err := wb.Set(k, nil, nil /*ignored write options*/); err != nil {
+				wb.Close()
+				return err
+			}
+		}
+		err := wb.Commit(pebble.Sync)
+		wb.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// StartShardWithIngest atomically guards SST ingestion against concurrent or
-// prior starts/removals of the target range. It takes ownership of sstPaths
-// and removes any files that are skipped or fail to ingest.
-func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string) (*rfpb.StartShardResponse, error) {
+func deleteAtimeIndexKeys(db pebble.IPebbleDB, atimeKeys [][]byte) error {
+	for i := 0; i < len(atimeKeys); i += splitAtimeBatchSize {
+		end := min(i+splitAtimeBatchSize, len(atimeKeys))
+		wb := db.NewBatch()
+		for _, k := range atimeKeys[i:end] {
+			if err := wb.Delete(k, nil /*ignored write options*/); err != nil {
+				wb.Close()
+				return err
+			}
+		}
+		err := wb.Commit(pebble.Sync)
+		wb.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
+	return s.StartShardWithIngest(ctx, req, nil, nil)
+}
+
+// StartShardWithIngest atomically guards SST ingestion and split atime-index
+// writes against concurrent or prior starts/removals of the target range. It
+// takes ownership of sstPaths and removes any files that are skipped or fail
+// to ingest.
+func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (*rfpb.StartShardResponse, error) {
 	ingested := false
 	defer func() {
 		if !ingested {
@@ -1872,12 +1931,25 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 	rangeID := req.GetRangeId()
 	replicaID := req.GetReplicaId()
 
+	cleanupCopy := func(db pebble.IPebbleDB, wroteAtime bool) {
+		lower, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
+		if delErr := replica.DeleteRangeDataAndAtimeIndexEntries(db, lower, upper, pebble.Sync); delErr != nil {
+			s.log.Errorf("failed to clean up ingested data for c%dn%d: %s", rangeID, replicaID, delErr)
+		}
+		if wroteAtime && len(atimeKeys) > 0 && len(sstPaths) == 0 {
+			if delErr := deleteAtimeIndexKeys(db, atimeKeys); delErr != nil {
+				s.log.Errorf("failed to clean up split atime keys for c%dn%d: %s", rangeID, replicaID, delErr)
+			}
+		}
+	}
+
 	var startShardErr error
 	func() {
 		unlock := s.lockRangeOp(rangeID)
 		defer unlock()
 
-		if len(sstPaths) > 0 {
+		wroteAtime := false
+		if len(sstPaths) > 0 || len(atimeKeys) > 0 {
 			if ctx.Err() != nil {
 				startShardErr = status.FromContextError(ctx)
 				return
@@ -1894,13 +1966,24 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 					startShardErr = status.WrapErrorf(err, "failed to lease DB for SST ingest of c%dn%d", rangeID, replicaID)
 					return
 				}
-				err = db.Ingest(ctx, sstPaths)
-				db.Close()
-				if err != nil {
-					startShardErr = status.WrapErrorf(err, "failed to ingest split SSTs for c%dn%d", rangeID, replicaID)
-					return
+				if len(sstPaths) > 0 {
+					if err := db.Ingest(ctx, sstPaths); err != nil {
+						db.Close()
+						startShardErr = status.WrapErrorf(err, "failed to ingest split SSTs for c%dn%d", rangeID, replicaID)
+						return
+					}
+					ingested = true
 				}
-				ingested = true
+				if len(atimeKeys) > 0 {
+					if err := writeAtimeIndexKeys(db, atimeKeys); err != nil {
+						cleanupCopy(db, true)
+						db.Close()
+						startShardErr = status.WrapErrorf(err, "failed to write split atime index entries for c%dn%d", rangeID, replicaID)
+						return
+					}
+					wroteAtime = true
+				}
+				db.Close()
 			}
 		}
 
@@ -1908,14 +1991,11 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 		rc := raftConfig.GetRaftConfig(rangeID, replicaID)
 		rc.IsNonVoting = req.GetIsNonVoting()
 		startShardErr = s.nodeHost.StartOnDiskReplica(req.GetInitialMember(), req.GetJoin(), s.ReplicaFactoryFn, rc)
-		if startShardErr != nil && ingested {
+		if startShardErr != nil && (ingested || wroteAtime) {
 			// StartOnDiskReplica failed (e.g. ErrReplicaRemoved); clean up the
-			// ingested keys before releasing the lock so no orphans remain.
+			// copied keys before releasing the lock so no orphans remain.
 			if db, err := s.leaser.DB(); err == nil {
-				lower, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
-				if delErr := replica.DeleteRangeDataAndAtimeIndexEntries(db, lower, upper, pebble.Sync); delErr != nil {
-					s.log.Errorf("failed to clean up ingested data after StartOnDiskReplica error for c%dn%d: %s", rangeID, replicaID, delErr)
-				}
+				cleanupCopy(db, wroteAtime)
 				db.Close()
 			}
 		}
@@ -2904,8 +2984,11 @@ func replicaKey(rangeID, replicaID uint64) string {
 
 type replicaStatusWaiter struct {
 	initStates sync.Map     // map of replicaKey(rangeID-replicaID) -> replica init status
-	mu         sync.RWMutex // protects allReady
+	mu         sync.RWMutex // protects allReady and scheduled
 	allReady   bool
+	scheduled  bool
+	readyOnce  sync.Once
+	readyCh    chan struct{}
 
 	log          log.Logger
 	listener     *listener.RaftListener
@@ -2916,11 +2999,27 @@ type replicaStatusWaiter struct {
 
 func newReplicaStatusWaiter(listener *listener.RaftListener, log log.Logger) *replicaStatusWaiter {
 	return &replicaStatusWaiter{
+		readyCh:      make(chan struct{}),
 		log:          log,
 		listener:     listener,
 		nodeReady:    listener.AddNodeReadyListener(listenerID),
 		nodeUnloaded: listener.AddNodeUnloadedListener(listenerID),
 	}
+}
+
+// ReadyCh returns a channel that is closed once all replicas scheduled at
+// startup have finished opening.
+func (w *replicaStatusWaiter) ReadyCh() <-chan struct{} {
+	return w.readyCh
+}
+
+// MarkAllScheduled marks that every replica present at startup has been
+// registered via MarkStarted.
+func (w *replicaStatusWaiter) MarkAllScheduled() {
+	w.mu.Lock()
+	w.scheduled = true
+	w.mu.Unlock()
+	w.checkAllReady(false /*verbose*/)
 }
 
 func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
@@ -2937,6 +3036,7 @@ func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
 // StopWaiting stops waiting for a replica that was removed or unloaded.
 func (w *replicaStatusWaiter) StopWaiting(rangeID, replicaID uint64) {
 	w.initStates.Delete(replicaKey(rangeID, replicaID))
+	w.checkAllReady(false /*verbose*/)
 }
 
 func (w *replicaStatusWaiter) InitStatus(rangeID, replicaID uint64) string {
@@ -2967,6 +3067,7 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 			_, ok = w.initStates.Load(key)
 			if ok {
 				w.initStates.Store(key, replicaInitStatusCompleted)
+				w.checkAllReady(false /*verbose*/)
 			}
 		case info, ok := <-w.nodeUnloaded:
 			if !ok {
@@ -2983,12 +3084,20 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 }
 
 func (w *replicaStatusWaiter) Done() bool {
+	return w.checkAllReady(true /*verbose*/)
+}
+
+func (w *replicaStatusWaiter) checkAllReady(verbose bool) bool {
 	w.mu.RLock()
 	allReady := w.allReady
+	scheduled := w.scheduled
 	w.mu.RUnlock()
 
 	if allReady {
 		return true
+	}
+	if !scheduled {
+		return false
 	}
 
 	allReady = true
@@ -2999,7 +3108,9 @@ func (w *replicaStatusWaiter) Done() bool {
 			}
 
 			allReady = false
-			log.Infof("replica %s is not ready", key.(string))
+			if verbose {
+				log.Infof("replica %s is not ready", key.(string))
+			}
 			return false
 		}
 		return true
@@ -3009,6 +3120,7 @@ func (w *replicaStatusWaiter) Done() bool {
 		w.mu.Lock()
 		w.allReady = true
 		w.mu.Unlock()
+		w.readyOnce.Do(func() { close(w.readyCh) })
 		return true
 	}
 	return false
