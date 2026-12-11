@@ -7,6 +7,7 @@ DASHBOARD_NAMES = [
     "clickhouse",
     "container-metrics",
     "envoy",
+    "gettree-skip-reads",
     "globalstatus",
     "jaeger",
     "mac",
