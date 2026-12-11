@@ -431,7 +431,10 @@ func (r *buildEventReporter) Start(startTime time.Time) error {
 	}
 	r.startTime = startTime
 
-	optionsDescription := r.runnerOptionsDescription()
+	optionsDescription, err := r.runnerOptionsDescription()
+	if err != nil {
+		return err
+	}
 	cmd := ""
 
 	// Set the `command` for the outer invocation
@@ -511,7 +514,7 @@ func (r *buildEventReporter) Start(startTime time.Time) error {
 //
 // The server uses them to authenticate the outer invocation
 // API key and to decide how to display its logs.
-func (r *buildEventReporter) runnerOptionsDescription() string {
+func (r *buildEventReporter) runnerOptionsDescription() (string, error) {
 	options := []string{}
 	if *besBackend != "" {
 		options = append(options, fmt.Sprintf("--bes_backend='%s'", *besBackend))
@@ -519,10 +522,14 @@ func (r *buildEventReporter) runnerOptionsDescription() string {
 	if r.apiKey != "" {
 		options = append(options, fmt.Sprintf("--remote_header='x-buildbuddy-api-key=%s'", r.apiKey))
 	}
-	if extras, err := shlex.Split(*extraRunnerOptions); err == nil && len(extras) > 0 {
+	extras, err := shlex.Split(*extraRunnerOptions)
+	if err != nil {
+		return "", status.WrapError(err, "failed to split --extra_runner_options")
+	}
+	if len(extras) > 0 {
 		options = append(options, bbshlex.Quote(extras...))
 	}
-	return strings.Join(options, " ")
+	return strings.Join(options, " "), nil
 }
 
 func (r *buildEventReporter) PublishFinishedEvent(exitCode int, exitCodeName string) {
