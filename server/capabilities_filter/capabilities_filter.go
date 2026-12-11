@@ -232,7 +232,7 @@ var (
 		buildBuddyServicePrefix + "GetIPRulesConfig",
 		buildBuddyServicePrefix + "SetIPRulesConfig",
 		// OIDC trust rules.
-		buildBuddyServicePrefix + "GetOidcTrustRules",
+		buildBuddyServicePrefix + "ListOidcTrustRules",
 		buildBuddyServicePrefix + "CreateOidcTrustRule",
 		buildBuddyServicePrefix + "UpdateOidcTrustRule",
 		buildBuddyServicePrefix + "DeleteOidcTrustRule",

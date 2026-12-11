@@ -3242,7 +3242,7 @@ func (s *BuildBuddyServer) SetIPRulesConfig(ctx context.Context, request *irpb.S
 	return rsp, err
 }
 
-func (s *BuildBuddyServer) GetOidcTrustRules(ctx context.Context, request *opb.GetTrustRulesRequest) (*opb.GetTrustRulesResponse, error) {
+func (s *BuildBuddyServer) ListOidcTrustRules(ctx context.Context, request *opb.ListTrustRulesRequest) (*opb.ListTrustRulesResponse, error) {
 	return nil, status.UnimplementedError("OIDC trust rules are not implemented")
 }
 

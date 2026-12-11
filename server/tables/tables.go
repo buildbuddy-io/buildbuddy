@@ -1047,12 +1047,12 @@ func (*IPRule) TableName() string {
 }
 
 // OIDCTrustRules let OIDC tokens from an issuer be exchanged for a short-lived
-// API key in the owning group, if the token's claims match the rule's
+// BuildBuddy credential, if the token's claims match the rule's
 // conditions.
 type OIDCTrustRule struct {
 	Model
 
-	RuleID string `gorm:"primaryKey"`
+	TrustRuleID string `gorm:"primaryKey"`
 	// Human-readable name for the rule.
 	Label   string
 	GroupID string `gorm:"index:oidc_trust_rule_group_id_index"`
@@ -1061,14 +1061,14 @@ type OIDCTrustRule struct {
 	IssuerURL string `gorm:"column:issuer_url"`
 	// Optional. Where to fetch the issuer's public keys. If empty, the keys are
 	// discovered from the issuer's /.well-known/openid-configuration.
-	JWKSURL string `gorm:"column:jwks_url;not null;default:''"`
+	JWKSURL string `gorm:"column:jwks_url;default:''"`
 	// The rule's conditions, as a JSON list of oidc.Condition protos.
 	Conditions string `gorm:"type:text"`
 	// Capabilities granted to API keys issued by this rule. Like with APIKeys, this
 	// is a bitmask of capability.Capability values.
-	Capabilities int32 `gorm:"not null;default:0"`
+	Capabilities int32 `gorm:"default:0"`
 	// The ID of the user who created this rule.
-	CreatedByUserID string `gorm:"not null;default:''"`
+	CreatedByUserID string `gorm:"default:''"`
 }
 
 func (*OIDCTrustRule) TableName() string {

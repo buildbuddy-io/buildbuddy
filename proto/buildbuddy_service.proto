@@ -314,8 +314,8 @@ service BuildBuddyService {
       returns (iprules.SetRulesConfigResponse);
 
   // OIDC trust rule API.
-  rpc GetOidcTrustRules(oidc.GetTrustRulesRequest)
-      returns (oidc.GetTrustRulesResponse);
+  rpc ListOidcTrustRules(oidc.ListTrustRulesRequest)
+      returns (oidc.ListTrustRulesResponse);
   rpc CreateOidcTrustRule(oidc.CreateTrustRuleRequest)
       returns (oidc.CreateTrustRuleResponse);
   rpc UpdateOidcTrustRule(oidc.UpdateTrustRuleRequest)
