@@ -43,6 +43,26 @@ build:ci --remote_cache=grpc://ci-cache
 	require.Equal(t, "build", args.GetCommand())
 }
 
+func TestForwardedPreservesExplicitBooleanValues(t *testing.T) {
+	setupWorkspace(t, "")
+	args, err := NewBazelArgsNoResolve([]string{
+		"--noblock_for_lock",
+		"build",
+		"--nostamp",
+		"--stamp=false",
+		"--verbose_failures=true",
+		"//:check",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"--noblock_for_lock",
+		"build",
+		"--stamp=false",
+		"--verbose_failures=true",
+		"//:check",
+	}, args.Forwarded())
+}
+
 func TestAppend_Config(t *testing.T) {
 	setupWorkspace(t, `
 build:ci --remote_cache=grpc://ci-cache

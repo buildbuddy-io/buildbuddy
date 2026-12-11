@@ -20,8 +20,11 @@ func Configure(args *arg.BazelArgs) (newArgs *arg.BazelArgs, scriptPath string, 
 	if existingScript != "" {
 		return args, "", nil
 	}
-	// Resolved args canonicalize --run=false to --norun.
-	if arg.ContainsExact(arg.GetBazelArgs(args.Resolved()), "--norun") {
+	runEnabled, err := args.GetBool("run", true)
+	if err != nil {
+		return nil, "", err
+	}
+	if !runEnabled {
 		return args, "", nil
 	}
 	script, err := os.CreateTemp("", "bb-run-*")

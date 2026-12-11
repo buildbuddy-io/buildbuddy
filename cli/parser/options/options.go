@@ -663,17 +663,6 @@ func (o *BoolOrEnumOption) AsBool() (bool, error) {
 func (o *BoolOrEnumOption) Normalized() Option {
 	normalizedOptionBase := *o.optionBase
 	normalizedOptionBase.UseName()
-	if v, err := o.AsBool(); err == nil {
-		if !v {
-			// This accounts for the case where the value is what makes the option
-			// evaluate to false.
-			normalizedOptionBase.SetNegative()
-		}
-		return &BoolOrEnumOption{
-			optionBase: &normalizedOptionBase,
-			Value:      nil,
-		}
-	}
 	return &BoolOrEnumOption{
 		optionBase: &normalizedOptionBase,
 		Value:      o.Value,
