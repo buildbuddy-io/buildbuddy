@@ -46,6 +46,8 @@ common --experimental_strict_repo_env
 common --repo_env=DOCKER_HOST
 common:linux --repo_env=PATH=/usr/bin:/bin
 common:macos --repo_env=PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin
+# Without SYSTEMROOT, Go's DNS lookups fail on Windows, so go_repository can't fetch modules.
+common:windows --repo_env=SYSTEMROOT
 
 # Disable https://github.com/aspect-build/tools_telemetry.
 common --repo_env=DO_NOT_TRACK=1
