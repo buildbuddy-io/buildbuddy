@@ -710,6 +710,7 @@ func ratchetV1DBIfNeeded(dbDir string, name string) error {
 	v1Opts := &pebblev1.Options{
 		FormatMajorVersion:       pebblev1.FormatFlushableIngest,
 		ErrorIfNotExists:         true,
+		MemTableSize:             64 << 20, // 64 MB
 		MaxOpenFiles:             *maxOpenFiles,
 		MaxConcurrentCompactions: func() int { return 18 },
 		EventListener: &pebblev1.EventListener{
@@ -728,14 +729,14 @@ func ratchetV1DBIfNeeded(dbDir string, name string) error {
 	}
 	v1DB, err := pebblev1.Open(dbDir, v1Opts)
 	if err != nil {
-		return fmt.Errorf("ratcheting legacy pebble v1 database from %s to %s: %w", v1Desc.FormatMajorVersion, pebblev1.FormatFlushableIngest, err)
+		return status.InternalErrorf("ratcheting legacy pebble v1 database from %s to %s: %w", v1Desc.FormatMajorVersion, pebblev1.FormatFlushableIngest, err)
 	}
 	if err := v1DB.Flush(); err != nil {
 		_ = v1DB.Close()
-		return fmt.Errorf("flushing legacy pebble v1 database after ratchet: %w", err)
+		return status.InternalErrorf("flushing legacy pebble v1 database after ratchet: %w", err)
 	}
 	if err := v1DB.Close(); err != nil {
-		return fmt.Errorf("closing legacy pebble v1 database after ratchet: %w", err)
+		return status.InternalErrorf("closing legacy pebble v1 database after ratchet: %w", err)
 	}
 	return nil
 }
@@ -759,10 +760,8 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 
 	mc := &pebble.MetricsCollector{}
 	pebbleOptions := defaultPebbleOptions(mc, opts)
-	if !pebbleOptions.ReadOnly {
-		if err := ratchetV1DBIfNeeded(opts.RootDirectory, opts.Name); err != nil {
-			return nil, err
-		}
+	if err := ratchetV1DBIfNeeded(opts.RootDirectory, opts.Name); err != nil {
+		return nil, err
 	}
 	if opts.BlockCacheSizeBytes > 0 {
 		var c *pebble.Cache
