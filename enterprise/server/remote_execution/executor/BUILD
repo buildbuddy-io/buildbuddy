@@ -9,6 +9,7 @@ go_library(
     deps = [
         "//enterprise/server/auth",
         "//enterprise/server/remote_execution/commandutil",
+        "//enterprise/server/remote_execution/execution_experiments",
         "//enterprise/server/remote_execution/executor_auth",
         "//enterprise/server/remote_execution/oom",
         "//enterprise/server/remote_execution/operation",

@@ -605,6 +605,91 @@ func TestExecuteTaskAndStreamResults_PostCompletionStats(t *testing.T) {
 	}
 }
 
+func TestExecuteTaskAndStreamResults_UsedInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		recordEnabled bool
+		cmdResult     *interfaces.CommandResult
+		// wantMask is the TreeMask that the executor should upload and report,
+		// or nil if it shouldn't report one.
+		wantMask *repb.TreeMask
+	}{
+		{
+			name:          "PathsRecorded",
+			recordEnabled: true,
+			cmdResult:     &interfaces.CommandResult{AccessedPaths: []string{"dir/b", "a", "dir/b"}},
+			wantMask:      &repb.TreeMask{IncludedPaths: []string{"a", "dir/b"}},
+		},
+		{
+			name:          "NoPathsAccessed",
+			recordEnabled: true,
+			cmdResult:     &interfaces.CommandResult{AccessedPaths: []string{}},
+			wantMask:      &repb.TreeMask{},
+		},
+		{
+			name:          "PathsNotRecorded",
+			recordEnabled: true,
+			cmdResult:     &interfaces.CommandResult{AccessedPaths: nil},
+			wantMask:      nil,
+		},
+		{
+			name:          "CommandFailed",
+			recordEnabled: true,
+			cmdResult:     &interfaces.CommandResult{ExitCode: 1, AccessedPaths: []string{"a"}},
+			wantMask:      nil,
+		},
+		{
+			name:          "RecordingDisabled",
+			recordEnabled: false,
+			cmdResult:     &interfaces.CommandResult{AccessedPaths: []string{"a"}},
+			wantMask:      nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "executor.record_used_inputs", tc.recordEnabled)
+			ctx := context.Background()
+			exec, env, execClient, mockServer, _ := getExecutor(t, rbetest.AlwaysReturn(tc.cmdResult))
+			task := getTask()
+			task.ExecutionTask.Experiments = []string{"remote_execution.publish_post_completion_stats"}
+			publisher, err := operation.Publish(ctx, execClient, task.ExecutionTask.ExecutionId)
+			require.NoError(t, err)
+
+			retry, err := exec.ExecuteTaskAndStreamResults(ctx, task, publisher)
+
+			require.NoError(t, err)
+			require.False(t, retry)
+			// The executor reports the digest of the mask in a second COMPLETED
+			// operation, which only has the PostCompletionStats.
+			var completedOps []*longrunningpb.Operation
+			require.Eventually(t, func() bool {
+				completedOps = nil
+				for _, op := range mockServer.getOperations() {
+					if operation.ExtractStage(op) == repb.ExecutionStage_COMPLETED {
+						completedOps = append(completedOps, op)
+					}
+				}
+				return len(completedOps) == 2
+			}, 5*time.Second, 10*time.Millisecond)
+			followUp, err := rexec.UnpackOperation(completedOps[1])
+			require.NoError(t, err)
+			stats := &espb.PostCompletionStats{}
+			ok, err := rexec.FindFirstAuxiliaryMetadata(followUp.ExecuteResponse.GetResult().GetExecutionMetadata(), stats)
+			require.NoError(t, err)
+			require.True(t, ok)
+			if tc.wantMask == nil {
+				require.Nil(t, stats.GetUsedInputsDigest())
+				return
+			}
+			require.NotNil(t, stats.GetUsedInputsDigest())
+			maskResource := digest.NewCASResourceName(stats.GetUsedInputsDigest(), "" /*=instanceName*/, repb.DigestFunction_SHA256)
+			mask := &repb.TreeMask{}
+			err = cachetools.GetBlobAsProto(ctx, env.GetByteStreamClient(), maskResource, mask)
+			require.NoError(t, err)
+			require.Empty(t, cmp.Diff(tc.wantMask, mask, protocmp.Transform()))
+		})
+	}
+}
+
 func TestExecuteTaskAndStreamResults_PublishFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
