@@ -6496,6 +6496,9 @@ func TestFirecrackerProviderDockerRunAsRoot(t *testing.T) {
 			require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
 			require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
 			require.Regexp(t, regexp.MustCompile(tc.wantUIDPattern), string(res.Stdout))
+			if tc.useGenericSnapshot {
+				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+			}
 		})
 	}
 }
