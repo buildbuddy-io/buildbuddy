@@ -356,7 +356,7 @@ image_load(
 image_push(
     name = "release_image",
     build_settings = {
-        "version": "//:version", 
+        "version": "//:version",
     },
     image = ":index",
     registry = "gcr.io",
