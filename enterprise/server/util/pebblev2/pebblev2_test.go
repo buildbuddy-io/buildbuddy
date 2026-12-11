@@ -1,7 +1,10 @@
 package pebblev2_test
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -234,4 +237,131 @@ func TestClockProMetrics(t *testing.T) {
 	pebblev2.UpdateBlockCacheMetrics(cacheName, later, s)
 	require.Equal(t, float64(s.StepsCold+5), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockStepsCount, handLabel("cold")))
 	require.Equal(t, float64(s.ColdEvictions+3), testmetrics.CounterValueForLabels(t, metrics.PebbleCachePebbleBlockCacheClockColdEvictionsCount, nameLabel))
+}
+
+func TestSSTIngest(t *testing.T) {
+	ctx := context.Background()
+	rootDir := testfs.MakeTempDir(t)
+	dbDir := filepath.Join(rootDir, "db")
+	db, err := pebblev2.Open(dbDir, "test", &pebblev2.Options{})
+	require.NoError(t, err)
+
+	// Pre-populate a key that will be overwritten by Ingest and one that stays.
+	require.NoError(t, db.Set([]byte("k1"), []byte("old-1"), pebblev2.Sync))
+	require.NoError(t, db.Set([]byte("keep"), []byte("stay"), pebblev2.Sync))
+
+	sstPath := filepath.Join(rootDir, "batch.sst")
+	w, err := db.NewSSTWriter(sstPath)
+	require.NoError(t, err)
+	defer w.Abort()
+
+	require.Equal(t, sstPath, w.Path())
+	require.Equal(t, 0, w.Count())
+
+	require.NoError(t, w.Set([]byte("k1"), []byte("new-1")))
+	require.NoError(t, w.Set([]byte("k2"), []byte("val-2")))
+	require.NoError(t, w.Set([]byte("k3"), []byte("")))
+	require.Equal(t, 3, w.Count())
+	require.NoError(t, w.Close())
+
+	// Abort after Close must be a no-op and keep the finalized SST intact.
+	w.Abort()
+	_, err = os.Stat(sstPath)
+	require.NoError(t, err)
+
+	require.NoError(t, db.Ingest(ctx, []string{sstPath}))
+
+	// Pebble consumes and removes the ingested SST file on success.
+	_, err = os.Stat(sstPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	requireValue(t, db, "k1", "new-1")
+	requireValue(t, db, "k2", "val-2")
+	requireValue(t, db, "k3", "")
+	requireValue(t, db, "keep", "stay")
+
+	// Verify durability across DB reopen.
+	require.NoError(t, db.Close())
+	db, err = pebblev2.Open(dbDir, "test", &pebblev2.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+
+	requireValue(t, db, "k1", "new-1")
+	requireValue(t, db, "k2", "val-2")
+	requireValue(t, db, "k3", "")
+	requireValue(t, db, "keep", "stay")
+}
+
+func TestSSTIngestMultipleDisjointFiles(t *testing.T) {
+	ctx := context.Background()
+	rootDir := testfs.MakeTempDir(t)
+	db, err := pebblev2.Open(filepath.Join(rootDir, "db"), "test", &pebblev2.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+
+	atimePath := filepath.Join(rootDir, "atime.sst")
+	aw, err := db.NewSSTWriter(atimePath)
+	require.NoError(t, err)
+	defer aw.Abort()
+	require.NoError(t, aw.Set([]byte("\x01atidx/default/0001/c2n1-a"), nil))
+	require.NoError(t, aw.Set([]byte("\x01atidx/default/0002/c2n1-b"), nil))
+	require.NoError(t, aw.Close())
+
+	dataPath := filepath.Join(rootDir, "data.sst")
+	dw, err := db.NewSSTWriter(dataPath)
+	require.NoError(t, err)
+	defer dw.Abort()
+	require.NoError(t, dw.Set([]byte("c2n1-a"), []byte("va")))
+	require.NoError(t, dw.Set([]byte("c2n1-b"), []byte("vb")))
+	require.NoError(t, dw.Close())
+
+	require.NoError(t, db.Ingest(ctx, []string{atimePath, dataPath}))
+
+	requireValue(t, db, "\x01atidx/default/0001/c2n1-a", "")
+	requireValue(t, db, "\x01atidx/default/0002/c2n1-b", "")
+	requireValue(t, db, "c2n1-a", "va")
+	requireValue(t, db, "c2n1-b", "vb")
+}
+
+func TestSSTWriterAbortAndErrors(t *testing.T) {
+	ctx := context.Background()
+	rootDir := testfs.MakeTempDir(t)
+	db, err := pebblev2.Open(filepath.Join(rootDir, "db"), "test", &pebblev2.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+
+	// Abort before Close removes the partial SST file.
+	abortPath := filepath.Join(rootDir, "abort.sst")
+	w, err := db.NewSSTWriter(abortPath)
+	require.NoError(t, err)
+	require.NoError(t, w.Set([]byte("a"), []byte("1")))
+	w.Abort()
+	_, err = os.Stat(abortPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// Out-of-order keys fail Set and Abort cleans up.
+	unorderedPath := filepath.Join(rootDir, "unordered.sst")
+	uw, err := db.NewSSTWriter(unorderedPath)
+	require.NoError(t, err)
+	require.NoError(t, uw.Set([]byte("b"), []byte("2")))
+	require.Error(t, uw.Set([]byte("a"), []byte("1")))
+	uw.Abort()
+	_, err = os.Stat(unorderedPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// Overlapping SST files are rejected by Ingest.
+	p1 := filepath.Join(rootDir, "overlap1.sst")
+	w1, err := db.NewSSTWriter(p1)
+	require.NoError(t, err)
+	require.NoError(t, w1.Set([]byte("a"), []byte("1")))
+	require.NoError(t, w1.Set([]byte("c"), []byte("3")))
+	require.NoError(t, w1.Close())
+
+	p2 := filepath.Join(rootDir, "overlap2.sst")
+	w2, err := db.NewSSTWriter(p2)
+	require.NoError(t, err)
+	require.NoError(t, w2.Set([]byte("b"), []byte("2")))
+	require.NoError(t, w2.Close())
+
+	require.Error(t, db.Ingest(ctx, []string{p1, p2}))
 }
