@@ -231,7 +231,7 @@ func TestPrepareRunnerForNextInvocationRejectsInvalidBazelStartupOptions(t *test
 
 	ws.prepareRunnerForNextInvocation(t.Context(), rootDir)
 	require.Contains(t, output.String(), "read Bazel startup options")
-	require.FileExists(t, filepath.Join(rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE"))
+	require.FileExists(t, filepath.Join(rootDir, doNotRecycleMarkerFile))
 }
 
 func TestGitMaintenanceOnlyTouchesRunnerPacks(t *testing.T) {
@@ -241,6 +241,7 @@ func TestGitMaintenanceOnlyTouchesRunnerPacks(t *testing.T) {
 	ws, repoDir := newGitMaintenanceTestWorkspace(t)
 	testshell.Run(t, repoDir, "git config --unset gc.auto")
 	packDir := filepath.Join(repoDir, ".git", "objects", "pack")
+	recycleMarker := filepath.Join(ws.rootDir, doNotRecycleMarkerFile)
 	t.Run("redirected pack directory", func(t *testing.T) {
 		sharedPackDir := filepath.Join(ws.rootDir, "shared-packs")
 		require.NoError(t, os.Rename(packDir, sharedPackDir))
@@ -250,7 +251,7 @@ func TestGitMaintenanceOnlyTouchesRunnerPacks(t *testing.T) {
 		})
 		require.NoError(t, os.Symlink(sharedPackDir, packDir))
 
-		require.NoError(t, ws.runGitMaintenance(t.Context()))
+		require.NoError(t, ws.runGitMaintenance(t.Context(), recycleMarker))
 		requireGitPackCount(t, repoDir, 2)
 	})
 
@@ -262,7 +263,7 @@ func TestGitMaintenanceOnlyTouchesRunnerPacks(t *testing.T) {
 		ws.log.log.writer = &output
 		t.Cleanup(func() { ws.log.log.writer = io.Discard })
 
-		require.NoError(t, ws.runGitMaintenance(t.Context()))
+		require.NoError(t, ws.runGitMaintenance(t.Context(), recycleMarker))
 		require.Contains(t, output.String(), "Git directories are redirected")
 		requireGitPackCount(t, repoDir, 2)
 	})
@@ -273,16 +274,36 @@ func TestGitMaintenanceOnlyTouchesRunnerPacks(t *testing.T) {
 	require.NoError(t, os.Symlink(ws.rootDir, alias))
 	ws.rootDir = alias
 	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(alias, repoDirName, ".git", "objects"))
-	require.NoError(t, ws.runGitMaintenance(t.Context()))
+	require.NoError(t, ws.runGitMaintenance(t.Context(), recycleMarker))
 	requireGitPackCount(t, repoDir, 1)
 }
 
 func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
 	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	recycleMarker := filepath.Join(ws.rootDir, doNotRecycleMarkerFile)
 	testshell.Run(t, repoDir, "git gc --auto && git config gc.autoDetach true")
 	requireGitPackCount(t, repoDir, 2)
 
-	require.NoError(t, ws.runGitMaintenance(t.Context()))
+	t.Run("preserve an existing do-not-recycle marker", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(recycleMarker, nil, 0644))
+		t.Cleanup(func() { require.NoError(t, os.Remove(recycleMarker)) })
+		require.NoError(t, ws.runGitMaintenance(t.Context(), recycleMarker))
+		require.FileExists(t, recycleMarker)
+		requireGitPackCount(t, repoDir, 2)
+	})
+	t.Run("keep the marker if Git fails", func(t *testing.T) {
+		testshell.Run(t, repoDir, "git config gc.pruneExpire not-a-date")
+		t.Cleanup(func() {
+			testshell.Run(t, repoDir, "git config --unset gc.pruneExpire")
+			require.NoError(t, os.Remove(recycleMarker))
+		})
+		require.ErrorContains(t, ws.runGitMaintenance(t.Context(), recycleMarker), "git gc failed")
+		require.FileExists(t, recycleMarker)
+		requireGitPackCount(t, repoDir, 2)
+	})
+
+	require.NoError(t, ws.runGitMaintenance(t.Context(), recycleMarker))
+	require.NoFileExists(t, recycleMarker)
 	requireGitPackCount(t, repoDir, 1)
 	require.Equal(t, "0", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.auto")))
 	require.Equal(t, "true", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.autoDetach")))

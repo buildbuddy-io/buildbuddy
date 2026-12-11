@@ -156,6 +156,9 @@ const (
 	// run cleanup-related bazel commands that shouldn't cause Bazel server restarts.
 	lastStartupOptionsFile = ".BUILDBUDDY_LAST_STARTUP_OPTIONS"
 
+	// The executor checks this file in the task workspace before recycling.
+	doNotRecycleMarkerFile = ".BUILDBUDDY_DO_NOT_RECYCLE"
+
 	// Keep in sync with ci_runner_util.FreeTierTimeoutReason.
 	freeTierTimeoutReason = "free_tier_limit"
 )
@@ -918,18 +921,18 @@ func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWor
 
 	// After the invocation is complete, ensure that the bazel lock is not
 	// still held. If it is, avoid recycling.
+	recycleMarker := filepath.Join(taskWorkspaceDir, doNotRecycleMarkerFile)
 	lockErr := ws.checkBazelWorkspaceLock(ctx)
 	if lockErr != nil {
 		log.Printf("WARNING: command 'bazel --noblock_for_lock info workspace' failed: %s", lockErr)
 		log.Printf("WARNING: bazel workspace lock check failed. Runner will not be recycled")
-		marker := filepath.Join(taskWorkspaceDir, ".BUILDBUDDY_DO_NOT_RECYCLE")
-		if err := os.WriteFile(marker, nil, 0644); err != nil {
-			log.Printf("ERROR: failed to create %s: %s", marker, err)
+		if err := os.WriteFile(recycleMarker, nil, 0644); err != nil {
+			log.Printf("ERROR: failed to create %s: %s", recycleMarker, err)
 		}
 	}
 
 	// Try Git cleanup, then print diagnostics if disk usage is still high.
-	if err := ws.reclaimDiskSpace(ctx, lockErr == nil); err != nil {
+	if err := ws.reclaimDiskSpace(ctx, recycleMarker, lockErr == nil); err != nil {
 		log.Printf("WARNING: failed to reclaim disk space: %s", err)
 	}
 }
@@ -3244,9 +3247,9 @@ func cacheStartupOptions(bazelCmd []string, rootDir string) error {
 }
 
 // Attempts to free up disk space.
-func (ws *workspace) reclaimDiskSpace(ctx context.Context, recycle bool) error {
+func (ws *workspace) reclaimDiskSpace(ctx context.Context, recycleMarker string, recycle bool) error {
 	if recycle {
-		if err := ws.runGitMaintenance(ctx); err != nil {
+		if err := ws.runGitMaintenance(ctx, recycleMarker); err != nil {
 			ws.log.Printf("WARNING: git maintenance failed: %s", err)
 		}
 	}
@@ -3320,7 +3323,7 @@ func (ws *workspace) getLastUsedStartupOptions() ([]string, error) {
 	return startupOptions, nil
 }
 
-func (ws *workspace) runGitMaintenance(ctx context.Context) error {
+func (ws *workspace) runGitMaintenance(ctx context.Context, recycleMarker string) error {
 	// TODO: switch to git maintenance once it's more widely available.
 	// Setup can fail before the runner enters its own checkout.
 	checkoutDir := filepath.Join(ws.rootDir, repoDirName)
@@ -3366,14 +3369,44 @@ func (ws *workspace) runGitMaintenance(ctx context.Context) error {
 			return nil
 		}
 	}
+	// Budget for a full repack: auto-GC can write replacement packs before
+	// removing the old ones.
+	objectDir := filepath.Join(".git", "objects")
+	packDisk, err := disk.GetDirUsage(filepath.Join(objectDir, "pack"))
+	if err != nil {
+		return fmt.Errorf("get git pack disk usage: %w", err)
+	}
+	objectBytes, err := disk.DirSize(objectDir)
+	if err != nil {
+		return fmt.Errorf("size git object store: %w", err)
+	}
+	if packDisk.AvailBytes <= uint64(objectBytes) {
+		ws.log.Println("Skipping git maintenance: not enough free disk space to repack")
+		return nil
+	}
 	initialUsage, err := diskUsage()
 	if err != nil {
 		return fmt.Errorf("get disk usage: %s", err)
 	}
+	// The estimate above is not a reservation. Set the marker before Git
+	// writes anything, so a failed repack does not leave a full runner to reuse.
+	markerFile, err := os.OpenFile(recycleMarker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if os.IsExist(err) {
+		return nil // The action already opted out of recycling.
+	}
+	if err != nil {
+		return fmt.Errorf("create recycle marker: %w", err)
+	}
+	if err := markerFile.Close(); err != nil {
+		return fmt.Errorf("close recycle marker: %w", err)
+	}
 	// 6700 is Git's built-in loose-object threshold for gc.auto. A value of
 	// 0 disables the pack-count trigger too, so override it only for cleanup.
 	if _, err := git(ctx, ws.log, "-c", "gc.auto=6700", "-c", "gc.autoDetach=false", "gc", "--auto"); err != nil {
-		return fmt.Errorf("git gc: %w", err)
+		return fmt.Errorf("git gc failed; runner will not be recycled: %w", err)
+	}
+	if err := os.Remove(recycleMarker); err != nil {
+		return fmt.Errorf("remove recycle marker: %w", err)
 	}
 	postCleanupUsage, err := diskUsage()
 	if err != nil {
