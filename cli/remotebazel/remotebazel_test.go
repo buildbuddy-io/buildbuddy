@@ -17,6 +17,8 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/cli/parser"
 	"github.com/buildbuddy-io/buildbuddy/cli/parser/test_data"
 	"github.com/buildbuddy-io/buildbuddy/cli/storage"
+	"github.com/buildbuddy-io/buildbuddy/cli/workspace"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgit"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testshell"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lockingbuffer"
@@ -918,7 +920,7 @@ func resetRepoRootPathForTest(t *testing.T) {
 func TestParseArgs(t *testing.T) {
 	t.Setenv("BUILDBUDDY_API_KEY", "test-api-key")
 
-	bazelArgs, execArgs, err := parseArgs([]string{
+	bazelArgs, execArgs, _, err := parseArgs([]string{
 		"--output_base", "/tmp/output_base",
 		"test",
 		"-c", "opt",
@@ -957,7 +959,7 @@ func TestParseArgs_RunAddsRemoteArgsBeforeExecutableArgs(t *testing.T) {
 	*runRemotely = false
 	t.Cleanup(func() { *runRemotely = originalRunRemotely })
 
-	bazelArgs, execArgs, err := parseArgs([]string{
+	bazelArgs, execArgs, _, err := parseArgs([]string{
 		"run",
 		"--noremote_upload_local_results",
 		"--remote_build_event_upload=minimal",
@@ -998,6 +1000,63 @@ func TestParseArgs_RunAddsRemoteArgsBeforeExecutableArgs(t *testing.T) {
 		quoteRemoteBazelArgs(bazelArgs),
 		`--script_path="$BUILDBUDDY_CI_RUNNER_ROOT_DIR"/bazel-run-scripts/run.sh`,
 	)
+}
+
+func TestBazelCursesDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bazelrc string
+		args    []string
+		want    bool
+	}{
+		{
+			name: "unset",
+			args: []string{"test", "//foo"},
+			want: false,
+		},
+		{
+			name: "command line",
+			args: []string{"test", "--curses=no", "//foo"},
+			want: true,
+		},
+		{
+			name:    "bazelrc",
+			bazelrc: "common --curses=no",
+			args:    []string{"test", "//foo"},
+			want:    true,
+		},
+		{
+			name:    "bazelrc config",
+			bazelrc: "build:ci --curses=no",
+			args:    []string{"test", "--config=ci", "//foo"},
+			want:    true,
+		},
+		{
+			name:    "command line overrides bazelrc",
+			bazelrc: "common --curses=no",
+			args:    []string{"test", "--curses=yes", "//foo"},
+			want:    false,
+		},
+		{
+			// Configs that are only defined on the remote runner can't be
+			// expanded locally, so --curses is treated as not set.
+			name: "config only defined on the runner",
+			args: []string{"test", "--config=buildbuddy_remote_cache", "--curses=no", "//foo"},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", testfs.MakeTempDir(t))
+			ws := testfs.MakeTempDir(t)
+			testfs.WriteAllFileContents(t, ws, map[string]string{
+				"MODULE.bazel": "",
+				".bazelrc":     tc.bazelrc,
+			})
+			workspace.SetForTest(t, ws)
+
+			require.Equal(t, tc.want, bazelCursesDisabled(tc.args))
+		})
+	}
 }
 
 func TestEnvForLocalRun(t *testing.T) {

@@ -147,6 +147,8 @@ type RunOpts struct {
 	RunOutputLocally bool
 	// If RunOutputLocally=true, execution arguments for running the target locally.
 	ExecArgs []string
+	// Whether the remote bazel command runs with --curses=no.
+	CursesDisabled bool
 
 	// RelativeWorkspaceDir is the Bazel workspace directory relative to the Git repository root (applies to both the remote runner and the local machine).
 	// This is a relative path so that the remote runner can navigate to it, despite having a different absolute filesystem path.
@@ -156,6 +158,13 @@ type RunOpts struct {
 	// AbsLocalWorkingDirectory is the absolute path from which the user invoked the CLI on the local machine.
 	// This can be different from AbsWorkspaceDir if the CLI was invoked from a subdirectory.
 	AbsLocalWorkingDirectory string
+}
+
+// bazelArgOptions are settings that parseArgs reads from the user's bazel
+// args.
+type bazelArgOptions struct {
+	// Whether the bazel command runs with --curses=no.
+	CursesDisabled bool
 }
 
 type gitRemote struct {
@@ -1229,6 +1238,14 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 	for _, filter := range *gitFetchFilters {
 		req.RunnerFlags = append(req.RunnerFlags, "--git_fetch_filters="+filter)
 	}
+	if opts.CursesDisabled {
+		// If the nested build uses --curses=no, pass the flag to the runner as well.
+		// It will ensure the server finalizes each log line for the runner immediately, matching
+		// the behavior of the inner build.
+		req.RunnerFlags = append(req.RunnerFlags,
+			"--extra_runner_options=--curses=no",
+		)
+	}
 
 	req.GetRepoState().Patch = append(req.GetRepoState().Patch, repoConfig.Patches...)
 
@@ -1568,6 +1585,7 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 	fetchOutputs := false
 	runOutputLocally := false
 	var localExecArgs []string
+	cursesDisabled := false
 	if *script != "" {
 		cmd = *script
 
@@ -1575,10 +1593,11 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 		apiKey = arg.Get(commandLineArgs, "remote_header=x-buildbuddy-api-key")
 	} else {
 		// If no script passed in, parse the bazel command to run from the command line.
-		bazelArgs, execArgs, err := parseArgs(commandLineArgs)
+		bazelArgs, execArgs, bazelOpts, err := parseArgs(commandLineArgs)
 		if err != nil {
 			return 1, status.WrapError(err, "parse args")
 		}
+		cursesDisabled = bazelOpts.CursesDisabled
 
 		// Read API key from command line if it is set.
 		apiKey = arg.Get(bazelArgs, "remote_header=x-buildbuddy-api-key")
@@ -1619,6 +1638,7 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 		Command:                  cmd,
 		RunOutputLocally:         runOutputLocally,
 		ExecArgs:                 localExecArgs,
+		CursesDisabled:           cursesDisabled,
 		RelativeWorkspaceDir:     workingDirectory,
 		FetchOutputs:             fetchOutputs,
 		AbsLocalWorkspaceDir:     filepath.Dir(wsFilePath),
@@ -1630,13 +1650,20 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 	return exitCode, err
 }
 
-func parseArgs(commandLineArgs []string) ([]string, []string, error) {
+// parseArgs returns the bazel and executable args to run on the remote runner,
+// and settings read from the user's bazel args.
+func parseArgs(commandLineArgs []string) ([]string, []string, bazelArgOptions, error) {
 	bazelArgs, execArgs := arg.SplitExecutableArgs(commandLineArgs)
 
 	var err error
 	bazelArgs, err = parser.CanonicalizeArgs(bazelArgs)
 	if err != nil {
-		return nil, nil, fmt.Errorf("canonicalize bazel args: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("canonicalize bazel args: %w", err)
+	}
+	// Read the user's args before adding configs that are only defined on the
+	// remote runner, which would fail to expand locally.
+	opts := bazelArgOptions{
+		CursesDisabled: bazelCursesDisabled(bazelArgs),
 	}
 
 	// Because Remote Bazel just forwards the command to a remote runner, it
@@ -1645,16 +1672,16 @@ func parseArgs(commandLineArgs []string) ([]string, []string, error) {
 	// are only defined on the remote runners.)
 	bazelArgsStruct, err := arg.NewBazelArgsNoResolve(bazelArgs)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse bazel args: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("parse bazel args: %w", err)
 	}
 	// Ensure all bazel remote runs use the remote cache.
 	// The goal is to keep remote workloads close to our servers, so use the same
 	// app backend as the remote runner.
 	if _, err := bazelArgsStruct.Pop("bes_backend"); err != nil {
-		return nil, nil, fmt.Errorf("remove BES backend: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("remove BES backend: %w", err)
 	}
 	if _, err := bazelArgsStruct.Pop("remote_cache"); err != nil {
-		return nil, nil, fmt.Errorf("remove remote cache: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("remove remote cache: %w", err)
 	}
 	extraArgs := []string{
 		"--config=buildbuddy_bes_backend",
@@ -1678,18 +1705,39 @@ func parseArgs(commandLineArgs []string) ([]string, []string, error) {
 	}
 	for _, extraArg := range extraArgs {
 		if err := bazelArgsStruct.Prepend(extraArg); err != nil {
-			return nil, nil, fmt.Errorf("add remote bazel arg: %w", err)
+			return nil, nil, bazelArgOptions{}, fmt.Errorf("add remote bazel arg: %w", err)
 		}
 	}
 	// These flags are required for fetching or locally running outputs, so append
 	// them after user flags and config expansions to ensure they take precedence.
 	for _, requiredArg := range requiredArgs {
 		if err := bazelArgsStruct.Append(requiredArg); err != nil {
-			return nil, nil, fmt.Errorf("add required remote bazel arg: %w", err)
+			return nil, nil, bazelArgOptions{}, fmt.Errorf("add required remote bazel arg: %w", err)
 		}
 	}
 
-	return bazelArgsStruct.Forwarded(), execArgs, nil
+	return bazelArgsStruct.Forwarded(), execArgs, opts, nil
+}
+
+// bazelCursesDisabled returns whether bazel runs the command in args with
+// --curses=no, after applying the local rc files.
+func bazelCursesDisabled(args []string) bool {
+	parsedArgs, err := parser.ParseArgs(args)
+	if err != nil {
+		log.Debugf("Could not parse args to read --curses: %s", err)
+		return false
+	}
+	resolvedArgs, err := parser.ResolveArgs(parsedArgs)
+	if err != nil {
+		log.Debugf("Could not read rc files to read --curses: %s", err)
+		return false
+	}
+	curses, err := parser.GetBazelCommandOptionVal(resolvedArgs, "curses")
+	if err != nil {
+		log.Debugf("Could not read --curses: %s", err)
+		return false
+	}
+	return curses == "no"
 }
 
 // quoteRemoteBazelArgs quotes Bazel args for the remote shell so that the command will be correctly parsed by the shell
