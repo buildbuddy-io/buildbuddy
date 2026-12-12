@@ -1426,7 +1426,7 @@ func (c *FirecrackerContainer) genericSnapshotKey() (*fcpb.SnapshotKey, error) {
 		return nil, err
 	}
 	configurationHash := hash.Strings(
-		"generic-v2",
+		"generic-v1",
 		configurationDigest.GetHash(),
 		c.executorConfig.InitrdVersion,
 		c.marshalledDNSOverrides,
