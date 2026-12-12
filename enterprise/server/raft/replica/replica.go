@@ -95,8 +95,13 @@ type IStore interface {
 type Replica struct {
 	leaser pebble.Leaser
 
-	rangeID   uint64
-	replicaID uint64
+	rangeID     uint64
+	replicaID   uint64
+	replicaName string
+	// Immutable prefixes capped at len so append(prefix, key...) never mutates
+	// their backing arrays.
+	dataPrefix  []byte
+	localPrefix []byte
 	// The ID of the node where this replica resided.
 	NHID string
 
@@ -184,15 +189,15 @@ func (sm *Replica) batchContainsKey(wb pebble.Batch, key []byte) ([]byte, bool) 
 }
 
 func (sm *Replica) replicaPrefix() []byte {
-	return LocalKeyPrefix(sm.rangeID, sm.replicaID)
+	return sm.localPrefix
 }
 
 func (sm *Replica) dataKeyPrefix() []byte {
-	return keys.ReplicaDataPrefix(sm.rangeID, sm.replicaID)
+	return sm.dataPrefix
 }
 
 func (sm *Replica) replicaDataKey(logicalKey []byte) []byte {
-	return keys.ReplicaDataKey(sm.rangeID, sm.replicaID, logicalKey)
+	return append(sm.dataPrefix, logicalKey...)
 }
 
 func (sm *Replica) storageKey(key []byte) []byte {
@@ -251,7 +256,7 @@ func (sm *Replica) QPS() (read, raftPropose int64) {
 }
 
 func (sm *Replica) name() string {
-	return getName(sm.rangeID, sm.replicaID)
+	return sm.replicaName
 }
 
 func rdString(rd *rfpb.RangeDescriptor) string {
@@ -2850,9 +2855,15 @@ func (sm *Replica) Close() error {
 // New creates a new Replica, an on-disk state machine.
 func New(leaser pebble.Leaser, rangeID, replicaID uint64, store IStore, broadcast chan<- events.Event) *Replica {
 	bgCtx, bgCancelFn := context.WithCancel(context.Background())
+	dataPrefix := slices.Clip(keys.ReplicaDataPrefix(rangeID, replicaID))
+	localPrefix := slices.Clip(LocalKeyPrefix(rangeID, replicaID))
+	replicaName := string(dataPrefix[:len(dataPrefix)-1])
 	repl := &Replica{
 		rangeID:                   rangeID,
 		replicaID:                 replicaID,
+		replicaName:               replicaName,
+		dataPrefix:                dataPrefix,
+		localPrefix:               localPrefix,
 		NHID:                      store.NHID(),
 		store:                     store,
 		leaser:                    leaser,
@@ -2868,10 +2879,6 @@ func New(leaser pebble.Leaser, rangeID, replicaID uint64, store IStore, broadcas
 	}
 	repl.log = log.NamedSubLogger(repl.name())
 	return repl
-}
-
-func getName(rangeID, replicaID uint64) string {
-	return fmt.Sprintf("c%dn%d", rangeID, replicaID)
 }
 
 func LocalKeyPrefix(rangeID, replicaID uint64) []byte {
