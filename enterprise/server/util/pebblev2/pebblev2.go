@@ -531,6 +531,10 @@ func (idb *instrumentedDB) NewSSTWriter(path string) (*SSTWriter, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Use level-0 writer options, which inherit the DB's compression, bloom
+	// filter, block size, and table format. If per-level compression is ever
+	// configured differently for the bottom level, target len(opts.Levels)-1
+	// for disjoint SSTs that ingest directly into L6.
 	writerOpts := idb.opts.MakeWriterOptions(0, idb.db.FormatMajorVersion().MaxTableFormat())
 	return &SSTWriter{
 		w:    sstable.NewWriter(objstorageprovider.NewFileWritable(f), writerOpts),
