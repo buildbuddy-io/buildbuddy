@@ -34,6 +34,7 @@ go_library(
         "//server/util/log",
         "//server/util/lru",
         "//server/util/peerset",
+        "//server/util/shardedlru",
         "//server/util/status",
         "//server/util/tracing",
         "@com_github_prometheus_client_golang//prometheus",

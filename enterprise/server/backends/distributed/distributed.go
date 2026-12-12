@@ -39,6 +39,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/peerset"
+	"github.com/buildbuddy-io/buildbuddy/server/util/shardedlru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/tracing"
 	"github.com/prometheus/client_golang/prometheus"
@@ -72,6 +73,7 @@ var (
 
 	lookasideCacheSizeBytes  = flag.Int64("cache.distributed_cache.lookaside_cache_size_bytes", 1_000_000_000, "Maximum size in bytes of the in-memory lookaside cache, which avoids disk lookups for frequently accessed small objects. Set to 0 to disable.")
 	lookasideCacheTTL        = flag.Duration("cache.distributed_cache.lookaside_cache_ttl", 1*time.Minute, "The maximum TTL of items served from the lookaside cache. When this flag is set to a duration >0, items will only be served from the lookaside cache if they were added less than this long ago. If it is set to a duration <=0, no TTL check will occur before serving items from the lookaside cache. This value should be << atime_update_threshold when used in the authoritative cache.")
+	lookasideCacheShards     = flag.Int("cache.distributed_cache.lookaside_cache_shards", 1, "Number of independently locked shards the lookaside cache is split into. Each shard gets an equal share of the size. 1 uses a single lock.")
 	maxLookasideEntryBytes   = flag.Int64("cache.distributed_cache.max_lookaside_entry_bytes", 10_000, "The biggest allowed entry size in the lookaside cache.")
 	maxHintedHandoffsPerPeer = flag.Int64("cache.distributed_cache.max_hinted_handoffs_per_peer", 100_000, "The maximum number of hinted handoffs to keep in memory. Each hinted handoff is a digest (~64 bytes), prefix, and peer (40 bytes). So keeping around 100000 of these means an extra 10MB per peer.")
 )
@@ -87,6 +89,7 @@ type Options struct {
 	ReplicationFactor            int
 	ClusterSize                  int
 	LookasideCacheSizeBytes      int64
+	LookasideCacheShards         int // 0 means 1.
 	EnableLocalWrites            bool
 	EnableLocalCompressionLookup bool
 	ReadThroughLocalCache        bool
@@ -108,13 +111,21 @@ func (o *hintedHandoffOrder) String() string {
 		o.r.GetDigest().GetHash(), o.r.GetCacheType(), o.r.GetInstanceName())
 }
 
+// Satisfied by both lru.LRU and shardedlru.LRU.
+type lookasideLRU interface {
+	Add(key string, value lookasideCacheEntry) bool
+	Get(key string) (lookasideCacheEntry, bool)
+	Contains(key string) bool
+	Remove(key string) bool
+}
+
 // TODO(go/b/6456): use memory cache instead of LRU for lookaside cache
 type Cache struct {
 	authenticator            interfaces.Authenticator
 	env                      environment.Env
 	local                    interfaces.Cache
 	log                      log.Logger
-	lookaside                lru.LRU[lookasideCacheEntry]
+	lookaside                lookasideLRU
 	lookasideRightsizeConfig atomic.Pointer[lookasideRightsizeConfig]
 	peerZones                map[string]string
 	hintedHandoffsMu         *sync.RWMutex
@@ -139,6 +150,9 @@ func Register(env *real_environment.RealEnv) error {
 	if env.GetCache() == nil {
 		return status.FailedPreconditionErrorf("Distributed Cache requires a base cache but one was not configured: please also enable a base cache")
 	}
+	if *lookasideCacheShards <= 0 {
+		return status.InvalidArgumentErrorf("cache.distributed_cache.lookaside_cache_shards must be positive, got %d", *lookasideCacheShards)
+	}
 	options := Options{
 		ListenAddr:                   *listenAddr,
 		GroupName:                    *groupName,
@@ -149,6 +163,7 @@ func Register(env *real_environment.RealEnv) error {
 		EnableLocalWrites:            *enableLocalWrites,
 		EnableLocalCompressionLookup: *enableLocalCompressionLookup,
 		LookasideCacheSizeBytes:      *lookasideCacheSizeBytes,
+		LookasideCacheShards:         *lookasideCacheShards,
 		ReadThroughLocalCache:        *readThroughLocalCache,
 	}
 	if *enableKubernetesDiscovery {
@@ -245,7 +260,7 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 	dc.lookasideRightsizeConfig.Store(&lookasideRightsizeConfig{enabled: true, ratio: defaultRightsizeLookasideRatio})
 
 	if opts.LookasideCacheSizeBytes > 0 {
-		l, err := lru.New[lookasideCacheEntry](&lru.Config[lookasideCacheEntry]{
+		cfg := &lru.Config[lookasideCacheEntry]{
 			Name:    "distributed_lookaside_cache",
 			MaxSize: opts.LookasideCacheSizeBytes,
 			OnEvict: func(key string, v lookasideCacheEntry, reason lru.EvictionReason) {
@@ -258,17 +273,24 @@ func NewDistributedCache(env environment.Env, c interfaces.Cache, opts Options, 
 			},
 			ThreadSafe: true,
 			TTL:        *lookasideCacheTTL,
-		})
+		}
+		// With one shard, use a plain LRU so the default path skips the
+		// sharding overhead (key hashing and an extra indirection).
+		var err error
+		if opts.LookasideCacheShards == 0 || opts.LookasideCacheShards == 1 {
+			dc.lookaside, err = lru.New(cfg)
+		} else {
+			dc.lookaside, err = shardedlru.New(opts.LookasideCacheShards, cfg)
+		}
 		if err != nil {
 			return nil, err
 		}
-		dc.lookaside = l
 
 		lookasideCacheTTLString := "INF"
 		if *lookasideCacheTTL > 0 {
 			lookasideCacheTTLString = lookasideCacheTTL.String()
 		}
-		dc.log.Infof("Initialized lookaside cache (Size %d, ttl=%s)", opts.LookasideCacheSizeBytes, lookasideCacheTTLString)
+		dc.log.Infof("Initialized lookaside cache (Size %d, shards=%d, ttl=%s)", opts.LookasideCacheSizeBytes, opts.LookasideCacheShards, lookasideCacheTTLString)
 	}
 
 	if zone := resources.GetZone(); zone != "" {
