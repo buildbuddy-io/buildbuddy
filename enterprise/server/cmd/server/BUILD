@@ -2,9 +2,10 @@ load("@io_bazel_rules_docker//container:container.bzl", "container_image")
 load("@io_bazel_rules_docker//go:image.bzl", "go_image")
 load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library")
 load("@rules_distroless//distroless:defs.bzl", "flatten")
-load("@rules_img//img:image.bzl", "image_manifest")
+load("@rules_img//img:image.bzl", "image_index", "image_manifest")
 load("@rules_img//img:layer.bzl", "image_layer", "layer_from_tar")
 load("@rules_img//img:load.bzl", "image_load")
+load("@rules_img//img:push.bzl", "image_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//images:common.bzl", "APP_PACKAGE_ROOT")
 load("//rules:utils.bzl", "runfiles_directory")
@@ -324,6 +325,17 @@ image_manifest(
     tags = ["manual"],
 )
 
+image_index(
+    name = "index",
+    manifests = [":image_manifest"],
+    platforms = [
+        "//platforms:linux_x86_64",
+        "//platforms:linux_arm64",
+    ],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
 image_load(
     name = "image",
     # Explicitly use containerd for clarity. The container will be accessible
@@ -340,4 +352,31 @@ image_load(
     repository = "enterprise/app",
     tag = "latest",
     tags = ["manual"],
+)
+
+image_push(
+    name = "release_image",
+    build_settings = {
+        "version": "//:version",
+    },
+    image = ":index",
+    manifest_tags = select({
+        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}-{{.arch}}"],
+        "//conditions:default": ["enterprise-{{.version}}-{{.arch}}"],
+    }),
+    registry = "gcr.io",
+    repository = "flame-public/buildbuddy-app-enterprise",
+    stamp = select({
+        "//:is_version_unset": "force",
+        "//conditions:default": "auto",
+    }),
+    tag_list = select({
+        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}"],
+        "//conditions:default": ["enterprise-{{.version}}"],
+    }) + select({
+        "//images:update_latest_tag": ["latest"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
 )

@@ -5,6 +5,7 @@ load("@rules_distroless//distroless:defs.bzl", "flatten")
 load("@rules_img//img:image.bzl", "image_index", "image_manifest")
 load("@rules_img//img:layer.bzl", "image_layer", "layer_from_tar")
 load("@rules_img//img:load.bzl", "image_load")
+load("@rules_img//img:push.bzl", "image_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//images:common.bzl", "EXECUTOR_PACKAGE_ROOT")
 load(
@@ -832,6 +833,33 @@ image_load(
     registry = "buildbuddy.io",
     repository = "enterprise/executor",
     tag = "latest",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+image_push(
+    name = "release_image",
+    build_settings = {
+        "version": "//:version",
+    },
+    image = ":index",
+    manifest_tags = select({
+        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}-{{.arch}}"],
+        "//conditions:default": ["enterprise-{{.version}}-{{.arch}}"],
+    }),
+    registry = "gcr.io",
+    repository = "flame-public/buildbuddy-executor-enterprise",
+    stamp = select({
+        "//:is_version_unset": "force",
+        "//conditions:default": "auto",
+    }),
+    tag_list = select({
+        "//:is_version_unset": ["enterprise-{{.STABLE_VERSION_TAG}}"],
+        "//conditions:default": ["enterprise-{{.version}}"],
+    }) + select({
+        "//images:update_latest_tag": ["latest"],
+        "//conditions:default": [],
+    }),
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
