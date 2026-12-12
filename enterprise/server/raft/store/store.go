@@ -1875,7 +1875,11 @@ func writeAtimeIndexKeys(db pebble.IPebbleDB, atimeKeys [][]byte) error {
 				return err
 			}
 		}
-		err := wb.Commit(pebble.Sync)
+		wo := pebble.NoSync
+		if end == len(atimeKeys) {
+			wo = pebble.Sync
+		}
+		err := wb.Commit(wo)
 		wb.Close()
 		if err != nil {
 			return err
@@ -1894,7 +1898,11 @@ func deleteAtimeIndexKeys(db pebble.IPebbleDB, atimeKeys [][]byte) error {
 				return err
 			}
 		}
-		err := wb.Commit(pebble.Sync)
+		wo := pebble.NoSync
+		if end == len(atimeKeys) {
+			wo = pebble.Sync
+		}
+		err := wb.Commit(wo)
 		wb.Close()
 		if err != nil {
 			return err
