@@ -5627,6 +5627,7 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
 	require.NoError(t, err)
 	cfg := getExecutorConfig(t)
+	cfg.JailerRoot = testfs.MakeTempSymlink(t, "/tmp", "fc-vbd-*", testfs.MakeTempDir(t))
 	loader, err := snaploader.New(env)
 	require.NoError(t, err)
 	genericSnapshotCtx := snaploader.WithGenericSnapshotNamespace(context.Background(), env)
@@ -5686,6 +5687,22 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		result := c.Run(ctx, &repb.Command{Arguments: []string{"sh", "-ec", command}, OutputFiles: []string{"output"}}, workDir, oci.Credentials{})
 		require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
 		require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
+		if erofsRoot {
+			// Restored generic VMs share one VBD mount for root, scratch, and workspace.
+			roots, err := filepath.Glob(filepath.Join(cfg.JailerRoot, "firecracker", "*", "root"))
+			require.NoError(t, err)
+			require.NotEmpty(t, roots)
+			for _, root := range roots {
+				_, err := os.Stat(filepath.Join(root, "scratchfs.vbd"))
+				require.True(t, os.IsNotExist(err), "unexpected separate scratch mount: %s", root)
+			}
+			scratch, err := filepath.Glob(filepath.Join(cfg.JailerRoot, "firecracker", "*", "root", "rootfs.vbd", "scratchfs"))
+			require.NoError(t, err)
+			require.NotEmpty(t, scratch)
+			rootFiles, err := filepath.Glob(filepath.Join(cfg.JailerRoot, "firecracker", "*", "root", "rootfs.vbd", "file"))
+			require.NoError(t, err)
+			require.NotEmpty(t, rootFiles)
+		}
 		if user == "" {
 			data, err := os.ReadFile(filepath.Join(workDir, "output"))
 			require.NoError(t, err)
@@ -5846,6 +5863,21 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
 			require.Equal(t, hitsBefore+1, hits())
 			require.NotEmpty(t, leaser.TestOnlyGetOpenLeases(), "adoption must lease CPUs")
+			if erofsRoot {
+				roots, err := filepath.Glob(filepath.Join(cfg.JailerRoot, "firecracker", "*", "root"))
+				require.NoError(t, err)
+				require.NotEmpty(t, roots)
+				for _, root := range roots {
+					_, err := os.Stat(filepath.Join(root, "scratchfs.vbd"))
+					require.True(t, os.IsNotExist(err), "unexpected separate scratch mount: %s", root)
+				}
+				scratch, err := filepath.Glob(filepath.Join(cfg.JailerRoot, "firecracker", "*", "root", "rootfs.vbd", "scratchfs"))
+				require.NoError(t, err)
+				require.NotEmpty(t, scratch)
+				rootFiles, err := filepath.Glob(filepath.Join(cfg.JailerRoot, "firecracker", "*", "root", "rootfs.vbd", "file"))
+				require.NoError(t, err)
+				require.NotEmpty(t, rootFiles)
+			}
 			require.NoError(t, c.Remove(ctx))
 			// Refilling the pool may hold a lease until its restore finishes.
 			require.Eventually(t, func() bool { return len(leaser.TestOnlyGetOpenLeases()) == 0 }, 30*time.Second, 10*time.Millisecond, "removal must release the adopted lease")
