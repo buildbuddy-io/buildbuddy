@@ -702,7 +702,7 @@ func runBazelHelpWithCache() (*bfpb.FlagCollection, error) {
 			return nil, err
 		}
 		defer f.Close()
-		d, err := digest.Compute(f, repb.DigestFunction_SHA256)
+		d, err := digest.Compute(f, repb.DigestFunction_SHA256, -1)
 		if err != nil {
 			return nil, err
 		}

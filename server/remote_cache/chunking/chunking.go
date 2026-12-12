@@ -538,7 +538,7 @@ func (cm *Manifest) verifyChunks(ctx context.Context, cache interfaces.Cache) er
 			attribute.Int("chunk_count", len(cm.ChunkDigests)),
 		)
 	}
-	hasher, err := digest.HashForDigestType(cm.DigestFunction)
+	hasher, err := digest.HashForDigestType(cm.DigestFunction, cm.BlobDigest.GetSizeBytes())
 	if err != nil {
 		return status.InvalidArgumentErrorf("invalid digest function: %s", err)
 	}
@@ -627,7 +627,7 @@ func (cm *Manifest) verifyChunks(ctx context.Context, cache interfaces.Cache) er
 //
 // This avoids writing O(numChunks * digestSize) bytes to the CAS for large blobs.
 func sharedValidationResourceName(cm *Manifest) (*rspb.ResourceName, []byte, error) {
-	inner, err := digest.HashForDigestType(cm.DigestFunction)
+	inner, err := digest.HashForDigestType(cm.DigestFunction, -1)
 	if err != nil {
 		return nil, nil, status.InvalidArgumentErrorf("compute shared validation key: %s", err)
 	}
@@ -650,7 +650,7 @@ func sharedValidationResourceName(cm *Manifest) (*rspb.ResourceName, []byte, err
 	}
 
 	content := inner.Sum(nil)
-	d, err := digest.Compute(bytes.NewReader(content), cm.DigestFunction)
+	d, err := digest.Compute(bytes.NewReader(content), cm.DigestFunction, int64(len(content)))
 	if err != nil {
 		return nil, nil, status.InvalidArgumentErrorf("compute shared validation key digest: %s", err)
 	}
@@ -669,7 +669,8 @@ func acResourceName(blobDigest *repb.Digest, instanceName string, digestFunction
 	// verification.
 	// TODO(buildbuddy-internal#6426): Consider using [HMAC](https://pkg.go.dev/crypto/hmac) for more robust keyed hashing.
 	if *chunkedManifestSalt != "" {
-		saltedDigest, err := digest.Compute(strings.NewReader(*chunkedManifestSalt+":"+blobDigest.GetHash()), digestFunction)
+		key := strings.NewReader(*chunkedManifestSalt + ":" + blobDigest.GetHash())
+		saltedDigest, err := digest.Compute(key, digestFunction, int64(key.Len()))
 		if err != nil {
 			return nil, err
 		}

@@ -1042,7 +1042,7 @@ type verifiedWriter struct {
 }
 
 func newVerifiedWriter(ctx context.Context, fc *fileCache, node *repb.FileNode, digestFunction repb.DigestFunction_Value, file *os.File) (*verifiedWriter, error) {
-	csum, err := digest.HashForDigestType(digestFunction)
+	csum, err := digest.HashForDigestType(digestFunction, node.GetDigest().GetSizeBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -1072,7 +1072,7 @@ func (v *verifiedWriter) Seek(offset int64, whence int) (int64, error) {
 		return 0, err
 	}
 
-	csum, err := digest.HashForDigestType(v.digestFunction)
+	csum, err := digest.HashForDigestType(v.digestFunction, v.node.GetDigest().GetSizeBytes())
 	if err != nil {
 		return 0, err
 	}

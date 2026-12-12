@@ -1366,7 +1366,7 @@ func (s *ByteStreamServerProxy) writeChunked(ctx context.Context, stream bspb.By
 	// so verify the recomposed blob digest here instead.
 	var blobHasher hash.Hash
 	if cdc.IsSpliceWithoutValidation(ctx) {
-		blobHasher, err = digest.HashForDigestType(digestFunction)
+		blobHasher, err = digest.HashForDigestType(digestFunction, blobSize)
 		if err != nil {
 			return writeChunkedResult{}, err
 		}
@@ -1383,7 +1383,7 @@ func (s *ByteStreamServerProxy) writeChunked(ctx context.Context, stream bspb.By
 				return err
 			}
 		}
-		chunkDigest, err := digest.Compute(bytes.NewReader(chunkData), digestFunction)
+		chunkDigest, err := digest.Compute(bytes.NewReader(chunkData), digestFunction, int64(len(chunkData)))
 		if err != nil {
 			return status.InternalErrorf("computing chunked digest for Write: %s", err)
 		}
