@@ -51,6 +51,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/action_cache_server"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/byte_stream_server"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/content_addressable_storage_server"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/rpc/interceptors"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
@@ -718,6 +719,56 @@ func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T
 	require.Contains(t, string(res.Stderr), "Input/output error")
 }
 
+func TestFirecrackerRun_LazyInputsOutputUnderSymlink_CopiesOutput(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	workDir := testfs.MakeTempDir(t)
+
+	// link is a symlink to a directory in the input tree, and the command
+	// doesn't create the parent directory of the output. The container has to
+	// create that directory where the symlink points.
+	cmd := &repb.Command{
+		Arguments:   []string{"sh", "-c", "printf result > link/out/result.txt"},
+		OutputFiles: []string{"link/out/result.txt"},
+	}
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+	require.NoError(t, err)
+	c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs: &repb.Tree{Root: &repb.Directory{
+			Directories: []*repb.DirectoryNode{{Name: "dir", Digest: &repb.Digest{Hash: digest.EmptySha256}}},
+			Symlinks:    []*repb.SymlinkNode{{Name: "link", Target: "dir"}},
+		}},
+		OutputFiles: cmd.GetOutputFiles(),
+	})
+
+	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, res.Error)
+	require.Equal(t, "", string(res.Stderr))
+	require.Equal(t, 0, res.ExitCode)
+	require.Equal(t, "result", testfs.ReadFileAsString(t, workDir, "link/out/result.txt"))
+}
+
 func TestFirecrackerExec_LazyInputsExecCanceled_CopiesUnreadInputDeclaredAsOutput(t *testing.T) {
 	ctx := t.Context()
 	env := getTestEnv(ctx, t, envOpts{})
@@ -781,6 +832,85 @@ func TestFirecrackerExec_LazyInputsExecCanceled_CopiesUnreadInputDeclaredAsOutpu
 	require.True(t, status.IsCanceledError(res.Error), "expected Canceled, but got: %s", res.Error)
 	copiedInput := testfs.ReadFileAsString(t, workDir, "input.txt")
 	require.Equal(t, string(inputContents), copiedInput)
+}
+
+func TestFirecrackerExec_LazyInputsVMRecycled_GuestSeesNewInputs(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	rootDir := testfs.MakeTempDir(t)
+	// The command checks for the output before it writes the output. In the
+	// second task, the output only exists at that point if the guest still has
+	// the first workspace.
+	cmd := &repb.Command{
+		Arguments: []string{"sh", "-ec", "cat input.txt; if [ -e output.txt ]; then echo stale output >&2; fi; touch output.txt"},
+		Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+			{Name: "recycle-runner", Value: "true"},
+			{Name: platform.SnapshotSavePolicyPropertyName, Value: platform.AlwaysSaveSnapshot},
+		}},
+		OutputFiles: []string{"output.txt"},
+	}
+	cfg := getExecutorConfig(t)
+
+	// Each task runs in a new container, as it does in the runner. The second
+	// container resumes the VM from the snapshot that the first one saves.
+	for i := range 2 {
+		// Each task has different contents at input.txt. There's no
+		// prefetcher, so the container downloads them when the guest reads
+		// the file.
+		inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
+		err = env.GetCache().Set(ctx, inputResource, inputContents)
+		require.NoError(t, err)
+		workDir := testfs.MakeDirAll(t, rootDir, fmt.Sprintf("work-%d", i))
+		opts := firecracker.ContainerOpts{
+			ContainerImage:         busyboxImage,
+			ActionWorkingDirectory: workDir,
+			VMConfiguration: &fcpb.VMConfiguration{
+				NumCpus:           1,
+				MemSizeMb:         minMemSizeMB,
+				NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+				ScratchDiskSizeMb: 100,
+			},
+			ExecutorConfig: cfg,
+		}
+		c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			err := c.Remove(context.Background())
+			require.NoError(t, err)
+		})
+		c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+			DigestFunction: repb.DigestFunction_SHA256,
+			Inputs: &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+				{Name: "input.txt", Digest: inputResource.GetDigest()},
+			}}},
+			OutputFiles: cmd.GetOutputFiles(),
+		})
+		err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+		require.NoError(t, err)
+		err = c.Create(ctx, workDir)
+		require.NoError(t, err)
+
+		res := c.Exec(ctx, cmd, nil /*=stdio*/)
+
+		require.NoError(t, res.Error)
+		// The snapshot version is 0 for a new VM, and 1 for a VM that was
+		// resumed from the first task's snapshot.
+		require.Equal(t, int64(i), res.VMMetadata.GetSavedSnapshotVersionNumber())
+		require.Equal(t, "", string(res.Stderr))
+		require.Equal(t, inputContents, res.Stdout)
+		outputExists := testfs.Exists(t, workDir, "output.txt")
+		require.True(t, outputExists)
+
+		// Save the snapshot that the next task resumes from.
+		err = c.Pause(ctx)
+		require.NoError(t, err)
+	}
 }
 
 func TestFirecrackerLifecycle(t *testing.T) {

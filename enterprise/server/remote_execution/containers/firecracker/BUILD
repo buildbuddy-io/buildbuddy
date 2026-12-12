@@ -235,6 +235,7 @@ go_test(
         "//server/remote_cache/action_cache_server",
         "//server/remote_cache/byte_stream_server",
         "//server/remote_cache/content_addressable_storage_server",
+        "//server/remote_cache/digest",
         "//server/resources",
         "//server/rpc/interceptors",
         "//server/testutil/testauth",
