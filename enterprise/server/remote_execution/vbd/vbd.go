@@ -43,7 +43,8 @@ type BlockDevice interface {
 }
 
 // FS represents a handle on a VBD FS. Once mounted, the mounted directory
-// exposes FileName backed by the initial BlockDevice; AddFile adds more devices.
+// exposes FileName backed by the initial BlockDevice (if non-nil); AddFile
+// adds more devices.
 type FS struct {
 	store     BlockDevice
 	root      *Node
@@ -55,7 +56,7 @@ type FS struct {
 	liveFiles atomic.Int64
 }
 
-// New returns a new FS serving the given file.
+// New returns a new FS serving the given file, or an empty FS if store is nil.
 func New(store BlockDevice) (*FS, error) {
 	f := &FS{store: store}
 	f.root = &Node{fs: f}
@@ -122,13 +123,27 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 
 	f.server = server
 
-	attr := fusefs.StableAttr{Mode: fuse.S_IFREG}
-	child := &Node{fs: f, file: f.store}
-	f.liveFiles.Add(1)
-	inode := f.root.NewPersistentInode(ctx, child, attr)
-	f.root.AddChild(FileName, inode, false /*=overwrite*/)
+	if f.store != nil {
+		return f.AddFile(ctx, FileName, f.store)
+	}
 
 	return nil
+}
+
+// GetFile returns the BlockDevice exposed under name, or nil if absent.
+func (f *FS) GetFile(name string) BlockDevice {
+	if f.server == nil {
+		return nil
+	}
+	inode := f.root.GetChild(name)
+	if inode == nil {
+		return nil
+	}
+	node, ok := inode.Operations().(*Node)
+	if !ok {
+		return nil
+	}
+	return node.file
 }
 
 // AddFile exposes another block device on this mount.

@@ -21,6 +21,63 @@ func TestMain(m *testing.M) {
 	testmount.RunWithLimitedMountPermissions(m)
 }
 
+func TestEmptyVBD(t *testing.T) {
+	ctx := context.Background()
+	dir := testfs.MakeTempDir(t)
+	v, err := vbd.New(nil)
+	require.NoError(t, err)
+	require.NoError(t, v.Mount(ctx, dir))
+	t.Cleanup(func() { require.NoError(t, v.Unmount(ctx)) })
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	require.Equal(t, int64(0), v.LiveFiles())
+	require.Nil(t, v.GetFile(vbd.FileName))
+
+	for _, name := range []string{vbd.FileName, "scratchfs", "workspacefs"} {
+		f, err := os.CreateTemp(testfs.MakeTempDir(t), "device")
+		require.NoError(t, err)
+		t.Cleanup(func() { f.Close() })
+		require.NoError(t, f.Truncate(4096))
+
+		dev := &FileBlockDevice{f}
+		require.NoError(t, v.AddFile(ctx, name, dev))
+		require.Equal(t, vbd.BlockDevice(dev), v.GetFile(name))
+		require.Error(t, v.AddFile(ctx, name, dev))
+
+		device, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = device.WriteAt([]byte(name), 0)
+		require.NoError(t, err)
+		require.NoError(t, device.Close())
+
+		data := make([]byte, len(name))
+		_, err = f.ReadAt(data, 0)
+		require.NoError(t, err)
+		require.Equal(t, name, string(data))
+	}
+	require.Equal(t, int64(3), v.LiveFiles())
+
+	v.RemoveFile("workspacefs")
+	require.Nil(t, v.GetFile("workspacefs"))
+	_, err = os.Stat(filepath.Join(dir, "workspacefs"))
+	require.True(t, os.IsNotExist(err))
+	require.Eventually(t, func() bool {
+		return v.LiveFiles() == 2
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestEmptyVBDUnmountWithoutFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := testfs.MakeTempDir(t)
+	v, err := vbd.New(nil)
+	require.NoError(t, err)
+	require.NoError(t, v.Mount(ctx, dir))
+	require.Equal(t, int64(0), v.LiveFiles())
+	require.NoError(t, v.Unmount(ctx))
+}
+
 func TestVBD(t *testing.T) {
 	ctx := context.Background()
 	root := testfs.MakeTempDir(t)
