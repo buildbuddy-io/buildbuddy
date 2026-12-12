@@ -1,5 +1,6 @@
 import React from "react";
 import { build_event_stream } from "../../proto/build_event_stream_ts_proto";
+import { command_line } from "../../proto/command_line_ts_proto";
 import { grp } from "../../proto/group_ts_proto";
 import { invocation_status } from "../../proto/invocation_status_ts_proto";
 import { invocation } from "../../proto/invocation_ts_proto";
@@ -58,6 +59,82 @@ describe("getSuggestions", () => {
 
   afterEach(() => {
     capabilities.config.expandedSuggestionsEnabled = previousExpandedSuggestionsEnabled;
+  });
+
+  it("omits build-action suggestions for queries that do not execute actions but keeps gRPC logging", () => {
+    const cases = [
+      {
+        command: "query",
+        expectBuildFlags: false,
+      },
+      {
+        command: "aquery",
+        buildOption: "0",
+        expectBuildFlags: false,
+      },
+      {
+        command: "cquery",
+        buildOption: "0",
+        expectBuildFlags: false,
+      },
+      {
+        command: "aquery",
+        buildOption: "1",
+        expectBuildFlags: true,
+      },
+      {
+        command: "cquery",
+        buildOption: "true",
+        expectBuildFlags: true,
+      },
+      {
+        command: "build",
+        expectBuildFlags: true,
+      },
+    ];
+
+    for (const { command, buildOption, expectBuildFlags } of cases) {
+      const options = [
+        new command_line.Option({
+          optionName: "remote_executor",
+          optionValue: "grpcs://executor.example.com",
+        }),
+      ];
+      if (buildOption !== undefined) {
+        options.push(new command_line.Option({ optionName: "build", optionValue: buildOption }));
+      }
+      const model = new InvocationModel(
+        new invocation.Invocation({
+          event: [
+            new invocation.InvocationEvent({
+              buildEvent: new build_event_stream.BuildEvent({
+                started: new build_event_stream.BuildStarted({ command, buildToolVersion: "8.8.0" }),
+              }),
+            }),
+          ],
+          structuredCommandLine: [
+            new command_line.CommandLine({
+              commandLineLabel: "canonical",
+              sections: [
+                new command_line.CommandLineSection({
+                  sectionLabel: "command options",
+                  optionList: new command_line.OptionList({ option: options }),
+                }),
+              ],
+            }),
+          ],
+        })
+      );
+      const suggestions = getSuggestions({ model, buildLogs: "ordinary build logs", user: testUser() });
+      const context = `${command}, build option: ${buildOption ?? "absent"}`;
+
+      expect(hasSuggestion(suggestions, "--jobs")).withContext(context).toBe(expectBuildFlags);
+      expect(hasSuggestion(suggestions, "--execution_log_compact_file=execution_log.binpb.zst"))
+        .withContext(context)
+        .toBe(expectBuildFlags);
+      expect(hasSuggestion(suggestions, "--rewind_lost_inputs")).withContext(context).toBe(expectBuildFlags);
+      expect(hasSuggestion(suggestions, "--remote_grpc_log=bazel-remote-grpc.log")).withContext(context).toBe(true);
+    }
   });
 
   it("shows the disconnected suggestion independently of deadline exceeded errors", () => {
