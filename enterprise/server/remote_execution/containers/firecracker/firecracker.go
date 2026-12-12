@@ -189,9 +189,10 @@ const (
 	// Log prefix used by goinit when logging fatal errors.
 	fatalInitLogPrefix = "die: "
 
-	// VBD mount path suffix, which is appended to the drive ID.
+	// VBD mount path suffix.
 	// Example:
-	//	"{chrootPath}/workspacefs.vbd/file"
+	//	"{chrootPath}/rootfs.vbd/file"
+	//	"{chrootPath}/rootfs.vbd/workspacefs"
 	vbdMountDirSuffix = ".vbd"
 
 	// Name of the empty file used as a placeholder for the workspace drive.

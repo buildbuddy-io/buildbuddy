@@ -34,6 +34,9 @@ func TestEmptyVBD(t *testing.T) {
 	require.Empty(t, entries)
 	require.Equal(t, int64(0), v.LiveFiles())
 	require.Nil(t, v.GetFile(vbd.FileName))
+	require.Nil(t, v.File())
+	_, err = v.FilePath()
+	require.Error(t, err)
 
 	for _, name := range []string{vbd.FileName, "scratchfs", "workspacefs"} {
 		f, err := os.CreateTemp(testfs.MakeTempDir(t), "device")
@@ -44,6 +47,12 @@ func TestEmptyVBD(t *testing.T) {
 		dev := &FileBlockDevice{f}
 		require.NoError(t, v.AddFile(ctx, name, dev))
 		require.Equal(t, vbd.BlockDevice(dev), v.GetFile(name))
+		if name == vbd.FileName {
+			require.Equal(t, vbd.BlockDevice(dev), v.File())
+			filePath, err := v.FilePath()
+			require.NoError(t, err)
+			require.Equal(t, filepath.Join(dir, vbd.FileName), filePath)
+		}
 		require.Error(t, v.AddFile(ctx, name, dev))
 
 		device, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0)

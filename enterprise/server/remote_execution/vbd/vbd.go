@@ -67,8 +67,11 @@ func (f *FS) SetFile(file BlockDevice) {
 	f.store = file
 }
 
-// File returns the BlockDevice that the FS serves.
+// File returns the BlockDevice exposed under FileName, or nil if absent.
 func (f *FS) File() BlockDevice {
+	if f.mountPath != "" {
+		return f.GetFile(FileName)
+	}
 	return f.store
 }
 
@@ -212,11 +215,14 @@ func (f *FS) Unmount(ctx context.Context) error {
 	}
 }
 
-// FilePath returns the path to the mounted VBD file.
-// It returns an error if the VBD is not mounted.
+// FilePath returns the path to the mounted VBD file (FileName).
+// It returns an error if the VBD is not mounted or does not expose FileName.
 func (f *FS) FilePath() (string, error) {
-	if f.mountPath == "" {
+	if f.server == nil {
 		return "", status.UnavailableError("VBD is not mounted")
+	}
+	if f.GetFile(FileName) == nil {
+		return "", status.NotFoundErrorf("VBD file %q not found", FileName)
 	}
 	return filepath.Join(f.mountPath, FileName), nil
 }
