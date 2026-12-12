@@ -92,6 +92,7 @@ go_deps.module_override(
     patches = [
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_block_cache_shards.patch",
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_clockpro_stats.patch",
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_min_cold_target.patch",
     ],
     path = "github.com/cockroachdb/pebble",
 )
@@ -100,6 +101,7 @@ go_deps.module_override(
     patches = [
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_v2_block_cache_shards.patch",
         "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_v2_clockpro_stats.patch",
+        "@com_github_buildbuddy_io_buildbuddy//buildpatches:com_github_cockroachdb_pebble_min_cold_target.patch",
     ],
     path = "github.com/cockroachdb/pebble/v2",
 )
