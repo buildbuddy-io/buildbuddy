@@ -23,7 +23,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/filestore"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/raft/keys"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/gcsutil"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/proxy_util"
 	"github.com/buildbuddy-io/buildbuddy/server/backends/blobstore/gcs"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -58,11 +57,15 @@ import (
 	"golang.org/x/text/message"
 	"golang.org/x/time/rate"
 
+	pebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	refpb "github.com/buildbuddy-io/buildbuddy/proto/reference"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
 	cache_config "github.com/buildbuddy-io/buildbuddy/server/cache/config"
+	pebblev1 "github.com/cockroachdb/pebble"
+	v1bloom "github.com/cockroachdb/pebble/bloom"
+	v1vfs "github.com/cockroachdb/pebble/vfs"
 )
 
 var (
@@ -98,8 +101,8 @@ var (
 	evictionRateLimit             = flag.Int("cache.pebble.eviction_rate_limit", 2500, "Maximum number of entries to evict per second (per partition).")
 	includeMetadataSize           = flag.Bool("cache.pebble.include_metadata_size", false, "If true, include metadata size")
 	enableTableBloomFilter        = flag.Bool("cache.pebble.enable_table_bloom_filter", true, "If true, write bloom filter data with pebble SSTables.")
-	enableAutoRatchet             = flag.Bool("cache.pebble.enable_auto_ratchet", true, "If true, automatically upgrade on-disk format to the version set by cache.pebble.auto_ratchet_format_major_version.")
-	autoRatchetFormatMajorVersion = flag.Uint64("cache.pebble.auto_ratchet_format_major_version", uint64(pebble.FormatVirtualSSTables), "The pebble format major version to upgrade to when auto ratchet is enabled. The default, 16 (FormatVirtualSSTables), is the newest format pebble v1 supports. Upgrades cannot be undone, and versions above 16 require pebble v2.")
+	enableAutoRatchet             = flag.Bool("cache.pebble.enable_auto_ratchet", true, "If true, automatically upgrade on-disk format to the version set by cache.pebble.auto_ratchet_format_major_version. Legacy Pebble v1 databases below format 13 (FormatFlushableIngest) are still upgraded to 13 on startup even when false because Pebble v2 cannot open older formats.")
+	autoRatchetFormatMajorVersion = flag.Uint64("cache.pebble.auto_ratchet_format_major_version", uint64(pebble.FormatVirtualSSTables), "The pebble format major version to upgrade to when auto ratchet is enabled. The default, 16 (FormatVirtualSSTables), is the newest format pebble v1 can open. Upgrades cannot be undone, and versions above 16 prevent rolling back to a pebble v1 binary.")
 	groupSizeSampleRate           = flag.Float64("cache.pebble.group_size_sample_rate", .01, "Compute estimated size per-group in partitions by sampling at this rate.")
 	groupSizeSampleDecayRate      = flag.Float64("cache.pebble.group_size_sample_decay_rate", .95, "Constant factor used to decay away partition size estimates.")
 	maxOpenFiles                  = flag.Int("cache.pebble.max_open_files", 32768, "Maximum number of open SST files in Pebble. Must be lower than the open fd limit for the process. The buildbuddy_remote_cache_pebble_cache_pebble_level_num_files metric can be used to observe the number of SST files in pebble at different levels.")
@@ -458,8 +461,9 @@ func validateOpts(opts *Options) error {
 		return status.FailedPreconditionError("Pebble cache size must be greater than 0")
 	}
 	ratchetFormat := pebble.FormatMajorVersion(*autoRatchetFormatMajorVersion)
-	if opts.EnableAutoRatchet && (ratchetFormat < pebble.FormatMostCompatible || ratchetFormat > pebble.FormatNewest) {
-		return status.InvalidArgumentErrorf("misconfigured: auto_ratchet_format_major_version %d is outside the supported range [%s, %s]", *autoRatchetFormatMajorVersion, pebble.FormatMostCompatible, pebble.FormatNewest)
+	minValidFormat := pebble.FormatMajorVersion(pebblev1.FormatMostCompatible)
+	if opts.EnableAutoRatchet && (ratchetFormat < minValidFormat || ratchetFormat > pebble.FormatNewest) {
+		return status.InvalidArgumentErrorf("misconfigured: auto_ratchet_format_major_version %d is outside the supported range [%s, %s]", *autoRatchetFormatMajorVersion, minValidFormat, pebble.FormatNewest)
 	}
 
 	for _, p := range opts.Partitions {
@@ -629,10 +633,10 @@ func defaultPebbleOptions(mc *pebble.MetricsCollector, pcOpts *Options) *pebble.
 	// These values Borrowed from CockroachDB.
 	opts := &pebble.Options{
 		// The amount of L0 read-amplification necessary to trigger an L0 compaction.
-		L0CompactionThreshold:    2,
-		MaxConcurrentCompactions: func() int { return 18 },
-		MemTableSize:             64 << 20, // 64 MB
-		MaxOpenFiles:             *maxOpenFiles,
+		L0CompactionThreshold:      2,
+		CompactionConcurrencyRange: func() (int, int) { return 1, 18 },
+		MemTableSize:               64 << 20, // 64 MB
+		MaxOpenFiles:               *maxOpenFiles,
 		EventListener: &pebble.EventListener{
 			BackgroundError: mc.BackgroundError,
 			WriteStallBegin: mc.WriteStallBegin,
@@ -644,20 +648,21 @@ func defaultPebbleOptions(mc *pebble.MetricsCollector, pcOpts *Options) *pebble.
 		},
 	}
 	if *enableTableBloomFilter {
-		opts.Levels = []pebble.LevelOptions{
-			pebble.LevelOptions{
-				FilterPolicy: pebble.BloomFilterPolicy(10),
-			},
-		}
+		opts.Levels[0].FilterPolicy = pebble.BloomFilterPolicy(10)
 	}
 	if pcOpts.EnableAutoRatchet {
-		opts.FormatMajorVersion = pebble.FormatMajorVersion(*autoRatchetFormatMajorVersion)
+		ratchetFormat := pebble.FormatMajorVersion(*autoRatchetFormatMajorVersion)
+		if ratchetFormat < pebble.FormatMinSupported {
+			log.Warningf("Pebble Cache [%s]: auto_ratchet_format_major_version %s is below Pebble v2 minimum supported format %s; clamping to %s", pcOpts.Name, ratchetFormat, pebble.FormatMinSupported, pebble.FormatMinSupported)
+			ratchetFormat = pebble.FormatMinSupported
+		}
+		opts.FormatMajorVersion = ratchetFormat
 	}
 
 	// The threshold of L0 read-amplification at which compaction concurrency
 	// is enabled (if CompactionDebtConcurrency was not already exceeded).
-	// Every multiple of this value enables another concurrent
-	// compaction up to MaxConcurrentCompactions.
+	// Every multiple of this value enables another concurrent compaction up to
+	// the upper bound of CompactionConcurrencyRange.
 	opts.Experimental.L0CompactionConcurrency = 2
 	// CompactionDebtConcurrency controls the threshold of compaction debt
 	// at which additional compaction concurrency slots are added. For every
@@ -668,6 +673,72 @@ func defaultPebbleOptions(mc *pebble.MetricsCollector, pcOpts *Options) *pebble.
 	opts.Experimental.CompactionDebtConcurrency = 512_000_000 // 512 MB
 
 	return opts
+}
+
+// ratchetV1DBIfNeeded checks whether dbDir contains a Pebble v1 database at a
+// format major version below pebble.FormatMinSupported (013). Pebble v2 cannot
+// open such databases directly, so this opens the database with Pebble v1 to
+// ratchet it to FormatFlushableIngest (013) before closing it.
+//
+// This runs regardless of EnableAutoRatchet because Pebble v2 refuses to open
+// any database below 013. Stopping at 013 avoids the expensive pre-Pebblev1
+// SSTable rewrite (014) during the bridge step.
+func ratchetV1DBIfNeeded(dbDir string, name string) error {
+	desc, err := pebble.Peek(dbDir, pebble.DefaultFS)
+	if err == nil && desc.FormatMajorVersion >= pebble.FormatMinSupported {
+		// Already at >= FormatMinSupported (including v2-only formats > 016).
+		return nil
+	}
+
+	// pebblev2.Peek errors on formats 002..012 and returns FormatDefault (0)
+	// when no format-version marker exists (empty dir, format 001 with CURRENT,
+	// or a crashed 001->002 upgrade that wrote marker.manifest.* before
+	// marker.format-version.*). Fall back to Pebble v1 Peek to distinguish an
+	// old v1 DB from a brand-new directory.
+	v1Desc, v1Err := pebblev1.Peek(dbDir, v1vfs.Default)
+	if v1Err != nil {
+		if err != nil {
+			return err
+		}
+		return v1Err
+	}
+	if !v1Desc.Exists || v1Desc.FormatMajorVersion >= pebblev1.FormatFlushableIngest {
+		return nil
+	}
+
+	log.Infof("Pebble Cache [%s]: upgrading legacy v1 format from %s to %s before opening with Pebble v2", name, v1Desc.FormatMajorVersion, pebblev1.FormatFlushableIngest)
+	v1Opts := &pebblev1.Options{
+		FormatMajorVersion:       pebblev1.FormatFlushableIngest,
+		ErrorIfNotExists:         true,
+		MemTableSize:             64 << 20, // 64 MB
+		MaxOpenFiles:             *maxOpenFiles,
+		MaxConcurrentCompactions: func() int { return 18 },
+		EventListener: &pebblev1.EventListener{
+			BackgroundError: func(err error) {
+				log.Errorf("Pebble Cache [%s]: v1 ratchet background error: %v", name, err)
+			},
+			FormatUpgrade: func(fmv pebblev1.FormatMajorVersion) {
+				log.Infof("Pebble Cache [%s]: v1 format upgrade to %s", name, fmv)
+			},
+		},
+	}
+	if *enableTableBloomFilter {
+		v1Opts.Levels = []pebblev1.LevelOptions{
+			{FilterPolicy: v1bloom.FilterPolicy(10)},
+		}
+	}
+	v1DB, err := pebblev1.Open(dbDir, v1Opts)
+	if err != nil {
+		return status.InternalErrorf("ratcheting legacy pebble v1 database from %s to %s: %w", v1Desc.FormatMajorVersion, pebblev1.FormatFlushableIngest, err)
+	}
+	if err := v1DB.Flush(); err != nil {
+		_ = v1DB.Close()
+		return status.InternalErrorf("flushing legacy pebble v1 database after ratchet: %w", err)
+	}
+	if err := v1DB.Close(); err != nil {
+		return status.InternalErrorf("closing legacy pebble v1 database after ratchet: %w", err)
+	}
+	return nil
 }
 
 // NewPebbleCache creates a new cache from the provided env and opts.
@@ -689,6 +760,9 @@ func NewPebbleCache(env environment.Env, opts *Options) (*PebbleCache, error) {
 
 	mc := &pebble.MetricsCollector{}
 	pebbleOptions := defaultPebbleOptions(mc, opts)
+	if err := ratchetV1DBIfNeeded(opts.RootDirectory, opts.Name); err != nil {
+		return nil, err
+	}
 	if opts.BlockCacheSizeBytes > 0 {
 		var c *pebble.Cache
 		if opts.BlockCacheShards > 0 {

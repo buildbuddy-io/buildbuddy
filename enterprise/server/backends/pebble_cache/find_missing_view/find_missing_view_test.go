@@ -5,15 +5,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 
-	bbpebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebble"
+	bbpebble "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/pebblev2"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
-	cpebble "github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	cpebble "github.com/cockroachdb/pebble/v2"
 )
 
 // Wire-level field numbers used to hand-construct adversarial encodings,
