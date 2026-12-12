@@ -77,6 +77,8 @@ For more information on how to write your own plugins, check out the [plugin doc
 
 The BuildBuddy CLI makes authentication to BuildBuddy a breeze. You can simply type `bb login` and follow the instructions. Once you're logged in, all of your requests to BuildBuddy will be authenticated to your organization.
 
+You can also use `bb` as a Bazel credential helper, even if you run Bazel directly rather than through `bb`. See [Credential helper](/docs/guide-auth#credential-helper).
+
 ### Configuration
 
 You can save BuildBuddy CLI options in a [`.bbrc` file](/docs/cli-config). It

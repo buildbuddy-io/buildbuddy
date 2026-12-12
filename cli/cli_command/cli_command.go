@@ -63,6 +63,10 @@ var Commands = []*Command{
 		Name: "fix",
 		Help: "Applies fixes to WORKSPACE and BUILD files.",
 	},
+	{
+		Name: "get",
+		Help: "Acts as a Bazel credential helper that returns your API key.",
+	},
 	// Handle 'help' command separately. It operates on parsed args rather than raw
 	// ones, so it does not fit the Handler signature and is dispatched by
 	// cli/cmd/bb before the args are resolved (see cli/help).

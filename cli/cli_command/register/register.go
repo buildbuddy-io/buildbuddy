@@ -57,6 +57,7 @@ var implementationsByCommandName = map[string]implementation{
 	"execution":       {handler: execution.HandleExecution, flags: execution.Flags},
 	"explain":         {handler: explain.HandleExplain, flags: explain.Flags},
 	"fix":             {handler: fix.HandleFix, flags: fix.Flags},
+	"get":             {handler: login.HandleGet},
 	"index":           {handler: index.HandleIndex, flags: index.Flags},
 	"install":         {handler: plugin.HandleInstall, flags: plugin.Flags},
 	"login":           {handler: login.HandleLogin, flags: login.Flags},
