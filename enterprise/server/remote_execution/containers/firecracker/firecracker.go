@@ -3964,6 +3964,11 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 				result.Error = err
 				result.ExitCode = commandutil.NoExitCode
 			}
+			// Report the inputs whose contents were read from the workspace
+			// image. When the guest reads a file sequentially, the host reads
+			// ahead in the image, so these can include the files that come
+			// after that file in the image.
+			result.AccessedPaths = c.lazyInputOpener.AccessedPaths()
 		}
 
 		// Attach VM metadata to the result

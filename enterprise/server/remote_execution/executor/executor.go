@@ -13,6 +13,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/commandutil"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
@@ -68,6 +69,10 @@ const (
 	// The deadline of the original request may be extended by up to this amount
 	// in order to give enough time to upload action outputs.
 	uploadDeadlineExtension = time.Minute * 1
+	// Timeout for uploading the used inputs of a task. The upload happens
+	// after the task completes, while the executor still holds the resources
+	// that the task claimed.
+	usedInputsUploadTimeout = 10 * time.Second
 )
 
 type Executor struct {
@@ -329,6 +334,7 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		// "remote_execution.publish_post_completion_stats" in experiments.
 		if slices.Contains(task.GetExperiments(), "remote_execution.publish_post_completion_stats") {
 			if stats := r.PostCompletionStats(); stats != nil && firstCompletedPublished {
+				stats.UsedInputsDigest = s.uploadUsedInputs(ctx, task, cmdResult)
 				statsAny, err := anypb.New(stats)
 				if err != nil {
 					log.CtxWarningf(ctx, "Failed to marshal PostCompletionStats: %s", err)
@@ -563,6 +569,37 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		reuseRunner = true
 	}
 	return false, nil
+}
+
+// uploadUsedInputs uploads a TreeMask of the workspace paths that the command
+// accessed, so that a later execution of the action can fetch only the inputs
+// that it is likely to read. It returns the digest of the mask, or nil if
+// there is no mask to upload or the upload failed.
+func (s *Executor) uploadUsedInputs(ctx context.Context, task *repb.ExecutionTask, cmdResult *interfaces.CommandResult) *repb.Digest {
+	if !execution_experiments.RecordUsedInputs.Get(ctx) {
+		return nil
+	}
+	// AccessedPaths is nil if the isolation type didn't record them. Skip
+	// failed commands too, because they may have stopped before they read
+	// every input that a successful run needs.
+	if cmdResult.AccessedPaths == nil || cmdResult.Error != nil || cmdResult.ExitCode != 0 {
+		return nil
+	}
+	// Sort the paths so that the same set of paths always has the same digest.
+	paths := slices.Clone(cmdResult.AccessedPaths)
+	slices.Sort(paths)
+	mask := &repb.TreeMask{IncludedPaths: slices.Compact(paths)}
+	// The task ctx is already canceled when the executor publishes stats
+	// after the task completes.
+	ctx, cancel := background.ExtendContextForFinalization(ctx, usedInputsUploadTimeout)
+	defer cancel()
+	req := task.GetExecuteRequest()
+	d, err := cachetools.UploadProto(ctx, s.env.GetByteStreamClient(), req.GetInstanceName(), req.GetDigestFunction(), mask)
+	if err != nil {
+		log.CtxWarningf(ctx, "Failed to upload used inputs: %s", err)
+		return nil
+	}
+	return d
 }
 
 func appendAuxiliaryMetadata(md *repb.ExecutedActionMetadata, message proto.Message) error {

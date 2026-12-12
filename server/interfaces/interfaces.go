@@ -1417,7 +1417,9 @@ type CommandResult struct {
 
 	// AccessedPaths lists the execroot-relative paths of regular files that
 	// the command opened for reading. Only populated when file access
-	// recording is enabled for the isolation type.
+	// recording is enabled for the isolation type. Firecracker populates it
+	// for tasks with lazy inputs, with the input files whose contents were
+	// read.
 	AccessedPaths []string
 
 	// ExitCode is one of the following:

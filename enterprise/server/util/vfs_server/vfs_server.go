@@ -1161,6 +1161,9 @@ type InputFileOpener struct {
 
 	mu        sync.Mutex
 	taskError error
+	// accessedPaths has the path of every file that OpenForTask was called
+	// for.
+	accessedPaths map[string]struct{}
 }
 
 // NewInputFileOpener returns an InputFileOpener for the inputs of a task.
@@ -1175,6 +1178,7 @@ func NewInputFileOpener(env environment.Env, remoteInstanceName string, digestFu
 		env:               env,
 		inputFetcher:      inputFetcher,
 		retryInputFetcher: retryInputFetcher,
+		accessedPaths:     map[string]struct{}{},
 	}
 }
 
@@ -1203,8 +1207,11 @@ func (o *InputFileOpener) Open(ctx context.Context, node *repb.FileNode) (*os.Fi
 // OpenForTask is like Open, but for reads that the task makes. node is at
 // path in the input tree. If the download fails, OpenForTask also keeps the
 // error for TaskError, because the task only sees an I/O error and may still
-// succeed with a wrong result.
+// succeed with a wrong result. It also keeps path for AccessedPaths.
 func (o *InputFileOpener) OpenForTask(ctx context.Context, path string, node *repb.FileNode) (*os.File, error) {
+	o.mu.Lock()
+	o.accessedPaths[path] = struct{}{}
+	o.mu.Unlock()
 	f, err := o.Open(ctx, node)
 	if err == nil {
 		return f, nil
@@ -1231,6 +1238,18 @@ func (o *InputFileOpener) TaskError() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.taskError
+}
+
+// AccessedPaths returns the paths that OpenForTask was called with, in no
+// particular order. The result is never nil.
+func (o *InputFileOpener) AccessedPaths() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	paths := make([]string, 0, len(o.accessedPaths))
+	for path := range o.accessedPaths {
+		paths = append(paths, path)
+	}
+	return paths
 }
 
 // UpdateIOStats adds the downloads made for the task to stats.
