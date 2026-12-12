@@ -3,9 +3,11 @@ package pebblev2
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"runtime"
 	"runtime/pprof"
 	"strconv"
@@ -215,8 +217,10 @@ type IPebbleDB interface {
 	// Returns the major version of the underlying pebble DB.
 	FormatMajorVersion() pebble.FormatMajorVersion
 
-	// Ingest atomically ingests the given external SST files into the DB.
-	// Pebble takes ownership of the files and removes them on success.
+	// Ingest atomically ingests the given external SST files into the DB. On
+	// success, all input files (including empty SSTs) are removed. On error,
+	// input files are left on disk and the caller is responsible for removing
+	// or retrying them.
 	Ingest(ctx context.Context, paths []string) error
 
 	// NewSSTWriter creates a writer for a new external SST file at path on the
@@ -523,7 +527,17 @@ func (idb *instrumentedDB) FormatMajorVersion() pebble.FormatMajorVersion {
 func (idb *instrumentedDB) Ingest(ctx context.Context, paths []string) error {
 	t := idb.dbIngestMetrics.Track()
 	defer t.Done()
-	return idb.db.Ingest(ctx, paths)
+	if err := idb.db.Ingest(ctx, paths); err != nil {
+		return err
+	}
+	// Pebble elides empty SSTs without removing them; remove any remaining
+	// input files so callers can rely on all paths being cleaned up on success.
+	for _, p := range paths {
+		if err := idb.opts.FS.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (idb *instrumentedDB) NewSSTWriter(path string) (*SSTWriter, error) {
