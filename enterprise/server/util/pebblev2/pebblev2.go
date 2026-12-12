@@ -3,9 +3,11 @@ package pebblev2
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"runtime"
 	"runtime/pprof"
 	"strconv"
@@ -24,6 +26,8 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/batchrepr"
 	"github.com/cockroachdb/pebble/v2/bloom"
+	"github.com/cockroachdb/pebble/v2/objstorage/objstorageprovider"
+	"github.com/cockroachdb/pebble/v2/sstable"
 )
 
 const (
@@ -212,6 +216,72 @@ type IPebbleDB interface {
 
 	// Returns the major version of the underlying pebble DB.
 	FormatMajorVersion() pebble.FormatMajorVersion
+
+	// Ingest atomically ingests the given external SST files into the DB. On
+	// success, all input files (including empty SSTs) are removed. On error,
+	// input files are left on disk and the caller is responsible for removing
+	// or retrying them.
+	Ingest(ctx context.Context, paths []string) error
+
+	// NewSSTWriter creates a writer for a new external SST file at path on the
+	// DB's filesystem, configured to match the DB's options and format version.
+	NewSSTWriter(path string) (*SSTWriter, error)
+}
+
+// SSTWriter writes sorted key-value entries to an external SST file that can
+// be atomically added to a DB via IPebbleDB.Ingest.
+type SSTWriter struct {
+	w      *sstable.Writer
+	fs     vfs.FS
+	path   string
+	count  int
+	closed bool
+}
+
+// Set writes a key-value entry to the SST. Keys must be added in strictly
+// ascending order according to the DB's comparer.
+func (sw *SSTWriter) Set(key, value []byte) error {
+	if err := sw.w.Set(key, value); err != nil {
+		return err
+	}
+	sw.count++
+	return nil
+}
+
+// Count returns the number of entries written to the SST so far.
+func (sw *SSTWriter) Count() int {
+	return sw.count
+}
+
+// Path returns the filesystem path of the SST file.
+func (sw *SSTWriter) Path() string {
+	return sw.path
+}
+
+// Close finalizes and closes the SST file so it can be passed to Ingest. If
+// finalizing fails, the partial file is removed.
+func (sw *SSTWriter) Close() error {
+	if sw.closed {
+		return nil
+	}
+	sw.closed = true
+	if err := sw.w.Close(); err != nil {
+		_ = sw.fs.Remove(sw.path)
+		return err
+	}
+	return nil
+}
+
+// Abort closes the writer if not yet closed and removes the partial SST file.
+// It is a no-op if Close has already been called, so callers can safely defer
+// Abort before calling Close.
+func (sw *SSTWriter) Abort() {
+	if sw.closed {
+		return
+	}
+	sw.closed = true
+	_ = sw.w.Close()
+	_ = sw.fs.Remove(sw.path)
 }
 
 type instrumentedIter struct {
@@ -339,7 +409,8 @@ func (om *opMetrics) Track() opTracker {
 }
 
 type instrumentedDB struct {
-	db *pebble.DB
+	db   *pebble.DB
+	opts *pebble.Options
 
 	iterFirstMetrics  *opMetrics
 	iterNextMetrics   *opMetrics
@@ -354,6 +425,7 @@ type instrumentedDB struct {
 	dbLogDataMetrics     *opMetrics
 	dbFlushMetrics       *opMetrics
 	dbCheckpointMetrics  *opMetrics
+	dbIngestMetrics      *opMetrics
 
 	batchGetMetrics    *opMetrics
 	batchCommitMetrics *opMetrics
@@ -452,11 +524,47 @@ func (idb *instrumentedDB) FormatMajorVersion() pebble.FormatMajorVersion {
 	return idb.db.FormatMajorVersion()
 }
 
+func (idb *instrumentedDB) Ingest(ctx context.Context, paths []string) error {
+	t := idb.dbIngestMetrics.Track()
+	defer t.Done()
+	if err := idb.db.Ingest(ctx, paths); err != nil {
+		return err
+	}
+	// Pebble elides empty SSTs without removing them; remove any remaining
+	// input files so callers can rely on all paths being cleaned up on success.
+	for _, p := range paths {
+		if err := idb.opts.FS.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (idb *instrumentedDB) NewSSTWriter(path string) (*SSTWriter, error) {
+	f, err := idb.opts.FS.Create(path, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		return nil, err
+	}
+	// Use level-0 writer options, which inherit the DB's compression, bloom
+	// filter, block size, and table format. If per-level compression is ever
+	// configured differently for the bottom level, target len(opts.Levels)-1
+	// for disjoint SSTs that ingest directly into L6.
+	writerOpts := idb.opts.MakeWriterOptions(0, idb.db.FormatMajorVersion().MaxTableFormat())
+	return &SSTWriter{
+		w:    sstable.NewWriter(objstorageprovider.NewFileWritable(f), writerOpts),
+		fs:   idb.opts.FS,
+		path: path,
+	}, nil
+}
+
 func Open(dbDir string, id string, options *pebble.Options) (IPebbleDB, error) {
 	db, err := pebble.Open(dbDir, options)
 	if err != nil {
 		return nil, err
 	}
+
+	opts := options.Clone()
+	opts.EnsureDefaults()
 
 	opMetrics := func(op string) *opMetrics {
 		metricsLabels := prometheus.Labels{
@@ -470,6 +578,7 @@ func Open(dbDir string, id string, options *pebble.Options) (IPebbleDB, error) {
 	}
 	idb := &instrumentedDB{
 		db:                   db,
+		opts:                 opts,
 		iterFirstMetrics:     opMetrics("iter_first"),
 		iterNextMetrics:      opMetrics("iter_next"),
 		iterSeekGEMetrics:    opMetrics("iter_seek_ge"),
@@ -482,6 +591,7 @@ func Open(dbDir string, id string, options *pebble.Options) (IPebbleDB, error) {
 		dbLogDataMetrics:     opMetrics("log_data"),
 		dbFlushMetrics:       opMetrics("flush"),
 		dbCheckpointMetrics:  opMetrics("checkpoint"),
+		dbIngestMetrics:      opMetrics("ingest"),
 		batchGetMetrics:      opMetrics("batch_get"),
 		batchCommitMetrics:   opMetrics("batch_commit"),
 	}
