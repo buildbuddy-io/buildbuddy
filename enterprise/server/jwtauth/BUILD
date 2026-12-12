@@ -30,6 +30,7 @@ go_test(
         "//proto:auth_go_proto",
         "//proto:capability_go_proto",
         "//server/interfaces",
+        "//server/real_environment",
         "//server/testutil/testenv",
         "//server/testutil/testkeys",
         "//server/util/authutil",

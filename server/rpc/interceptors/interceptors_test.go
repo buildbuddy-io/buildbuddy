@@ -305,7 +305,9 @@ const fakeValidatedIdentityKey = "test-validated-client-identity"
 //
 // The header carries the bare client name rather than a signed JWT; JWT
 // signing/validation is covered by the clientidentity package's own tests.
-type fakeClientIdentityService struct{}
+type fakeClientIdentityService struct {
+	interfaces.ClientIdentityService
+}
 
 func (f *fakeClientIdentityService) AddIdentityToContext(ctx context.Context) (context.Context, error) {
 	return ctx, nil

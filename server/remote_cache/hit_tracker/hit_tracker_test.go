@@ -380,7 +380,9 @@ func TestHitTracker_RecordsUsageAndMetrics(t *testing.T) {
 
 const fakeIdentityHeader = "fake-identity"
 
-type fakeIdentityService struct{}
+type fakeIdentityService struct {
+	interfaces.ClientIdentityService
+}
 
 // AddIdentityToContext implements interfaces.ClientIdentityService.
 func (f *fakeIdentityService) AddIdentityToContext(ctx context.Context) (context.Context, error) {

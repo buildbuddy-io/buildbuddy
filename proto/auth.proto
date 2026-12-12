@@ -27,10 +27,12 @@ message GetPublicKeysRequest {}
 
 message GetPublicKeysResponse {
   repeated PublicKey public_keys = 1;
+
+  repeated PublicKey client_identity_public_keys = 2;
 }
 
 message PublicKey {
-  // The ES256 public key. For example:
+  // The public key. For example:
   // -----BEGIN PUBLIC KEY-----
   // MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERAO9/by7nWrH/SG49clP0r21DnuK
   // cmrxBLfEqQL12N+j/rxasGFNrgQsp76UkWk3iJqcLFg8YOUZ/fjCn4+epA==

@@ -1913,6 +1913,10 @@ type ClientIdentityService interface {
 	// from the context. Returns a NotFound error if the context does not
 	// contain validated server identity.
 	IdentityFromContext(ctx context.Context) (*ClientIdentity, error)
+
+	// PublicKeys returns the public keys this service publishes for verifying
+	// client identity headers.
+	PublicKeys() []*authpb.PublicKey
 }
 
 // ImageCacheToken is a claim to be able to access a locally cached image.

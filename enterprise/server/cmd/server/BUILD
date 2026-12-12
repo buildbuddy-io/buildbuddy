@@ -94,6 +94,7 @@ go_library(
         "//server/real_environment",
         "//server/remote_cache/capabilities_server",
         "//server/telemetry",
+        "//server/util/claims",
         "//server/util/clickhouse",
         "//server/util/groupstatus",
         "//server/util/grpc_server",

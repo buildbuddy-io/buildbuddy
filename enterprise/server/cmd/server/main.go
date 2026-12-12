@@ -73,6 +73,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/capabilities_server"
 	"github.com/buildbuddy-io/buildbuddy/server/telemetry"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/groupstatus"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
 
@@ -155,8 +156,9 @@ func convertToProdOrDie(ctx context.Context, env *real_environment.RealEnv) {
 	}
 	env.SetRunnerService(runnerService)
 
-	if err = auth_service.Register(env); err != nil {
-		log.Fatalf("Error setting up auth service: %s", err)
+	// Initialize JWT keys before the distributed cache starts serving peer RPCs.
+	if err := claims.Init(); err != nil {
+		log.Fatalf("Error initializing JWT keys: %s", err)
 	}
 	hit_tracker_service.Register(env)
 
@@ -319,6 +321,7 @@ func main() {
 	if err := clientidentity.Register(realEnv); err != nil {
 		log.Fatalf("%v", err)
 	}
+	auth_service.Register(realEnv)
 	if err := scim.Register(realEnv); err != nil {
 		log.Fatalf("%v", err)
 	}
