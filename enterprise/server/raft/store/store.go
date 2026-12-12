@@ -1415,6 +1415,7 @@ func (s *Store) hasLocalReplica(rangeID, replicaID uint64, logicalKey []byte) bo
 func (s *Store) UpdateRange(rd *rfpb.RangeDescriptor, r *replica.Replica) {
 	s.log.Debugf("Update range %d: [%q, %q) gen %d", rd.GetRangeId(), rd.GetStart(), rd.GetEnd(), rd.GetGeneration())
 	_, loaded := s.replicas.LoadOrStore(rd.GetRangeId(), r)
+	s.replicaInitStatusWaiter.MarkCompleted(rd.GetRangeId(), r.ReplicaID())
 
 	var err error
 	added := false
@@ -3041,6 +3042,17 @@ func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
 	return nil
 }
 
+// MarkCompleted marks a startup replica as ready. Called both from NodeReady
+// events and directly from UpdateRange so a dropped listener event cannot keep
+// ReadyCh blocked.
+func (w *replicaStatusWaiter) MarkCompleted(rangeID, replicaID uint64) {
+	key := replicaKey(rangeID, replicaID)
+	if _, ok := w.initStates.Load(key); ok {
+		w.initStates.Store(key, replicaInitStatusCompleted)
+		w.checkAllReady(false /*verbose*/)
+	}
+}
+
 // StopWaiting stops waiting for a replica that was removed or unloaded.
 func (w *replicaStatusWaiter) StopWaiting(rangeID, replicaID uint64) {
 	w.initStates.Delete(replicaKey(rangeID, replicaID))
@@ -3071,12 +3083,7 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 				// channel was closed and drained
 				continue
 			}
-			key := replicaKey(info.ShardID, info.ReplicaID)
-			_, ok = w.initStates.Load(key)
-			if ok {
-				w.initStates.Store(key, replicaInitStatusCompleted)
-				w.checkAllReady(false /*verbose*/)
-			}
+			w.MarkCompleted(info.ShardID, info.ReplicaID)
 		case info, ok := <-w.nodeUnloaded:
 			if !ok {
 				// channel was closed and drained

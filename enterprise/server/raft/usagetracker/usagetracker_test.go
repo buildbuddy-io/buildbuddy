@@ -442,6 +442,7 @@ func TestAtimeIndexPassWaitsForReplicasReady(t *testing.T) {
 	pu, db := newAtimeIndexTestPU(t)
 	readyCh := make(chan struct{})
 	pu.replicasReady = readyCh
+	pu.atimeIndexReplicasReadyWait = time.Minute
 
 	want := writeRecord(t, db, 100, false /*=withEntry*/)
 	var replicas []LocalReplica
@@ -467,4 +468,29 @@ func TestAtimeIndexPassWaitsForReplicasReady(t *testing.T) {
 	require.NoError(t, <-done)
 	require.Equal(t, [][]byte{want}, atimeIndexEntries(t, db))
 	require.Equal(t, 0.0, testutil.ToFloat64(pu.metrics.atimeIndexRepairs))
+}
+
+func TestAtimeIndexPassProceedsAfterReplicasReadyTimeout(t *testing.T) {
+	pu, db := newAtimeIndexTestPU(t)
+	fc := clockwork.NewFakeClock()
+	pu.clock = fc
+	pu.replicasReady = make(chan struct{}) // never closed
+	pu.atimeIndexReplicasReadyWait = 30 * time.Second
+
+	want := writeRecord(t, db, 100, false /*=withEntry*/)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- pu.atimeIndexPass(context.Background())
+	}()
+
+	fc.BlockUntil(1)
+	fc.Advance(30 * time.Second)
+
+	require.NoError(t, <-done)
+	require.Equal(t, [][]byte{want}, atimeIndexEntries(t, db))
+	val, closer, err := db.Get(keys.AtimeIndexBuiltKey(testPartition))
+	require.NoError(t, err)
+	defer closer.Close()
+	require.Equal(t, []byte{atimeIndexVersion}, val)
 }
