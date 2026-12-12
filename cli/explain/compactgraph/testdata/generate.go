@@ -1213,6 +1213,47 @@ echo $$FOO >> $@
 			bazelVersions: []string{"8.1.0"},
 		},
 		{
+			// Two spawns gain the same arg, but have different args next to it.
+			name: "args_change",
+			baseline: `
+-- MODULE.bazel --
+-- rules/BUILD --
+-- rules/defs.bzl --
+def _copy_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    args = ctx.actions.args()
+    args.add("--flag")
+    extra_arg = ctx.var.get("EXTRA_ARG")
+    if extra_arg:
+        args.add(extra_arg)
+    args.add(ctx.file.src)
+    args.add(out)
+    ctx.actions.run_shell(
+        inputs = [ctx.file.src],
+        outputs = [out],
+        arguments = [args],
+        command = 'cp "${@: -2:1}" "${@: -1}"',
+        mnemonic = "Copy",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+copy = rule(
+    implementation = _copy_impl,
+    attrs = {"src": attr.label(allow_single_file = True)},
+)
+-- pkg/BUILD --
+load("//rules:defs.bzl", "copy")
+copy(name = "a", src = "a.txt")
+copy(name = "b", src = "b.txt")
+-- pkg/a.txt --
+a
+-- pkg/b.txt --
+b
+`,
+			changedArgs:   []string{"--define=EXTRA_ARG=-DFOO"},
+			bazelVersions: []string{"8.1.0"},
+		},
+		{
 			// A spawn whose only difference is the content of a param file (the
 			// command line and all other inputs are identical). This exercises
 			// the diffing of param files, which are split out from the regular
