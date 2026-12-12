@@ -448,7 +448,7 @@ func uploadMissingBlobs(ctx context.Context, uploader *cachetools.BatchCASUpload
 	alreadyPresentBytes := int64(0)
 	for batch := range batches {
 		alreadyPresentBytes += batch.presentBytes
-		if err := uploadBlobs(ctx, uploader, fc, batch.blobs, addToFileCache); err != nil {
+		if err := uploadBlobs(ctx, uploader, fc, batch.blobs, addToFileCache, digestFunction); err != nil {
 			return 0, err
 		}
 	}
@@ -462,11 +462,11 @@ func uploadMissingBlobs(ctx context.Context, uploader *cachetools.BatchCASUpload
 	return alreadyPresentBytes, nil
 }
 
-func uploadBlobs(ctx context.Context, uploader *cachetools.BatchCASUploader, fc interfaces.FileCache, blobsToUpload []uploadable, addToFileCache bool) error {
+func uploadBlobs(ctx context.Context, uploader *cachetools.BatchCASUploader, fc interfaces.FileCache, blobsToUpload []uploadable, addToFileCache bool, digestFunction repb.DigestFunction_Value) error {
 	for _, b := range blobsToUpload {
 		// Add output files to the filecache.
 		if f, ok := b.(*fileToUpload); ok && fc != nil && addToFileCache {
-			if err := fc.AddFile(ctx, f.FileNode(), f.fullPath); err != nil {
+			if err := fc.AddFile(ctx, f.FileNode(), f.fullPath, digestFunction); err != nil {
 				log.Warningf("Error adding file to filecache: %s", err)
 			}
 		}
@@ -801,11 +801,11 @@ func copyFile(src *FilePointer, dest *FilePointer, opts *DownloadTreeOpts) error
 
 // linkFileFromFileCache attempts to link the given file path from the local
 // file cache, and returns whether the linking was successful.
-func linkFileFromFileCache(ctx context.Context, fp *FilePointer, fc interfaces.FileCache, opts *DownloadTreeOpts) (bool, error) {
+func linkFileFromFileCache(ctx context.Context, fp *FilePointer, fc interfaces.FileCache, opts *DownloadTreeOpts, digestFunction repb.DigestFunction_Value) (bool, error) {
 	if err := removeExisting(fp, opts); err != nil {
 		return false, err
 	}
-	return fc.FastLinkFile(ctx, fp.FileNode, fp.FullPath), nil
+	return fc.FastLinkFile(ctx, fp.FileNode, fp.FullPath, digestFunction), nil
 }
 
 // fetchKey identifies an artifact to be fetched from a remote cache.
@@ -1034,7 +1034,7 @@ func (ff *BatchFileFetcher) checkAndMaybeLinkFromFileCache(ctx context.Context, 
 		// All the file pointers refer to the same artifact so we only need to
 		// check once.
 		fp := filePointers[0]
-		if !ff.env.GetFileCache().ContainsFile(ctx, fp.FileNode) {
+		if !ff.env.GetFileCache().ContainsFile(ctx, fp.FileNode, ff.digestFunction) {
 			return status.NotFoundErrorf("File %s not found in cache", fp.FileNode.Digest.Hash)
 		}
 	} else {
@@ -1044,7 +1044,7 @@ func (ff *BatchFileFetcher) checkAndMaybeLinkFromFileCache(ctx context.Context, 
 		}
 		// Check the index before taking a slot, so that a miss only waits
 		// for a slot once, to download the file.
-		if !fc.ContainsFile(ctx, filePointers[0].FileNode) {
+		if !fc.ContainsFile(ctx, filePointers[0].FileNode, ff.digestFunction) {
 			// The file cache counts hits and misses in FastLinkFile, which we
 			// call once per path and skip entirely on a miss, so we count a
 			// miss for each path here.
@@ -1056,7 +1056,7 @@ func (ff *BatchFileFetcher) checkAndMaybeLinkFromFileCache(ctx context.Context, 
 			return err
 		}
 		defer release()
-		if err := ff.treeWrangler.LinkFromFileCache(ctx, filePointers, opts); err != nil {
+		if err := ff.treeWrangler.LinkFromFileCache(ctx, filePointers, opts, ff.digestFunction); err != nil {
 			return err
 		}
 	}
@@ -1258,7 +1258,7 @@ func (ff *BatchFileFetcher) downloadBlobToFile(ctx context.Context, bsClient bsp
 		}
 		openLocal := func(ctx context.Context, node *repb.FileNode) (*os.File, error) {
 			if fc := ff.env.GetFileCache(); fc != nil {
-				return fc.Open(ctx, node)
+				return fc.Open(ctx, node, ff.digestFunction)
 			}
 			return nil, os.ErrNotExist
 		}
@@ -1325,7 +1325,7 @@ func (ff *BatchFileFetcher) publishDownloadedFile(ctx context.Context, fp *FileP
 
 	fileCache := ff.env.GetFileCache()
 	if fileCache != nil {
-		if err := fileCache.AddFile(ff.ctx, fp.FileNode, fp.FullPath); err != nil {
+		if err := fileCache.AddFile(ff.ctx, fp.FileNode, fp.FullPath, ff.digestFunction); err != nil {
 			log.Warningf("Error adding file to filecache: %s", err)
 		}
 	}
@@ -1660,17 +1660,18 @@ func (slr *symlinkRequest) Do() error {
 }
 
 type linkFromFileCacheRequest struct {
-	ctx          context.Context
-	fileCache    interfaces.FileCache
-	filePointers []*FilePointer
-	opts         *DownloadTreeOpts
+	ctx            context.Context
+	fileCache      interfaces.FileCache
+	filePointers   []*FilePointer
+	opts           *DownloadTreeOpts
+	digestFunction repb.DigestFunction_Value
 }
 
 func (lffcr *linkFromFileCacheRequest) Do() error {
 	numFilesLinked := 0
 	for _, fp := range lffcr.filePointers {
 		if lffcr.fileCache != nil {
-			linked, err := linkFileFromFileCache(lffcr.ctx, fp, lffcr.fileCache, lffcr.opts)
+			linked, err := linkFileFromFileCache(lffcr.ctx, fp, lffcr.fileCache, lffcr.opts, lffcr.digestFunction)
 			if err != nil {
 				return err
 			}
@@ -1770,9 +1771,9 @@ func (w *inputTreeWrangler) Symlink(ctx context.Context, oldname string, newname
 	return nil
 }
 
-func (w *inputTreeWrangler) LinkFromFileCache(ctx context.Context, filePointers []*FilePointer, opts *DownloadTreeOpts) error {
+func (w *inputTreeWrangler) LinkFromFileCache(ctx context.Context, filePointers []*FilePointer, opts *DownloadTreeOpts, digestFunction repb.DigestFunction_Value) error {
 	start := time.Now()
-	err := w.scheduleRequest(ctx, &linkFromFileCacheRequest{ctx: ctx, fileCache: w.env.GetFileCache(), filePointers: filePointers, opts: opts})
+	err := w.scheduleRequest(ctx, &linkFromFileCacheRequest{ctx: ctx, fileCache: w.env.GetFileCache(), filePointers: filePointers, opts: opts, digestFunction: digestFunction})
 	if err != nil {
 		return err
 	}

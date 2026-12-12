@@ -1123,7 +1123,7 @@ func (cf *casFetcher) dedupeDownloadToFileCache(ctx context.Context, node *repb.
 }
 
 func (cf *casFetcher) Fetch(ctx context.Context, node *repb.FileNode) error {
-	if cf.env.GetFileCache().ContainsFile(ctx, node) {
+	if cf.env.GetFileCache().ContainsFile(ctx, node, cf.digestFunction) {
 		return nil
 	}
 
@@ -1187,7 +1187,7 @@ func (o *InputFileOpener) Open(ctx context.Context, node *repb.FileNode) (*os.Fi
 			return nil, err
 		}
 	} else {
-		f, err := o.env.GetFileCache().Open(ctx, node)
+		f, err := o.env.GetFileCache().Open(ctx, node, o.retryInputFetcher.digestFunction)
 		if err == nil {
 			return f, nil
 		}
@@ -1197,7 +1197,7 @@ func (o *InputFileOpener) Open(ctx context.Context, node *repb.FileNode) (*os.Fi
 	if err := o.retryInputFetcher.Fetch(ctx, node); err != nil {
 		return nil, err
 	}
-	return o.env.GetFileCache().Open(ctx, node)
+	return o.env.GetFileCache().Open(ctx, node, o.retryInputFetcher.digestFunction)
 }
 
 // OpenForTask is like Open, but for reads that the task makes. node is at
