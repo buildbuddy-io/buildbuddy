@@ -1,0 +1,120 @@
+diff --git a/fuse/bufferpool.go b/fuse/bufferpool.go
+index 6da37ff..8c69c72 100644
+--- a/fuse/bufferpool.go
++++ b/fuse/bufferpool.go
+@@ -14,14 +14,14 @@ import (
+ type bufferPool struct {
+ 	lock sync.Mutex
+ 
+-	// For each page size multiple a list of slice pointers.
+-	buffersBySize []*sync.Pool
+-
+ 	// Number of outstanding allocations. Used for testing.
+ 	countersBySize []int
+ }
+ 
+-var pageSize = os.Getpagesize()
++var (
++	pageSize          = os.Getpagesize()
++	sharedBufferPools sync.Map // int (pageCount) -> *sync.Pool
++)
+ 
+ func (p *bufferPool) counters() []int {
+ 	p.lock.Lock()
+@@ -34,18 +34,19 @@ func (p *bufferPool) counters() []int {
+ 
+ func (p *bufferPool) getPool(pageCount int, delta int) *sync.Pool {
+ 	p.lock.Lock()
+-	defer p.lock.Unlock()
+-	for len(p.buffersBySize) <= pageCount {
+-		p.buffersBySize = append(p.buffersBySize, nil)
++	for len(p.countersBySize) <= pageCount {
+ 		p.countersBySize = append(p.countersBySize, 0)
+ 	}
+-	if p.buffersBySize[pageCount] == nil {
+-		p.buffersBySize[pageCount] = &sync.Pool{
+-			New: func() interface{} { return make([]byte, pageSize*pageCount) },
+-		}
+-	}
+ 	p.countersBySize[pageCount] += delta
+-	return p.buffersBySize[pageCount]
++	p.lock.Unlock()
++
++	if v, ok := sharedBufferPools.Load(pageCount); ok {
++		return v.(*sync.Pool)
++	}
++	v, _ := sharedBufferPools.LoadOrStore(pageCount, &sync.Pool{
++		New: func() interface{} { return make([]byte, pageSize*pageCount) },
++	})
++	return v.(*sync.Pool)
+ }
+ 
+ // AllocBuffer creates a buffer of at least the given size. After use,
+diff --git a/fuse/server.go b/fuse/server.go
+index 08987f2..44c3494 100644
+--- a/fuse/server.go
++++ b/fuse/server.go
+@@ -61,7 +61,7 @@ type Server struct {
+ 	reqPool sync.Pool
+ 
+ 	// Pool for raw requests data
+-	readPool   sync.Pool
++	readPool   *sync.Pool
+ 	reqMu      sync.Mutex
+ 	reqReaders int
+ 
+@@ -154,6 +154,8 @@ func alignSlice(buf []byte, alignedByte, blockSize, size uintptr) []byte {
+ 	return buf[:size]
+ }
+ 
++var sharedReadPools sync.Map // int (targetSize) -> *sync.Pool
++
+ // NewServer creates a FUSE server and attaches ("mounts") it to the
+ // `mountPoint` directory.
+ //
+@@ -215,19 +217,25 @@ func NewServer(fs RawFileSystem, mountPoint string, opts *MountOptions) (*Server
+ 			},
+ 		}
+ 	}
+-	ms.readPool.New = func() interface{} {
+-		targetSize := o.MaxWrite + int(maxInputSize)
+-		if targetSize < _FUSE_MIN_READ_BUFFER {
+-			targetSize = _FUSE_MIN_READ_BUFFER
+-		}
+-		// O_DIRECT typically requires buffers aligned to
+-		// blocksize (see man 2 open), but requirements vary
+-		// across file systems. Presumably, we could also fix
+-		// this by reading the requests using readv.
+-		buf := make([]byte, targetSize+logicalBlockSize)
+-		buf = alignSlice(buf, unsafe.Sizeof(WriteIn{}), logicalBlockSize, uintptr(targetSize))
+-		return buf
++	targetSize := o.MaxWrite + int(maxInputSize)
++	if targetSize < _FUSE_MIN_READ_BUFFER {
++		targetSize = _FUSE_MIN_READ_BUFFER
++	}
++	readPool, ok := sharedReadPools.Load(targetSize)
++	if !ok {
++		readPool, _ = sharedReadPools.LoadOrStore(targetSize, &sync.Pool{
++			New: func() interface{} {
++				// O_DIRECT typically requires buffers aligned to
++				// blocksize (see man 2 open), but requirements vary
++				// across file systems. Presumably, we could also fix
++				// this by reading the requests using readv.
++				buf := make([]byte, targetSize+logicalBlockSize)
++				buf = alignSlice(buf, unsafe.Sizeof(WriteIn{}), logicalBlockSize, uintptr(targetSize))
++				return buf
++			},
++		})
+ 	}
++	ms.readPool = readPool.(*sync.Pool)
+ 	mountPoint = filepath.Clean(mountPoint)
+ 	if !filepath.IsAbs(mountPoint) {
+ 		cwd, err := os.Getwd()
+@@ -347,6 +355,7 @@ func (ms *Server) readRequest(exitIdle bool) (req *requestAlloc, code Status) {
+ 	})
+ 	if err != nil {
+ 		code = ToStatus(err)
++		ms.readPool.Put(destIface)
+ 		ms.reqPool.Put(reqIface)
+ 		ms.reqMu.Lock()
+ 		ms.reqReaders--
