@@ -201,7 +201,7 @@ func requireGitPackCount(t *testing.T, repoDir string, want int) {
 	require.Len(t, packs, want)
 }
 
-func TestPrepareRunnerForNextInvocationRejectsInvalidBazelStartupOptions(t *testing.T) {
+func TestPrepareRunnerForNextInvocationSkipsCleanupOnFailedLockProbe(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Bazel lock probe fixture uses an executable shell script")
 	}
@@ -209,8 +209,6 @@ func TestPrepareRunnerForNextInvocationRejectsInvalidBazelStartupOptions(t *test
 	repoDir := filepath.Join(rootDir, repoDirName)
 	require.NoError(t, os.Mkdir(repoDir, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "MODULE.bazel"), nil, 0644))
-	require.NoError(t, os.Mkdir(filepath.Join(rootDir, outputBaseDirName), 0755))
-	t.Chdir(repoDir)
 
 	flags.Set(t, "serialized_action", base64.StdEncoding.EncodeToString([]byte("name: test")))
 	flags.Set(t, "skip_auto_checkout", false)
@@ -222,16 +220,26 @@ func TestPrepareRunnerForNextInvocationRejectsInvalidBazelStartupOptions(t *test
 	invocationLog := newInvocationLog(nil)
 	invocationLog.writer = &output
 	ws := &workspace{rootDir: rootDir, log: &buildEventReporter{log: invocationLog}}
+	cleanupCalls := 0
+	reclaimDiskSpace := func(context.Context) error {
+		cleanupCalls++
+		return nil
+	}
+	marker := filepath.Join(rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE")
 
-	// The probe can succeed, but it must not fall back to probing without
-	// startup options when the saved options are unreadable.
-	require.NoError(t, ws.checkBazelWorkspaceLock(t.Context()))
+	// A successful probe lets cleanup run.
+	ws.prepareRunnerForNextInvocation(t.Context(), rootDir, reclaimDiskSpace)
+	require.NoFileExists(t, marker)
+	require.Equal(t, 1, cleanupCalls)
+
+	// Unreadable saved options must not fall back to a probe without them.
 	startupOptions := filepath.Join(rootDir, lastStartupOptionsFile)
 	require.NoError(t, os.WriteFile(startupOptions, []byte("[\"--bazelrc\""), 0644))
 
-	ws.prepareRunnerForNextInvocation(t.Context(), rootDir)
+	ws.prepareRunnerForNextInvocation(t.Context(), rootDir, reclaimDiskSpace)
 	require.Contains(t, output.String(), "read Bazel startup options")
-	require.FileExists(t, filepath.Join(rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE"))
+	require.FileExists(t, marker)
+	require.Equal(t, 1, cleanupCalls, "cleanup should not run after a failed lock probe")
 }
 
 func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
