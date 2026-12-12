@@ -154,6 +154,7 @@ func TestClockProMetrics(t *testing.T) {
 	const cacheSize = 8 << 20
 	c := pebble.NewCacheWithShards(cacheSize, 2)
 	defer c.Unref()
+	require.NoError(t, c.SetMinColdTargetFraction(0.125))
 	db, err := pebble.Open(testfs.MakeTempDir(t), "test", &pebble.Options{Cache: c, MemTableSize: 1 << 20})
 	require.NoError(t, err)
 	defer db.Close()
@@ -178,6 +179,9 @@ func TestClockProMetrics(t *testing.T) {
 	require.GreaterOrEqual(t, s.StepsCold, s.ColdEvictions)
 	require.Positive(t, s.CountTest, "evicted blocks are remembered as test pages")
 	require.LessOrEqual(t, s.SizeHot+s.SizeCold, int64(cacheSize))
+	// Even after the test hand expires old blocks, the target should
+	// cover 1/8 of the available cache. Allow half for reservations.
+	require.GreaterOrEqual(t, s.ColdTarget, int64(cacheSize/16))
 	require.LessOrEqual(t, s.ColdTarget, int64(cacheSize))
 
 	const cacheName = "clockpro_test"

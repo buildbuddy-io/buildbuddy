@@ -122,7 +122,8 @@ var (
 	presenceCacheMaxEntries = flag.Int64("cache.pebble.presence_cache.max_entries", 1_000_000, "Maximum number of digests remembered by the presence cache to satisfy FindMissing requests. Set to 0 to disable. Each entry is about 190 bytes, so 1 million entries take about 190MB of memory.")
 	presenceCacheTTL        = flag.Duration("cache.pebble.presence_cache.ttl", 1*time.Minute, "TTL for the presence cache. Should be configured well below cache.pebble.atime_update_threshold")
 
-	evictionLastWriteSlots = expflag.Int64("cache.pebble.eviction_last_write_slots", 0, "If positive, the cache keeps the time of the last write to the keys in each of this many hash slots (8 bytes each), and eviction deletes a sampled key without looking it up again when no key in its slot was written since it was sampled. 0 always looks keys up.")
+	evictionLastWriteSlots          = expflag.Int64("cache.pebble.eviction_last_write_slots", 0, "If positive, the cache keeps the time of the last write to the keys in each of this many hash slots (8 bytes each), and eviction deletes a sampled key without looking it up again when no key in its slot was written since it was sampled. 0 always looks keys up.")
+	blockCacheMinColdTargetFraction = expflag.Float64("cache.pebble.block_cache_min_cold_target_fraction", 0, "Minimum fraction of each block cache shard's unreserved capacity that CLOCK-Pro targets for cold blocks. Must be in [0, 1). Zero keeps Pebble's default policy.")
 )
 
 var (
@@ -321,8 +322,9 @@ type PebbleCache struct {
 	oldMetrics       pebble.Metrics
 	metricsCollector *pebble.MetricsCollector
 
-	blockCache         *pebble.Cache
-	oldClockProMetrics pebble.ClockProStats
+	blockCache            *pebble.Cache
+	oldClockProMetrics    pebble.ClockProStats
+	minColdTargetFraction float64 // Only accessed by refreshExperiments.
 
 	minGCSFileSizeBytes     int64
 	gcsTTLDays              int64
@@ -1159,6 +1161,21 @@ func (p *PebbleCache) watchPresenceCacheSize(quitChan chan struct{}) {
 func (p *PebbleCache) refreshExperiments(ctx context.Context, efp interfaces.ExperimentFlagProvider) {
 	p.refreshPresenceCacheConfig(ctx, efp)
 	p.refreshEvictionLastWrites(ctx)
+	p.refreshBlockCacheMinColdTarget(ctx)
+}
+
+func (p *PebbleCache) refreshBlockCacheMinColdTarget(ctx context.Context) {
+	fraction := blockCacheMinColdTargetFraction.Get(ctx)
+	// Changing the floor takes each shard's write lock.
+	if p.blockCache == nil || fraction == p.minColdTargetFraction {
+		return
+	}
+	if err := p.blockCache.SetMinColdTargetFraction(fraction); err != nil {
+		log.Warningf("Pebble Cache [%s]: ignoring invalid %s: %s", p.name, blockCacheMinColdTargetFraction.Name(), err)
+		return
+	}
+	p.minColdTargetFraction = fraction
+	log.Infof("Pebble Cache [%s]: set minimum block cache cold target fraction to %g", p.name, fraction)
 }
 
 // refreshEvictionLastWrites starts, restarts or stops the table of last
