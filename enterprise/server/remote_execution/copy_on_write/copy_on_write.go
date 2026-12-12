@@ -153,10 +153,6 @@ type COWStore struct {
 	// by the filesystem on which the chunks are stored.
 	ioBlockSize int64
 
-	// Buffer that is `chunkSize` bytes in length and contains all zeroes.
-	// This is used to serve memory page requests for holes.
-	zeroBuf []byte
-
 	// Concurrency-safe pool of buffers that can be used for copying chunks
 	copyBufPool sync.Pool
 
@@ -262,7 +258,6 @@ func NewCOWStore(ctx context.Context, env environment.Env, name string, chunks [
 				return &b
 			},
 		},
-		zeroBuf:                      make([]byte, opts.ChunkSizeBytes),
 		chunkSizeBytes:               opts.ChunkSizeBytes,
 		totalSizeBytes:               opts.TotalSizeBytes,
 		ioBlockSize:                  int64(stat.Sys().(*syscall.Stat_t).Blksize),
@@ -310,7 +305,7 @@ func (c *COWStore) AcquireUFFDChunk(offset uintptr) (addr uintptr, size int64, r
 	c.storeLock.RUnlock()
 	size = c.calculateChunkSize(start)
 	if m == nil {
-		return memoryAddress(c.zeroBuf), size, unlock, nil
+		return memoryAddress(getZeroBuf(c.chunkSizeBytes)), size, unlock, nil
 	}
 	// Use a shared read-only mapping when eligible; otherwise fall back to a
 	// private mapping whose LRU residency is managed under m.mu below.
@@ -443,7 +438,7 @@ func (c *COWStore) readChunk(p []byte, readRelativeOffset int64, chunkStartOffse
 	c.storeLock.RUnlock()
 	if chunk == nil {
 		// No chunk at this index yet; write all 0s.
-		copy(p[:readSize], c.zeroBuf)
+		clear(p[:readSize])
 		return nil
 	}
 
@@ -491,7 +486,7 @@ func (c *COWStore) readChunk(p []byte, readRelativeOffset int64, chunkStartOffse
 			return err
 		}
 	}
-	copy(p[dataSize:readSize], c.zeroBuf)
+	clear(p[dataSize:readSize])
 	return nil
 }
 
@@ -1968,6 +1963,29 @@ func IsEmptyOrAllZero(data []byte) bool {
 
 func readFullAt(r io.ReaderAt, p []byte, off int64) (n int, err error) {
 	return io.ReadFull(io.NewSectionReader(r, off, int64(len(p))), p)
+}
+
+var (
+	zeroBufsMu sync.Mutex
+	// Entries are never removed so uintptr addresses returned by AcquireUFFDChunk
+	// remain pinned for the lifetime of the process.
+	zeroBufs sync.Map // int64 -> []byte
+)
+
+// getZeroBuf returns a shared read-only slice of size zero bytes for serving
+// UFFD hole copies without allocating a per-store buffer.
+func getZeroBuf(size int64) []byte {
+	if v, ok := zeroBufs.Load(size); ok {
+		return v.([]byte)
+	}
+	zeroBufsMu.Lock()
+	defer zeroBufsMu.Unlock()
+	if v, ok := zeroBufs.Load(size); ok {
+		return v.([]byte)
+	}
+	b := make([]byte, size)
+	zeroBufs.Store(size, b)
+	return b
 }
 
 // memoryAddress returns the memory address of the first byte of a slice
