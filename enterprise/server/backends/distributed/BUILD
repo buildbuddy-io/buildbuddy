@@ -28,6 +28,7 @@ go_library(
         "//server/util/consistent_hash",
         "//server/util/findmissing",
         "//server/util/flag",
+        "//server/util/growstack",
         "//server/util/ioutil",
         "//server/util/kubediscovery",
         "//server/util/lib/set",
