@@ -200,5 +200,12 @@ message MountWorkspaceRequest {
   // Size of the image that the host attached to the workspace drive. If set,
   // the guest waits for the drive to report this size before mounting it.
   int64 size_bytes = 1;
+
+  // Optional absolute path in the guest where the workspace should be mounted.
+  // Defaults to /workspace if empty.
+  string mount_path = 2;
 }
-message MountWorkspaceResponse {}
+message MountWorkspaceResponse {
+  // Path where the workspace was mounted.
+  string mount_path = 1;
+}

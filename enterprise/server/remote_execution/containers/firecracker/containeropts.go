@@ -47,6 +47,10 @@ type ContainerOpts struct {
 	// The action directory with inputs / outputs.
 	ActionWorkingDirectory string
 
+	// ExecrootPath is the absolute path in the guest where the workspace is
+	// mounted. Defaults to /workspace if empty.
+	ExecrootPath string
+
 	// CgroupParent is the parent cgroup path relative to the cgroup root.
 	CgroupParent string
 
