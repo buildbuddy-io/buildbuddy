@@ -28,6 +28,7 @@ func TestConfigure(t *testing.T) {
 		{name: "run=false", args: []string{"run", "--run=false", "//x"}},
 		{name: "run=0", args: []string{"run", "--run=0", "//x"}},
 		{name: "norun in bazelrc", bazelrc: "run --norun", args: []string{"run", "//x"}},
+		{name: "run=false in bazelrc", bazelrc: "run --run=false", args: []string{"run", "//x"}},
 		{name: "norun then run", args: []string{"run", "--norun", "--run", "//x"}, wantScript: true},
 		{name: "norun after --", args: []string{"run", "//x", "--", "--norun"}, wantScript: true},
 		{name: "script_path set", args: []string{"run", "--script_path=/tmp/s", "//x"}},

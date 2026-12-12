@@ -192,6 +192,23 @@ func (a *BazelArgs) Get(flagName string) string {
 	return Get(a.Resolved(), flagName)
 }
 
+// GetBool returns the last value of a boolean command flag, including flags from rc files and configs.
+func (a *BazelArgs) GetBool(flagName string, defaultValue bool) (bool, error) {
+	args := a.resolved
+	if a.noResolve {
+		args = a.unresolved
+	}
+	opts := args.GetCommandOptionsByName(flagName)
+	if len(opts) == 0 {
+		return defaultValue, nil
+	}
+	b := opts[len(opts)-1].BoolLike()
+	if b == nil {
+		return false, fmt.Errorf("option --%s is not a boolean", flagName)
+	}
+	return b.AsBool()
+}
+
 func (a *BazelArgs) Has(flagName string) bool {
 	return a.Get(flagName) != ""
 }
