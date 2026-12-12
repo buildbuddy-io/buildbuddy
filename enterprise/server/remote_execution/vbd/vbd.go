@@ -77,11 +77,10 @@ func (f *FS) File() BlockDevice {
 
 // Mount mounts the FS to the given directory path.
 // It exposes the initial BlockDevice as FileName.
-func (f *FS) Mount(ctx context.Context, path string) error {
+func (f *FS) Mount(ctx context.Context, path string) (retErr error) {
 	if f.mountPath != "" {
 		return status.InternalErrorf("vbd is already mounted")
 	}
-	f.mountPath = path
 
 	if err := os.MkdirAll(path, 0755); err != nil {
 		return err
@@ -95,9 +94,28 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 		return status.WrapError(err, "create file lock")
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lockFile.Close()
 		return status.WrapError(err, "acquire file lock")
 	}
-	f.lockFile = lockFile
+
+	var server *fuse.Server
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		if server != nil {
+			if err := server.Unmount(); err != nil {
+				log.CtxErrorf(ctx, "Failed to unmount VBD %s after mount error: %s", path, err)
+			}
+		}
+		if err := os.Remove(lockFile.Name()); err != nil && !os.IsNotExist(err) {
+			log.CtxErrorf(ctx, "Failed to remove vbd lock file: %s", err)
+		}
+		if err := lockFile.Close(); err != nil {
+			log.CtxErrorf(ctx, "Failed to close vbd lock file: %s", err)
+		}
+		f.mountPath, f.lockFile, f.server = "", nil, nil
+	}()
 
 	nodeAttrTimeout := 6 * time.Hour
 	opts := &fusefs.Options{
@@ -114,7 +132,7 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 		MaxWrite:          fuse.MAX_KERNEL_WRITE,
 	}
 	nodeFS := fusefs.NewNodeFS(f.root, opts)
-	server, err := fuse.NewServer(nodeFS, path, &opts.MountOptions)
+	server, err = fuse.NewServer(nodeFS, path, &opts.MountOptions)
 	if err != nil {
 		return status.UnavailableErrorf("could not mount VBD to %q: %s", path, err)
 	}
@@ -124,6 +142,8 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 		return status.UnavailableErrorf("waiting for VBD mount failed: %s", err)
 	}
 
+	f.mountPath = path
+	f.lockFile = lockFile
 	f.server = server
 
 	if f.store != nil {
