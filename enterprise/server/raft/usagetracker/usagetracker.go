@@ -71,7 +71,7 @@ const (
 
 	// atimeIndexVersion is stored in a partition's marker once its atime index
 	// is built. Bump it to make every node build the index again.
-	atimeIndexVersion = byte(1)
+	atimeIndexVersion = byte(2)
 
 	// A pass over a partition's records uses a new snapshot this often. An
 	// open snapshot keeps old data from being compacted away.
@@ -80,6 +80,11 @@ const (
 	// A pass over a partition's records starts at most this often, so passes
 	// that end right away (a small partition, an error) don't spin.
 	atimeIndexMinPassPeriod = time.Minute
+
+	// How long an initial (unbuilt) atime index pass waits for startup replicas
+	// to finish opening before proceeding anyway so a stuck replica or dropped
+	// ready event can never block indexing or eviction indefinitely.
+	atimeIndexReplicasReadyWait = 30 * time.Second
 
 	// An eviction scan of a partition's atime index ends after this long, so
 	// the next one uses a new iterator. An open iterator keeps old data from
@@ -102,6 +107,12 @@ type Tracker struct {
 	eg                                 *errgroup.Group
 	egCancel                           context.CancelFunc
 	partitionUsageDeltaGossipThreshold int
+}
+
+// LocalReplica identifies an open local replica hosted on this store.
+type LocalReplica struct {
+	RangeID   uint64
+	ReplicaID uint64
 }
 
 type nodePartitionUsage struct {
@@ -143,9 +154,14 @@ type partitionUsage struct {
 	sender   *sender.Sender
 	clock    clockwork.Clock
 
-	// hasLocalRange reports whether this node has a replica of the range that
-	// contains a key.
-	hasLocalRange func(key []byte) bool
+	// localReplicas returns the open local replicas belonging to a partition.
+	localReplicas func(partitionID string) []LocalReplica
+	// hasLocalReplica reports whether this node hosts open replica (rangeID,
+	// replicaID) and its current descriptor contains logicalKey.
+	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) bool
+	// replicasReady, if non-nil, is closed once all replicas present at startup
+	// have finished opening so an atime index build pass won't miss them.
+	replicasReady <-chan struct{}
 	// Limits the logging of records that have no local range.
 	noRangeLog rate.Sometimes
 
@@ -175,9 +191,10 @@ type partitionUsage struct {
 	numGCSDeleteWorkers   int
 	fileStorer            filestore.Store
 
-	atimeIndexBuildRateLimit  int
-	atimeIndexVerifyRateLimit int
-	atimeIndexMaxSnapshotAge  time.Duration
+	atimeIndexBuildRateLimit    int
+	atimeIndexVerifyRateLimit   int
+	atimeIndexMaxSnapshotAge    time.Duration
+	atimeIndexReplicasReadyWait time.Duration
 
 	metrics metricSet
 }
@@ -189,11 +206,15 @@ func (pu *partitionUsage) LocalSizeBytes() int64 {
 		return 0
 	}
 	defer db.Close()
-	start, end := keys.Range([]byte(pu.partitionKeyPrefix() + "/"))
-	sizeBytes, err := db.EstimateDiskUsage(start, end)
-	if err != nil {
-		log.Warningf("unable to get local size bytes for partition %q: %s", pu.part.ID, err)
-		return 0
+	var sizeBytes uint64
+	for _, lr := range pu.localReplicas(pu.part.ID) {
+		start, end := keys.ReplicaDataPrefixBounds(lr.RangeID, lr.ReplicaID)
+		n, err := db.EstimateDiskUsage(start, end)
+		if err != nil {
+			log.Warningf("unable to get local size bytes for partition %q replica c%dn%d: %s", pu.part.ID, lr.RangeID, lr.ReplicaID, err)
+			return 0
+		}
+		sizeBytes += n
 	}
 	// The partition's atime index takes up disk space too.
 	idxStart, idxEnd := keys.AtimeIndexPartitionRange(pu.part.ID)
@@ -243,10 +264,6 @@ func (pu *partitionUsage) RemoteUpdate(nhid string, update *sgpb.PartitionMetada
 	}
 	n.lastUpdate = time.Now()
 	n.sizeBytes = update.GetSizeBytes()
-}
-
-func (pu *partitionUsage) partitionKeyPrefix() string {
-	return filestore.PartitionDirectoryPrefix + pu.part.ID
 }
 
 // evictionKeyMeta is a key to evict with its eviction candidate.
@@ -504,7 +521,8 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 			continue
 		}
 		// Checked after the record: an orphan entry can outlive its range.
-		if !pu.hasLocalRange(objectKey) {
+		rangeID, replicaID, logicalKey, ok := keys.ParseReplicaDataKey(objectKey)
+		if !ok || !pu.hasLocalReplica(rangeID, replicaID, logicalKey) {
 			// A delete would not reach this node's copy of the record.
 			pu.metrics.atimeIndexEntriesWithoutRange.Inc()
 			pu.noRangeLog.Do(func() {
@@ -513,7 +531,7 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 			continue
 		}
 		candidate := &evictionCandidate{
-			keyBytes:        bytes.Clone(objectKey),
+			keyBytes:        bytes.Clone(logicalKey),
 			storageMetadata: md.GetStorageMetadata(),
 			// The index entry counts toward the partition's size too.
 			sizeBytes: int64(proto.Size(md) + len(objectKey) + len(indexKey)),
@@ -620,22 +638,69 @@ func (pu *partitionUsage) maintainAtimeIndex(ctx context.Context) {
 	}
 }
 
+func (pu *partitionUsage) isAtimeIndexBuilt(markerKey []byte) (bool, error) {
+	db, err := pu.dbGetter.DB()
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	val, closer, err := db.Get(markerKey)
+	if err == nil {
+		built := bytes.Equal(val, []byte{atimeIndexVersion})
+		closer.Close()
+		return built, nil
+	}
+	if err == pebble.ErrNotFound {
+		return false, nil
+	}
+	return false, err
+}
+
+func (pu *partitionUsage) waitForStartupReplicas(ctx context.Context) error {
+	if pu.replicasReady == nil {
+		return nil
+	}
+	select {
+	case <-pu.replicasReady:
+		return nil
+	default:
+	}
+	wait := pu.atimeIndexReplicasReadyWait
+	if wait <= 0 {
+		return nil
+	}
+	select {
+	case <-pu.replicasReady:
+		return nil
+	case <-pu.clock.After(wait):
+		log.Warningf("partition %q: timed out waiting for startup replicas after %s; proceeding with atime index build", pu.part.ID, wait)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
+	markerKey := keys.AtimeIndexBuiltKey(pu.part.ID)
+	built, err := pu.isAtimeIndexBuilt(markerKey)
+	if err != nil {
+		return err
+	}
+	if !built {
+		// Wait briefly for startup replicas to open before releasing the DB
+		// lease so an initial build pass covers all local replicas, without
+		// ever blocking forever if a replica stays stuck.
+		if err := pu.waitForStartupReplicas(ctx); err != nil {
+			return err
+		}
+	}
+
 	db, err := pu.dbGetter.DB()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
-	markerKey := keys.AtimeIndexBuiltKey(pu.part.ID)
-	built := false
-	val, closer, err := db.Get(markerKey)
-	if err == nil {
-		built = bytes.Equal(val, []byte{atimeIndexVersion})
-		closer.Close()
-	} else if err != pebble.ErrNotFound {
-		return err
-	}
 	rateLimit := pu.atimeIndexBuildRateLimit
 	if built {
 		rateLimit = pu.atimeIndexVerifyRateLimit
@@ -650,14 +715,16 @@ func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
 	limiter := rate.NewLimiter(rate.Limit(rateLimit), max(rateLimit/10, 1))
 	start := pu.clock.Now()
 	scanned, added := 0, 0
-	lower, upper := keys.Range([]byte(pu.partitionKeyPrefix() + "/"))
-	for lower != nil {
-		var chunkScanned, chunkAdded int
-		lower, chunkScanned, chunkAdded, err = pu.atimeIndexChunk(ctx, db, limiter, lower, upper, built)
-		scanned += chunkScanned
-		added += chunkAdded
-		if err != nil {
-			return err
+	for _, lr := range pu.localReplicas(pu.part.ID) {
+		lower, upper := keys.ReplicaDataPrefixBounds(lr.RangeID, lr.ReplicaID)
+		for lower != nil {
+			var chunkScanned, chunkAdded int
+			lower, chunkScanned, chunkAdded, err = pu.atimeIndexChunk(ctx, db, limiter, lower, upper, built)
+			scanned += chunkScanned
+			added += chunkAdded
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if !built {
@@ -780,7 +847,9 @@ func New(
 	partitions []disk.Partition,
 	clock clockwork.Clock,
 	fileStorer filestore.Store,
-	hasLocalRange func(key []byte) bool,
+	localReplicas func(partitionID string) []LocalReplica,
+	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) bool,
+	replicasReady <-chan struct{},
 ) (*Tracker, error) {
 	if *atimeIndexBuildRateLimit <= 0 {
 		return nil, status.FailedPreconditionErrorf("cache.raft.atime_index_build_rate_limit must be positive, got %d", *atimeIndexBuildRateLimit)
@@ -826,7 +895,9 @@ func New(
 			clock:                 clock,
 			nodes:                 make(map[string]*nodePartitionUsage),
 			dbGetter:              dbGetter,
-			hasLocalRange:         hasLocalRange,
+			localReplicas:         localReplicas,
+			hasLocalReplica:       hasLocalReplica,
+			replicasReady:         replicasReady,
 			noRangeLog:            rate.Sometimes{Interval: time.Minute},
 			gcsDeletes:            make(chan *sgpb.StorageMetadata_GCSMetadata, *gcsDeleteBufferSize),
 			evictionRateLimit:     *evictionRateLimit,
@@ -838,9 +909,10 @@ func New(
 			numGCSDeleteWorkers:   *numGCSDeleteWorkers,
 			fileStorer:            fileStorer,
 
-			atimeIndexBuildRateLimit:  *atimeIndexBuildRateLimit,
-			atimeIndexVerifyRateLimit: *atimeIndexVerifyRateLimit,
-			atimeIndexMaxSnapshotAge:  atimeIndexMaxSnapshotAge,
+			atimeIndexBuildRateLimit:    *atimeIndexBuildRateLimit,
+			atimeIndexVerifyRateLimit:   *atimeIndexVerifyRateLimit,
+			atimeIndexMaxSnapshotAge:    atimeIndexMaxSnapshotAge,
+			atimeIndexReplicasReadyWait: atimeIndexReplicasReadyWait,
 
 			metrics: metricSet,
 		}
@@ -1159,8 +1231,10 @@ func (ut *Tracker) TestingWaitForGC(ctx context.Context) error {
 				break
 			}
 			db.Flush()
-			start, end := keys.Range([]byte(pu.partitionKeyPrefix() + "/"))
-			db.Compact(start, end, false /*parallelize*/)
+			for _, lr := range pu.localReplicas(pu.part.ID) {
+				start, end := keys.ReplicaDataPrefixBounds(lr.RangeID, lr.ReplicaID)
+				db.Compact(start, end, false /*parallelize*/)
+			}
 			// LocalSizeBytes counts the atime index, so compact it too.
 			idxStart, idxEnd := keys.AtimeIndexPartitionRange(pu.part.ID)
 			db.Compact(idxStart, idxEnd, false /*parallelize*/)

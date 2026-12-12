@@ -3591,6 +3591,15 @@ var (
 		StatusHumanReadableLabel,
 	})
 
+	RaftSplitCopyErrors = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "split_copy_errors",
+		Help:      "The total number of errors copying split data to a new replica.",
+	}, []string{
+		StatusHumanReadableLabel,
+	})
+
 	RaftRangeLockDurationMsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: bbNamespace,
 		Subsystem: "raft",

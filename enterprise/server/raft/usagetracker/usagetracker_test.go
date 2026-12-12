@@ -199,7 +199,11 @@ func TestUpdateEvictionMetricsScalesRemoteSizes(t *testing.T) {
 	}
 }
 
-const testPartition = "FOO"
+const (
+	testPartition = "FOO"
+	testRangeID   = uint64(2)
+	testReplicaID = uint64(1)
+)
 
 // newAtimeIndexTestPU's passes scan one record per chunk.
 func newAtimeIndexTestPU(t *testing.T) (*partitionUsage, pebble.IPebbleDB) {
@@ -214,7 +218,8 @@ func newAtimeIndexTestPU(t *testing.T) (*partitionUsage, pebble.IPebbleDB) {
 		part:                      disk.Partition{ID: testPartition},
 		dbGetter:                  leaser,
 		clock:                     clockwork.NewRealClock(),
-		hasLocalRange:             func([]byte) bool { return true },
+		localReplicas:             func(string) []LocalReplica { return []LocalReplica{{RangeID: testRangeID, ReplicaID: testReplicaID}} },
+		hasLocalReplica:           func(uint64, uint64, []byte) bool { return true },
 		atimeIndexBuildRateLimit:  1_000_000,
 		atimeIndexVerifyRateLimit: 1_000_000,
 		metrics:                   testMetricSet(),
@@ -237,8 +242,9 @@ func writeRecord(t *testing.T, db pebble.IPebbleDB, atimeUsec int64, withEntry b
 
 	val, err := (&sgpb.FileMetadata{LastAccessUsec: atimeUsec}).MarshalVT()
 	require.NoError(t, err)
-	require.NoError(t, db.Set(fileKey, val, pebble.NoSync))
-	entryKey := keys.AtimeIndexKey(testPartition, atimeUsec, fileKey)
+	storageKey := keys.ReplicaDataKey(testRangeID, testReplicaID, fileKey)
+	require.NoError(t, db.Set(storageKey, val, pebble.NoSync))
+	entryKey := keys.AtimeIndexKey(testPartition, atimeUsec, storageKey)
 	if withEntry {
 		require.NoError(t, db.Set(entryKey, nil, pebble.NoSync))
 	}
@@ -378,34 +384,41 @@ func TestScanAtimeIndex(t *testing.T) {
 	pu, db := newAtimeIndexTestPU(t)
 	pu.minEvictionAge = time.Hour
 	old := time.Now().Add(-2 * time.Hour).UnixMicro()
-	fileKey := func(entryKey []byte) []byte {
+	storageKey := func(entryKey []byte) []byte {
 		_, _, key, err := keys.ParseAtimeIndexKey(entryKey)
 		require.NoError(t, err)
 		return key
 	}
+	logicalKey := func(entryKey []byte) []byte {
+		_, _, lk, ok := keys.ParseReplicaDataKey(storageKey(entryKey))
+		require.True(t, ok)
+		return lk
+	}
 
 	negativeAtime := writeRecord(t, db, -1, true /*=withEntry*/)
-	noRecord := keys.AtimeIndexKey(testPartition, old+1, []byte("gone"))
+	noRecord := keys.AtimeIndexKey(testPartition, old+1, keys.ReplicaDataKey(testRangeID, testReplicaID, []byte("gone")))
 	require.NoError(t, db.Set(noRecord, nil, pebble.NoSync))
 	first := writeRecord(t, db, old+3, true /*=withEntry*/)
 	evictedDuringScan := writeRecord(t, db, old+4, true /*=withEntry*/)
 	second := writeRecord(t, db, old+5, true /*=withEntry*/)
-	oldAtime := keys.AtimeIndexKey(testPartition, old+2, fileKey(second))
+	oldAtime := keys.AtimeIndexKey(testPartition, old+2, storageKey(second))
 	require.NoError(t, db.Set(oldAtime, nil, pebble.NoSync))
 	noRange := writeRecord(t, db, old+6, true /*=withEntry*/)
-	noRangeOldAtime := keys.AtimeIndexKey(testPartition, old+2, fileKey(noRange))
+	noRangeOldAtime := keys.AtimeIndexKey(testPartition, old+2, storageKey(noRange))
 	require.NoError(t, db.Set(noRangeOldAtime, nil, pebble.NoSync))
 	third := writeRecord(t, db, old+7, true /*=withEntry*/)
 	tooNew := writeRecord(t, db, time.Now().UnixMicro(), true /*=withEntry*/)
-	pu.hasLocalRange = func(key []byte) bool { return !bytes.Equal(key, fileKey(noRange)) }
+	pu.hasLocalReplica = func(rangeID, replicaID uint64, lk []byte) bool {
+		return rangeID == testRangeID && replicaID == testReplicaID && !bytes.Equal(lk, logicalKey(noRange))
+	}
 
 	var got [][]byte
 	require.NoError(t, pu.scanAtimeIndex(context.Background(), db, func(c *evictionCandidate) bool {
-		entryKey := keys.AtimeIndexKey(testPartition, c.atime.UnixMicro(), c.keyBytes)
+		entryKey := keys.AtimeIndexKey(testPartition, c.atime.UnixMicro(), keys.ReplicaDataKey(testRangeID, testReplicaID, c.keyBytes))
 		got = append(got, entryKey)
 		if bytes.Equal(entryKey, first) {
 			// Another node evicts a record that the scan has yet to reach.
-			require.NoError(t, db.Delete(fileKey(evictedDuringScan), pebble.NoSync))
+			require.NoError(t, db.Delete(storageKey(evictedDuringScan), pebble.NoSync))
 			require.NoError(t, db.Delete(evictedDuringScan, pebble.NoSync))
 		}
 		return true
@@ -423,4 +436,61 @@ func TestScanAtimeIndex(t *testing.T) {
 		return false
 	}))
 	require.Equal(t, 1, calls)
+}
+
+func TestAtimeIndexPassWaitsForReplicasReady(t *testing.T) {
+	pu, db := newAtimeIndexTestPU(t)
+	readyCh := make(chan struct{})
+	pu.replicasReady = readyCh
+	pu.atimeIndexReplicasReadyWait = time.Minute
+
+	want := writeRecord(t, db, 100, false /*=withEntry*/)
+	var replicas []LocalReplica
+	pu.localReplicas = func(string) []LocalReplica { return replicas }
+
+	done := make(chan error, 1)
+	go func() {
+		done <- pu.atimeIndexPass(context.Background())
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("atimeIndexPass returned before replicasReady closed: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	_, _, err := db.Get(keys.AtimeIndexBuiltKey(testPartition))
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+
+	// Simulate startup replicas finishing Open, then closing readyCh.
+	replicas = []LocalReplica{{RangeID: testRangeID, ReplicaID: testReplicaID}}
+	close(readyCh)
+
+	require.NoError(t, <-done)
+	require.Equal(t, [][]byte{want}, atimeIndexEntries(t, db))
+	require.Equal(t, 0.0, testutil.ToFloat64(pu.metrics.atimeIndexRepairs))
+}
+
+func TestAtimeIndexPassProceedsAfterReplicasReadyTimeout(t *testing.T) {
+	pu, db := newAtimeIndexTestPU(t)
+	fc := clockwork.NewFakeClock()
+	pu.clock = fc
+	pu.replicasReady = make(chan struct{}) // never closed
+	pu.atimeIndexReplicasReadyWait = 30 * time.Second
+
+	want := writeRecord(t, db, 100, false /*=withEntry*/)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- pu.atimeIndexPass(context.Background())
+	}()
+
+	fc.BlockUntil(1)
+	fc.Advance(30 * time.Second)
+
+	require.NoError(t, <-done)
+	require.Equal(t, [][]byte{want}, atimeIndexEntries(t, db))
+	val, closer, err := db.Get(keys.AtimeIndexBuiltKey(testPartition))
+	require.NoError(t, err)
+	defer closer.Close()
+	require.Equal(t, []byte{atimeIndexVersion}, val)
 }
