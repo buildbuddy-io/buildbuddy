@@ -107,6 +107,7 @@ var (
 	// pass github-related fields.
 	skipAutomaticCheckout = RemoteFlagset.Bool("skip_auto_checkout", false, "Whether to skip the automatic GitHub checkout steps on the remote runner.")
 	invocationIDFile      = RemoteFlagset.String("invocation_id_file", "", "If set, write the remote invocation ID to the file specified here.")
+	waitUntil             = RemoteFlagset.String("wait_until", "completed", "When bb remote returns: completed (default) or queued. With queued, bb prints the invocation ID to stdout and exits as soon as the run is queued, without streaming logs or waiting for the result; the run keeps going.")
 )
 
 func consoleCursorMoveUp(y int) {
@@ -147,6 +148,9 @@ type RunOpts struct {
 	RunOutputLocally bool
 	// If RunOutputLocally=true, execution arguments for running the target locally.
 	ExecArgs []string
+	// QUEUED: return once the run is queued, without waiting for it to
+	// finish. Any other value waits for completion.
+	WaitUntil rnpb.WaitCondition
 
 	// RelativeWorkspaceDir is the Bazel workspace directory relative to the Git repository root (applies to both the remote runner and the local machine).
 	// This is a relative path so that the remote runner can navigate to it, despite having a different absolute filesystem path.
@@ -1236,12 +1240,23 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 		req.Timeout = timeout.String()
 	}
 
+	if opts.WaitUntil == rnpb.WaitCondition_QUEUED {
+		req.WaitUntil = rnpb.WaitCondition_QUEUED
+		// bb exits before the run ends and can't retry it, so let the server
+		// retry it (for example, if its executor is lost) unless retries are
+		// disabled.
+		req.DisableRetry = *disableRetry
+	}
+
 	if log.DebugEnabled() {
 		if encodedReq, err := redactedRunRequest(req); err != nil {
 			log.Debugf("Failed to marshall req: %s", err)
 		} else {
 			log.Debugf("Run request: %s", encodedReq)
 		}
+	}
+	if req.GetWaitUntil() == rnpb.WaitCondition_QUEUED {
+		return startRunWithoutWaiting(ctx, bbClient, req)
 	}
 	log.Printf("\nWaiting for available remote runner...\n")
 
@@ -1403,6 +1418,56 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 	return exitCode, nil
 }
 
+// parseWaitUntil returns the wait condition named by --wait_until.
+func parseWaitUntil(value string) (rnpb.WaitCondition, error) {
+	switch strings.ToLower(value) {
+	case "completed":
+		return rnpb.WaitCondition_COMPLETED, nil
+	case "queued":
+		return rnpb.WaitCondition_QUEUED, nil
+	}
+	return rnpb.WaitCondition_UNKNOWN_CONDITION, status.InvalidArgumentErrorf("invalid --wait_until %q: want queued or completed", value)
+}
+
+// startRunWithoutWaiting starts the remote run and returns once the server
+// has queued it. It prints the invocation ID to stdout, and doesn't stream
+// logs, wait for the result, fetch outputs or cancel the run when bb exits.
+func startRunWithoutWaiting(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, req *rnpb.RunRequest) (int, error) {
+	retryCount := 0
+	for {
+		rsp, err := bbClient.Run(ctx, req)
+		if err == nil {
+			iid := rsp.GetInvocationId()
+			if *invocationIDFile != "" {
+				if err := os.WriteFile(*invocationIDFile, []byte(iid), 0644); err != nil {
+					return 1, fmt.Errorf("write invocation_id_file: %w", err)
+				}
+			}
+			log.Printf("Remote run queued. Invocation ID:")
+			fmt.Println(iid)
+			return 0, nil
+		}
+		// Same error handling as the retry loop in Run.
+		if error_util.IsSnapshotNotFoundError(err) {
+			log.Warnf("The requested snapshot was not found. It may have expired from the cache. Aborting...")
+			return 1, nil
+		} else if error_util.IsRequestedExecutorNotFoundError(err) {
+			log.Warnf("The requested executor ID was not found. The executor may have been killed. Aborting...")
+			return 1, nil
+		}
+		if *disableRetry ||
+			retryCount >= maxRetries ||
+			!rexec.Retryable(err) ||
+			status.IsPermissionDeniedError(err) ||
+			status.IsDeadlineExceededError(err) ||
+			ctx.Err() != nil {
+			return 1, status.WrapError(err, "start remote run")
+		}
+		log.Warnf("Starting the remote run failed due to a transient error. Retrying: %s", err)
+		retryCount++
+	}
+}
+
 func attemptRun(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, execClient repb.ExecutionClient, req *rnpb.RunRequest) (*inpb.GetInvocationResponse, *repb.ExecuteResponse, error) {
 	var inRsp *inpb.GetInvocationResponse
 	var execRsp *repb.ExecuteResponse
@@ -1534,6 +1599,10 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 	if err != nil {
 		return 1, status.WrapError(err, "parse cli flags")
 	}
+	waitCondition, err := parseWaitUntil(*waitUntil)
+	if err != nil {
+		return 1, err
+	}
 
 	tempDir, err := os.MkdirTemp("", "buildbuddy-cli-*")
 	if err != nil {
@@ -1592,6 +1661,9 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 		}
 
 		remoteRunName = fmt.Sprintf("remote %s %s", bazelCmd, parser.GetFirstTargetPattern(bazelArgs))
+		if runOutputLocally && waitCondition == rnpb.WaitCondition_QUEUED {
+			return 1, status.InvalidArgumentErrorf("--wait_until=%s can't be combined with --run_remotely=false, which waits for the run to download and run its output", *waitUntil)
+		}
 
 		// If we are running the target locally, remove the exec arguments for now,
 		// and append them when we actually run it
@@ -1619,6 +1691,7 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 		Command:                  cmd,
 		RunOutputLocally:         runOutputLocally,
 		ExecArgs:                 localExecArgs,
+		WaitUntil:                waitCondition,
 		RelativeWorkspaceDir:     workingDirectory,
 		FetchOutputs:             fetchOutputs,
 		AbsLocalWorkspaceDir:     filepath.Dir(wsFilePath),
