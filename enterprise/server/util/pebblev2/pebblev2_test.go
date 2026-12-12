@@ -364,4 +364,45 @@ func TestSSTWriterAbortAndErrors(t *testing.T) {
 	require.NoError(t, w2.Close())
 
 	require.Error(t, db.Ingest(ctx, []string{p1, p2}))
+	// On error, Ingest leaves input files for the caller to clean up or retry.
+	_, err = os.Stat(p1)
+	require.NoError(t, err)
+	_, err = os.Stat(p2)
+	require.NoError(t, err)
+}
+
+func TestIngestEmptySSTRemovesFile(t *testing.T) {
+	ctx := context.Background()
+	rootDir := testfs.MakeTempDir(t)
+	db, err := pebblev2.Open(filepath.Join(rootDir, "db"), "test", &pebblev2.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+
+	// Standalone empty SST is removed on Ingest success.
+	emptyOnly := filepath.Join(rootDir, "empty-only.sst")
+	w, err := db.NewSSTWriter(emptyOnly)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	require.NoError(t, db.Ingest(ctx, []string{emptyOnly}))
+	_, err = os.Stat(emptyOnly)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// Empty SST mixed with a non-empty SST is also removed on Ingest success.
+	emptyMixed := filepath.Join(rootDir, "empty-mixed.sst")
+	ew, err := db.NewSSTWriter(emptyMixed)
+	require.NoError(t, err)
+	require.NoError(t, ew.Close())
+
+	nonEmpty := filepath.Join(rootDir, "non-empty.sst")
+	nw, err := db.NewSSTWriter(nonEmpty)
+	require.NoError(t, err)
+	require.NoError(t, nw.Set([]byte("k1"), []byte("v1")))
+	require.NoError(t, nw.Close())
+
+	require.NoError(t, db.Ingest(ctx, []string{emptyMixed, nonEmpty}))
+	_, err = os.Stat(emptyMixed)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(nonEmpty)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	requireValue(t, db, "k1", "v1")
 }
