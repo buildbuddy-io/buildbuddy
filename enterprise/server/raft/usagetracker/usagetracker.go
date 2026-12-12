@@ -81,6 +81,11 @@ const (
 	// that end right away (a small partition, an error) don't spin.
 	atimeIndexMinPassPeriod = time.Minute
 
+	// How long an initial (unbuilt) atime index pass waits for startup replicas
+	// to finish opening before proceeding anyway so a stuck replica or dropped
+	// ready event can never block indexing or eviction indefinitely.
+	atimeIndexReplicasReadyWait = 30 * time.Second
+
 	// An eviction scan of a partition's atime index ends after this long, so
 	// the next one uses a new iterator. An open iterator keeps old data from
 	// being compacted away.
@@ -186,9 +191,10 @@ type partitionUsage struct {
 	numGCSDeleteWorkers   int
 	fileStorer            filestore.Store
 
-	atimeIndexBuildRateLimit  int
-	atimeIndexVerifyRateLimit int
-	atimeIndexMaxSnapshotAge  time.Duration
+	atimeIndexBuildRateLimit    int
+	atimeIndexVerifyRateLimit   int
+	atimeIndexMaxSnapshotAge    time.Duration
+	atimeIndexReplicasReadyWait time.Duration
 
 	metrics metricSet
 }
@@ -632,12 +638,60 @@ func (pu *partitionUsage) maintainAtimeIndex(ctx context.Context) {
 	}
 }
 
+func (pu *partitionUsage) isAtimeIndexBuilt(markerKey []byte) (bool, error) {
+	db, err := pu.dbGetter.DB()
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	val, closer, err := db.Get(markerKey)
+	if err == nil {
+		built := bytes.Equal(val, []byte{atimeIndexVersion})
+		closer.Close()
+		return built, nil
+	}
+	if err == pebble.ErrNotFound {
+		return false, nil
+	}
+	return false, err
+}
+
+func (pu *partitionUsage) waitForStartupReplicas(ctx context.Context) error {
+	if pu.replicasReady == nil {
+		return nil
+	}
+	select {
+	case <-pu.replicasReady:
+		return nil
+	default:
+	}
+	wait := pu.atimeIndexReplicasReadyWait
+	if wait <= 0 {
+		return nil
+	}
+	select {
+	case <-pu.replicasReady:
+		return nil
+	case <-pu.clock.After(wait):
+		log.Warningf("partition %q: timed out waiting for startup replicas after %s; proceeding with atime index build", pu.part.ID, wait)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
-	if pu.replicasReady != nil {
-		select {
-		case <-pu.replicasReady:
-		case <-ctx.Done():
-			return ctx.Err()
+	markerKey := keys.AtimeIndexBuiltKey(pu.part.ID)
+	built, err := pu.isAtimeIndexBuilt(markerKey)
+	if err != nil {
+		return err
+	}
+	if !built {
+		// Wait briefly for startup replicas to open before releasing the DB
+		// lease so an initial build pass covers all local replicas, without
+		// ever blocking forever if a replica stays stuck.
+		if err := pu.waitForStartupReplicas(ctx); err != nil {
+			return err
 		}
 	}
 
@@ -647,15 +701,6 @@ func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
 	}
 	defer db.Close()
 
-	markerKey := keys.AtimeIndexBuiltKey(pu.part.ID)
-	built := false
-	val, closer, err := db.Get(markerKey)
-	if err == nil {
-		built = bytes.Equal(val, []byte{atimeIndexVersion})
-		closer.Close()
-	} else if err != pebble.ErrNotFound {
-		return err
-	}
 	rateLimit := pu.atimeIndexBuildRateLimit
 	if built {
 		rateLimit = pu.atimeIndexVerifyRateLimit
@@ -864,9 +909,10 @@ func New(
 			numGCSDeleteWorkers:   *numGCSDeleteWorkers,
 			fileStorer:            fileStorer,
 
-			atimeIndexBuildRateLimit:  *atimeIndexBuildRateLimit,
-			atimeIndexVerifyRateLimit: *atimeIndexVerifyRateLimit,
-			atimeIndexMaxSnapshotAge:  atimeIndexMaxSnapshotAge,
+			atimeIndexBuildRateLimit:    *atimeIndexBuildRateLimit,
+			atimeIndexVerifyRateLimit:   *atimeIndexVerifyRateLimit,
+			atimeIndexMaxSnapshotAge:    atimeIndexMaxSnapshotAge,
+			atimeIndexReplicasReadyWait: atimeIndexReplicasReadyWait,
 
 			metrics: metricSet,
 		}
