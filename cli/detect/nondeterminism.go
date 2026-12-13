@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
+	"github.com/buildbuddy-io/buildbuddy/cli/bazelisk"
 	"github.com/buildbuddy-io/buildbuddy/cli/explain"
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
 	"github.com/buildbuddy-io/buildbuddy/cli/login"
@@ -383,6 +384,10 @@ func addBazelFlags(baseArgs *arg.BazelArgs, outputBase, compactLogPath, invocati
 		return nil, err
 	}
 	if err := login.ConfigureBESAPIKey(clonedArgs); err != nil {
+		return nil, err
+	}
+	bazelVersion, _ := bazelisk.ResolveVersion()
+	if err := login.ConfigureCredentialHelper(clonedArgs, bazelVersion); err != nil {
 		return nil, err
 	}
 	return clonedArgs.Forwarded(), nil
