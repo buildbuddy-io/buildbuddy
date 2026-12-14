@@ -61,15 +61,16 @@ func TestLogRingOverflow(t *testing.T) {
 		r.appendLog(zerolog.InfoLevel, fmt.Sprintf("line %d", i))
 		clock.Advance(time.Second)
 	}
-	lines, dropped, first := r.logLines()
-	require.Len(t, lines, 16)
-	for i, l := range lines {
-		require.Equal(t, fmt.Sprintf("line %d", i+5), l.Msg)
-		require.Equal(t, "info", l.Level)
+	events := r.logEvents()
+	require.Len(t, events, 17)
+	require.Equal(t, EventDropped, events[0].Kind)
+	require.Equal(t, "4 earlier log lines dropped", events[0].Text)
+	for i, e := range events[1:] {
+		require.Equal(t, EventLog, e.Kind)
+		require.Equal(t, fmt.Sprintf("info line %d", i+5), e.Text)
 	}
-	require.EqualValues(t, 4, dropped)
-	require.True(t, t0.Equal(first))
-	require.True(t, t0.Add(4*time.Second).Equal(lines[0].Time))
+	require.True(t, t0.Add(4*time.Second).Equal(events[1].Time))
+	require.True(t, events[0].Time.Equal(events[1].Time))
 }
 
 // The mirror hook is installed by TestMain.
@@ -94,9 +95,9 @@ func TestMirrorIgnoresFilteredLevelsAndMissingRecord(t *testing.T) {
 func TestLogLineTruncated(t *testing.T) {
 	r := newTestRecord(nil)
 	r.appendLog(zerolog.InfoLevel, strings.Repeat("x", 5000))
-	lines, _, _ := r.logLines()
-	require.Len(t, lines, 1)
-	require.Equal(t, strings.Repeat("x", maxLogBytes)+"...", lines[0].Msg)
+	events := r.logEvents()
+	require.Len(t, events, 1)
+	require.Equal(t, "info "+strings.Repeat("x", maxLogBytes)+"...", events[0].Text)
 }
 
 func TestLogRingConcurrent(t *testing.T) {
@@ -127,9 +128,9 @@ func TestLogRingConcurrent(t *testing.T) {
 	close(stop)
 	<-readerDone
 	require.EqualValues(t, writers*perWriter, r.logs.Load().total.Load())
-	lines, dropped, _ := r.logLines()
-	require.Len(t, lines, logRingSize)
-	require.EqualValues(t, writers*perWriter-logRingSize, dropped)
+	events := r.logEvents()
+	require.Len(t, events, logRingSize+1)
+	require.Equal(t, fmt.Sprintf("%d earlier log lines dropped", writers*perWriter-logRingSize), events[0].Text)
 }
 
 func BenchmarkCtxInfof(b *testing.B) {

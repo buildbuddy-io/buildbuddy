@@ -377,7 +377,7 @@ func TestLogLinesShownOnRPCPage(t *testing.T) {
 	go func() {
 		done <- s.conn.Invoke(ctx, logMethod, &pspb.PingRequest{}, &pspb.PingResponse{})
 	}()
-	s.waitFor(t, logMethod, func(i []rpcz.Info) bool { return len(i) == 1 && len(i[0].Logs) == 3 })
+	s.waitFor(t, logMethod, func(i []rpcz.Info) bool { return len(i) == 1 && countKind(i[0].Timeline, rpcz.EventLog) == 3 })
 
 	rec := httptest.NewRecorder()
 	s.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+logMethod, nil))
@@ -389,9 +389,151 @@ func TestLogLinesShownOnRPCPage(t *testing.T) {
 	require.True(t, 0 <= i1 && i1 < i2 && i2 < i3, body)
 	// Added by the handler after the interceptor stored the fields.
 	require.Contains(t, body, "late_field=late-value")
+	require.Regexp(t, `recv +\d+ B`, body)
 
 	s.release()
 	require.NoError(t, <-done)
+}
+
+func countKind(events []rpcz.Event, kind string) int {
+	n := 0
+	for _, e := range events {
+		if e.Kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// beginRPC starts an RPC on a stats handler directly, without a server.
+func beginRPC(h stats.Handler) context.Context {
+	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/a.B/C"})
+	h.HandleRPC(ctx, &stats.Begin{BeginTime: time.Now()})
+	return ctx
+}
+
+type timelineEntry struct {
+	offset time.Duration
+	kind   string
+	text   string
+}
+
+func timeline(t *testing.T, tr *rpcz.Tracker) []timelineEntry {
+	infos := tr.Snapshot()
+	require.Len(t, infos, 1)
+	var out []timelineEntry
+	for _, e := range infos[0].Timeline {
+		out = append(out, timelineEntry{e.Time.Sub(infos[0].Start), e.Kind, e.Text})
+	}
+	return out
+}
+
+func TestTimelineMergesMessagesPhasesAndLogs(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	tr := rpcz.New(clock)
+	h := tr.StatsHandler()
+	ctx := beginRPC(h)
+	clock.Advance(time.Second)
+	h.HandleRPC(ctx, &stats.InPayload{Length: 10})
+	clock.Advance(time.Second)
+	rpcz.SetPhase(ctx, "working")
+	clock.Advance(time.Second)
+	log.CtxInfo(ctx, "hello")
+	clock.Advance(time.Second)
+	h.HandleRPC(ctx, &stats.OutPayload{Length: 20})
+
+	require.Equal(t, []timelineEntry{
+		{1 * time.Second, rpcz.EventRecv, "10 B"},
+		{2 * time.Second, rpcz.EventPhase, "working"},
+		{3 * time.Second, rpcz.EventLog, "info hello"},
+		{4 * time.Second, rpcz.EventSent, "20 B"},
+	}, timeline(t, tr))
+}
+
+func TestTimelineKeepsFirstAndLastMessages(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	tr := rpcz.New(clock)
+	h := tr.StatsHandler()
+	ctx := beginRPC(h)
+	for i := 1; i <= 23; i++ {
+		clock.Advance(time.Second)
+		h.HandleRPC(ctx, &stats.InPayload{Length: i})
+	}
+
+	want := []timelineEntry{
+		{1 * time.Second, rpcz.EventRecv, "1 B"},
+		{2 * time.Second, rpcz.EventRecv, "2 B"},
+		{8 * time.Second, rpcz.EventDropped, "5 earlier messages dropped"},
+	}
+	for i := 8; i <= 23; i++ {
+		want = append(want, timelineEntry{time.Duration(i) * time.Second, rpcz.EventRecv, fmt.Sprintf("%d B", i)})
+	}
+	require.Equal(t, want, timeline(t, tr))
+}
+
+func TestTimelineKeepsLastPhases(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	tr := rpcz.New(clock)
+	ctx := beginRPC(tr.StatsHandler())
+	phases := make([]string, 20)
+	for i := range phases {
+		phases[i] = fmt.Sprintf("phase %d", i)
+		clock.Advance(time.Second)
+		rpcz.SetPhase(ctx, phases[i])
+	}
+
+	want := []timelineEntry{{5 * time.Second, rpcz.EventDropped, "4 earlier phase changes dropped"}}
+	for i := 4; i < 20; i++ {
+		want = append(want, timelineEntry{time.Duration(i+1) * time.Second, rpcz.EventPhase, phases[i]})
+	}
+	require.Equal(t, want, timeline(t, tr))
+}
+
+// Concurrent senders and receivers write to the same slots; a reader must
+// never see a slot that mixes two writes.
+func TestTimelineConcurrentMessages(t *testing.T) {
+	tr := rpcz.New(nil)
+	h := tr.StatsHandler()
+	ctx := beginRPC(h)
+	const perWriter = 2000
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	check := func() {
+		for _, e := range tr.Snapshot()[0].Timeline {
+			if (e.Kind == rpcz.EventRecv && e.Size != 1) || (e.Kind == rpcz.EventSent && e.Size != 2) {
+				t.Errorf("torn message event: %+v", e)
+			}
+		}
+	}
+	readers.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				check()
+			}
+		}
+	})
+	var writers sync.WaitGroup
+	for _, out := range []bool{false, true} {
+		writers.Go(func() {
+			for range perWriter {
+				if out {
+					h.HandleRPC(ctx, &stats.OutPayload{Length: 2, SentTime: time.Now()})
+				} else {
+					h.HandleRPC(ctx, &stats.InPayload{Length: 1, RecvTime: time.Now()})
+				}
+			}
+		})
+	}
+	writers.Wait()
+	close(stop)
+	readers.Wait()
+	check()
+	in := tr.Snapshot()[0]
+	require.EqualValues(t, perWriter, in.MsgsIn)
+	require.EqualValues(t, perWriter, in.MsgsOut)
 }
 
 func TestPage(t *testing.T) {
