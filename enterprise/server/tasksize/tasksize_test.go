@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
 	flagd "github.com/open-feature/go-sdk-contrib/providers/flagd/pkg"
@@ -851,4 +852,121 @@ func TestCgroupSettings_MemoryLimit(t *testing.T) {
 
 	// Self-hosted executions skip the limit even when their group has one.
 	require.Nil(t, settingsForGroup("GRhigher", true /*=selfHosted*/).MemoryLimitBytes)
+}
+
+func TestSizer_Get_Firecracker(t *testing.T) {
+	flags.Set(t, "remote_execution.use_measured_task_sizes", true)
+
+	env := testenv.GetTestEnv(t)
+	rdb := testredis.Start(t).Client()
+	env.SetRemoteExecutionRedisClient(rdb)
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers())
+	env.SetAuthenticator(auth)
+	sizer, err := tasksize.NewSizer(env)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	cmd := &repb.Command{Arguments: []string{"/usr/bin/compile"}}
+	execStart := time.Now()
+	md := &repb.ExecutedActionMetadata{
+		UsageStats: &repb.UsageStats{
+			CpuNanos:        4 * 1e9,
+			PeakMemoryBytes: 917 * 1e6,
+		},
+		ExecutionStartTimestamp:     timestamppb.New(execStart),
+		ExecutionCompletedTimestamp: timestamppb.New(execStart.Add(2 * time.Second)),
+	}
+	require.NoError(t, sizer.Update(ctx, cmd, &platform.Properties{}, md))
+
+	for _, tc := range []struct {
+		name        string
+		props       *platform.Properties
+		wantDynamic bool
+	}{
+		{
+			name: "firecracker generic snapshot uses measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
+			},
+			wantDynamic: true,
+		},
+		{
+			name: "firecracker non-recycled without manual size uses measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+			},
+			wantDynamic: true,
+		},
+		{
+			name: "firecracker workflow skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				WorkflowID:            "WF1",
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "non-firecracker workflow skips measured size",
+			props: &platform.Properties{
+				WorkflowID: "WF1",
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "firecracker recycled runner skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				RecycleRunner:         true,
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "firecracker override snapshot key skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				OverrideSnapshotKey:   &fcpb.SnapshotKey{ConfigurationHash: "abc"},
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "firecracker explicit memory skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
+				EstimatedMemoryBytes:  4 * 1e9,
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "firecracker explicit cpu skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
+				EstimatedMilliCPU:     2000,
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "firecracker explicit compute units skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
+				EstimatedComputeUnits: 2,
+			},
+			wantDynamic: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantDynamic, tasksize.UsesDynamicSizing(tc.props))
+			ts := sizer.Get(ctx, cmd, tc.props)
+			if tc.wantDynamic {
+				require.NotNil(t, ts)
+				assert.Equal(t, int64(917*1e6), ts.GetEstimatedMemoryBytes())
+				assert.Equal(t, int64(2000), ts.GetEstimatedMilliCpu())
+			} else {
+				assert.Nil(t, ts)
+			}
+		})
+	}
 }

@@ -40,6 +40,7 @@ go_test(
         "//enterprise/server/experiments",
         "//enterprise/server/testutil/exptest",
         "//enterprise/server/testutil/testredis",
+        "//proto:firecracker_go_proto",
         "//proto:remote_execution_go_proto",
         "//proto:scheduler_go_proto",
         "//server/testutil/testauth",

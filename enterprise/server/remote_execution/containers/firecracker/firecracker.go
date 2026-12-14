@@ -38,6 +38,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/container"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaploader"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/uffd"
@@ -839,13 +840,19 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		return c, nil
 	}
 	sizeEstimate := args.Task.GetSchedulingMetadata().GetTaskSize()
+	retryOnGuestOOM := tasksize.UsesDynamicSizing(args.Props)
+	memBytes := sizeEstimate.GetEstimatedMemoryBytes()
+	if retryOnGuestOOM {
+		// Measured/predicted OCI sizes can be smaller than what Linux needs to boot.
+		memBytes = max(memBytes, tasksize.FirecrackerAdditionalMemEstimateBytes)
+	}
 	networkMode, err := networkMode(args.Props, isExplicitFirecracker(args.Task.GetExecutionTask()))
 	if err != nil {
 		return nil, err
 	}
 	vmConfig := &fcpb.VMConfiguration{
 		NumCpus:           vcpuCount(sizeEstimate.GetEstimatedMilliCpu()),
-		MemSizeMb:         int64(math.Max(1.0, float64(sizeEstimate.GetEstimatedMemoryBytes())/1e6)),
+		MemSizeMb:         int64(math.Max(1.0, float64(memBytes)/1e6)),
 		ScratchDiskSizeMb: int64(float64(sizeEstimate.GetEstimatedFreeDiskBytes()) / 1e6),
 		EnableLogging:     platform.IsTrue(platform.FindEffectiveValue(args.Task.GetExecutionTask(), "debug-enable-vm-logs")),
 		NetworkMode:       networkMode,
@@ -865,6 +872,8 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 	vmConfig.BootArgs = getBootArgs(vmConfig, false /*=genericSnapshot*/)
 	opts := ContainerOpts{
 		VMConfiguration:        vmConfig,
+		EstimatedMemoryBytes:   sizeEstimate.GetEstimatedMemoryBytes(),
+		RetryOnGuestOOM:        retryOnGuestOOM,
 		ContainerImage:         args.Props.ContainerImage,
 		User:                   containerUser(args.Props),
 		ActionWorkingDirectory: args.WorkDir,
@@ -924,6 +933,8 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 		VMConfiguration:        vmConfig,
 		GenericSnapshot:        true,
 		GuestMemoryLimitBytes:  sizeEstimate.GetEstimatedMemoryBytes(),
+		EstimatedMemoryBytes:   sizeEstimate.GetEstimatedMemoryBytes(),
+		RetryOnGuestOOM:        tasksize.UsesDynamicSizing(props),
 		ContainerImage:         props.ContainerImage,
 		User:                   containerUser(props),
 		ActionWorkingDirectory: args.WorkDir,
@@ -1007,6 +1018,8 @@ type FirecrackerContainer struct {
 	genericSnapshot         bool
 	buildingGenericSnapshot bool
 	guestMemoryLimitBytes   int64
+	estimatedMemoryBytes    int64
+	retryOnGuestOOM         bool
 
 	// TODO: Cleanup after remote container image reads/writes are fully rolled out.
 	// remoteContainerImageAccess is resolved once per container so the remote
@@ -1148,6 +1161,8 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 		vmConfig:               opts.VMConfiguration.CloneVT(),
 		genericSnapshot:        opts.GenericSnapshot,
 		guestMemoryLimitBytes:  opts.GuestMemoryLimitBytes,
+		estimatedMemoryBytes:   opts.EstimatedMemoryBytes,
+		retryOnGuestOOM:        opts.RetryOnGuestOOM,
 		executorConfig:         opts.ExecutorConfig,
 		marshalledDNSOverrides: opts.MarshalledDNSOverrides,
 		hostResolvConf:         opts.HostResolvConf,
@@ -4026,14 +4041,35 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		// Logs end with "\r\n"; convert these to universal line endings.
 		logTail = strings.ReplaceAll(logTail, "\r\n", "\n")
 
+		oomErr := c.parseOOMError(logTail)
 		if result.Error != nil {
 			if !status.IsDeadlineExceededError(result.Error) && !status.IsCanceledError(result.Error) {
 				log.CtxWarningf(ctx, "Execution error occurred: %s. VM logs: %s", result.Error, string(c.vmLog.Tail()))
 			}
-		} else if err := c.parseOOMError(logTail); err != nil {
-			// TODO(bduffany): maybe fail the whole command if we see an OOM
-			// in the kernel logs, and the command failed?
-			log.CtxWarningf(ctx, "OOM error occurred during task execution: %s", err)
+		} else if oomErr != nil {
+			log.CtxWarningf(ctx, "OOM error occurred during task execution: %s", oomErr)
+		}
+		if oomErr != nil && c.retryOnGuestOOM && result.ExitCode != 0 &&
+			!status.IsDeadlineExceededError(result.Error) && !status.IsCanceledError(result.Error) && !oom.IsError(result.Error) {
+			estimatedMemoryBytes := c.estimatedMemoryBytes
+			if estimatedMemoryBytes == 0 {
+				estimatedMemoryBytes = c.guestMemoryLimitBytes
+			}
+			if estimatedMemoryBytes == 0 {
+				estimatedMemoryBytes = c.vmConfig.GetMemSizeMb() * 1e6
+			}
+			observedMemoryBytes := result.UsageStats.GetPeakMemoryBytes()
+			if estimatedMemoryBytes > 0 && observedMemoryBytes <= estimatedMemoryBytes {
+				// Guest OOM confirms the task exceeded its limit even if stats
+				// polling missed the spike or MemTotal is below the estimate.
+				observedMemoryBytes = estimatedMemoryBytes + 1
+			}
+			result.Error = oom.Error(oom.Details{
+				EstimatedMemoryBytes: estimatedMemoryBytes,
+				ObservedMemoryBytes:  observedMemoryBytes,
+			})
+			result.ExitCode = commandutil.NoExitCode
+			result.DoNotRecycle = true
 		}
 		if err := c.parseSegFault(logTail, result); err != nil {
 			log.CtxWarningf(ctx, "Segfault occurred during task execution (recycled=%v) : %s", c.recycled, err)
@@ -5059,6 +5095,9 @@ func (c *FirecrackerContainer) firecrackerErrorReasons(execErr error, logTail st
 	errorReasons := []string{}
 	msg := strings.ToLower(execErr.Error())
 
+	if oom.IsError(execErr) {
+		errorReasons = append(errorReasons, "guest_oom")
+	}
 	if strings.Contains(msg, "vm health check failed") && !strings.Contains(msg, "likely out of memory") {
 		errorReasons = append(errorReasons, "vm_health_check_failed")
 	}

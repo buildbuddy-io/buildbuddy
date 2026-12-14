@@ -35,6 +35,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/firecracker"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaploader"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
@@ -6682,6 +6683,99 @@ func TestFirecrackerProviderDockerRunAsRoot(t *testing.T) {
 			require.Regexp(t, regexp.MustCompile(tc.wantUIDPattern), string(res.Stdout))
 			if tc.useGenericSnapshot {
 				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+			}
+		})
+	}
+}
+
+func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+	setExecutorSize(t, 1000, 64e9)
+	env := getTestEnv(ctx, t, envOpts{})
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	root := executorRootDir(t)
+	p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+	require.NoError(t, err)
+
+	const memLimit = 64 << 20
+	const allocCmd = `awk 'BEGIN{s="a"; for(i=0;i<28;i++) s=s s}'`
+
+	for _, tc := range []struct {
+		name              string
+		shellCmd          string
+		explicitMemBytes  int64
+		wantOOMError      bool
+		wantNonZeroExit   bool
+		wantZeroExitNoErr bool
+	}{
+		{
+			name:         "dynamic sizing top-level oom returns retryable oom error",
+			shellCmd:     allocCmd,
+			wantOOMError: true,
+		},
+		{
+			name:         "dynamic sizing child oom returns retryable oom error",
+			shellCmd:     allocCmd + "; rc=$?; exit $rc",
+			wantOOMError: true,
+		},
+		{
+			name:             "explicit manual memory preserves non-zero exit without retryable oom error",
+			shellCmd:         allocCmd + "; rc=$?; exit $rc",
+			explicitMemBytes: memLimit,
+			wantNonZeroExit:  true,
+		},
+		{
+			name:              "child oom with exit code 0 succeeds",
+			shellCmd:          allocCmd + " || true",
+			wantZeroExitNoErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := testfs.MakeTempDir(t)
+			props := &platform.Properties{
+				ContainerImage:        busyboxImage,
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				Network:               "off",
+				UseGenericSnapshot:    true,
+				EstimatedMemoryBytes:  tc.explicitMemBytes,
+			}
+			cmd := &repb.Command{Arguments: []string{"sh", "-c", tc.shellCmd}}
+			c, err := p.New(ctx, &container.Init{
+				WorkDir: workDir,
+				Task: &repb.ScheduledTask{
+					ExecutionTask: &repb.ExecutionTask{Command: cmd},
+					SchedulingMetadata: &scpb.SchedulingMetadata{
+						TaskSize: &scpb.TaskSize{
+							EstimatedMilliCpu:      1000,
+							EstimatedMemoryBytes:   memLimit,
+							EstimatedFreeDiskBytes: 1e8,
+						},
+					},
+				},
+				Props: props,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+
+			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+			switch {
+			case tc.wantOOMError:
+				require.True(t, oom.IsError(res.Error), "expected oom.Error, got err=%v exit=%d logs=%s", res.Error, res.ExitCode, res.AuxiliaryLogs["vm_log_tail.txt"])
+				assert.Equal(t, commandutil.NoExitCode, res.ExitCode)
+				details, ok := oom.DetailsFromError(res.Error)
+				require.True(t, ok)
+				assert.Equal(t, int64(memLimit), details.EstimatedMemoryBytes)
+				assert.Greater(t, details.ObservedMemoryBytes, int64(memLimit))
+			case tc.wantNonZeroExit:
+				require.NoError(t, res.Error)
+				assert.NotEqual(t, 0, res.ExitCode)
+			case tc.wantZeroExitNoErr:
+				require.NoError(t, res.Error)
+				assert.Equal(t, 0, res.ExitCode)
 			}
 		})
 	}

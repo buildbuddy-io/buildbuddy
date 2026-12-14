@@ -191,13 +191,14 @@ func (m *Model) Predict(ctx context.Context, action *repb.Action, cmd *repb.Comm
 	if !m.isReady() {
 		return nil
 	}
-	// If a task size is explicitly requested, measured task size is not used.
-	if props.EstimatedComputeUnits != 0 {
+	// If a task size is explicitly requested, or for workflows and recycled
+	// Firecracker VMs, predicted task size is not used.
+	if props.EstimatedComputeUnits != 0 || props.WorkflowID != "" {
 		return nil
 	}
-	// Don't use predicted task sizes for Firecracker tasks for now, since task
-	// sizes are used as hard limits on allowed resources.
-	if props.WorkloadIsolationType == string(platform.FirecrackerContainerType) {
+	if props.WorkloadIsolationType == string(platform.FirecrackerContainerType) &&
+		(props.EstimatedMemoryBytes != 0 || props.EstimatedMilliCPU != 0 ||
+			props.RecycleRunner || props.OverrideSnapshotKey != nil) {
 		return nil
 	}
 	if props.DisablePredictedTaskSize {
