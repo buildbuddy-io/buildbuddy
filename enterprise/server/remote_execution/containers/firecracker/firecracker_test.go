@@ -1697,7 +1697,7 @@ func TestFirecracker_LocalSnapshotSharing_DontResave_RemoteChunkFallback(t *test
 		for i, c := range cf.GetChunks() {
 			// Delete every other chunk
 			if i%2 == 0 {
-				deleted := fc.DeleteFile(ctx, &repb.FileNode{Digest: c.GetDigest()})
+				deleted := fc.DeleteFile(ctx, &repb.FileNode{Digest: c.GetDigest()}, repb.DigestFunction_BLAKE3)
 				if deleted {
 					deletedCount++
 				}
@@ -5913,7 +5913,7 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		}
 		require.NotNil(t, memory)
 		require.NotEmpty(t, memory.GetChunks())
-		require.True(t, env.GetFileCache().DeleteFile(genericSnapshotCtx, &repb.FileNode{Digest: memory.GetChunks()[0].GetDigest()}))
+		require.True(t, env.GetFileCache().DeleteFile(genericSnapshotCtx, &repb.FileNode{Digest: memory.GetChunks()[0].GetDigest()}, repb.DigestFunction_BLAKE3))
 		runFromScratch(t, 1)
 	})
 }
@@ -6242,7 +6242,7 @@ func TestFirecrackerGenericSnapshotRebuild(t *testing.T) {
 	snap, err := loader.GetSnapshot(genericSnapshotCtx, c.SnapshotKeySet(), &snaploader.GetSnapshotOptions{ReadPolicy: platform.ReadLocalSnapshotOnly})
 	require.NoError(t, err)
 	chunks := snap.GetChunkedFiles()[0].GetChunks()
-	require.True(t, env.GetFileCache().DeleteFile(genericSnapshotCtx, &repb.FileNode{Digest: chunks[0].GetDigest()}))
+	require.True(t, env.GetFileCache().DeleteFile(genericSnapshotCtx, &repb.FileNode{Digest: chunks[0].GetDigest()}, repb.DigestFunction_BLAKE3))
 
 	// The first task finds the snapshot evicted and boots from scratch.
 	result := c.Run(ctx, &repb.Command{Arguments: []string{"true"}}, testfs.MakeTempDir(t), oci.Credentials{})

@@ -1482,7 +1482,7 @@ func (ws *Workspace) isCachedCopy(ctx context.Context, fullPath string, node *re
 	if fc == nil {
 		return false
 	}
-	cached, err := fc.Stat(ctx, node)
+	cached, err := fc.Stat(ctx, node, ws.inputDigestFunction)
 	if err != nil {
 		return false
 	}
@@ -1557,6 +1557,7 @@ func (ws *Workspace) markKeptFilesUsed(ctx context.Context, kept map[fspath.Key]
 	// with a context that the end of the task doesn't cancel. The file cache
 	// needs the context's values to find the group's entries.
 	ctx = context.WithoutCancel(ctx)
+	digestFunction := ws.inputDigestFunction
 	go func() {
 		// The same file often appears at several paths, so look each one up
 		// once. File cache entries are keyed by digest and executable bit.
@@ -1571,7 +1572,7 @@ func (ws *Workspace) markKeptFilesUsed(ctx context.Context, kept map[fspath.Key]
 				continue
 			}
 			seen[k] = true
-			fc.ContainsFile(ctx, n)
+			fc.ContainsFile(ctx, n, digestFunction)
 		}
 	}()
 }

@@ -886,7 +886,7 @@ func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) 
 	// write it to the workspace directory.
 	_, err = r.Workspace.TaskFinished()
 	require.NoError(t, err)
-	cached := fc.ContainsFile(ctx, inputs[0])
+	cached := fc.ContainsFile(ctx, inputs[0], repb.DigestFunction_SHA256)
 	require.True(t, cached)
 	_, err = os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist)
