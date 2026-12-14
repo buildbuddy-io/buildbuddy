@@ -2085,9 +2085,9 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	return store.SizeBytes()
 }
 
-// workspaceVBDPath is the chroot-relative path of the VEXT4 workspace image.
-func workspaceVBDPath() string {
-	return filepath.Join(rootDriveID+vbdMountDirSuffix, workspaceDriveID)
+// vbdPath returns the chroot-relative path of a device on the root VBD mount.
+func vbdPath(name string) string {
+	return filepath.Join(rootDriveID+vbdMountDirSuffix, name)
 }
 
 // inputTreeToImage creates a VEXT4 image from the input tree for the current
@@ -2252,7 +2252,7 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 		imageSizeBytes = sizeBytes
 		// The VM has to read the image through VBD, since the image file
 		// doesn't contain any file data.
-		chrootRelativeImagePath = workspaceVBDPath()
+		chrootRelativeImagePath = vbdPath(workspaceDriveID)
 	} else {
 		if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
 			return status.WrapError(err, "failed to create workspace image")
@@ -2318,6 +2318,11 @@ func (c *FirecrackerContainer) newID(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// TestOnlyChroot returns the container's chroot path for tests.
+func (c *FirecrackerContainer) TestOnlyChroot() string {
+	return c.getChroot()
 }
 
 func (c *FirecrackerContainer) getChroot() string {
@@ -2575,7 +2580,7 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 		if c.workspaceStore != nil {
 			// The workspace is VEXT4, so read the image through VBD. The image
 			// file is missing any file data that the guest didn't write.
-			workspaceExt4Path = filepath.Join(c.getChroot(), workspaceVBDPath())
+			workspaceExt4Path = filepath.Join(c.getChroot(), vbdPath(workspaceDriveID))
 		}
 		if exists, err := disk.FileExists(ctx, workspaceExt4Path); err != nil || !exists {
 			return status.FailedPreconditionErrorf("workspacefs path %q not found", workspaceExt4Path)
@@ -3445,7 +3450,7 @@ func (c *FirecrackerContainer) attachContainerRoot(ctx context.Context) error {
 	if err := c.setupVBDMounts(ctx); err != nil {
 		return status.WrapError(err, "failed to init VBD mounts")
 	}
-	if err := c.machine.UpdateGuestDrive(ctx, rootDriveID, filepath.Join(rootDriveID+vbdMountDirSuffix, vbd.FileName)); err != nil {
+	if err := c.machine.UpdateGuestDrive(ctx, rootDriveID, vbdPath(vbd.FileName)); err != nil {
 		return status.UnavailableErrorf("update guest drive: %s", err)
 	}
 	rootSizeBytes, err := c.rootStore.SizeBytes()
@@ -3555,11 +3560,10 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 			if err := c.initErofsScratchDisk(ctx); err != nil {
 				return status.WrapError(err, "create scratch disk")
 			}
-			scratchFSPath = filepath.Join(c.getChroot(), rootDriveID+vbdMountDirSuffix, scratchDriveID)
+			scratchFSPath = filepath.Join(c.getChroot(), vbdPath(scratchDriveID))
 		}
 	} else {
-		rootFSPath = filepath.Join(c.getChroot(), rootDriveID+vbdMountDirSuffix, vbd.FileName)
-		scratchFSPath = filepath.Join(c.getChroot(), rootDriveID+vbdMountDirSuffix, scratchDriveID)
+		rootFSPath = filepath.Join(c.getChroot(), vbdPath(vbd.FileName))
 		if err := c.initRootfsStore(ctx); err != nil {
 			return status.WrapError(err, "create root image")
 		}
