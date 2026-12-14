@@ -1229,6 +1229,12 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 		return c, nil
 	}
 
+	if c.execrootPath != "" {
+		// Key custom execroot-path snapshots separately so we don't resume
+		// pre-existing snapshots whose vmexec ignores MountWorkspaceRequest.mount_path.
+		c.vmConfig.GuestApiVersion = c.executorConfig.GuestAPIVersion + "-execroot"
+	}
+
 	if opts.OverrideSnapshotKey == nil {
 		c.vmConfig.DebugMode = *debugTerminal
 

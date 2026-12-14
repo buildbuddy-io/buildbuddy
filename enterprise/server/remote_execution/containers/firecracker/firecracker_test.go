@@ -180,8 +180,10 @@ func TestGuestAPIVersion(t *testing.T) {
 	// Note that if you go with option 1, ALL VM snapshots will be invalidated
 	// which will negatively affect customer experience. Be careful!
 	// Compatible change: MountWorkspaceRequest.mount_path is only sent when
-	// execroot-path is customized (not empty or /workspace), and the host
-	// verifies MountWorkspaceResponse.mount_path matches.
+	// execroot-path is customized (not empty or /workspace), non-generic
+	// snapshots with a custom execroot-path use a distinct GuestApiVersion
+	// suffix so stale snapshots aren't resumed, and the host verifies
+	// MountWorkspaceResponse.mount_path matches.
 	const (
 		expectedHash    = "56212fcde13ce02c8a9a1d5acb97253b2e9f418196ea1666f8ee7af6e44213d1"
 		expectedVersion = "20"
@@ -6692,6 +6694,7 @@ func TestFirecrackerProviderExecrootPath(t *testing.T) {
 		useGenericSnapshot bool
 		wantMountPath      string
 		wantPwd            string
+		wantGuestAPISuffix string
 		wantErr            bool
 	}{
 		{
@@ -6700,17 +6703,19 @@ func TestFirecrackerProviderExecrootPath(t *testing.T) {
 			wantPwd:       "/workspace",
 		},
 		{
-			name:          "custom execroot path",
-			execrootPath:  "/custom-execroot",
-			wantMountPath: "/custom-execroot",
-			wantPwd:       "/custom-execroot",
+			name:               "custom execroot path",
+			execrootPath:       "/custom-execroot",
+			wantMountPath:      "/custom-execroot",
+			wantPwd:            "/custom-execroot",
+			wantGuestAPISuffix: "-execroot",
 		},
 		{
-			name:          "nested custom execroot path with working directory",
-			execrootPath:  "/a/b/execroot/",
-			workingDir:    "sub",
-			wantMountPath: "/a/b/execroot",
-			wantPwd:       "/a/b/execroot/sub",
+			name:               "nested custom execroot path with working directory",
+			execrootPath:       "/a/b/execroot/",
+			workingDir:         "sub",
+			wantMountPath:      "/a/b/execroot",
+			wantPwd:            "/a/b/execroot/sub",
+			wantGuestAPISuffix: "-execroot",
 		},
 		{
 			name:               "generic snapshot with custom execroot path",
@@ -6784,6 +6789,7 @@ func TestFirecrackerProviderExecrootPath(t *testing.T) {
 			}
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+			assert.Equal(t, firecracker.GuestAPIVersion+tc.wantGuestAPISuffix, c.(*firecracker.FirecrackerContainer).VMConfig().GetGuestApiVersion())
 
 			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
 			require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
