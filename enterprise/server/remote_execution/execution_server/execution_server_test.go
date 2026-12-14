@@ -867,6 +867,79 @@ func TestDispatch_TaskSizeOverridesExperiment(t *testing.T) {
 	}
 }
 
+func TestDispatch_TaskSizeOverridesExperiment_AppliesToDynamicSizing(t *testing.T) {
+	flags.Set(t, "remote_execution.use_measured_task_sizes", true)
+	flags.Set(t, "remote_execution.oom_resize_multiplier", 1.2)
+	env, _, _ := setupEnv(t)
+
+	tmp := testfs.MakeTempDir(t)
+	offlineFlagPath := testfs.WriteFile(t, tmp, "config.flagd.json", `
+{
+  "$schema": "https://flagd.dev/schema/v0/flags.json",
+  "flags": {
+    "remote_execution.task_size_overrides": {
+      "state": "ENABLED",
+      "variants": {
+        "generic": {
+          "use-generic-snapshot": "true"
+        },
+        "default": {}
+      },
+      "defaultVariant": "default",
+      "targeting": {
+        "if": [
+          { "==": [ { "var": "OriginalPool" }, "generic-pool" ] },
+          "generic",
+          "default"
+        ]
+      }
+    }
+  }
+}
+`)
+	provider, err := flagd.NewProvider(flagd.WithInProcessResolver(), flagd.WithOfflineFilePath(offlineFlagPath))
+	require.NoError(t, err)
+	openfeature.SetProviderAndWait(provider)
+	fp, err := experiments.NewFlagProvider("test")
+	require.NoError(t, err)
+	env.SetExperimentFlagProvider(fp)
+
+	ctx := withIncomingMetadata(t, context.Background(), &repb.RequestMetadata{
+		ToolInvocationId: "10243d8a-a329-4f46-abfb-bfbceed12baa",
+	})
+	ctx, err = env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+	require.NoError(t, err)
+
+	s := env.GetRemoteExecutionService()
+	sched := env.GetSchedulerService().(*schedulerServerMock)
+
+	for _, tc := range []struct {
+		name                 string
+		pool                 string
+		wantOOMResizeEnabled bool
+	}{
+		{name: "override enables generic snapshot dynamic sizing", pool: "generic-pool", wantOOMResizeEnabled: true},
+		{name: "without override non-generic firecracker skips dynamic sizing", pool: "other-pool", wantOOMResizeEnabled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			action := &repb.Action{
+				Platform: &repb.Platform{
+					Properties: []*repb.Platform_Property{
+						{Name: platform.WorkloadIsolationPropertyName, Value: string(platform.FirecrackerContainerType)},
+						{Name: "OriginalPool", Value: tc.pool},
+					},
+				},
+			}
+			arn := uploadAction(ctx, t, env, "", repb.DigestFunction_SHA256, action)
+			require.NoError(t, s.Dispatch(ctx, &repb.ExecuteRequest{ActionDigest: arn.GetDigest()}, action, arn.NewUploadString()))
+			got := sched.scheduleReqs[len(sched.scheduleReqs)-1].GetMetadata().GetOomResizeEnabled()
+			require.Equal(t, tc.wantOOMResizeEnabled, got)
+		})
+	}
+}
+
 func TestDispatch_DisableOCIFetcherExperiment(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

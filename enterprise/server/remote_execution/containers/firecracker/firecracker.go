@@ -867,12 +867,17 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 	retryOnGuestOOM := args.Task.GetSchedulingMetadata().GetOomResizeEnabled()
 	memBytes := sizeEstimate.GetEstimatedMemoryBytes()
 	if retryOnGuestOOM {
-		// Measured/predicted OCI sizes can be smaller than what Linux/dockerd need to boot.
-		minMem := tasksize.FirecrackerAdditionalMemEstimateBytes
+		// Measured/predicted sizes are raw peaks without guest kernel/dockerd
+		// overhead or growth headroom.
+		overhead := tasksize.FirecrackerAdditionalMemEstimateBytes
 		if args.Props.InitDockerd {
-			minMem += tasksize.DockerInFirecrackerAdditionalMemEstimateBytes
+			overhead += tasksize.DockerInFirecrackerAdditionalMemEstimateBytes
 		}
-		memBytes = max(memBytes, minMem)
+		buffered := memBytes + int64(float64(memBytes)*genericSizeBufferFraction) + overhead
+		if maxRAM := resources.GetAllocatedRAMBytes(); maxRAM > 0 {
+			buffered = min(buffered, max(memBytes, maxRAM))
+		}
+		memBytes = buffered
 	}
 	networkMode, err := networkMode(args.Props, isExplicitFirecracker(args.Task.GetExecutionTask()))
 	if err != nil {

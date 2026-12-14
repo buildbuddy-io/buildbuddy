@@ -1056,6 +1056,14 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 				log.CtxWarningf(ctx, "Invalid platform property value %v (type %T) for property %q (expected string)", propertyValueAny, propertyValueAny, propertyName)
 			}
 		}
+		if len(expOverrides) > 0 {
+			// Re-parse props so experiment overrides (e.g. use-generic-snapshot
+			// or explicit size overrides) take effect for task sizing below.
+			props, err = platform.ParseProperties(executionTask)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if details.Variant() != "" {
 			executionTask.Experiments = append(executionTask.Experiments, taskSizeOverridesExperiment+":"+details.Variant())
 		}

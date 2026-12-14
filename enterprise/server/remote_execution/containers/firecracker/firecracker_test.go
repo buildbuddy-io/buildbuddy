@@ -6704,48 +6704,69 @@ func TestFirecrackerProviderGenericSnapshotSizing(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
-		name             string
-		taskSize         *scpb.TaskSize
-		cgroupMemLimit   int64
-		wantMemSizeMB    int64
-		wantGuestMemMax  int64
-		verifyGuestLimit bool
+		name               string
+		useGenericSnapshot bool
+		initDockerd        bool
+		oomResizeEnabled   bool
+		taskSize           *scpb.TaskSize
+		cgroupMemLimit     int64
+		wantMemSizeMB      int64
+		wantGuestMemMax    int64
+		verifyGuestLimit   bool
 	}{
 		{
-			name:             "default estimate fits 1-vCPU shape with 256 MiB kernel reserve",
-			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
-			wantMemSizeMB:    2386,
-			wantGuestMemMax:  (2386 - 256) * mib,
-			verifyGuestLimit: true,
+			name:               "default estimate fits 1-vCPU shape with 256 MiB kernel reserve",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      2386,
+			wantGuestMemMax:    (2386 - 256) * mib,
+			verifyGuestLimit:   true,
 		},
 		{
-			name:          "memory near 1-vCPU shape is buffered up to 2-vCPU shape",
-			taskSize:      &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 2e9, EstimatedFreeDiskBytes: 1e8},
-			wantMemSizeMB: 4770,
+			name:               "memory near 1-vCPU shape is buffered up to 2-vCPU shape",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 2e9, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      4770,
 		},
 		{
-			name:          "1000 mCPU is buffered up to 2-vCPU shape",
-			taskSize:      &scpb.TaskSize{EstimatedMilliCpu: 1000, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
-			wantMemSizeMB: 4770,
+			name:               "1000 mCPU is buffered up to 2-vCPU shape",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 1000, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      4770,
 		},
 		{
-			name:          "buffer exceeding max executor shape falls back to unbuffered fit",
-			taskSize:      &scpb.TaskSize{EstimatedMilliCpu: 2000, EstimatedMemoryBytes: 4e9, EstimatedFreeDiskBytes: 1e8},
-			wantMemSizeMB: 4770,
+			name:               "buffer exceeding max executor shape falls back to unbuffered fit",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 2000, EstimatedMemoryBytes: 4e9, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      4770,
 		},
 		{
-			name:             "lower cgroup memory limit clamps guest /task memory.max",
-			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
-			cgroupMemLimit:   512 * mib,
-			wantMemSizeMB:    2386,
-			wantGuestMemMax:  512 * mib,
-			verifyGuestLimit: true,
+			name:               "lower cgroup memory limit clamps guest /task memory.max",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
+			cgroupMemLimit:     512 * mib,
+			wantMemSizeMB:      2386,
+			wantGuestMemMax:    512 * mib,
+			verifyGuestLimit:   true,
+		},
+		{
+			name:             "non-generic fallback adds buffer and Firecracker overhead",
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 500e6, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:    800,
+		},
+		{
+			name:             "non-generic fallback with dockerd adds dockerd overhead",
+			initDockerd:      true,
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 500e6, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:    1600,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workDir := testfs.MakeTempDir(t)
 			cmd := &repb.Command{Arguments: []string{"sh", "-ec", `cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max`}}
-			meta := &scpb.SchedulingMetadata{TaskSize: tc.taskSize}
+			meta := &scpb.SchedulingMetadata{TaskSize: tc.taskSize, OomResizeEnabled: tc.oomResizeEnabled}
 			if tc.cgroupMemLimit > 0 {
 				meta.CgroupSettings = &scpb.CgroupSettings{MemoryLimitBytes: proto.Int64(tc.cgroupMemLimit)}
 			}
@@ -6759,7 +6780,8 @@ func TestFirecrackerProviderGenericSnapshotSizing(t *testing.T) {
 					ContainerImage:        busyboxImage,
 					WorkloadIsolationType: string(platform.FirecrackerContainerType),
 					Network:               "off",
-					UseGenericSnapshot:    true,
+					InitDockerd:           tc.initDockerd,
+					UseGenericSnapshot:    tc.useGenericSnapshot,
 				},
 			})
 			require.NoError(t, err)

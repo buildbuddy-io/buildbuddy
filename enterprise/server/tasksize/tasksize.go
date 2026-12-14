@@ -191,7 +191,8 @@ func UsesDynamicSizing(props *platform.Properties) bool {
 // OOMResizeEnabled reports whether a guest or executor OOM error for a task
 // will cause the task sizer to increase its recorded memory estimate.
 func OOMResizeEnabled(props *platform.Properties) bool {
-	return *useMeasuredSizes && *oomResizeMultiplier > 0 && UsesDynamicSizing(props)
+	return *useMeasuredSizes && *oomResizeMultiplier > 0 && UsesDynamicSizing(props) &&
+		(props == nil || !props.DisableMeasuredTaskSize)
 }
 
 func (s *taskSizer) Get(ctx context.Context, cmd *repb.Command, props *platform.Properties) *scpb.TaskSize {

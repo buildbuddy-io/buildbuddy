@@ -1005,6 +1005,11 @@ func TestOOMResizeEnabled(t *testing.T) {
 	flags.Set(t, "remote_execution.oom_resize_multiplier", 1.2)
 	assert.True(t, tasksize.OOMResizeEnabled(genericProps))
 	assert.False(t, tasksize.OOMResizeEnabled(nonGenericProps))
+	assert.False(t, tasksize.OOMResizeEnabled(&platform.Properties{
+		WorkloadIsolationType:   string(platform.FirecrackerContainerType),
+		UseGenericSnapshot:      true,
+		DisableMeasuredTaskSize: true,
+	}))
 
 	flags.Set(t, "remote_execution.oom_resize_multiplier", 0.0)
 	assert.False(t, tasksize.OOMResizeEnabled(genericProps))
