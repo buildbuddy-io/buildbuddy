@@ -3236,7 +3236,7 @@ func TestLookasidePartitionIsolation(t *testing.T) {
 
 	// Generate some test data and write it only to partition 1.
 	dataA := []byte("data")
-	digestA, err := digest.Compute(bytes.NewReader(dataA), repb.DigestFunction_SHA256)
+	digestA, err := digest.Compute(bytes.NewReader(dataA), repb.DigestFunction_SHA256, int64(len(dataA)))
 	require.NoError(t, err)
 	rnA := digest.NewResourceName(digestA, "", rspb.CacheType_CAS, repb.DigestFunction_SHA256).ToProto()
 	err = dc.Set(ctx1, rnA, dataA)

@@ -300,7 +300,7 @@ func newDirToUpload(digestFunction repb.DigestFunction_Value, fullPath string, i
 	}
 	reader := bytes.NewReader(data)
 
-	d, err := digest.Compute(reader, digestFunction)
+	d, err := digest.Compute(reader, digestFunction, int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +348,7 @@ func newFileToUpload(digestFunction repb.DigestFunction_Value, root, dir *os.Roo
 		return nil, err
 	}
 	defer file.Close()
-	d, err := digest.Compute(file, digestFunction)
+	d, err := digest.Compute(file, digestFunction, info.Size())
 	if err != nil {
 		return nil, err
 	}

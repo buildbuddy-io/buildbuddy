@@ -348,10 +348,13 @@ func ComputeForMessage(in proto.Message, digestType repb.DigestFunction_Value) (
 	if err != nil {
 		return nil, err
 	}
-	return Compute(bytes.NewReader(data), digestType)
+	return Compute(bytes.NewReader(data), digestType, int64(len(data)))
 }
 
-func HashForDigestType(digestType repb.DigestFunction_Value) (hash.Hash, error) {
+// HashForDigestType returns a hasher for an uncompressed payload.
+// Pass the payload size when known, or -1 otherwise. Existing hash functions
+// do not need the size.
+func HashForDigestType(digestType repb.DigestFunction_Value, sizeBytes int64) (hash.Hash, error) {
 	switch digestType {
 	case repb.DigestFunction_SHA1:
 		return sha1.New(), nil
@@ -448,7 +451,10 @@ func isOldStyleDigestFunction(digestFunction repb.DigestFunction_Value) bool {
 
 var blake3Hashes = sync.Pool{New: func() any { return blake3.New() }}
 
-func Compute(in io.Reader, digestType repb.DigestFunction_Value) (*repb.Digest, error) {
+// Compute hashes in from its current position. sizeBytes is the expected
+// number of bytes remaining, or -1 if unknown. Existing hash functions read
+// to EOF without validating this value.
+func Compute(in io.Reader, digestType repb.DigestFunction_Value, sizeBytes int64) (*repb.Digest, error) {
 	var h hash.Hash
 	if digestType == repb.DigestFunction_BLAKE3 {
 		// blake3.New() allocates over 10KiB. Use a pool to avoid this.
@@ -461,7 +467,7 @@ func Compute(in io.Reader, digestType repb.DigestFunction_Value) (*repb.Digest, 
 		}()
 	} else {
 		var err error
-		h, err = HashForDigestType(digestType)
+		h, err = HashForDigestType(digestType, sizeBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -484,7 +490,7 @@ func ComputeForFile(path string, digestType repb.DigestFunction_Value) (*repb.Di
 		return nil, err
 	}
 	defer f.Close()
-	return Compute(f, digestType)
+	return Compute(f, digestType, -1)
 }
 
 // parseResourceName parses a resource-name URL into a ResourceName. For upload
@@ -922,7 +928,7 @@ func (g *Generator) RandomDigestBuf(sizeBytes int64) (*repb.Digest, []byte, erro
 	g.fill(buf)
 
 	// Compute a digest for the random bytes.
-	d, err := Compute(bytes.NewReader(buf), repb.DigestFunction_SHA256)
+	d, err := Compute(bytes.NewReader(buf), repb.DigestFunction_SHA256, int64(len(buf)))
 	if err != nil {
 		return nil, nil, err
 	}

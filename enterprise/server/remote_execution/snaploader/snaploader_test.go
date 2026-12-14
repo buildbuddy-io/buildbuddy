@@ -1334,7 +1334,7 @@ func TestGetSnapshot_RejectsInvalidFileNames(t *testing.T) {
 			require.NoError(t, loader.CacheSnapshot(ctx, keys.GetBranchKey(), opts))
 			instanceName := keys.GetBranchKey().GetInstanceName()
 
-			otherDigest, err := cachetools.UploadBlob(ctx, env.GetByteStreamClient(), instanceName, repb.DigestFunction_BLAKE3, bytes.NewReader([]byte("other-content")))
+			otherDigest, err := cachetools.UploadBlob(ctx, env.GetByteStreamClient(), instanceName, repb.DigestFunction_BLAKE3, bytes.NewReader([]byte("other-content")), int64(len("other-content")))
 			require.NoError(t, err)
 
 			manifestKey, err := snaploader.RemoteManifestKey(keys.GetBranchKey())

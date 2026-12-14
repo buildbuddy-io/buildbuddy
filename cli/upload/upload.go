@@ -82,6 +82,7 @@ func uploadFile(args []string) error {
 
 	var inputReader io.Reader
 	var inputFile *os.File
+	inputSize := int64(-1)
 	if len(args) == 0 && *stdin {
 		if providedRN == nil {
 			// If input is coming from stdin without a precomputed digest, stream it
@@ -91,7 +92,8 @@ func uploadFile(args []string) error {
 				return fmt.Errorf("create temp file: %w", err)
 			}
 			defer os.Remove(f.Name())
-			if _, err := io.Copy(f, os.Stdin); err != nil {
+			inputSize, err = io.Copy(f, os.Stdin)
+			if err != nil {
 				f.Close()
 				return fmt.Errorf("copy stdin: %w", err)
 			}
@@ -154,7 +156,7 @@ func uploadFile(args []string) error {
 			return fmt.Errorf("parse digest function: %w", err)
 		}
 		var d *repb.Digest
-		d, err = digest.Compute(inputReader, digestFunction)
+		d, err = digest.Compute(inputReader, digestFunction, inputSize)
 		if err != nil {
 			return fmt.Errorf("compute digest: %w", err)
 		}

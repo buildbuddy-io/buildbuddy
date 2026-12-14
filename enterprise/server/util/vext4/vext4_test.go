@@ -1214,7 +1214,7 @@ type fakeFileCache struct {
 
 // add writes content to the cache and returns a file node that refers to it.
 func (c *fakeFileCache) add(name string, content []byte, executable bool) *repb.FileNode {
-	d, err := digest.Compute(bytes.NewReader(content), repb.DigestFunction_SHA256)
+	d, err := digest.Compute(bytes.NewReader(content), repb.DigestFunction_SHA256, int64(len(content)))
 	require.NoError(c.t, err)
 	err = os.WriteFile(filepath.Join(c.dir, d.GetHash()), content, 0644)
 	require.NoError(c.t, err)
