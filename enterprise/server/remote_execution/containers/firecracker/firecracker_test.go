@@ -718,6 +718,106 @@ func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T
 	require.Contains(t, string(res.Stderr), "Input/output error")
 }
 
+func TestFirecrackerRun_LazyInputs_ReportsAccessedPaths(t *testing.T) {
+	// Set up a tree containing two files, a.txt and b.txt.
+	aResource, aContents := testdigest.RandomCASResourceBuf(t, 32)
+	bResource, bContents := testdigest.RandomCASResourceBuf(t, 32)
+	paddingResource, paddingContents := testdigest.RandomCASResourceBuf(t, 1<<20)
+	inputs := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+		{Name: "a.txt", Digest: aResource.GetDigest()},
+		// .padding adds extra data blocks between a.txt and b.txt to work
+		// around the host kernel's readahead, since otherwise the kernel would
+		// read past a.txt into the data blocks for b.txt.
+		// TODO(bduffany): investigate whether we should disable readahead.
+		// This can cause extra files to get reported in AccessedPaths which
+		// never actually get accessed.
+		{Name: ".padding", Digest: paddingResource.GetDigest()},
+		{Name: "b.txt", Digest: bResource.GetDigest()},
+	}}}
+
+	for _, tc := range []struct {
+		name         string
+		command      []string
+		wantAccessed []string
+	}{
+		{
+			name:         "ReadFile",
+			command:      []string{"cat", "a.txt"},
+			wantAccessed: []string{"a.txt"},
+		},
+		{
+			name:    "ListDirectory",
+			command: []string{"ls", "-la"},
+			// Listing a directory only reads metadata, so we should not report
+			// any accessed files.
+			wantAccessed: nil,
+		},
+		{
+			name:    "CreateFile",
+			command: []string{"touch", "c.txt"},
+			// c.txt isn't an input, and creating it doesn't read any inputs.
+			wantAccessed: nil,
+		},
+		{
+			name:    "HardLinkFile",
+			command: []string{"ln", "a.txt", "c.txt"},
+			// Hard-linking a.txt only changes metadata, so we should not report
+			// a.txt.
+			wantAccessed: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			env := getTestEnv(ctx, t, envOpts{})
+			authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+			env.SetAuthenticator(authenticator)
+			ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+			require.NoError(t, err)
+			ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+			require.NoError(t, err)
+			workDir := testfs.MakeTempDir(t)
+
+			err = env.GetCache().Set(ctx, aResource, aContents)
+			require.NoError(t, err)
+			err = env.GetCache().Set(ctx, paddingResource, paddingContents)
+			require.NoError(t, err)
+			err = env.GetCache().Set(ctx, bResource, bContents)
+			require.NoError(t, err)
+			cmd := &repb.Command{Arguments: tc.command}
+			opts := firecracker.ContainerOpts{
+				ContainerImage:         busyboxImage,
+				ActionWorkingDirectory: workDir,
+				VMConfiguration: &fcpb.VMConfiguration{
+					NumCpus:           1,
+					MemSizeMb:         2500,
+					NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+					ScratchDiskSizeMb: 100,
+				},
+				ExecutorConfig: getExecutorConfig(t),
+			}
+			c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+			require.NoError(t, err)
+			c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+				DigestFunction: repb.DigestFunction_SHA256,
+				Inputs:         inputs,
+			})
+
+			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+			err = c.Remove(context.Background())
+			require.NoError(t, err)
+			require.NoError(t, res.Error)
+			require.Equal(t, 0, res.ExitCode, "stderr: %s", res.Stderr)
+
+			// Ignore .padding, since the host may read ahead into it.
+			accessed := slices.DeleteFunc(slices.Clone(res.AccessedPaths), func(path string) bool {
+				return path == ".padding"
+			})
+			require.ElementsMatch(t, tc.wantAccessed, accessed)
+		})
+	}
+}
+
 func TestFirecrackerExec_LazyInputsExecCanceled_CopiesUnreadInputDeclaredAsOutput(t *testing.T) {
 	ctx := t.Context()
 	env := getTestEnv(ctx, t, envOpts{})

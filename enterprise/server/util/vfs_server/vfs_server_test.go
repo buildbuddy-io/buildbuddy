@@ -261,6 +261,30 @@ func TestCASFileDownloadRetried(t *testing.T) {
 	require.NoError(t, server.TaskError())
 }
 
+func TestInputFileOpener_OpenForTask_RecordsAccessedPaths(t *testing.T) {
+	ctx, env, _, _ := newServerWithEnv(t)
+	d := setFile(t, env, ctx, "", "contents")
+	opener := vfs_server.NewInputFileOpener(env, "" /*=remoteInstanceName*/, repb.DigestFunction_SHA256, nil /*=inputFetcher*/)
+
+	// Initially, AccessedPaths should be empty but not nil, since the executor
+	// treats nil as "the accessed paths weren't recorded" and skips uploading
+	// them.
+	noPaths := opener.AccessedPaths()
+	require.Equal(t, []string{}, noPaths)
+
+	// Access the same file twice.
+	for range 2 {
+		f, err := opener.OpenForTask(ctx, "dir/input.txt", &repb.FileNode{Name: "input.txt", Digest: d})
+		require.NoError(t, err)
+		err = f.Close()
+		require.NoError(t, err)
+	}
+
+	// The file should appear exactly once in the list.
+	paths := opener.AccessedPaths()
+	require.Equal(t, []string{"dir/input.txt"}, paths)
+}
+
 func TestFailedPrefetchRetriedFromCAS(t *testing.T) {
 	ctx, env, server, _ := newServerWithEnv(t)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
