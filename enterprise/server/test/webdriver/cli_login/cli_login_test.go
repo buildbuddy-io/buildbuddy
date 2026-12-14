@@ -84,7 +84,8 @@ func TestCLILoginWebFlow_MultipleOrgs_ChooseOrgWithoutPersonalKeysEnabled(t *tes
 	require.Contains(t, bannerText, "To log in as the organization Test2, copy one of the keys below and paste it back into the login prompt")
 
 	wt.Find(".api-key-value-hide").Click()
-	orgAPIKey := wt.Find(".api-key-value .display-value").Text()
+	// The masked value is already in the DOM while GetApiKey is in flight.
+	orgAPIKey := wt.FindByDebugID("revealed-api-key").Text()
 
 	// Send the API key on stdin.
 	cli.Stdin.Write([]byte(orgAPIKey + "\n"))

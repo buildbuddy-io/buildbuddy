@@ -1036,7 +1036,9 @@ class ApiKeyFieldInner extends React.Component<ApiKeyFieldProps, ApiKeyFieldStat
 
     return (
       <div className="api-key-value">
-        <span className="display-value">{displayValue}</span>
+        <span className="display-value" debug-id={hideValue ? undefined : "revealed-api-key"}>
+          {displayValue}
+        </span>
         <OutlinedButton className="api-key-value-copy icon-button" onClick={this.handleCopyClick.bind(this)}>
           {isCopied ? <Check style={{ stroke: "green" }} /> : <Copy />}
         </OutlinedButton>
