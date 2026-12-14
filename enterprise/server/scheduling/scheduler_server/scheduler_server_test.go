@@ -3544,3 +3544,81 @@ func TestGetExecutionNodes_UpgradePrompt_NoNewestVersion(t *testing.T) {
 	require.Len(t, rsp.GetExecutor(), 1)
 	require.Nil(t, rsp.GetUpgradePrompt())
 }
+
+func TestGetMostAccurateTaskSize_PreservesFreeDisk(t *testing.T) {
+	h := &executorHandle{}
+	h.setRegistration(&scpb.ExecutionNode{
+		AssignableMemoryBytes: 64_000_000_000,
+		AssignableMilliCpu:    32_000,
+	})
+
+	defaultDockerDisk := tasksize.DefaultFreeDiskEstimate + tasksize.DockerInFirecrackerAdditionalDiskEstimateBytes
+	for _, tc := range []struct {
+		name     string
+		meta     *scpb.SchedulingMetadata
+		wantDisk int64
+	}{
+		{
+			name: "preserves default TaskSize disk when RequestedTaskSize has none",
+			meta: &scpb.SchedulingMetadata{
+				TaskSize: &scpb.TaskSize{
+					EstimatedMemoryBytes:   1_400_000_000,
+					EstimatedMilliCpu:      600,
+					EstimatedFreeDiskBytes: defaultDockerDisk,
+				},
+				MeasuredTaskSize: &scpb.TaskSize{
+					EstimatedMemoryBytes: 2_000_000_000,
+					EstimatedMilliCpu:    1_500,
+				},
+				RequestedTaskSize: &scpb.TaskSize{},
+			},
+			wantDisk: defaultDockerDisk,
+		},
+		{
+			name: "falls back to RequestedTaskSize disk when TaskSize disk is zero",
+			meta: &scpb.SchedulingMetadata{
+				TaskSize: &scpb.TaskSize{
+					EstimatedMemoryBytes: 400_000_000,
+					EstimatedMilliCpu:    600,
+				},
+				MeasuredTaskSize: &scpb.TaskSize{
+					EstimatedMemoryBytes: 2_000_000_000,
+					EstimatedMilliCpu:    1_500,
+				},
+				RequestedTaskSize: &scpb.TaskSize{
+					EstimatedFreeDiskBytes: 5_000_000_000,
+				},
+			},
+			wantDisk: 5_000_000_000,
+		},
+		{
+			name: "uses merged TaskSize disk alongside custom resources",
+			meta: &scpb.SchedulingMetadata{
+				TaskSize: &scpb.TaskSize{
+					EstimatedMemoryBytes:   400_000_000,
+					EstimatedMilliCpu:      600,
+					EstimatedFreeDiskBytes: 20_000_000_000,
+				},
+				MeasuredTaskSize: &scpb.TaskSize{
+					EstimatedMemoryBytes: 2_000_000_000,
+					EstimatedMilliCpu:    1_500,
+				},
+				RequestedTaskSize: &scpb.TaskSize{
+					EstimatedFreeDiskBytes: 20_000_000_000,
+					CustomResources:        []*scpb.CustomResource{{Name: "gpu", Value: 1}},
+				},
+			},
+			wantDisk: 20_000_000_000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := h.getMostAccurateTaskSize(&scpb.EnqueueTaskReservationRequest{
+				SchedulingMetadata: tc.meta,
+			})
+			require.Equal(t, int64(2_000_000_000), got.GetEstimatedMemoryBytes())
+			require.Equal(t, int64(1_500), got.GetEstimatedMilliCpu())
+			require.Equal(t, tc.wantDisk, got.GetEstimatedFreeDiskBytes())
+			require.Empty(t, cmp.Diff(tc.meta.GetRequestedTaskSize().GetCustomResources(), got.GetCustomResources(), protocmp.Transform()))
+		})
+	}
+}

@@ -253,6 +253,7 @@ go_test(
         "//server/util/networking",
         "//server/util/platform",
         "//server/util/prefix",
+        "//server/util/proto",
         "//server/util/random",
         "//server/util/status",
         "//server/util/testing/flags",

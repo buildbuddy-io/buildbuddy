@@ -1219,6 +1219,7 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 		// an unsupported request fails at scheduling time with a message
 		// naming the type that no executor supports.
 		RequestedIsolationType: platform.FindEffectiveValue(executionTask, platform.WorkloadIsolationPropertyName),
+		OomResizeEnabled:       tasksize.OOMResizeEnabled(props),
 	}
 	if *writeExecutionProgressStateToRedis {
 		// Record the scheduling metadata now rather than relying on getting it

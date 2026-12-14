@@ -892,16 +892,17 @@ func TestSizer_Get_Firecracker(t *testing.T) {
 			wantDynamic: true,
 		},
 		{
-			name: "firecracker non-recycled without manual size uses measured size",
+			name: "firecracker without generic snapshot skips measured size",
 			props: &platform.Properties{
 				WorkloadIsolationType: string(platform.FirecrackerContainerType),
 			},
-			wantDynamic: true,
+			wantDynamic: false,
 		},
 		{
 			name: "firecracker workflow skips measured size",
 			props: &platform.Properties{
 				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
 				WorkflowID:            "WF1",
 			},
 			wantDynamic: false,
@@ -917,6 +918,7 @@ func TestSizer_Get_Firecracker(t *testing.T) {
 			name: "firecracker recycled runner skips measured size",
 			props: &platform.Properties{
 				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
 				RecycleRunner:         true,
 			},
 			wantDynamic: false,
@@ -925,7 +927,26 @@ func TestSizer_Get_Firecracker(t *testing.T) {
 			name: "firecracker override snapshot key skips measured size",
 			props: &platform.Properties{
 				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
 				OverrideSnapshotKey:   &fcpb.SnapshotKey{ConfigurationHash: "abc"},
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "firecracker vfs skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
+				EnableVFS:             true,
+			},
+			wantDynamic: false,
+		},
+		{
+			name: "firecracker ipv6 skips measured size",
+			props: &platform.Properties{
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				UseGenericSnapshot:    true,
+				NetworkEnableIPv6:     true,
 			},
 			wantDynamic: false,
 		},
@@ -969,4 +990,26 @@ func TestSizer_Get_Firecracker(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOOMResizeEnabled(t *testing.T) {
+	genericProps := &platform.Properties{
+		WorkloadIsolationType: string(platform.FirecrackerContainerType),
+		UseGenericSnapshot:    true,
+	}
+	nonGenericProps := &platform.Properties{
+		WorkloadIsolationType: string(platform.FirecrackerContainerType),
+	}
+
+	flags.Set(t, "remote_execution.use_measured_task_sizes", true)
+	flags.Set(t, "remote_execution.oom_resize_multiplier", 1.2)
+	assert.True(t, tasksize.OOMResizeEnabled(genericProps))
+	assert.False(t, tasksize.OOMResizeEnabled(nonGenericProps))
+
+	flags.Set(t, "remote_execution.oom_resize_multiplier", 0.0)
+	assert.False(t, tasksize.OOMResizeEnabled(genericProps))
+
+	flags.Set(t, "remote_execution.oom_resize_multiplier", 1.2)
+	flags.Set(t, "remote_execution.use_measured_task_sizes", false)
+	assert.False(t, tasksize.OOMResizeEnabled(genericProps))
 }

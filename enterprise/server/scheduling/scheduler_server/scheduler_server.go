@@ -674,10 +674,15 @@ func (h *executorHandle) getMostAccurateTaskSize(req *scpb.EnqueueTaskReservatio
 	}
 
 	// Preserve any parameters which aren't modeled by dynamic task sizing (disk
-	// space requirements and custom resources).
+	// space requirements and custom resources). TaskSize already merges default
+	// disk (e.g. InitDockerd scratch disk) with any user request.
 	requestedSize := req.GetSchedulingMetadata().GetRequestedTaskSize()
 	size.CustomResources = requestedSize.GetCustomResources()
-	size.EstimatedFreeDiskBytes = requestedSize.GetEstimatedFreeDiskBytes()
+	diskBytes := req.GetSchedulingMetadata().GetTaskSize().GetEstimatedFreeDiskBytes()
+	if diskBytes == 0 {
+		diskBytes = requestedSize.GetEstimatedFreeDiskBytes()
+	}
+	size.EstimatedFreeDiskBytes = diskBytes
 
 	return size
 }

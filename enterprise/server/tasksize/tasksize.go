@@ -177,14 +177,21 @@ func UsesDynamicSizing(props *platform.Properties) bool {
 		return false
 	}
 	if props.WorkloadIsolationType == string(platform.FirecrackerContainerType) {
-		// Honor manual CPU/memory requests on Firecracker, and skip recycled
-		// or explicitly keyed VMs whose snapshot keys include VM CPU and memory.
-		if props.EstimatedMemoryBytes != 0 || props.EstimatedMilliCPU != 0 ||
-			props.RecycleRunner || props.OverrideSnapshotKey != nil {
+		// Only generic snapshot Firecracker VMs use dynamic sizing; non-generic
+		// VMs size their guest RAM and snapshot keys directly from the estimate.
+		if !props.UseGenericSnapshot || props.EstimatedMemoryBytes != 0 || props.EstimatedMilliCPU != 0 ||
+			props.RecycleRunner || props.OverrideSnapshotKey != nil ||
+			props.EnableVFS || props.NetworkEnableIPv6 {
 			return false
 		}
 	}
 	return true
+}
+
+// OOMResizeEnabled reports whether a guest or executor OOM error for a task
+// will cause the task sizer to increase its recorded memory estimate.
+func OOMResizeEnabled(props *platform.Properties) bool {
+	return *useMeasuredSizes && *oomResizeMultiplier > 0 && UsesDynamicSizing(props)
 }
 
 func (s *taskSizer) Get(ctx context.Context, cmd *repb.Command, props *platform.Properties) *scpb.TaskSize {

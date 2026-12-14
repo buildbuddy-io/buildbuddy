@@ -197,8 +197,9 @@ func (m *Model) Predict(ctx context.Context, action *repb.Action, cmd *repb.Comm
 		return nil
 	}
 	if props.WorkloadIsolationType == string(platform.FirecrackerContainerType) &&
-		(props.EstimatedMemoryBytes != 0 || props.EstimatedMilliCPU != 0 ||
-			props.RecycleRunner || props.OverrideSnapshotKey != nil) {
+		(!props.UseGenericSnapshot || props.EstimatedMemoryBytes != 0 || props.EstimatedMilliCPU != 0 ||
+			props.RecycleRunner || props.OverrideSnapshotKey != nil ||
+			props.EnableVFS || props.NetworkEnableIPv6) {
 		return nil
 	}
 	if props.DisablePredictedTaskSize {

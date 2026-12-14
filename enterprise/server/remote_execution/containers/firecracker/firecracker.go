@@ -218,6 +218,16 @@ const (
 	// tasksize.MaxEstimatedFreeDiskRecycleFalse plus ext4 metadata.
 	genericScratchDiskSizeBytes = 200 << 30
 
+	// genericGuestKernelReserveBytes is memory left outside the guest /task
+	// cgroup so the guest kernel and vmexec aren't starved or panicked when a
+	// task hits its memory limit.
+	genericGuestKernelReserveBytes = 256 * mib
+
+	// Growth buffer added to a task's estimate when picking a generic snapshot
+	// shape, mirroring the CPU leaser's overhead buffer.
+	genericSizeBufferFraction = 0.2
+	genericMaxCPUBufferMillis = 2000
+
 	// Chunk size to use when creating COW images from files.
 	cowChunkSizeInPages = 1000
 
@@ -746,6 +756,20 @@ func GenericSnapshotShape(size *scpb.TaskSize) *scpb.TaskSize {
 	return nil
 }
 
+// bufferedGenericSnapshotSize adds headroom to size when selecting a generic
+// snapshot shape so tasks can grow naturally without immediately OOM-ing.
+func bufferedGenericSnapshotSize(size *scpb.TaskSize) *scpb.TaskSize {
+	if size == nil {
+		return nil
+	}
+	res := size.CloneVT()
+	cpuBuf := min(int64(float64(res.GetEstimatedMilliCpu())*genericSizeBufferFraction), genericMaxCPUBufferMillis)
+	res.EstimatedMilliCpu += cpuBuf
+	memBuf := int64(float64(res.GetEstimatedMemoryBytes()) * genericSizeBufferFraction)
+	res.EstimatedMemoryBytes += memBuf + genericGuestKernelReserveBytes
+	return res
+}
+
 // genericVMConfig returns the configuration for generic snapshot VMs with the given shape.
 func genericVMConfig(ctx context.Context, shape *scpb.TaskSize, networkMode fcpb.NetworkMode) *fcpb.VMConfiguration {
 	// Generic VMs always have a network interface, so one snapshot serves
@@ -840,11 +864,15 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		return c, nil
 	}
 	sizeEstimate := args.Task.GetSchedulingMetadata().GetTaskSize()
-	retryOnGuestOOM := tasksize.UsesDynamicSizing(args.Props)
+	retryOnGuestOOM := args.Task.GetSchedulingMetadata().GetOomResizeEnabled()
 	memBytes := sizeEstimate.GetEstimatedMemoryBytes()
 	if retryOnGuestOOM {
-		// Measured/predicted OCI sizes can be smaller than what Linux needs to boot.
-		memBytes = max(memBytes, tasksize.FirecrackerAdditionalMemEstimateBytes)
+		// Measured/predicted OCI sizes can be smaller than what Linux/dockerd need to boot.
+		minMem := tasksize.FirecrackerAdditionalMemEstimateBytes
+		if args.Props.InitDockerd {
+			minMem += tasksize.DockerInFirecrackerAdditionalMemEstimateBytes
+		}
+		memBytes = max(memBytes, minMem)
 	}
 	networkMode, err := networkMode(args.Props, isExplicitFirecracker(args.Task.GetExecutionTask()))
 	if err != nil {
@@ -910,7 +938,12 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	sizeEstimate := args.Task.GetSchedulingMetadata().GetTaskSize()
 	// The VM gets the rounded shape, but the scheduler only reserves the
 	// scheduled size. This is fine because CPU and memory are lazily allocated.
-	shape := GenericSnapshotShape(sizeEstimate)
+	shape := GenericSnapshotShape(bufferedGenericSnapshotSize(sizeEstimate))
+	if shape == nil {
+		// If the buffer pushed the task past the largest shape, fall back to
+		// the unbuffered estimate so it still uses a generic snapshot when it fits.
+		shape = GenericSnapshotShape(sizeEstimate)
+	}
 	if shape == nil {
 		return nil, status.FailedPreconditionError("no generic snapshot shape fits the task")
 	}
@@ -924,17 +957,22 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	vmConfig.InitDockerd = props.InitDockerd
 	vmConfig.EnableDockerdTcp = props.EnableDockerdTCP
 	// The host memory limit is computed from the scheduled size, which the
-	// guest's memory exceeds, so the guest enforces that size instead.
+	// guest's memory exceeds, so the guest enforces the limit inside /task
+	// while keeping headroom below VM RAM so the guest kernel doesn't panic.
 	cgroupSettings := args.Task.GetSchedulingMetadata().GetCgroupSettings().CloneVT()
+	guestMemLimit := shape.GetEstimatedMemoryBytes() - genericGuestKernelReserveBytes
 	if cgroupSettings != nil {
+		if cgroupLimit := cgroupSettings.GetMemoryLimitBytes(); cgroupLimit > 0 && cgroupLimit < guestMemLimit {
+			guestMemLimit = cgroupLimit
+		}
 		cgroupSettings.MemoryLimitBytes = nil
 	}
 	c, err := NewContainer(ctx, p.env, args.Task.GetExecutionTask(), ContainerOpts{
 		VMConfiguration:        vmConfig,
 		GenericSnapshot:        true,
-		GuestMemoryLimitBytes:  sizeEstimate.GetEstimatedMemoryBytes(),
+		GuestMemoryLimitBytes:  guestMemLimit,
 		EstimatedMemoryBytes:   sizeEstimate.GetEstimatedMemoryBytes(),
-		RetryOnGuestOOM:        tasksize.UsesDynamicSizing(props),
+		RetryOnGuestOOM:        args.Task.GetSchedulingMetadata().GetOomResizeEnabled(),
 		ContainerImage:         props.ContainerImage,
 		User:                   containerUser(props),
 		ActionWorkingDirectory: args.WorkDir,
@@ -4049,20 +4087,22 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		} else if oomErr != nil {
 			log.CtxWarningf(ctx, "OOM error occurred during task execution: %s", oomErr)
 		}
-		if oomErr != nil && c.retryOnGuestOOM && result.ExitCode != 0 &&
+		if c.hasTaskOOM(logTail) && c.retryOnGuestOOM && result.ExitCode != 0 &&
 			!status.IsDeadlineExceededError(result.Error) && !status.IsCanceledError(result.Error) && !oom.IsError(result.Error) {
+			limitBytes := c.guestMemoryLimitBytes
+			if limitBytes == 0 {
+				limitBytes = c.vmConfig.GetMemSizeMb() * mib
+			}
 			estimatedMemoryBytes := c.estimatedMemoryBytes
 			if estimatedMemoryBytes == 0 {
-				estimatedMemoryBytes = c.guestMemoryLimitBytes
+				estimatedMemoryBytes = limitBytes
 			}
-			if estimatedMemoryBytes == 0 {
-				estimatedMemoryBytes = c.vmConfig.GetMemSizeMb() * 1e6
-			}
+			// Guest OOM confirms the task exceeded its enforced limit even if
+			// stats polling missed the spike or MemTotal is below the estimate.
+			floorBytes := max(estimatedMemoryBytes, limitBytes)
 			observedMemoryBytes := result.UsageStats.GetPeakMemoryBytes()
-			if estimatedMemoryBytes > 0 && observedMemoryBytes <= estimatedMemoryBytes {
-				// Guest OOM confirms the task exceeded its limit even if stats
-				// polling missed the spike or MemTotal is below the estimate.
-				observedMemoryBytes = estimatedMemoryBytes + 1
+			if floorBytes > 0 && observedMemoryBytes <= floorBytes {
+				observedMemoryBytes = floorBytes + 1
 			}
 			result.Error = oom.Error(oom.Details{
 				EstimatedMemoryBytes: estimatedMemoryBytes,
@@ -5054,6 +5094,27 @@ func parseFatalInitError(tail string) error {
 		}
 	}
 	return nil
+}
+
+// hasTaskOOM reports whether logTail contains a guest kernel OOM kill caused by
+// the task's own memory limit (/task memcg or VM-wide OOM), ignoring OOM kills
+// inside nested sub-cgroups such as docker containers with their own limit.
+func (c *FirecrackerContainer) hasTaskOOM(logTail string) bool {
+	if !strings.Contains(logTail, "oom-kill:") {
+		return false
+	}
+	for line := range strings.SplitSeq(logTail, "\n") {
+		if !strings.Contains(line, "oom-kill:") {
+			continue
+		}
+		if strings.Contains(line, "constraint=CONSTRAINT_NONE") {
+			return true
+		}
+		if c.guestMemoryLimitBytes > 0 && strings.Contains(line, "oom_memcg=/task,") {
+			return true
+		}
+	}
+	return false
 }
 
 // parseOOMError looks for oom-kill entries in the kernel logs and returns an
