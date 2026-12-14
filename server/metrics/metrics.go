@@ -5126,13 +5126,6 @@ var (
 	// waiting on the client are not stalled. Long-lived streams that wait on
 	// something other than the client read high, so alerts should filter to
 	// methods where this is meaningful (mostly unary). Same labels as above.
-	//
-	// #### Examples
-	//
-	// ```promql
-	// # Unary RPCs that have made no progress for over a minute
-	// buildbuddy_rpc_inflight_max_stalled_seconds{side="server"} > 60
-	// ```
 
 	// ## DNS server metrics
 
