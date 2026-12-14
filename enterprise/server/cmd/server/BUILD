@@ -278,7 +278,7 @@ pkg_tar(
     name = "config_symlink_tar",
     mode = "0755",
     symlinks = {
-        "config.yaml": "%s/config/buildbuddy.local.yaml" % APP_PACKAGE_ROOT,
+        "config.yaml": "%s/config/buildbuddy.release.yaml" % APP_PACKAGE_ROOT,
     },
     tags = ["manual"],
 )
