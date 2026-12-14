@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"strconv"
 	"time"
 
@@ -40,8 +39,7 @@ var (
 	findMissingBlobsCacheTTL         = flag.Duration("cache_proxy.find_missing_blobs_cache_ttl", 0, "If greater than 0, the proxy caches digests reported by the backing cache as 'present' locally for FindMissingBlobs requests for this long.")
 	findMissingBlobsCacheSizeEntries = flag.Int64("cache_proxy.find_missing_blobs_cache_size_entries", 500*1000, "The number of digests to hold in each in-memory FindMissingBlobs digest cache. Only used if cache_proxy.find_missing_blobs_cache_ttl is greater than 0.")
 
-	shadowGetTree           = expflag.Bool("cache_proxy.shadow_get_tree", false, "If true and cache_proxy.enable_get_tree_caching is false, walk a sampled fraction of GetTree requests over the local cache in the background, recording metrics without serving the result. Requests are still forwarded to the remote cache. Shadow walks read the proxy's local cache like a real GetTree, and can write tree cache entries to it.")
-	shadowGetTreeSampleRate = expflag.Float64("cache_proxy.shadow_get_tree_sample_rate", 0, "The fraction of GetTree requests, between 0 and 1, to shadow-walk locally when cache_proxy.shadow_get_tree is true.")
+	shadowGetTree = expflag.Bool("cache_proxy.shadow_get_tree", false, "If true and cache_proxy.enable_get_tree_caching is false, walk GetTree requests over the local cache in the background, recording metrics without serving the result. Sample a fraction of requests with a fractional experiment rollout. Requests are still forwarded to the remote cache. Shadow walks read the proxy's local cache like a real GetTree, and can write tree cache entries to it.")
 
 	bypassFindMissingCache = expflag.Bool("cache_proxy.bypass_find_missing_cache", false, "If true, forward FindMissingBlobs requests to the remote cache without consulting the in-memory digest caches enabled by cache_proxy.find_missing_blobs_cache_ttl.")
 )
@@ -530,7 +528,7 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 	}
 	ctx := stream.Context()
 	var bytes int
-	if shadowGetTree.Get(ctx) && rand.Float64() < shadowGetTreeSampleRate.Get(ctx) && !s.shouldBypassLocalCacheForEncryption(ctx) {
+	if shadowGetTree.Get(ctx) && !s.shouldBypassLocalCacheForEncryption(ctx) {
 		finishShadow := s.startShadowGetTree(ctx, req)
 		defer func() { finishShadow(bytes) }()
 	}
