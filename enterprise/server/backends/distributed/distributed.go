@@ -33,6 +33,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/consistent_hash"
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
+	"github.com/buildbuddy-io/buildbuddy/server/util/growstack"
 	"github.com/buildbuddy-io/buildbuddy/server/util/ioutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/kubediscovery"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lib/set"
@@ -1453,6 +1454,10 @@ func (c *Cache) FindMissing(ctx context.Context, resources []*rspb.ResourceName)
 		eg, gCtx := errgroup.WithContext(ctx)
 		for peer, resources := range peerRequests {
 			eg.Go(func() error {
+				// The RPC needs about 11 KiB of stack and a new goroutine
+				// starts with 4 KiB. Grow it once here, a few frames deep,
+				// rather than twice in the middle of the RPC.
+				growstack.To16KiB()
 				peerRsp, err := c.remoteFindMissing(gCtx, peer, resources)
 				peerMissingHashes := make(map[string]struct{})
 				for _, d := range peerRsp {

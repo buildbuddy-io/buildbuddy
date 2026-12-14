@@ -348,7 +348,10 @@ func newFileToUpload(digestFunction repb.DigestFunction_Value, root, dir *os.Roo
 		return nil, err
 	}
 	defer file.Close()
-	d, err := digest.Compute(file, digestFunction)
+	// Reading only the stat size skips the read that would detect the end of
+	// the file and keeps io.Copy from allocating more buffer than the file
+	// needs.
+	d, err := digest.Compute(io.LimitReader(file, info.Size()), digestFunction)
 	if err != nil {
 		return nil, err
 	}

@@ -89,6 +89,12 @@ const (
 	// Default number of actions shown by bazel
 	defaultActionsShown = 8
 
+	// Build metadata key that a build sets to "true" to indicate that its
+	// output is append-only, i.e. it never rewrites lines that are already
+	// complete. Its log lines can then be finalized as soon as they end,
+	// instead of being held back in case they are redrawn.
+	appendOnlyOutputMetadataKey = "APPEND_ONLY_OUTPUT"
+
 	// Exit code in Finished event indicating that the build was interrupted
 	// (i.e. killed by user).
 	InterruptedExitCode = 8
@@ -1377,6 +1383,12 @@ func (e *EventChannel) processSingleEvent(event *inpb.InvocationEvent, iid strin
 					}
 				}
 			}
+		}
+	case *build_event_stream.BuildEvent_BuildMetadata:
+		// Best effort, like terminal_columns above: the window size can't
+		// change once the log writer is created by the first log output.
+		if e.logWriter == nil && p.BuildMetadata.GetMetadata()[appendOnlyOutputMetadataKey] == "true" {
+			e.requestedTerminalLines = 0
 		}
 	case *build_event_stream.BuildEvent_Progress:
 		if *enableChunkedEventLogs {

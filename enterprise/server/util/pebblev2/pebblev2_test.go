@@ -159,6 +159,29 @@ func TestNewCacheWithShards(t *testing.T) {
 	require.Panics(t, func() { pebblev2.NewCacheWithShards(8<<20, -1) })
 }
 
+func TestMinColdTargetFractionParity(t *testing.T) {
+	const size = 8 << 20
+	const shards = 2
+	v1 := pebblev1.NewCacheWithShards(size, shards)
+	defer v1.Unref()
+	v2 := pebblev2.NewCacheWithShards(size, shards)
+	defer v2.Unref()
+
+	// A full reservation pushes each shard's adaptive target down to one
+	// byte. Releasing it makes the configured floor observable in both DBs.
+	for _, fraction := range []float64{0.0025, 0.01, 0} {
+		require.NoError(t, v1.SetMinColdTargetFraction(fraction))
+		require.NoError(t, v2.SetMinColdTargetFraction(fraction))
+		release1 := v1.Reserve(size)
+		release2 := v2.Reserve(size)
+		release1()
+		release2()
+		want := shards * max(int64(1), int64((size/shards)*fraction))
+		require.Equal(t, want, v1.ClockProStats().ColdTarget)
+		require.Equal(t, want, v2.ClockProStats().ColdTarget)
+	}
+}
+
 func TestClockProMetrics(t *testing.T) {
 	// Read back several times more data than the block cache holds, so the
 	// cache fills and its cold hand evicts. Memtables reserve their size from
@@ -166,6 +189,7 @@ func TestClockProMetrics(t *testing.T) {
 	const cacheSize = 8 << 20
 	c := pebblev2.NewCacheWithShards(cacheSize, 2)
 	defer c.Unref()
+	require.NoError(t, c.SetMinColdTargetFraction(0.125))
 	db, err := pebblev2.Open(testfs.MakeTempDir(t), "test", &pebblev2.Options{Cache: c, MemTableSize: 1 << 20})
 	require.NoError(t, err)
 	defer db.Close()
@@ -190,6 +214,9 @@ func TestClockProMetrics(t *testing.T) {
 	require.GreaterOrEqual(t, s.StepsCold, s.ColdEvictions)
 	require.Positive(t, s.CountTest, "evicted blocks are remembered as test pages")
 	require.LessOrEqual(t, s.SizeHot+s.SizeCold, int64(cacheSize))
+	// Even after the test hand expires old blocks, the target should
+	// cover 1/8 of the available cache. Allow half for reservations.
+	require.GreaterOrEqual(t, s.ColdTarget, int64(cacheSize/16))
 	require.LessOrEqual(t, s.ColdTarget, int64(cacheSize))
 
 	// The new counters agree with pebble's own accounting: resident size is

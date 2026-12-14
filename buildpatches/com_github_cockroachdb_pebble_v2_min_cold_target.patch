@@ -1,0 +1,78 @@
+diff --git a/internal/cache/clockpro.go b/internal/cache/clockpro.go
+--- a/internal/cache/clockpro.go
++++ b/internal/cache/clockpro.go
+@@ -81,6 +81,11 @@
+ 	misses atomic.Int64
+ 
+ 	mu sync.RWMutex
++
++	// When almost all pages are hot, finding a victim can take a full
++	// lap of the shard under mu. Keep some space for cold pages.
++	minColdTargetFraction float64
++	minColdTarget         int64
+ 
+ 	reservedSize int64
+ 	maxSize      int64
+@@ -356,20 +361,41 @@
+ 	c.files.Close()
+ }
+ 
++// SetMinColdTargetFraction sets a lower bound on each shard's adaptive
++// CLOCK-Pro cold target as a fraction of its unreserved capacity. Zero
++// restores the default policy. Callers must serialize changes to the setting.
++func (c *Cache) SetMinColdTargetFraction(fraction float64) error {
++	// The hot hand must be able to stop once there are no hot pages.
++	if !(fraction >= 0 && fraction < 1) {
++		return fmt.Errorf("pebble: minimum cold target fraction must be in [0, 1), got %g", fraction)
++	}
++	for i := range c.shards {
++		sh := &c.shards[i]
++		sh.mu.Lock()
++		sh.minColdTargetFraction = fraction
++		sh.updateColdTargetBounds()
++		sh.mu.Unlock()
++	}
++	return nil
++}
++
++// Recompute the floor only when the fraction or a reservation changes.
++// The caller holds mu for writing.
++func (c *shard) updateColdTargetBounds() {
++	target := c.targetSize()
++	c.minColdTarget = int64(float64(target) * c.minColdTargetFraction)
++	if c.coldTarget < c.minColdTarget {
++		c.coldTarget = c.minColdTarget
++	} else if c.coldTarget > target {
++		c.coldTarget = target
++	}
++}
++
+ func (c *shard) Reserve(n int) {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+ 	c.reservedSize += int64(n)
+-
+-	// Changing c.reservedSize will either increase or decrease
+-	// the targetSize. But we want coldTarget to be in the range
+-	// [0, targetSize]. So, if c.targetSize decreases, make sure
+-	// that the coldTarget fits within the limits.
+-	targetSize := c.targetSize()
+-	if c.coldTarget > targetSize {
+-		c.coldTarget = targetSize
+-	}
+-
++	c.updateColdTargetBounds()
+ 	c.evict()
+ 	c.checkConsistency()
+ }
+@@ -643,8 +669,8 @@
+ 		c.sizeTest -= e.size
+ 		c.countTest--
+ 		c.coldTarget -= e.size
+-		if c.coldTarget < 0 {
+-			c.coldTarget = 0
++		if c.coldTarget < c.minColdTarget {
++			c.coldTarget = c.minColdTarget
+ 		}
+ 		c.metaDel(e).Release()
+ 		c.metaCheck(e)

@@ -37,6 +37,7 @@ import (
 	bspb "github.com/buildbuddy-io/buildbuddy/proto/build_event_stream"
 	bepb "github.com/buildbuddy-io/buildbuddy/proto/build_events"
 	clpb "github.com/buildbuddy-io/buildbuddy/proto/command_line"
+	elpb "github.com/buildbuddy-io/buildbuddy/proto/eventlog"
 	inpb "github.com/buildbuddy-io/buildbuddy/proto/invocation"
 	inspb "github.com/buildbuddy-io/buildbuddy/proto/invocation_status"
 	pepb "github.com/buildbuddy-io/buildbuddy/proto/publish_build_event"
@@ -1494,6 +1495,65 @@ func TestRetryOnComplete(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, exists)
 
+}
+
+func TestAppendOnlyOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+		want     string
+	}{
+		{
+			name: "default window lets lines be redrawn",
+			want: "c\nb",
+		},
+		{
+			name:     "append-only output finalizes each line when it ends",
+			metadata: map[string]string{"APPEND_ONLY_OUTPUT": "true"},
+			want:     "a\nb\nc\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := testenv.GetTestEnv(t)
+			auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("USER1", "GROUP1"))
+			te.SetAuthenticator(auth)
+			ctx := t.Context()
+			testUUID, err := uuid.NewRandom()
+			require.NoError(t, err)
+			testInvocationID := testUUID.String()
+
+			handler := build_event_handler.NewBuildEventHandler(te)
+			channel, err := handler.OpenChannel(ctx, testInvocationID)
+			require.NoError(t, err)
+			defer channel.Close()
+
+			events := []*anypb.Any{
+				// Like the ci_runner, declare the BuildMetadata event so that
+				// it arrives before the log writer is created.
+				startedEvent("--remote_header='"+authutil.APIKeyHeader+"=USER1'", &bspb.BuildEventId_BuildMetadata{}),
+				buildMetadataEvent(tc.metadata),
+				progressEventWithOutput("a\nb\n", ""),
+				// Move the cursor up two lines and rewrite the first line,
+				// if it is still on the screen.
+				progressEventWithOutput("\x1b[2A\rc\n", ""),
+				finishedEvent(),
+			}
+			for i, event := range events {
+				err := channel.HandleEvent(streamRequest(event, testInvocationID, int64(i+1)))
+				require.NoError(t, err)
+			}
+			err = channel.FinalizeInvocation(testInvocationID)
+			require.NoError(t, err)
+
+			rsp, err := eventlog.GetEventLogChunk(auth.AuthContextFromAPIKey(ctx, "USER1"), te, &elpb.GetEventLogChunkRequest{
+				InvocationId: testInvocationID,
+				ChunkId:      chunkstore.ChunkIndexAsStringId(0),
+				MinLines:     100,
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(rsp.GetBuffer()))
+		})
+	}
 }
 
 func TestRetryOnDisconnect(t *testing.T) {

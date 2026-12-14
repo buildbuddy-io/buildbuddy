@@ -1551,6 +1551,66 @@ func TestCOW_SharedReadOnlyMmap_LocalFileWithDigest(t *testing.T) {
 	require.Equal(t, localData, gotLocal)
 }
 
+func TestCOW_SharedZeroBuf(t *testing.T) {
+	ctx := t.Context()
+	newHoleStore := func(chunkSize int64) *copy_on_write.COWStore {
+		s, err := copy_on_write.NewCOWStore(ctx, nil, "memory", nil, copy_on_write.COWOptions{
+			ChunkSizeBytes:   chunkSize,
+			TotalSizeBytes:   2 * chunkSize,
+			DataDir:          testfs.MakeTempDir(t),
+			MaxMmappedChunks: 4,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, s.Close()) })
+		return s
+	}
+
+	const smallChunk = 4096
+	s1 := newHoleStore(smallChunk)
+	s2 := newHoleStore(smallChunk)
+
+	addr1, size1, rel1, err := s1.AcquireUFFDChunk(0)
+	require.NoError(t, err)
+	defer rel1()
+	addr2, size2, rel2, err := s2.AcquireUFFDChunk(0)
+	require.NoError(t, err)
+	defer rel2()
+	require.Equal(t, int64(smallChunk), size1)
+	require.Equal(t, int64(smallChunk), size2)
+	require.Equal(t, addr1, addr2)
+
+	// ReadAt on a hole must zero out pre-populated caller buffer bytes.
+	buf := bytes.Repeat([]byte{0xff}, smallChunk)
+	n, err := s1.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, smallChunk, n)
+	require.Equal(t, make([]byte, smallChunk), buf)
+
+	// A larger chunk size gets its own shared zero buffer.
+	const largeChunk = 4 * 1024 * 1024
+	s3 := newHoleStore(largeChunk)
+	s4 := newHoleStore(largeChunk)
+	addr3, size3, rel3, err := s3.AcquireUFFDChunk(0)
+	require.NoError(t, err)
+	defer rel3()
+	addr4, size4, rel4, err := s4.AcquireUFFDChunk(0)
+	require.NoError(t, err)
+	defer rel4()
+	require.Equal(t, int64(largeChunk), size3)
+	require.Equal(t, int64(largeChunk), size4)
+	require.Equal(t, addr3, addr4)
+
+	if runtime.GOOS == "linux" {
+		mem, err := os.Open("/proc/self/mem")
+		require.NoError(t, err)
+		defer mem.Close()
+		got := make([]byte, largeChunk)
+		_, err = mem.ReadAt(got, int64(addr3))
+		require.NoError(t, err)
+		require.True(t, copy_on_write.IsEmptyOrAllZero(got))
+	}
+}
+
 func TestCOW_SharedReadOnlyMmap_ConcurrentEviction(t *testing.T) {
 	const (
 		chunkSize = 4096
