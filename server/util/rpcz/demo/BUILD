@@ -16,6 +16,7 @@ go_library(
         "//proto:ping_service_go_proto",
         "//server/util/log",
         "//server/util/rpcz",
+        "//server/util/rpcz/page",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_protobuf//types/known/wrapperspb",

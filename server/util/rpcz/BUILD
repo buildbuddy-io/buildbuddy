@@ -30,6 +30,7 @@ go_test(
         "//proto:ping_service_go_proto",
         "//server/util/log",
         "//server/util/rpcutil",
+        "//server/util/rpcz/page",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_prometheus_client_golang//prometheus/testutil",

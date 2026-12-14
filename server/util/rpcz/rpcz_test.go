@@ -15,6 +15,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -360,7 +361,7 @@ func TestGaugesEmitZeroForIdleSeenMethods(t *testing.T) {
 	require.Len(t, v, 2)
 
 	rec := httptest.NewRecorder()
-	tr.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz", nil))
+	page.Handler(tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz", nil))
 	require.Contains(t, rec.Body.String(), `<tr class="idle"><td>/a.B/Seen</td><td class="n">0</td>`)
 }
 
@@ -380,7 +381,7 @@ func TestLogLinesShownOnRPCPage(t *testing.T) {
 	s.waitFor(t, logMethod, func(i []rpcz.Info) bool { return len(i) == 1 && len(i[0].Logs) == 3 })
 
 	rec := httptest.NewRecorder()
-	s.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+logMethod, nil))
+	page.Handler(s.tracker).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+logMethod, nil))
 	require.Equal(t, 200, rec.Code)
 	body := rec.Body.String()
 	i1 := strings.Index(body, "info step 1")
@@ -467,7 +468,7 @@ func TestKeepsFirstAndLastMessages(t *testing.T) {
 	require.EqualValues(t, 23, in.TotalMessages)
 
 	rec := httptest.NewRecorder()
-	tr.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/a.B/C", nil))
+	page.Handler(tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/a.B/C", nil))
 	require.Contains(t, rec.Body.String(), "messages: 23\n")
 	require.Contains(t, rec.Body.String(), "  ... 5 not kept\n")
 }
@@ -551,7 +552,7 @@ func TestPage(t *testing.T) {
 
 	get := func(url string, code int) string {
 		rec := httptest.NewRecorder()
-		s.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
+		page.Handler(s.tracker).ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
 		require.Equal(t, code, rec.Code)
 		return rec.Body.String()
 	}
@@ -699,7 +700,7 @@ func (l *linked) waitIdle(t *testing.T) {
 
 func (l *linked) page(t *testing.T, url string) string {
 	rec := httptest.NewRecorder()
-	l.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
+	page.Handler(l.tracker).ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
 	require.Equal(t, 200, rec.Code)
 	return rec.Body.String()
 }
@@ -782,7 +783,7 @@ func TestClientStreamProgress(t *testing.T) {
 func TestPageShowsHandlerName(t *testing.T) {
 	tr := rpcz.New(nil)
 	rec := httptest.NewRecorder()
-	tr.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs", nil))
+	page.Handler(tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs", nil))
 	require.Equal(t, 200, rec.Code)
 	require.Contains(t, rec.Body.String(), "_ContentAddressableStorage_FindMissingBlobs_Handler")
 	require.Contains(t, rec.Body.String(), "/debug/pprof/goroutine?debug=2")
@@ -1045,7 +1046,7 @@ func TestAcceptanceStuckUnaryRPCIsFoundWithItsLocation(t *testing.T) {
 	}, pollTimeout, pollTick)
 
 	rec := httptest.NewRecorder()
-	tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+parentMethod, nil))
+	page.Handler(tracker).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+parentMethod, nil))
 	require.Equal(t, 200, rec.Code)
 	body := rec.Body.String()
 	require.Contains(t, body, "test: waiting on gate")
@@ -1125,7 +1126,7 @@ func TestAcceptanceStreamLogFields(t *testing.T) {
 	s.waitFor(t, idleMethod, func(i []rpcz.Info) bool { return len(i) == 1 })
 
 	rec := httptest.NewRecorder()
-	s.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+idleMethod, nil))
+	page.Handler(s.tracker).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+idleMethod, nil))
 	require.Equal(t, 200, rec.Code)
 	require.Contains(t, rec.Body.String(), "request_id=stream-req-1")
 }

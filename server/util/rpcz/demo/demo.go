@@ -16,6 +16,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -313,7 +314,7 @@ func main() {
 		}()
 	}
 
-	http.Handle("/debug/rpcz", tracker.Handler())
+	http.Handle("/debug/rpcz", page.Handler(tracker))
 	fmt.Printf("serving http://localhost:%d/debug/rpcz\n", *port)
 	if err := http.ListenAndServe(fmt.Sprintf(":%d", *port), nil); err != nil {
 		panic(err)

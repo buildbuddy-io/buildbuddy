@@ -133,7 +133,7 @@ func TestHistoryConcurrent(t *testing.T) {
 	close(stop)
 	<-readerDone
 	items, total := h.snapshot()
-	require.Len(t, items, historyFirst+historyLast)
+	require.Len(t, items, HistoryFirst+HistoryLast)
 	require.EqualValues(t, writers*perWriter, total)
 }
 
