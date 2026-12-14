@@ -1,5 +1,5 @@
 diff --git a/fuse/bufferpool.go b/fuse/bufferpool.go
-index 6da37ff..8c69c72 100644
+index 6da37ff..0cb748d 100644
 --- a/fuse/bufferpool.go
 +++ b/fuse/bufferpool.go
 @@ -14,14 +14,14 @@ import (
@@ -50,6 +50,14 @@ index 6da37ff..8c69c72 100644
  }
  
  // AllocBuffer creates a buffer of at least the given size. After use,
+@@ -77,6 +78,7 @@ func (p *bufferPool) FreeBuffer(slice []byte) {
+ 	}
+ 	pages := cap(slice) / pageSize
+ 	slice = slice[:cap(slice)]
++	clear(slice)
+ 
+ 	p.getPool(pages, -1).Put(slice)
+ }
 diff --git a/fuse/server.go b/fuse/server.go
 index 08987f2..44c3494 100644
 --- a/fuse/server.go
