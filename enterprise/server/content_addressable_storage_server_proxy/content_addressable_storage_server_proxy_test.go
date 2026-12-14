@@ -754,9 +754,9 @@ type shadowTest struct {
 	shadowDone chan struct{}
 }
 
-func newShadowTest(t *testing.T, mode string, sampleRate float64, encrypted bool) *shadowTest {
-	flags.Set(t, "cache_proxy.get_tree_mode", mode)
-	flags.Set(t, "cache_proxy.get_tree_shadow_sample_rate", sampleRate)
+func newShadowTest(t *testing.T, enabled bool, sampleRate float64, encrypted bool) *shadowTest {
+	flags.Set(t, "cache_proxy.shadow_get_tree", enabled)
+	flags.Set(t, "cache_proxy.shadow_get_tree_sample_rate", sampleRate)
 	ctx := testContext()
 	conn, _, _ := runRemoteCASS(ctx, testenv.GetTestEnv(t), t)
 	proxyEnv := testenv.GetTestEnv(t)
@@ -866,7 +866,7 @@ func TestGetTreeShadow(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			st := newShadowTest(t, "shadow", 1, false)
+			st := newShadowTest(t, true, 1, false)
 			root, files := tc.setup(t, st)
 			before := shadowOutcomeCount(tc.outcome)
 			bytesBefore := testutil.ToFloat64(metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(tc.outcome))
@@ -880,7 +880,7 @@ func TestGetTreeShadow(t *testing.T) {
 	}
 
 	t.Run("all local records the directory count", func(t *testing.T) {
-		st := newShadowTest(t, "shadow", 1, false)
+		st := newShadowTest(t, true, 1, false)
 		root, _ := makeTree(st.ctx, st.proxyBS, t)
 		sampleSum := func() float64 {
 			m := &dto.Metric{}
@@ -917,19 +917,19 @@ func TestGetTreeShadow(t *testing.T) {
 	})
 
 	t.Run("sample rate 0", func(t *testing.T) {
-		st := newShadowTest(t, "shadow", 0, false)
+		st := newShadowTest(t, true, 0, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		st.expectNoShadow(t, root, files)
 	})
 
-	t.Run("mode off", func(t *testing.T) {
-		st := newShadowTest(t, "off", 1, false)
+	t.Run("disabled", func(t *testing.T) {
+		st := newShadowTest(t, false, 1, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		st.expectNoShadow(t, root, files)
 	})
 
 	t.Run("shadow walk survives request completion", func(t *testing.T) {
-		st := newShadowTest(t, "shadow", 1, false)
+		st := newShadowTest(t, true, 1, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		before := shadowOutcomeCount("would_serve")
 
@@ -949,7 +949,7 @@ func TestGetTreeShadow(t *testing.T) {
 	})
 
 	t.Run("in-flight gauge covers the walk's lifetime", func(t *testing.T) {
-		st := newShadowTest(t, "shadow", 1, false)
+		st := newShadowTest(t, true, 1, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		inFlight := func() float64 { return testutil.ToFloat64(metrics.ProxyGetTreeShadowWalksInFlight) }
 		before := inFlight()
@@ -968,14 +968,14 @@ func TestGetTreeShadow(t *testing.T) {
 	})
 
 	t.Run("encrypted group without proxy encryption support", func(t *testing.T) {
-		st := newShadowTest(t, "shadow", 1, true)
+		st := newShadowTest(t, true, 1, true)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		st.expectNoShadow(t, root, files)
 	})
 
 	t.Run("get tree caching enabled", func(t *testing.T) {
 		flags.Set(t, "cache_proxy.enable_get_tree_caching", true)
-		st := newShadowTest(t, "shadow", 1, false)
+		st := newShadowTest(t, true, 1, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		st.expectNoShadow(t, root, files)
 	})

@@ -40,8 +40,8 @@ var (
 	findMissingBlobsCacheTTL         = flag.Duration("cache_proxy.find_missing_blobs_cache_ttl", 0, "If greater than 0, the proxy caches digests reported by the backing cache as 'present' locally for FindMissingBlobs requests for this long.")
 	findMissingBlobsCacheSizeEntries = flag.Int64("cache_proxy.find_missing_blobs_cache_size_entries", 500*1000, "The number of digests to hold in each in-memory FindMissingBlobs digest cache. Only used if cache_proxy.find_missing_blobs_cache_ttl is greater than 0.")
 
-	getTreeMode             = expflag.String("cache_proxy.get_tree_mode", "off", "How the Cache Proxy handles GetTree requests when cache_proxy.enable_get_tree_caching is false. 'off': forward to the remote cache. 'shadow': forward to the remote cache, and also walk a sampled fraction of requests over the local cache in the background, recording metrics without serving the result. Shadow walks read the proxy's local cache like a real GetTree, and can write tree cache entries to it.")
-	getTreeShadowSampleRate = expflag.Float64("cache_proxy.get_tree_shadow_sample_rate", 0, "The fraction of GetTree requests, between 0 and 1, to shadow-walk locally when cache_proxy.get_tree_mode is 'shadow'.")
+	shadowGetTree           = expflag.Bool("cache_proxy.shadow_get_tree", false, "If true and cache_proxy.enable_get_tree_caching is false, walk a sampled fraction of GetTree requests over the local cache in the background, recording metrics without serving the result. Requests are still forwarded to the remote cache. Shadow walks read the proxy's local cache like a real GetTree, and can write tree cache entries to it.")
+	shadowGetTreeSampleRate = expflag.Float64("cache_proxy.shadow_get_tree_sample_rate", 0, "The fraction of GetTree requests, between 0 and 1, to shadow-walk locally when cache_proxy.shadow_get_tree is true.")
 
 	bypassFindMissingCache = expflag.Bool("cache_proxy.bypass_find_missing_cache", false, "If true, forward FindMissingBlobs requests to the remote cache without consulting the in-memory digest caches enabled by cache_proxy.find_missing_blobs_cache_ttl.")
 )
@@ -529,19 +529,12 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 		return s.getTree(req, stream)
 	}
 	ctx := stream.Context()
-	var forwardDone chan<- forwardResult
-	if getTreeMode.Get(ctx) == "shadow" && rand.Float64() < getTreeShadowSampleRate.Get(ctx) &&
-		!s.shouldBypassLocalCacheForEncryption(ctx) {
-		forwardDone = s.startGetTreeShadow(ctx, req)
-	}
-	start := time.Now()
 	var bytes int
-	if forwardDone != nil {
-		// Deferred so the shadow goroutine is unblocked even if the forward panics.
-		defer func() { forwardDone <- forwardResult{duration: time.Since(start), bytes: bytes} }()
+	if shadowGetTree.Get(ctx) {
+		finishShadow := s.maybeShadowGetTree(ctx, req)
+		defer func() { finishShadow(bytes) }()
 	}
-	var err error
-	bytes, err = s.getTreeWithoutCaching(req, stream)
+	bytes, err := s.getTreeWithoutCaching(req, stream)
 	return err
 }
 
@@ -558,19 +551,22 @@ func (d *discardingGetTreeStream) Send(rsp *repb.GetTreeResponse) error {
 	return nil
 }
 
-type forwardResult struct {
-	duration time.Duration
-	bytes    int
-}
-
-// startGetTreeShadow walks the requested tree over the local cache in the
-// background, to measure whether the proxy could have served it, and records
-// metrics once the caller sends the forward's result on the returned channel.
-// The walk's result is never sent to the client.
-func (s *CASServerProxy) startGetTreeShadow(reqCtx context.Context, req *repb.GetTreeRequest) chan<- forwardResult {
+// maybeShadowGetTree samples the request and, if chosen, walks the requested
+// tree over the local cache in the background, to measure whether the proxy
+// could have served it. The walk's result is never sent to the client. The
+// caller must call the returned function with the forward's response size once
+// the forward is done.
+func (s *CASServerProxy) maybeShadowGetTree(reqCtx context.Context, req *repb.GetTreeRequest) func(forwardedBytes int) {
+	if rand.Float64() >= shadowGetTreeSampleRate.Get(reqCtx) || s.shouldBypassLocalCacheForEncryption(reqCtx) {
+		return func(int) {}
+	}
 	// The shadow walk must outlive the request, which is canceled when the
 	// forward returns.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), getTreeShadowWalkTimeout)
+	type forwardResult struct {
+		duration time.Duration
+		bytes    int
+	}
 	forwardDone := make(chan forwardResult, 1)
 	metrics.ProxyGetTreeShadowWalksInFlight.Inc()
 	go func() {
@@ -595,7 +591,10 @@ func (s *CASServerProxy) startGetTreeShadow(reqCtx context.Context, req *repb.Ge
 		metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(outcome).Add(float64(fwd.bytes))
 		metrics.ProxyGetTreeShadowLocalDirectories.WithLabelValues(outcome).Observe(float64(local.directories))
 	}()
-	return forwardDone
+	forwardStart := time.Now()
+	return func(forwardedBytes int) {
+		forwardDone <- forwardResult{duration: time.Since(forwardStart), bytes: forwardedBytes}
+	}
 }
 
 func getTreeShadowOutcome(ctx context.Context, root *repb.Digest, err error) string {
