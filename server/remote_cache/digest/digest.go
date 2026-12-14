@@ -771,9 +771,7 @@ func MissingDigestErrorf(d *repb.Digest, format string, args ...any) error {
 	}
 }
 
-// IsMissingDigest returns whether err was created by MissingDigestErrorf for
-// the given digest.
-func IsMissingDigest(err error, d *repb.Digest) bool {
+func IsMissingDigestError(err error, d *repb.Digest) bool {
 	st, ok := gstatus.FromError(err)
 	if !ok {
 		return false

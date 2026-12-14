@@ -603,7 +603,7 @@ func getTreeShadowOutcome(ctx context.Context, root *repb.Digest, err error) str
 	if ctx.Err() == context.DeadlineExceeded || status.IsDeadlineExceededError(err) {
 		return "timeout"
 	}
-	if digest.IsMissingDigest(err, root) {
+	if digest.IsMissingDigestError(err, root) {
 		return "missing_root"
 	}
 	if status.IsNotFoundError(err) || status.IsFailedPreconditionError(err) {
