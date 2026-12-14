@@ -305,7 +305,7 @@ const (
 	TreeCacheSetStatus = "status"
 
 	// What GetTree did with the contents of a TreeCache hit:
-	// skipped/read_no_metadata/read
+	// skipped/read
 	TreeCacheContentsStatus = "status"
 
 	// The TreeCache split lookup status: hit/miss/failure
@@ -1340,13 +1340,6 @@ var (
 		Help:      "Total number of TreeCache hits, by whether their contents were read.",
 	}, []string{
 		TreeCacheContentsStatus,
-	})
-
-	TreeCacheLegacyHitCount = promauto.NewCounter(prometheus.CounterOpts{
-		Namespace: bbNamespace,
-		Subsystem: "remote_cache",
-		Name:      "tree_cache_legacy_hit_count",
-		Help:      "Total number of TreeCache hits on entries whose pointer is a legacy ActionResult.",
 	})
 
 	TreeCacheSplitLookupCount = promauto.NewCounterVec(prometheus.CounterOpts{
