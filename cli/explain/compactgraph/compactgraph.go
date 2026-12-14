@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
@@ -20,6 +21,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protodelim"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	spawnproto "github.com/buildbuddy-io/buildbuddy/proto/spawn"
@@ -274,6 +276,14 @@ func Diff(old, new *CompactGraph) (*spawn_diff.DiffResult, error) {
 	diffWG.Wait()
 
 	// Visit spawns in topological order and attribute their diffs to transitive dependencies if possible.
+	type rootCause struct {
+		spawn  *Spawn
+		result *diffResult
+		isTool bool
+		// localDiffs are the diffs of the spawn without changes to inputs produced by other diffed spawns.
+		localDiffs []*spawn_diff.Diff
+	}
+	var rootCauses []rootCause
 	commonOutputsSet := make(map[string]struct{})
 	for _, output := range commonOutputs {
 		commonOutputsSet[output] = struct{}{}
@@ -315,14 +325,77 @@ func Diff(old, new *CompactGraph) (*spawn_diff.DiffResult, error) {
 			}
 		}
 		if result.localChange || !foundTransitiveCause {
-			if len(result.invalidates) > 0 {
-				// result.invalidates isn't modified after this point as the spawns are visited in topological order.
-				diffWG.Go(func() {
-					result.spawnDiff.GetModified().TransitivelyInvalidated = flattenInvalidates(result.invalidates, isExecOutputPath(output))
+			// result.invalidates isn't modified after this point as the spawns are visited in topological order.
+			rootCauses = append(rootCauses, rootCause{spawn: spawn, result: result, isTool: isExecOutputPath(output)})
+		}
+	}
+
+	// Group root causes that changed in the same way, ignoring changes to inputs produced by other diffed spawns. For
+	// example, a changed header file results in a single group for all spawns that include it directly and a changed
+	// --action_env results in a single group for all spawns, even those that consume the outputs of other spawns.
+	explainedByOtherSpawn := func(p string) bool {
+		s, ok := new.spawns[p]
+		if !ok {
+			return false
+		}
+		_, ok = diffResults.Load(s.PrimaryOutputPath())
+		return ok
+	}
+	type rootCauseGroup struct {
+		members []rootCause
+	}
+	groups := make(map[string]*rootCauseGroup)
+	var groupKeys []string
+	for _, rc := range rootCauses {
+		m := rc.result.spawnDiff.GetModified()
+		rc.localDiffs = localDiffs(m.GetDiffs(), explainedByOtherSpawn)
+		key := groupKey(rc.localDiffs, m.GetExpected())
+		g, ok := groups[key]
+		if !ok {
+			g = &rootCauseGroup{}
+			groups[key] = g
+			groupKeys = append(groupKeys, key)
+		}
+		g.members = append(g.members, rc)
+	}
+	for _, key := range groupKeys {
+		g := groups[key]
+		// Spawns are visited with dependents first, so the last member is the most upstream one. Use it to represent
+		// the group.
+		slices.Reverse(g.members)
+		representative := g.members[0].result.spawnDiff
+		m := representative.GetModified()
+		if len(g.members) > 1 {
+			// The local diffs of all members are equal up to the unchanged args.
+			m.Diffs = g.members[0].localDiffs
+			for _, member := range g.members[1:] {
+				sd := member.result.spawnDiff
+				m.SimilarSpawns = append(m.SimilarSpawns, &spawn_diff.SpawnRef{
+					PrimaryOutput: sd.PrimaryOutput,
+					TargetLabel:   sd.TargetLabel,
+					Mnemonic:      sd.Mnemonic,
 				})
 			}
-			spawnDiffs = append(spawnDiffs, result.spawnDiff)
 		}
+		diffWG.Go(func() {
+			var uncachedExecutionTime time.Duration
+			trees := make([]invalidationTree, 0, len(g.members))
+			for _, member := range g.members {
+				if !member.spawn.CacheHit {
+					uncachedExecutionTime += member.spawn.ExecutionTime
+				}
+				trees = append(trees, invalidationTree{invalidates: member.result.invalidates, isTool: member.isTool})
+			}
+			impact := computeTransitiveImpact(trees)
+			if len(impact.invalidates) > 0 {
+				m.TransitivelyInvalidated = impact.invalidates
+			}
+			uncachedExecutionTime += impact.uncachedExecutionTime
+			if uncachedExecutionTime > 0 {
+				m.UncachedExecutionTime = durationpb.New(uncachedExecutionTime)
+			}
+		})
+		spawnDiffs = append(spawnDiffs, representative)
 	}
 	diffWG.Wait()
 
@@ -333,42 +406,171 @@ func Diff(old, new *CompactGraph) (*spawn_diff.DiffResult, error) {
 	}, nil
 }
 
-// flattenInvalidates flattens a tree of Spawn nodes into a deduplicated map of mnemonic to count of transitively
-// invalidated spawns.
-// Mnemonics of spawns are suffixed with " (as tool)" if the invalidating spawn is a tool and the invalidated spawn is
-// not, that is, if the dependency path crosses an edge with an "exec" transition (ignoring "exec" transitions on
-// targets that are already in the "exec" configuration).
-func flattenInvalidates(invalidates []any, isTool bool) map[string]uint32 {
-	transitivelyInvalidated := make(map[string]uint32)
-	spawnsSeen := make(map[*Spawn]struct{})
-	slicesSeen := make(map[*any]struct{})
-	toVisit := invalidates
-	for len(toVisit) > 0 {
-		var n any
-		n, toVisit = toVisit[0], toVisit[1:]
-		switch n := n.(type) {
-		case *Spawn:
-			if _, seen := spawnsSeen[n]; !seen {
-				spawnsSeen[n] = struct{}{}
-				suffix := ""
-				if isTool && !isExecOutputPath(n.PrimaryOutputPath()) {
-					suffix = " (as tool)"
-				}
-				transitivelyInvalidated[n.Mnemonic+suffix]++
+type transitiveImpact struct {
+	// invalidates maps mnemonics of transitively invalidated spawns to the count of such spawns.
+	// Mnemonics of spawns are suffixed with " (as tool)" if the invalidating spawn is a tool and the invalidated spawn is
+	// not, that is, if the dependency path crosses an edge with an "exec" transition (ignoring "exec" transitions on
+	// targets that are already in the "exec" configuration).
+	invalidates map[string]uint32
+	// uncachedExecutionTime is the total wall time spent executing the transitively invalidated spawns that weren't
+	// cache hits.
+	uncachedExecutionTime time.Duration
+}
+
+// SortByImpact sorts the given diffs stably so that modified spawns come last, ordered by decreasing impact: primarily
+// the execution time of the uncached spawns they are responsible for, including themselves, and secondarily the number
+// of spawns they transitively invalidated, which also provides an order for logs without timing information.
+func SortByImpact(spawnDiffs []*spawn_diff.SpawnDiff) {
+	slices.SortStableFunc(spawnDiffs, func(a, b *spawn_diff.SpawnDiff) int {
+		_, aIsModified := a.Diff.(*spawn_diff.SpawnDiff_Modified)
+		_, bIsModified := b.Diff.(*spawn_diff.SpawnDiff_Modified)
+		if aIsModified != bIsModified {
+			if aIsModified {
+				return 1
 			}
-		case []any:
-			// The invalidates argument and any slices it transitively references are reachable and not modified while
-			// traversing, so we can identify them with the pointer to their slice data.
-			ptr := unsafe.SliceData(n)
-			if _, seen := slicesSeen[ptr]; !seen {
-				slicesSeen[ptr] = struct{}{}
-				toVisit = append(toVisit, n...)
+			return -1
+		}
+		if !aIsModified {
+			return 0
+		}
+		return cmp.Or(
+			cmp.Compare(b.GetModified().GetUncachedExecutionTime().AsDuration(), a.GetModified().GetUncachedExecutionTime().AsDuration()),
+			cmp.Compare(countInvalidated(b.GetModified()), countInvalidated(a.GetModified())),
+		)
+	})
+}
+
+// countInvalidated returns the total number of spawns transitively invalidated by the given modified spawn.
+func countInvalidated(m *spawn_diff.Modified) uint32 {
+	var count uint32
+	for _, c := range m.GetTransitivelyInvalidated() {
+		count += c
+	}
+	return count
+}
+
+// localDiffs returns the given diffs without changes to the contents of inputs that are produced by other diffed spawns.
+func localDiffs(diffs []*spawn_diff.Diff, explainedByOtherSpawn func(string) bool) []*spawn_diff.Diff {
+	var local []*spawn_diff.Diff
+	for _, d := range diffs {
+		inputContents := d.GetInputContents()
+		if inputContents == nil {
+			local = append(local, d)
+			continue
+		}
+		var fileDiffs []*spawn_diff.FileDiff
+		for _, fd := range inputContents.GetFileDiffs() {
+			if !explainedByOtherSpawn(newPath(fd)) {
+				fileDiffs = append(fileDiffs, fd)
 			}
-		default:
-			log.Fatalf("unexpected type in invalidates: %T", n)
+		}
+		if len(fileDiffs) == len(inputContents.GetFileDiffs()) {
+			local = append(local, d)
+		} else if len(fileDiffs) > 0 {
+			local = append(local, &spawn_diff.Diff{Diff: &spawn_diff.Diff_InputContents{
+				InputContents: &spawn_diff.FileSetDiff{FileDiffs: fileDiffs},
+			}})
 		}
 	}
-	return transitivelyInvalidated
+	return local
+}
+
+// groupKey returns a key that is equal for root causes that should be reported as a single group. This includes the
+// same spawn in different configurations, such as a target that is both used as a tool and built for the target
+// platform.
+func groupKey(localDiffs []*spawn_diff.Diff, expected bool) string {
+	// Work on a clone since marshaling caches sizes in the messages, which would otherwise end up in the diff result.
+	m := proto.Clone(&spawn_diff.Modified{Diffs: localDiffs, Expected: expected}).(*spawn_diff.Modified)
+	for _, d := range m.Diffs {
+		// Only compare the changed args since the unchanged ones usually differ between spawns, e.g. in their inputs
+		// and outputs.
+		if args := d.GetArgs(); args != nil {
+			args.Old = args.Old[args.CommonPrefixLength : len(args.Old)-int(args.CommonSuffixLength)]
+			args.New = args.New[args.CommonPrefixLength : len(args.New)-int(args.CommonSuffixLength)]
+			args.CommonPrefixLength = 0
+			args.CommonSuffixLength = 0
+		}
+		// The digests of different spawns always differ, but an unexplained change, e.g. of the cache salt, is usually
+		// shared by many spawns.
+		if digest := d.GetActionDigest(); digest != nil {
+			digest.Old = nil
+			digest.New = nil
+		}
+	}
+	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(m)
+	if err != nil {
+		log.Fatalf("failed to marshal diffs: %s", err)
+	}
+	return string(b)
+}
+
+// newPath returns the resolved path of the new file in the given diff.
+func newPath(fd *spawn_diff.FileDiff) string {
+	switch nf := fd.New.(type) {
+	case *spawn_diff.FileDiff_NewFile:
+		return nf.NewFile.Path
+	case *spawn_diff.FileDiff_NewSymlink:
+		return nf.NewSymlink.Path
+	case *spawn_diff.FileDiff_NewDirectory:
+		return nf.NewDirectory.Path
+	case *spawn_diff.FileDiff_NewInvalidOutput:
+		return nf.NewInvalidOutput
+	}
+	return ""
+}
+
+// invalidationTree is a tree of Spawn nodes transitively invalidated by a root cause.
+type invalidationTree struct {
+	invalidates []any
+	// isTool is true if the root cause is in the "exec" configuration.
+	isTool bool
+}
+
+// computeTransitiveImpact flattens trees of transitively invalidated Spawn nodes into their deduplicated impact.
+func computeTransitiveImpact(trees []invalidationTree) transitiveImpact {
+	var impact transitiveImpact
+	impact.invalidates = make(map[string]uint32)
+	spawnsSeen := make(map[*Spawn]struct{})
+	slicesSeen := make(map[*any]struct{})
+	// Visit the trees of root causes that aren't tools first so that spawns are only counted as invalidated "as tool"
+	// if they aren't also invalidated by a root cause in the same configuration.
+	for _, visitTools := range []bool{false, true} {
+		for _, tree := range trees {
+			if tree.isTool != visitTools {
+				continue
+			}
+			toVisit := tree.invalidates
+			for len(toVisit) > 0 {
+				var n any
+				n, toVisit = toVisit[0], toVisit[1:]
+				switch n := n.(type) {
+				case *Spawn:
+					if _, seen := spawnsSeen[n]; !seen {
+						spawnsSeen[n] = struct{}{}
+						suffix := ""
+						if tree.isTool && !isExecOutputPath(n.PrimaryOutputPath()) {
+							suffix = " (as tool)"
+						}
+						impact.invalidates[n.Mnemonic+suffix]++
+						if !n.CacheHit {
+							impact.uncachedExecutionTime += n.ExecutionTime
+						}
+					}
+				case []any:
+					// The trees and any slices they transitively reference are reachable and not modified while
+					// traversing, so we can identify them with the pointer to their slice data.
+					ptr := unsafe.SliceData(n)
+					if _, seen := slicesSeen[ptr]; !seen {
+						slicesSeen[ptr] = struct{}{}
+						toVisit = append(toVisit, n...)
+					}
+				default:
+					log.Fatalf("unexpected type in invalidates: %T", n)
+				}
+			}
+		}
+	}
+	return impact
 }
 
 func diffSettings(old, new *globalSettings) []string {
