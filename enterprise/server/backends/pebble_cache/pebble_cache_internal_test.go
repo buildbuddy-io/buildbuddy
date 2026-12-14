@@ -415,6 +415,41 @@ func TestWriteRecordingLocker(t *testing.T) {
 	unlock()
 }
 
+func TestRefreshBlockCacheMinColdTarget(t *testing.T) {
+	const size = 8 << 20
+	const shards = 2
+	c := pebble.NewCacheWithShards(size, shards)
+	defer c.Unref()
+	p := &PebbleCache{blockCache: c}
+	refresh := func(fraction float64) {
+		flags.Set(t, "cache.pebble.block_cache_min_cold_target_fraction", fraction)
+		p.refreshExperiments(t.Context(), nil)
+	}
+	// A full reservation reduces the target to one byte per shard. After
+	// release it grows only as far as the configured minimum.
+	resetTarget := func() int64 {
+		release := c.Reserve(size)
+		release()
+		return c.ClockProStats().ColdTarget
+	}
+	p.refreshExperiments(t.Context(), nil)
+	require.Equal(t, int64(shards), resetTarget())
+
+	refresh(0.125)
+	require.Equal(t, int64(size/8), c.ClockProStats().ColdTarget)
+	release := c.Reserve(size / 2)
+	require.Equal(t, int64(size/16), resetTarget())
+	release()
+	require.Equal(t, int64(size/8), c.ClockProStats().ColdTarget)
+
+	for _, invalid := range []float64{-1, 1, math.NaN()} {
+		refresh(invalid)
+		require.Equal(t, int64(size/8), resetTarget(), "invalid fraction %g must preserve the previous floor", invalid)
+	}
+	refresh(0)
+	require.Equal(t, int64(shards), resetTarget())
+}
+
 // TestRefreshEvictionLastWrites checks that the table follows
 // cache.pebble.eviction_last_write_slots.
 func TestRefreshEvictionLastWrites(t *testing.T) {
