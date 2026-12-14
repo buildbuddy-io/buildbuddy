@@ -600,7 +600,6 @@ func getTreeShadowOutcome(ctx context.Context, root *repb.Digest, err error) str
 	if err == nil {
 		return "would_serve"
 	}
-	// An expired context can surface as a cancellation or missing-digest error.
 	if ctx.Err() == context.DeadlineExceeded || status.IsDeadlineExceededError(err) {
 		return "timeout"
 	}
