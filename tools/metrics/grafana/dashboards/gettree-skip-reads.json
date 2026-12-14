@@ -3515,9 +3515,14 @@
             "selected": false,
             "text": "3w",
             "value": "3w"
+          },
+          {
+            "selected": false,
+            "text": "4w",
+            "value": "4w"
           }
         ],
-        "query": "1d,1w,2w,3w",
+        "query": "1d,1w,2w,3w,4w",
         "type": "custom"
       }
     ]
