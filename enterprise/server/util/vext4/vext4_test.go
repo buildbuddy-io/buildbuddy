@@ -1575,10 +1575,9 @@ func dumpe2fsValue(t *testing.T, imagePath, label string) int64 {
 // in the image file. When the test ends, mountVBD unmounts VBD and closes the
 // store.
 func mountVBD(t *testing.T, store *vext4.Store) string {
-	device, err := vbd.New(store)
-	require.NoError(t, err)
+	device := vbd.New()
 	mountDir := filepath.Join(tmpfsTempDir(t), "vbd")
-	err = device.Mount(t.Context(), mountDir)
+	err := device.Mount(t.Context(), mountDir)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// The test context is canceled by now.
@@ -1587,9 +1586,8 @@ func mountVBD(t *testing.T, store *vext4.Store) string {
 		err = store.Close()
 		require.NoError(t, err)
 	})
-	devicePath, err := device.FilePath()
-	require.NoError(t, err)
-	return devicePath
+	require.NoError(t, device.AddFile(t.Context(), "workspacefs.ext4", store))
+	return filepath.Join(mountDir, "workspacefs.ext4")
 }
 
 // mountExt4 mounts the image at imagePath through a loop device, so that the

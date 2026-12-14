@@ -5597,12 +5597,21 @@ func assertCommandResult(t testing.TB, expected *interfaces.CommandResult, actua
 	assert.Equal(t, expected, actual)
 }
 
-func assertSharedVBDMount(t *testing.T, chroot string) {
+func assertSharedVBDMount(t *testing.T, chroot string, erofsRoot bool) {
 	t.Helper()
-	mount := filepath.Join(chroot, "rootfs.vbd")
-	require.FileExists(t, filepath.Join(mount, "file"))
-	require.FileExists(t, filepath.Join(mount, "scratchfs"))
-
+	mount := filepath.Join(chroot, "vbd")
+	if erofsRoot {
+		require.FileExists(t, filepath.Join(mount, "rootfs.erofs"))
+		require.FileExists(t, filepath.Join(mount, "scratchfs.ext4"))
+		_, err := os.Stat(filepath.Join(chroot, "rootfs.vbd"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	} else {
+		require.FileExists(t, filepath.Join(mount, "rootfs.ext4"))
+		target, err := os.Readlink(filepath.Join(chroot, "rootfs.vbd", "file"))
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join("..", "vbd", "rootfs.ext4"), target)
+		require.FileExists(t, filepath.Join(chroot, "rootfs.vbd", "file"))
+	}
 	_, err := os.Stat(filepath.Join(chroot, "scratchfs.vbd"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
@@ -5697,9 +5706,7 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 		result := c.Run(ctx, &repb.Command{Arguments: []string{"sh", "-ec", command}, OutputFiles: []string{"output"}}, workDir, oci.Credentials{})
 		require.NoError(t, result.Error, "%s", result.AuxiliaryLogs)
 		require.Equal(t, 0, result.ExitCode, "%s", result.Stderr)
-		if erofsRoot {
-			assertSharedVBDMount(t, c.TestOnlyChroot())
-		}
+		assertSharedVBDMount(t, c.TestOnlyChroot(), erofsRoot)
 		if user == "" {
 			data, err := os.ReadFile(filepath.Join(workDir, "output"))
 			require.NoError(t, err)
@@ -5860,9 +5867,7 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 			require.NoError(t, c.Create(ctx, testfs.MakeTempDir(t)))
 			require.Equal(t, hitsBefore+1, hits())
 			require.NotEmpty(t, leaser.TestOnlyGetOpenLeases(), "adoption must lease CPUs")
-			if erofsRoot {
-				assertSharedVBDMount(t, c.TestOnlyChroot())
-			}
+			assertSharedVBDMount(t, c.TestOnlyChroot(), erofsRoot)
 			require.NoError(t, c.Remove(ctx))
 			// Refilling the pool may hold a lease until its restore finishes.
 			require.Eventually(t, func() bool { return len(leaser.TestOnlyGetOpenLeases()) == 0 }, 30*time.Second, 10*time.Millisecond, "removal must release the adopted lease")

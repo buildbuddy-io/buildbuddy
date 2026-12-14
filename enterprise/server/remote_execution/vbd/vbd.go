@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -20,9 +19,6 @@ import (
 )
 
 const (
-	// FileName is the name of the single file exposed under the mount dir.
-	FileName = "file"
-
 	// flockSuffix is a suffix given to the lock file associated with the VBD
 	// mount. The lock file is created as a sibling of the mount directory, with
 	// this suffix appended.
@@ -42,11 +38,9 @@ type BlockDevice interface {
 	SizeBytes() (int64, error)
 }
 
-// FS represents a handle on a VBD FS. Once mounted, the mounted directory
-// exposes FileName backed by the initial BlockDevice (if non-nil); AddFile
-// adds more devices.
+// FS represents a handle on a VBD FS. Once mounted, AddFile exposes
+// BlockDevices as files under the mounted directory.
 type FS struct {
-	store     BlockDevice
 	root      *Node
 	server    *fuse.Server
 	lockFile  *os.File
@@ -56,27 +50,14 @@ type FS struct {
 	liveFiles atomic.Int64
 }
 
-// New returns a new FS serving the given file, or an empty FS if store is nil.
-func New(store BlockDevice) (*FS, error) {
-	f := &FS{store: store}
+// New returns a new empty VBD FS.
+func New() *FS {
+	f := &FS{}
 	f.root = &Node{fs: f}
-	return f, nil
-}
-
-func (f *FS) SetFile(file BlockDevice) {
-	f.store = file
-}
-
-// File returns the BlockDevice exposed under FileName, or nil if absent.
-func (f *FS) File() BlockDevice {
-	if f.mountPath != "" {
-		return f.GetFile(FileName)
-	}
-	return f.store
+	return f
 }
 
 // Mount mounts the FS to the given directory path.
-// It exposes the initial BlockDevice as FileName.
 func (f *FS) Mount(ctx context.Context, path string) (retErr error) {
 	if f.mountPath != "" {
 		return status.InternalErrorf("vbd is already mounted")
@@ -145,10 +126,6 @@ func (f *FS) Mount(ctx context.Context, path string) (retErr error) {
 	f.mountPath = path
 	f.lockFile = lockFile
 	f.server = server
-
-	if f.store != nil {
-		return f.AddFile(ctx, FileName, f.store)
-	}
 
 	return nil
 }
@@ -233,18 +210,6 @@ func (f *FS) Unmount(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// FilePath returns the path to the mounted VBD file (FileName).
-// It returns an error if the VBD is not mounted or does not expose FileName.
-func (f *FS) FilePath() (string, error) {
-	if f.server == nil {
-		return "", status.UnavailableError("VBD is not mounted")
-	}
-	if f.GetFile(FileName) == nil {
-		return "", status.NotFoundErrorf("VBD file %q not found", FileName)
-	}
-	return filepath.Join(f.mountPath, FileName), nil
 }
 
 func (f *FS) unmount(ctx context.Context) error {
