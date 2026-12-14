@@ -3,6 +3,7 @@ package page_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/html"
 	"google.golang.org/grpc/stats"
 )
 
@@ -46,7 +48,36 @@ func (e *env) get(t *testing.T, url string) string {
 	rec := httptest.NewRecorder()
 	page.Handler(e.tracker).ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
 	require.Equal(t, 200, rec.Code, rec.Body.String())
+	requireBalancedTags(t, rec.Body.String())
 	return rec.Body.String()
+}
+
+// requireBalancedTags fails unless every non-void element in s is closed, in
+// order. html.Parse accepts anything, so it can't catch a broken template.
+func requireBalancedTags(t *testing.T, s string) {
+	t.Helper()
+	void := map[string]bool{"br": true, "meta": true, "link": true, "img": true, "input": true, "hr": true}
+	var open []string
+	z := html.NewTokenizer(strings.NewReader(s))
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			require.ErrorIs(t, z.Err(), io.EOF)
+			require.Empty(t, open, "unclosed elements")
+			return
+		case html.StartTagToken:
+			name, _ := z.TagName()
+			if !void[string(name)] {
+				open = append(open, string(name))
+			}
+		case html.EndTagToken:
+			name, _ := z.TagName()
+			require.NotEmpty(t, open, "</%s> closes nothing", name)
+			require.Equal(t, open[len(open)-1], string(name), "mismatched end tag")
+			open = open[:len(open)-1]
+		case html.TextToken, html.SelfClosingTagToken, html.CommentToken, html.DoctypeToken:
+		}
+	}
 }
 
 // requireInOrder fails unless each of subs is in s, after the one before it.
@@ -74,7 +105,7 @@ func TestSummaryPage(t *testing.T) {
 		"<h3>Server</h3>", `href="?side=server&amp;method=%2fa.B%2fServer"`,
 		"<h3>Client</h3>", `href="?side=client&amp;method=%2fa.B%2fClient"`)
 	// Methods seen since startup stay listed, without a link, once idle.
-	require.Contains(t, body, `<tr class="idle"><td>/a.B/Idle</td><td class="n">0</td>`)
+	requireInOrder(t, body, `<tr class="idle">`, `<td>/a.B/Idle</td>`, `<td class="n">0</td>`)
 }
 
 func TestMethodPageListsMostStalledFirst(t *testing.T) {
@@ -104,6 +135,7 @@ func TestMethodPageLinksChildRPCs(t *testing.T) {
 	e := newEnv()
 	parentCtx, parent := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/Parent")
 	_, child := e.begin(t, parentCtx, rpcz.SideClient, "/a.B/Child")
+	rpcz.SetPhase(parentCtx, "calling child")
 
 	body := e.get(t, "/debug/rpcz?method=/a.B/Parent")
 	requireInOrder(t, body, row(parent), fmt.Sprintf(`href="?side=client&amp;method=%%2fa.B%%2fChild#rpc-%d"`, child), "</tr>")

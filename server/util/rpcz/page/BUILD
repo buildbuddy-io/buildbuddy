@@ -21,5 +21,6 @@ go_test(
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_stretchr_testify//require",
         "@org_golang_google_grpc//stats",
+        "@org_golang_x_net//html",
     ],
 )
