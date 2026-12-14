@@ -14,7 +14,6 @@ import (
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/html"
-	"google.golang.org/grpc/stats"
 )
 
 type env struct {
@@ -27,16 +26,11 @@ func newEnv() *env {
 	return &env{rpcz.New(clock), clock}
 }
 
-// begin starts an RPC through the tracker's stats handler for side and returns
-// its context and ID. A client RPC begun from a server RPC's context is that
-// RPC's child.
+// begin starts an RPC and returns its context and ID. A client RPC begun from
+// a server RPC's context is that RPC's child.
 func (e *env) begin(t *testing.T, ctx context.Context, side rpcz.Side, method string) (context.Context, uint64) {
-	h := e.tracker.StatsHandler()
-	if side == rpcz.SideClient {
-		h = e.tracker.ClientStatsHandler()
-	}
-	ctx = h.TagRPC(ctx, &stats.RPCTagInfo{FullMethodName: method})
-	h.HandleRPC(ctx, &stats.Begin{})
+	ctx, r := e.tracker.NewRecord(ctx, method, side)
+	r.Begin(time.Now())
 	var id uint64
 	for _, in := range e.tracker.Snapshot() {
 		id = max(id, in.ID)
@@ -98,7 +92,7 @@ func TestSummaryPage(t *testing.T) {
 	e.begin(t, context.Background(), rpcz.SideServer, "/a.B/Server")
 	e.begin(t, context.Background(), rpcz.SideClient, "/a.B/Client")
 	idleCtx, _ := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/Idle")
-	e.tracker.StatsHandler().HandleRPC(idleCtx, &stats.End{})
+	rpcz.FromContext(idleCtx).End(true)
 
 	body := e.get(t, "/debug/rpcz")
 	requireInOrder(t, body,
@@ -164,7 +158,7 @@ func TestMethodPageShowsGapInHistory(t *testing.T) {
 			e := newEnv()
 			ctx, _ := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/C")
 			for i := 1; i <= tc.msgs; i++ {
-				e.tracker.StatsHandler().HandleRPC(ctx, &stats.InPayload{Length: i})
+				rpcz.FromContext(ctx).Received(time.Now(), i)
 			}
 
 			body := e.get(t, "/debug/rpcz?method=/a.B/C")

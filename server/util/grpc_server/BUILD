@@ -18,6 +18,7 @@ go_library(
         "//server/util/log",
         "//server/util/rpcutil",
         "//server/util/rpcz",
+        "//server/util/rpcz/grpctrack",
         "//server/util/status",
         "@com_github_grpc_ecosystem_go_grpc_middleware_providers_prometheus//:prometheus",
         "@com_github_prometheus_client_golang//prometheus",

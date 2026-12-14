@@ -18,11 +18,6 @@ import (
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/peer"
-	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
 )
 
 var enabled = flag.Bool("rpcz.enabled", false, "Enables the /debug/rpcz in-flight RPC tracker.")
@@ -78,7 +73,7 @@ func Default() *Tracker {
 type recordKey struct{}
 
 // Record is the tracker's state for one in-flight RPC: a row on the rpcz page.
-// It lives in the RPC's context from when gRPC tags the RPC until it ends.
+// It lives in the RPC's context, from NewRecord until the RPC ends.
 type Record struct {
 	id     uint64
 	method string
@@ -265,7 +260,9 @@ type Tracker struct {
 	seenMu sync.Mutex
 }
 
-// New returns a tracker. A nil clock means real time.
+// New returns a tracker. A nil clock means real time, and the event times
+// passed to Record methods are used as is; with a clock, its time is used
+// instead.
 func New(clock clockwork.Clock) *Tracker {
 	return &Tracker{clock: clock}
 }
@@ -277,7 +274,7 @@ func (t *Tracker) now() time.Time {
 	return t.clock.Now()
 }
 
-// at returns the unix nanos to use for an event gRPC already timestamped.
+// at returns the unix nanos to use for an event timestamped by its source.
 func (t *Tracker) at(event time.Time) int64 {
 	if t.clock == nil {
 		return event.UnixNano()
@@ -295,99 +292,82 @@ func (t *Tracker) shardFor(r *Record) *shard {
 	return &t.shards[r.id%numShards]
 }
 
-// ServerOptions returns the options that track server RPCs. The interceptors
-// should be installed after any that enrich the context's log fields.
-func (t *Tracker) ServerOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{
-		grpc.StatsHandler(t.StatsHandler()),
-		grpc.ChainUnaryInterceptor(t.unaryInterceptor),
-		grpc.ChainStreamInterceptor(t.streamInterceptor),
-	}
-}
-
-// StatsHandler returns the server-side stats handler that creates and tracks
-// the RPC records.
-func (t *Tracker) StatsHandler() stats.Handler {
-	return handler{t, SideServer}
-}
-
-// ClientStatsHandler returns the client-side stats handler. Client RPCs made
-// with the context of a tracked server RPC are linked to it. It should be
-// registered after other stats handlers on the connection.
-func (t *Tracker) ClientStatsHandler() stats.Handler {
-	return handler{t, SideClient}
-}
-
-type handler struct {
-	t    *Tracker
-	side Side
-}
-
-func (h handler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+// NewRecord returns ctx carrying a new record for an RPC of method, and the
+// record. The RPC is listed from Begin until End. A client RPC whose ctx
+// carries a server RPC's record is linked to that RPC.
+func (t *Tracker) NewRecord(ctx context.Context, method string, side Side) (context.Context, *Record) {
 	r := &Record{
-		id:      h.t.nextID.Add(1),
-		method:  info.FullMethodName,
-		side:    h.side,
-		tracker: h.t,
+		id:      t.nextID.Add(1),
+		method:  method,
+		side:    side,
+		tracker: t,
 	}
-	if h.side == SideServer {
-		if p, ok := peer.FromContext(ctx); ok {
-			r.peer.Store(&p.Addr)
-		}
-	} else {
-		// The record is only in the returned ctx, so handlers still see the
-		// server RPC's record.
+	if side == SideClient {
 		if parent := FromContext(ctx); parent != nil {
 			r.parentID = parent.id
 		}
 	}
 	r.deadline, _ = ctx.Deadline()
-	return context.WithValue(ctx, recordKey{}, r)
+	return context.WithValue(ctx, recordKey{}, r), r
 }
 
-func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
-	r := FromContext(ctx)
-	if r == nil {
-		return
+// Begin lists the RPC as started at start.
+func (r *Record) Begin(start time.Time) {
+	now := r.tracker.at(start)
+	r.start = now
+	r.lastProgress.Store(now)
+	r.tracker.insert(r)
+}
+
+// End unlists the RPC. Its method stays on the page and in the gauges, idle,
+// unless known is false: clients can send any method name.
+func (r *Record) End(known bool) {
+	if known {
+		r.tracker.markSeen(r)
 	}
-	switch ev := s.(type) {
-	case *stats.Begin:
-		// Inserted here rather than at TagRPC: gRPC tags unknown methods but
-		// never ends them.
-		now := h.t.at(ev.BeginTime)
-		r.start = now
-		r.lastProgress.Store(now)
-		h.t.insert(r)
-	case *stats.OutHeader:
-		if h.side == SideClient && ev.RemoteAddr != nil {
-			addr := ev.RemoteAddr
-			r.peer.Store(&addr)
-		}
-	case *stats.InPayload:
-		now := h.t.at(ev.RecvTime)
-		r.lastProgress.Store(now)
-		r.msgsIn.Add(1)
-		r.msgs.push(Message{time.Unix(0, now), false, ev.Length})
-	case *stats.OutPayload:
-		now := h.t.at(ev.SentTime)
-		r.lastProgress.Store(now)
+	r.tracker.remove(r)
+}
+
+func (r *Record) SetPeer(addr net.Addr) {
+	r.peer.Store(&addr)
+}
+
+// SetFields sets the log fields shown for the RPC. Log lines mirrored from
+// its context replace them with that context's fields.
+func (r *Record) SetFields(f *log.Fields) {
+	r.fields.Store(f)
+}
+
+// Received records a message received at at, which counts as progress.
+func (r *Record) Received(at time.Time, size int) {
+	r.message(at, false, size)
+}
+
+// Sent records a message sent at at, which counts as progress.
+func (r *Record) Sent(at time.Time, size int) {
+	r.message(at, true, size)
+}
+
+func (r *Record) message(at time.Time, sent bool, size int) {
+	now := r.tracker.at(at)
+	r.lastProgress.Store(now)
+	if sent {
 		r.msgsOut.Add(1)
-		r.msgs.push(Message{time.Unix(0, now), true, ev.Length})
-	case *stats.End:
-		// With request forwarding, clients can send any method name; the
-		// backend rejects made-up ones as Unimplemented.
-		if status.Code(ev.Error) != codes.Unimplemented {
-			h.t.markSeen(r)
-		}
-		h.t.remove(r)
+	} else {
+		r.msgsIn.Add(1)
 	}
+	r.msgs.push(Message{time.Unix(0, now), sent, size})
 }
 
-func (h handler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
-	return ctx
-}
+// StartRecv and EndRecv bracket a stream's wait for the peer's next message.
+// While one is outstanding and no send is blocked, the RPC isn't stalled.
+func (r *Record) StartRecv() { r.recvWaitingCount.Add(1) }
+func (r *Record) EndRecv()   { r.recvWaitingCount.Add(-1) }
 
-func (h handler) HandleConn(context.Context, stats.ConnStats) {}
+// StartSend and EndSend bracket a stream's send, which blocks while the peer
+// isn't reading.
+func (r *Record) StartSend() { r.sendBlockedCount.Add(1) }
+func (r *Record) EndSend()   { r.sendBlockedCount.Add(-1) }
 
 func (t *Tracker) markSeen(r *Record) {
 	k := methodKey{r.side, r.method}
@@ -440,41 +420,6 @@ func (t *Tracker) remove(r *Record) {
 		l.next.links.prev = l.prev
 	}
 	*l = listLinks{}
-}
-
-func (t *Tracker) unaryInterceptor(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	if r := FromContext(ctx); r != nil {
-		r.fields.Store(log.ContextFields(ctx))
-	}
-	return handler(ctx, req)
-}
-
-func (t *Tracker) streamInterceptor(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	r := FromContext(ss.Context())
-	if r == nil {
-		return handler(srv, ss)
-	}
-	r.fields.Store(log.ContextFields(ss.Context()))
-	return handler(srv, &trackedStream{ServerStream: ss, r: r})
-}
-
-// trackedStream records which calls are blocked. Progress is recorded by the
-// stats handler.
-type trackedStream struct {
-	grpc.ServerStream
-	r *Record
-}
-
-func (s *trackedStream) RecvMsg(m any) error {
-	s.r.recvWaitingCount.Add(1)
-	defer s.r.recvWaitingCount.Add(-1)
-	return s.ServerStream.RecvMsg(m)
-}
-
-func (s *trackedStream) SendMsg(m any) error {
-	s.r.sendBlockedCount.Add(1)
-	defer s.r.sendBlockedCount.Add(-1)
-	return s.ServerStream.SendMsg(m)
 }
 
 // Info is a point-in-time copy of an in-flight RPC.

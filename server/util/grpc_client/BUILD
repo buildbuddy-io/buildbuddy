@@ -14,6 +14,7 @@ go_library(
         "//server/util/log",
         "//server/util/rpcutil",
         "//server/util/rpcz",
+        "//server/util/rpcz/grpctrack",
         "//server/util/status",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_prometheus_client_golang//prometheus",

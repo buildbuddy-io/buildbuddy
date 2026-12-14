@@ -15,9 +15,6 @@ import (
 	"github.com/rs/zerolog"
 	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
 )
 
 func newTestRecord(clock clockwork.Clock) *Record {
@@ -28,32 +25,21 @@ func appendLog(r *Record, level zerolog.Level, msg string) {
 	mirrorLog(context.WithValue(context.Background(), recordKey{}, r), level, msg)
 }
 
-func endRPC(h stats.Handler, method string, err error) {
-	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
-	h.HandleRPC(ctx, &stats.Begin{})
-	h.HandleRPC(ctx, &stats.End{Error: err})
-}
-
-func TestSeenSkipsUnimplementedMethods(t *testing.T) {
-	tr := New(clockwork.NewFakeClock())
-	h := tr.StatsHandler()
-	endRPC(h, "/a.B/Real", status.Error(codes.NotFound, "not found"))
-	endRPC(h, "/a.B/MadeUp", status.Error(codes.Unimplemented, "unknown method"))
-
-	require.Equal(t, map[methodKey]struct{}{{SideServer, "/a.B/Real"}: {}}, *tr.seen.Load())
+func beginRecord(tr *Tracker, method string) *Record {
+	_, r := tr.NewRecord(context.Background(), method, SideServer)
+	r.Begin(time.Now())
+	return r
 }
 
 func TestSeenIsCapped(t *testing.T) {
 	tr := New(clockwork.NewFakeClock())
-	h := tr.StatsHandler()
 	for i := range maxSeen + 10 {
-		endRPC(h, fmt.Sprintf("/a.B/M%d", i), nil)
+		beginRecord(tr, fmt.Sprintf("/a.B/M%d", i)).End(true)
 	}
 	require.Len(t, *tr.seen.Load(), maxSeen)
 
 	// Active RPCs of methods past the cap are still summarized.
-	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/a.B/Late"})
-	h.HandleRPC(ctx, &stats.Begin{})
+	beginRecord(tr, "/a.B/Late")
 	require.Equal(t, 1, tr.summarize()[methodKey{SideServer, "/a.B/Late"}].Active)
 }
 
@@ -169,12 +155,10 @@ func BenchmarkCtxInfof(b *testing.B) {
 // trackRecords starts n server RPCs of method, appending a log line to those
 // for which withLogs returns true.
 func trackRecords(tr *Tracker, method string, n int, withLogs func(i int) bool) {
-	h := tr.StatsHandler()
 	for i := range n {
-		ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
-		h.HandleRPC(ctx, &stats.Begin{})
+		r := beginRecord(tr, method)
 		if withLogs(i) {
-			appendLog(FromContext(ctx), zerolog.InfoLevel, "line")
+			appendLog(r, zerolog.InfoLevel, "line")
 		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/grpctrack"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -60,7 +61,7 @@ func service(name string, unaries map[string]unaryFn, streams map[string]streamF
 }
 
 func serve(descs ...*grpc.ServiceDesc) string {
-	srv := grpc.NewServer(tracker.ServerOptions()...)
+	srv := grpc.NewServer(grpctrack.ServerOptions(tracker)...)
 	for _, d := range descs {
 		srv.RegisterService(d, struct{}{})
 	}
@@ -75,7 +76,7 @@ func serve(descs ...*grpc.ServiceDesc) string {
 func dial(addr string, tracked bool) *grpc.ClientConn {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	if tracked {
-		opts = append(opts, grpc.WithStatsHandler(tracker.ClientStatsHandler()))
+		opts = append(opts, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(tracker)))
 	}
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
