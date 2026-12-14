@@ -5,6 +5,8 @@
   border-radius: 8px;
   font-size: 15px;
   margin-left: auto;
+  /* Let the filter shrink inside the page header instead of overflowing it. */
+  min-width: 0;
 
   --row-height: 40px;
 }
@@ -135,6 +137,9 @@
 
 .global-filter .popup-wrapper {
   position: relative;
+  display: flex;
+  flex-shrink: 1;
+  min-width: 0;
 }
 
 .global-filter .icon-text-button {
@@ -147,6 +152,7 @@
 
 .global-filter .filter-menu-button {
   max-width: 1000px;
+  min-width: 0;
   flex-shrink: 1;
 }
 
