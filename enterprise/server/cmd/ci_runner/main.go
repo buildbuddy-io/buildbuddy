@@ -3366,6 +3366,25 @@ func (ws *workspace) runGitMaintenance(ctx context.Context) error {
 			return nil
 		}
 	}
+	// Even with private packs, GC can rewrite refs and reflogs or prune
+	// loose objects through a symlink. Check the roots Git uses for these
+	// writes without walking every loose object on each invocation.
+	for _, dir := range []string{".git", filepath.Join(".git", "objects")} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return fmt.Errorf("read Git maintenance directory: %w", err)
+		}
+		for _, entry := range entries {
+			if entry.Type()&fs.ModeSymlink == 0 {
+				continue
+			}
+			if dir == ".git" && !slices.Contains([]string{"refs", "logs", "packed-refs"}, entry.Name()) {
+				continue
+			}
+			ws.log.Printf("Skipping git maintenance: %s is redirected", filepath.Join(dir, entry.Name()))
+			return nil
+		}
+	}
 	initialUsage, err := diskUsage()
 	if err != nil {
 		return fmt.Errorf("get disk usage: %s", err)

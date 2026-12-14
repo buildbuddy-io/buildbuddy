@@ -239,25 +239,29 @@ func TestGitMaintenanceOnlyTouchesRunnerPacks(t *testing.T) {
 		t.Skip("requires directory symlinks")
 	}
 	ws, repoDir := newGitMaintenanceTestWorkspace(t)
-	testshell.Run(t, repoDir, "git config --unset gc.auto")
-	packDir := filepath.Join(repoDir, ".git", "objects", "pack")
-	t.Run("redirected pack directory", func(t *testing.T) {
-		sharedPackDir := filepath.Join(ws.rootDir, "shared-packs")
-		require.NoError(t, os.Rename(packDir, sharedPackDir))
-		t.Cleanup(func() {
-			require.NoError(t, os.Remove(packDir))
-			require.NoError(t, os.Rename(sharedPackDir, packDir))
-		})
-		require.NoError(t, os.Symlink(sharedPackDir, packDir))
+	testshell.Run(t, repoDir, "git config --unset gc.auto && git pack-refs --all")
+	objectsDir := filepath.Join(repoDir, ".git", "objects")
+	require.NoError(t, os.MkdirAll(filepath.Join(objectsDir, "ab"), 0755))
+	for _, name := range []string{"objects/pack", "refs", "logs", "packed-refs", "objects/ab"} {
+		t.Run("redirected "+name, func(t *testing.T) {
+			local := filepath.Join(repoDir, ".git", name)
+			shared := filepath.Join(ws.rootDir, "shared")
+			require.NoError(t, os.Rename(local, shared))
+			require.NoError(t, os.Symlink(shared, local))
+			t.Cleanup(func() {
+				require.NoError(t, os.Remove(local))
+				require.NoError(t, os.Rename(shared, local))
+			})
 
-		require.NoError(t, ws.runGitMaintenance(t.Context()))
-		requireGitPackCount(t, repoDir, 2)
-	})
+			require.NoError(t, ws.runGitMaintenance(t.Context()))
+			requireGitPackCount(t, repoDir, 2)
+		})
+	}
 
 	t.Run("redirected common Git directory with private packs", func(t *testing.T) {
 		otherRepo, _ := testgit.MakeTempRepo(t, map[string]string{"README.md": "other"})
 		t.Setenv("GIT_COMMON_DIR", filepath.Join(otherRepo, ".git"))
-		t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Dir(packDir))
+		t.Setenv("GIT_OBJECT_DIRECTORY", objectsDir)
 		var output bytes.Buffer
 		ws.log.log.writer = &output
 		t.Cleanup(func() { ws.log.log.writer = io.Discard })
