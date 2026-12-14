@@ -210,6 +210,9 @@ const (
 	// Outcome of a cache proxy fast path attempt.
 	FastPathOutcomeLabel = "outcome"
 
+	// Outcome of a cache proxy GetTree shadow walk.
+	GetTreeShadowOutcomeLabel = "outcome"
+
 	// The name of the table in Clickhouse
 	ClickhouseTableName = "clickhouse_table_name"
 
@@ -4880,6 +4883,54 @@ var (
 		CASOperation,
 		CacheHitMissStatus,
 		CompressionType,
+	})
+
+	ProxyGetTreeShadowOutcomes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_outcomes",
+		Help:      "Number of sampled GetTree requests the Cache Proxy also walked over its local cache without serving, by outcome.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+	})
+
+	ProxyGetTreeShadowLocalDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_local_duration_usec",
+		Buckets:   durationUsecBuckets(1*time.Millisecond, 1*time.Minute, 1.3),
+		Help:      "Duration of the local GetTree shadow walk, in **microseconds**.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+	})
+
+	ProxyGetTreeShadowForwardDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_forward_duration_usec",
+		Buckets:   durationUsecBuckets(1*time.Millisecond, 1*time.Minute, 1.3),
+		Help:      "Duration of the forwarded GetTree for requests that were also shadow-walked, in **microseconds**.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+	})
+
+	ProxyGetTreeShadowForwardedBytes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_forwarded_bytes",
+		Help:      "Response bytes of forwarded GetTree requests that were also shadow-walked, by shadow outcome. Serving locally would remove this egress.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+	})
+
+	ProxyGetTreeShadowLocalDirectories = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_local_directories",
+		Buckets:   exponentialBucketRange(1, 100_000, 1.5),
+		Help:      "Number of directories returned by the local GetTree shadow walk.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
 	})
 
 	FindMissingBlobsCacheLookups = promauto.NewCounterVec(prometheus.CounterOpts{

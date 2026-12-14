@@ -28,7 +28,10 @@ go_library(
         "//server/util/status",
         "//server/util/tracing",
         "@com_github_prometheus_client_golang//prometheus",
+        "@org_golang_google_genproto_googleapis_rpc//errdetails",
+        "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
     ],
 )
 
@@ -43,6 +46,8 @@ go_test(
         "//enterprise/server/util/proxy_util",
         "//proto:bytestream_go_proto",
         "//proto:remote_execution_go_proto",
+        "//proto:resource_go_proto",
+        "//server/interfaces",
         "//server/metrics",
         "//server/remote_cache/byte_stream_server",
         "//server/remote_cache/cachetools",
