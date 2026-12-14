@@ -4894,6 +4894,13 @@ var (
 		GetTreeShadowOutcomeLabel,
 	})
 
+	ProxyGetTreeShadowWalksInFlight = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_walks_in_flight",
+		Help:      "Number of GetTree shadow walks currently running in the Cache Proxy, including those waiting for the forwarded request.",
+	})
+
 	ProxyGetTreeShadowLocalDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: bbNamespace,
 		Subsystem: "proxy",

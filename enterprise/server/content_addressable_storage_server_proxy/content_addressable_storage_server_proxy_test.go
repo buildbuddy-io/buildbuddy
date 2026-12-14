@@ -796,7 +796,7 @@ func shadowOutcomeCount(outcome string) float64 {
 
 func shadowOutcomeTotal() float64 {
 	total := 0.0
-	for _, o := range []string{"would_serve", "missing_root", "missing_below_root", "other_error", "timeout", "skipped"} {
+	for _, o := range []string{"would_serve", "missing_root", "missing_below_root", "other_error", "timeout"} {
 		total += shadowOutcomeCount(o)
 	}
 	return total
@@ -926,33 +926,23 @@ func TestGetTreeShadow(t *testing.T) {
 		require.Equal(t, before+1, shadowOutcomeCount("would_serve"))
 	})
 
-	t.Run("concurrent walks are bounded", func(t *testing.T) {
+	t.Run("in-flight gauge covers the walk's lifetime", func(t *testing.T) {
 		st := newShadowTest(t, "shadow", 1, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
-		var closeGate sync.Once
+		inFlight := func() float64 { return testutil.ToFloat64(metrics.ProxyGetTreeShadowWalksInFlight) }
+		before := inFlight()
+
 		gate := make(chan struct{})
+		var closeGate sync.Once
 		release := func() { closeGate.Do(func() { close(gate) }) }
 		t.Cleanup(release)
 		st.cache.gate.Store(&gate)
-
-		// Forwards complete while the walks hold their slots.
-		for range maxConcurrentGetTreeShadowWalks {
-			require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
-		}
-		skippedBefore := shadowOutcomeCount("skipped")
 		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
-		require.Equal(t, skippedBefore+1, shadowOutcomeCount("skipped"))
+		require.Equal(t, before+1, inFlight())
 
 		release()
-		for range maxConcurrentGetTreeShadowWalks {
-			st.waitForShadow(t)
-		}
-		st.expectNoShadow(t)
-
-		// The slots are free again.
-		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
 		st.waitForShadow(t)
-		require.Equal(t, skippedBefore+1, shadowOutcomeCount("skipped"))
+		require.Equal(t, before, inFlight())
 	})
 
 	t.Run("encrypted group without proxy encryption support", func(t *testing.T) {

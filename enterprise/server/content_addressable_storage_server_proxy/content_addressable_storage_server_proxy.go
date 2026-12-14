@@ -47,8 +47,7 @@ var (
 )
 
 const (
-	maxConcurrentGetTreeShadowWalks = 16
-	getTreeShadowWalkTimeout        = 60 * time.Second
+	getTreeShadowWalkTimeout = 60 * time.Second
 )
 
 type CASServerProxy struct {
@@ -58,8 +57,7 @@ type CASServerProxy struct {
 	remote             repb.ContentAddressableStorageClient
 	localCache         interfaces.Cache
 
-	getTreeShadowWalks chan struct{}
-	getTreeShadowDone  func()
+	getTreeShadowDone func()
 
 	// Local, in-memory caches for digests served in response to FindMissingBlobs
 	// requests. It would be better if this could be in the backing "local"
@@ -118,7 +116,6 @@ func New(env environment.Env) (*CASServerProxy, error) {
 		local:              local,
 		remote:             remote,
 		localCache:         env.GetCache(),
-		getTreeShadowWalks: make(chan struct{}, maxConcurrentGetTreeShadowWalks),
 	}
 	if *findMissingBlobsCacheTTL > 0 {
 		newCache := func() (lru.LRU[struct{}], error) {
@@ -562,26 +559,19 @@ type forwardResult struct {
 // over the local cache in the background, to measure whether the proxy could
 // have served it. The walk's result is never sent to the client.
 func (s *CASServerProxy) getTreeWithShadow(req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer) error {
-	select {
-	case s.getTreeShadowWalks <- struct{}{}:
-	default:
-		metrics.ProxyGetTreeShadowOutcomes.WithLabelValues("skipped").Inc()
-		_, err := s.getTreeWithoutCaching(req, stream)
-		return err
-	}
-
 	// The shadow walk must outlive the request, which is canceled when the
 	// forward returns.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(stream.Context()), getTreeShadowWalkTimeout)
 	forwardDone := make(chan forwardResult, 1)
+	metrics.ProxyGetTreeShadowWalksInFlight.Inc()
 	go func() {
-		// Runs last, after the slot is released.
+		// Runs last, after the gauge is decremented.
 		defer func() {
 			if s.getTreeShadowDone != nil {
 				s.getTreeShadowDone()
 			}
 		}()
-		defer func() { <-s.getTreeShadowWalks }()
+		defer metrics.ProxyGetTreeShadowWalksInFlight.Dec()
 		defer cancel()
 		local := &discardingGetTreeStream{ctx: ctx}
 		start := time.Now()
@@ -599,7 +589,7 @@ func (s *CASServerProxy) getTreeWithShadow(req *repb.GetTreeRequest, stream repb
 
 	var fwd forwardResult
 	start := time.Now()
-	// Deferred so the shadow goroutine is released even if the forward panics.
+	// Deferred so the shadow goroutine is unblocked even if the forward panics.
 	defer func() {
 		fwd.duration = time.Since(start)
 		forwardDone <- fwd
