@@ -54,6 +54,7 @@ go_test(
         "//server/remote_cache/digest",
         "//server/testutil/cas",
         "//server/testutil/testauth",
+        "//server/testutil/testdigest",
         "//server/testutil/testenv",
         "//server/util/authutil",
         "//server/util/cdc",

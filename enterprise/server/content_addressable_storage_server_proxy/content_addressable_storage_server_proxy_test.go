@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/cas"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cdc"
@@ -886,6 +888,24 @@ func TestGetTreeShadow(t *testing.T) {
 		st.waitForShadow(t)
 
 		require.Equal(t, before+1, shadowOutcomeCount("would_serve"))
+	})
+
+	t.Run("forward error", func(t *testing.T) {
+		st := newShadowTest(t, true, false)
+		root, _ := testdigest.RandomCASResourceBuf(t, 100)
+		before := shadowOutcomeCount("forward_error")
+		missingRootBefore := shadowOutcomeCount("missing_root")
+
+		stream, err := st.proxyCAS.GetTree(st.ctx, &repb.GetTreeRequest{RootDigest: root.GetDigest()})
+		require.NoError(t, err)
+		for err == nil {
+			_, err = stream.Recv()
+		}
+		require.NotEqual(t, io.EOF, err)
+		st.waitForShadow(t)
+
+		require.Equal(t, before+1, shadowOutcomeCount("forward_error"))
+		require.Equal(t, missingRootBefore, shadowOutcomeCount("missing_root"))
 	})
 
 	t.Run("encrypted group without proxy encryption support", func(t *testing.T) {

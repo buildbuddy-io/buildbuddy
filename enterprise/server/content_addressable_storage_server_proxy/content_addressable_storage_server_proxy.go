@@ -529,13 +529,13 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 		return s.getTree(req, stream)
 	}
 	ctx := stream.Context()
-	var finishShadow func(int)
+	var finishShadow func(int, error)
 	if shadowGetTree.Get(ctx) && !s.shouldBypassLocalCacheForEncryption(ctx) {
 		finishShadow = s.startShadowGetTree(ctx, req)
 	}
 	bytes, err := s.getTreeWithoutCaching(req, stream)
 	if finishShadow != nil {
-		finishShadow(bytes)
+		finishShadow(bytes, err)
 	}
 	return err
 }
@@ -554,14 +554,15 @@ func (d *discardingGetTreeStream) Send(*repb.GetTreeResponse) error {
 // startShadowGetTree runs GetTree in the background against the local cluster
 // cache only, to gather data on how much GetTree load proxies could absorb.
 // The caller must call the returned function with the forward's response size
-// once the forward is done.
-func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.GetTreeRequest) func(forwardedBytes int) {
+// and error once the forward is done.
+func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.GetTreeRequest) func(forwardedBytes int, forwardErr error) {
 	// The shadow walk must outlive the request, which is canceled when the
 	// forward returns.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), getTreeShadowWalkTimeout)
 	type forwardResult struct {
 		duration time.Duration
 		bytes    int
+		err      error
 	}
 	forwardDone := make(chan forwardResult, 1)
 	metrics.ProxyGetTreeShadowWalksInFlight.Inc()
@@ -585,14 +586,18 @@ func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.Ge
 			groupID = user.GetGroupID()
 		}
 		groupLabel := metricsutil.FilteredGroupIDLabel(groupID)
+		if fwd.err != nil {
+			metrics.ProxyGetTreeShadowOutcomes.WithLabelValues("forward_error", groupLabel).Inc()
+			return
+		}
 		metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome, groupLabel).Inc()
 		metrics.ProxyGetTreeShadowLocalDurationUsec.WithLabelValues(outcome).Observe(float64(localDuration.Microseconds()))
 		metrics.ProxyGetTreeShadowForwardDurationUsec.WithLabelValues(outcome).Observe(float64(fwd.duration.Microseconds()))
 		metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(outcome, groupLabel).Add(float64(fwd.bytes))
 	}()
 	forwardStart := time.Now()
-	return func(forwardedBytes int) {
-		forwardDone <- forwardResult{duration: time.Since(forwardStart), bytes: forwardedBytes}
+	return func(forwardedBytes int, forwardErr error) {
+		forwardDone <- forwardResult{duration: time.Since(forwardStart), bytes: forwardedBytes, err: forwardErr}
 	}
 }
 
