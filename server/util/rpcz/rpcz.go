@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"html/template"
+	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -69,7 +70,6 @@ var (
 		[]string{"side", "grpc_service", "grpc_method"}, nil)
 )
 
-// Enabled returns whether the tracker is enabled by flag.
 func Enabled() bool {
 	return *enabled
 }
@@ -89,36 +89,40 @@ type Record struct {
 	method string
 	side   Side
 	start  int64 // unix nanos
-	// ID of the server RPC this client RPC was made from, or 0. Not a pointer,
-	// so an abandoned client stream doesn't keep its parent alive.
+	// For client RPCs, the ID of the server RPC it was made from. 0 for server
+	// RPCs and client RPCs made outside one.
 	parentID uint64
 	// Zero if the RPC has no deadline.
 	deadline time.Time
 	tracker  *Tracker
-	// A client's peer is only known after the RPC begins.
+	// Atomic because a client's peer is only known after the RPC begins.
 	peer   atomic.Pointer[net.Addr]
 	fields atomic.Pointer[log.Fields]
 
-	lastProgress atomic.Int64 // unix nanos
-	// Outstanding Recv and Send calls of a server stream handler. They are
-	// counters rather than phases because a handler may Recv and Send from
-	// different goroutines.
-	recvWaiting atomic.Int32
-	sendBlocked atomic.Int32
+	lastProgress     atomic.Int64 // unix nanos
+	recvWaitingCount atomic.Int32
+	sendBlockedCount atomic.Int32
 
 	msgs   msgLog
 	phases phaseLog
 	// Allocated on the first mirrored log line; most RPCs never log.
 	logs atomic.Pointer[logRing]
 
-	// Guarded by the shard mutex.
+	links listLinks
+}
+
+// listLinks are a Record's place in its shard's list of in-flight RPCs.
+// Guarded by the shard mutex.
+type listLinks struct {
 	prev, next *Record
 	inserted   bool
 }
 
 // SetPhase records what the RPC is currently doing, such as "waiting for
-// task to be scheduled", and counts as progress. phase must be a static
-// string. Nil-safe, so it can be called on the result of FromContext.
+// task to be scheduled", and counts as progress. Use a constant: the last 16
+// phases are kept for the page, so building one per call costs an allocation
+// and memory; put dynamic detail in a log line. Nil-safe, so it can be called
+// on the result of FromContext.
 func (r *Record) SetPhase(phase string) {
 	if r == nil {
 		return
@@ -147,7 +151,10 @@ type Event struct {
 	Text string
 }
 
-// withDropped inserts a marker for dropped events before events[i].
+// withDropped marks where a history dropped events: the histories keep only
+// the most recent entries (and for messages, the first ones too), so without a
+// marker the timeline would hide the gap. It inserts the marker before
+// events[i], the first entry kept after the gap.
 func withDropped(events []Event, i int, dropped uint64, what string) []Event {
 	if dropped == 0 || i >= len(events) {
 		return events
@@ -162,102 +169,70 @@ func withDropped(events []Event, i int, dropped uint64, what string) []Event {
 const (
 	numFirstMsgs = 2
 	msgRingSize  = 16
-
-	msgTagBits = 8
-	msgTagMask = 1<<msgTagBits - 1
 )
 
-// msgLog counts an RPC's messages and keeps the time, direction and size of
-// the first and the most recent ones. It is written without locks or
-// allocations, because it is updated for every message.
+// msgLog counts an RPC's messages and keeps when the first and the most
+// recent ones were received or sent, and their sizes.
 type msgLog struct {
-	in, out atomic.Int64
-	total   atomic.Uint64
+	mu      sync.Mutex
+	in, out int64
 	// Inline, so RPCs with few messages, such as all unary ones, never
 	// allocate the ring.
-	first [numFirstMsgs]msgSlot
-	ring  atomic.Pointer[[msgRingSize]msgSlot]
+	first [numFirstMsgs]msgEntry
+	ring  *[msgRingSize]msgEntry
 }
 
-// msgSlot is one message in a msgLog, packed into two words that are each
-// written atomically. meta holds the offset from the RPC start in nanos, a
-// tag and the direction bit; size holds the size and the tag. The tag is the
-// low bits of the sequence number plus one (so that a never written slot
-// doesn't match seq 0), and lets readers skip a slot whose words come from
-// different writes.
-type msgSlot struct {
-	meta, size atomic.Uint64
-}
-
-func msgTag(seq uint64) uint64 {
-	return (seq + 1) & msgTagMask
+type msgEntry struct {
+	offset int64 // nanos since the RPC started
+	size   int32
+	sent   bool
 }
 
 func (m *msgLog) add(offset int64, sent bool, size int) {
-	var dir uint64
+	e := msgEntry{offset, int32(min(size, math.MaxInt32)), sent}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seq := m.in + m.out
 	if sent {
-		m.out.Add(1)
-		dir = 1
+		m.out++
 	} else {
-		m.in.Add(1)
+		m.in++
 	}
-	seq := m.total.Add(1) - 1
-	var s *msgSlot
 	if seq < numFirstMsgs {
-		s = &m.first[seq]
-	} else {
-		ring := m.ring.Load()
-		if ring == nil {
-			m.ring.CompareAndSwap(nil, &[msgRingSize]msgSlot{})
-			ring = m.ring.Load()
-		}
-		s = &ring[(seq-numFirstMsgs)%msgRingSize]
+		m.first[seq] = e
+		return
 	}
-	tag := msgTag(seq)
-	s.size.Store(uint64(size)<<msgTagBits | tag)
-	s.meta.Store(uint64(max(offset, 0))<<(msgTagBits+1) | tag<<1 | dir)
+	if m.ring == nil {
+		m.ring = &[msgRingSize]msgEntry{}
+	}
+	m.ring[(seq-numFirstMsgs)%msgRingSize] = e
 }
 
-func readMsg(s *msgSlot, seq uint64, start int64) (Event, bool) {
-	meta, size := s.meta.Load(), s.size.Load()
-	tag := msgTag(seq)
-	if (meta>>1)&msgTagMask != tag || size&msgTagMask != tag {
-		return Event{}, false
-	}
-	e := Event{
-		Time: time.Unix(0, start+int64(meta>>(msgTagBits+1))),
-		Kind: EventRecv,
-		Size: int(size >> msgTagBits),
-	}
-	if meta&1 == 1 {
-		e.Kind = EventSent
-	}
-	e.Text = fmt.Sprintf("%d B", e.Size)
-	return e, true
-}
-
-// events returns the retained messages, oldest first. start is the RPC start
-// in unix nanos.
-func (m *msgLog) events(start int64) []Event {
-	var out []Event
-	total := m.total.Load()
-	for seq := range min(total, numFirstMsgs) {
-		if e, ok := readMsg(&m.first[seq], seq, start); ok {
-			out = append(out, e)
+// snapshot returns the message counts and the retained messages, oldest
+// first. start is the RPC start in unix nanos.
+func (m *msgLog) snapshot(start int64) (in, out int64, events []Event) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	total := m.in + m.out
+	toEvent := func(e msgEntry) Event {
+		kind := EventRecv
+		if e.sent {
+			kind = EventSent
 		}
+		return Event{Time: time.Unix(0, start+e.offset), Kind: kind, Size: int(e.size), Text: fmt.Sprintf("%d B", e.size)}
 	}
-	ring := m.ring.Load()
-	if ring == nil {
-		return out
+	for _, e := range m.first[:min(total, numFirstMsgs)] {
+		events = append(events, toEvent(e))
+	}
+	if m.ring == nil {
+		return m.in, m.out, events
 	}
 	from := max(total, numFirstMsgs+msgRingSize) - msgRingSize
-	tail := len(out)
+	tail := len(events)
 	for seq := from; seq < total; seq++ {
-		if e, ok := readMsg(&ring[(seq-numFirstMsgs)%msgRingSize], seq, start); ok {
-			out = append(out, e)
-		}
+		events = append(events, toEvent(m.ring[(seq-numFirstMsgs)%msgRingSize]))
 	}
-	return withDropped(out, tail, from-numFirstMsgs, "messages")
+	return m.in, m.out, withDropped(events, tail, uint64(from-numFirstMsgs), "messages")
 }
 
 const phaseRingSize = 16
@@ -383,7 +358,7 @@ func FromContext(ctx context.Context) *Record {
 
 // stalled is zero while the stream is only waiting on the client.
 func (r *Record) stalled(now int64) time.Duration {
-	if r.recvWaiting.Load() > 0 && r.sendBlocked.Load() == 0 {
+	if r.recvWaitingCount.Load() > 0 && r.sendBlockedCount.Load() == 0 {
 		return 0
 	}
 	return time.Duration(now - r.lastProgress.Load())
@@ -557,30 +532,31 @@ func (t *Tracker) insert(r *Record) {
 	s := t.shardFor(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r.next = s.head
+	r.links.next = s.head
 	if s.head != nil {
-		s.head.prev = r
+		s.head.links.prev = r
 	}
 	s.head = r
-	r.inserted = true
+	r.links.inserted = true
 }
 
 func (t *Tracker) remove(r *Record) {
 	s := t.shardFor(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !r.inserted {
+	l := &r.links
+	if !l.inserted {
 		return
 	}
-	if r.prev != nil {
-		r.prev.next = r.next
+	if l.prev != nil {
+		l.prev.links.next = l.next
 	} else {
-		s.head = r.next
+		s.head = l.next
 	}
-	if r.next != nil {
-		r.next.prev = r.prev
+	if l.next != nil {
+		l.next.links.prev = l.prev
 	}
-	r.prev, r.next, r.inserted = nil, nil, false
+	*l = listLinks{}
 }
 
 func (t *Tracker) unaryInterceptor(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -607,14 +583,14 @@ type trackedStream struct {
 }
 
 func (s *trackedStream) RecvMsg(m any) error {
-	s.r.recvWaiting.Add(1)
-	defer s.r.recvWaiting.Add(-1)
+	s.r.recvWaitingCount.Add(1)
+	defer s.r.recvWaitingCount.Add(-1)
 	return s.ServerStream.RecvMsg(m)
 }
 
 func (s *trackedStream) SendMsg(m any) error {
-	s.r.sendBlocked.Add(1)
-	defer s.r.sendBlocked.Add(-1)
+	s.r.sendBlockedCount.Add(1)
+	defer s.r.sendBlockedCount.Add(-1)
 	return s.ServerStream.SendMsg(m)
 }
 
@@ -654,7 +630,7 @@ func (t *Tracker) Snapshot() []Info {
 	for i := range t.shards {
 		s := &t.shards[i]
 		s.mu.Lock()
-		for r := s.head; r != nil; r = r.next {
+		for r := s.head; r != nil; r = r.links.next {
 			recs = append(recs, r)
 		}
 		s.mu.Unlock()
@@ -669,6 +645,7 @@ func (t *Tracker) Snapshot() []Info {
 func (r *Record) info(now time.Time) Info {
 	n := now.UnixNano()
 	phase, since, phases := r.phases.snapshot(r.start)
+	msgsIn, msgsOut, msgs := r.msgs.snapshot(r.start)
 	in := Info{
 		ID:           r.id,
 		Method:       r.method,
@@ -680,17 +657,17 @@ func (r *Record) info(now time.Time) Info {
 		HandlerPhase: phase,
 		PhaseAge:     time.Duration(n - since),
 		Deadline:     r.deadline,
-		MsgsIn:       r.msgs.in.Load(),
-		MsgsOut:      r.msgs.out.Load(),
+		MsgsIn:       msgsIn,
+		MsgsOut:      msgsOut,
 		ParentID:     r.parentID,
 		Fields:       r.fields.Load(),
 	}
-	in.Timeline = slices.Concat(r.msgs.events(r.start), phases, r.logs.Load().events())
+	in.Timeline = slices.Concat(msgs, phases, r.logs.Load().events())
 	// Stable, so a dropped marker stays before the event it shares a time with.
 	slices.SortStableFunc(in.Timeline, func(a, b Event) int { return a.Time.Compare(b.Time) })
-	if r.sendBlocked.Load() > 0 {
+	if r.sendBlockedCount.Load() > 0 {
 		in.Phase = PhaseSending
-	} else if r.recvWaiting.Load() > 0 {
+	} else if r.recvWaitingCount.Load() > 0 {
 		in.Phase = PhaseWaitingOnClient
 	}
 	if p := r.peer.Load(); p != nil {
@@ -752,7 +729,7 @@ func (t *Tracker) summarizeActive() summaries {
 	for i := range t.shards {
 		s := &t.shards[i]
 		s.mu.Lock()
-		for r := s.head; r != nil; r = r.next {
+		for r := s.head; r != nil; r = r.links.next {
 			m.add(r.side, r.method, time.Duration(n-r.start), r.stalled(n))
 		}
 		s.mu.Unlock()

@@ -489,8 +489,8 @@ func TestTimelineKeepsLastPhases(t *testing.T) {
 	require.Equal(t, want, timeline(t, tr))
 }
 
-// Concurrent senders and receivers write to the same slots; a reader must
-// never see a slot that mixes two writes.
+// A stream's sender and receiver record messages concurrently with the page
+// reading them.
 func TestTimelineConcurrentMessages(t *testing.T) {
 	tr := rpcz.New(nil)
 	h := tr.StatsHandler()
@@ -501,7 +501,7 @@ func TestTimelineConcurrentMessages(t *testing.T) {
 	check := func() {
 		for _, e := range tr.Snapshot()[0].Timeline {
 			if (e.Kind == rpcz.EventRecv && e.Size != 1) || (e.Kind == rpcz.EventSent && e.Size != 2) {
-				t.Errorf("torn message event: %+v", e)
+				t.Errorf("mixed-up message event: %+v", e)
 			}
 		}
 	}
