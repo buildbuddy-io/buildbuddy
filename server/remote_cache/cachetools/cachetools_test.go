@@ -565,6 +565,10 @@ func (fc *fakeFilecache) Open(ctx context.Context, f *repb.FileNode) (*os.File, 
 	panic("unimplemented")
 }
 
+func (fc *fakeFilecache) PinFile(ctx context.Context, f *repb.FileNode) (string, func(), error) {
+	panic("unimplemented")
+}
+
 func (fc *fakeFilecache) Stat(ctx context.Context, f *repb.FileNode) (os.FileInfo, error) {
 	panic("unimplemented")
 }

@@ -118,6 +118,31 @@ func GetArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient 
 		return ChunkSourceLocalFilecache, nil
 	}
 
+	return fetchRemoteArtifact(ctx, localCache, bsClient, remoteEnabled, d, instanceName, outputPath)
+}
+
+// PinArtifact pins a snapshot artifact in the local filecache without linking
+// it into fallbackPath. On a local cache miss with remote fetching enabled, it
+// downloads the artifact to fallbackPath (and caches it locally) and returns a
+// nil unpin function.
+func PinArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient bspb.ByteStreamClient, remoteEnabled bool, d *repb.Digest, instanceName string, fallbackPath string) (string, func(), ChunkSource, error) {
+	if err := digest.Validate(d, repb.DigestFunction_BLAKE3); err != nil {
+		return "", nil, 0, err
+	}
+
+	node := &repb.FileNode{Digest: d}
+	if path, unpin, err := localCache.PinFile(ctx, node); err == nil {
+		return path, unpin, ChunkSourceLocalFilecache, nil
+	}
+
+	src, err := fetchRemoteArtifact(ctx, localCache, bsClient, remoteEnabled, d, instanceName, fallbackPath)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	return fallbackPath, nil, src, nil
+}
+
+func fetchRemoteArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient bspb.ByteStreamClient, remoteEnabled bool, d *repb.Digest, instanceName string, outputPath string) (ChunkSource, error) {
 	if !*EnableRemoteSnapshotSharing || !remoteEnabled {
 		return 0, status.UnavailableErrorf("snapshot artifact with digest %v not found in local cache", d)
 	}

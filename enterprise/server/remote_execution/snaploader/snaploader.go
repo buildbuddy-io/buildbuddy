@@ -1416,7 +1416,7 @@ func (l *FileCacheLoader) cacheCOW(ctx context.Context, name string, remoteInsta
 				}
 			}
 
-			path := filepath.Join(cow.DataDir(), copy_on_write.ChunkName(c.Offset, dirty))
+			path := c.Path()
 			bytesWritten, err := snaputil.Cache(uploadCtx, l.env.GetFileCache(), l.env.GetByteStreamClient(), shouldCacheRemotely, shouldCacheLocally, chunkDigest, remoteInstanceName, path, name, cacheOpts.GroupID)
 			if err != nil {
 				return status.WrapErrorf(err, "write chunk %d/%d to cache", i, len(chunks))

@@ -1051,6 +1051,11 @@ type FileCache interface {
 	// Open returns a file handle to a file in the cache, if one exists.
 	Open(ctx context.Context, f *repb.FileNode) (*os.File, error)
 
+	// PinFile returns the on-disk path of a cached file and pins it against
+	// deletion until the returned unpin function is called. Callers must only
+	// read from the returned path.
+	PinFile(ctx context.Context, f *repb.FileNode) (path string, unpin func(), err error)
+
 	// Stat returns info about a file in the cache, if one exists. Unlike
 	// the other lookups, it doesn't mark the file as recently used, or count
 	// as a cache request in metrics.

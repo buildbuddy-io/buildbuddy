@@ -1185,6 +1185,8 @@ type Mmap struct {
 	fetched    bool
 	closed     bool
 	lazyDigest *repb.Digest
+	pinnedPath string
+	unpin      func()
 }
 
 // NewLazyMmap returns an mmap that is set up only when the file is read or
@@ -1326,20 +1328,22 @@ func (m *Mmap) pinShared() (data []byte, unpin func(), ok bool, err error) {
 		return nil, nil, false, nil
 	}
 	if !m.fetched {
-		// Fetching into dataDir pins the chunk for this store's lifetime and
-		// acts as a namespace access check before sharing by content hash.
-		if err := m.fetch(m.path()); err != nil {
+		// Pinning in filecache (or fetching to dataDir on a miss) keeps the
+		// chunk available for this store's lifetime and checks namespace access
+		// before sharing by content hash.
+		if err := m.fetch(); err != nil {
 			m.mu.Unlock()
 			return nil, nil, false, err
 		}
 	}
+	path := m.path()
 	hash := m.lazyDigest.GetHash()
 	lru := m.lru
 	m.mu.Unlock()
 
-	data, unpin, err = lru.pinShared(m, hash)
+	data, unpin, err = lru.pinShared(path, filepath.Base(m.dataDir), m.sizeBytes, hash)
 	if err != nil {
-		return nil, nil, false, status.WrapErrorf(err, "create shared mmap for path %s", m.path())
+		return nil, nil, false, status.WrapErrorf(err, "create shared mmap for path %s", path)
 	}
 	return data, unpin, true, nil
 }
@@ -1352,13 +1356,13 @@ func (m *Mmap) initMap() (err error) {
 	if m.data != nil {
 		return nil
 	}
-	path := m.path()
 	if m.lazyDigest != nil {
-		if err := m.fetch(path); err != nil {
+		if err := m.fetch(); err != nil {
 			return err
 		}
 	}
-	data, err := mmapDataFromPath(path, m.sizeBytes, false /*=readOnly*/, filepath.Base(m.dataDir))
+	path := m.path()
+	data, err := mmapDataFromPath(path, m.sizeBytes, m.pinnedPath != "" /*=readOnly*/, filepath.Base(m.dataDir))
 	if err != nil {
 		return status.WrapErrorf(err, "create mmap for path %s", path)
 	}
@@ -1377,7 +1381,7 @@ func (m *Mmap) fetchIfLazyLocked() error {
 		return status.InternalError("store is closed")
 	}
 	if m.lazyDigest != nil {
-		return m.fetch(m.path())
+		return m.fetch()
 	}
 	return nil
 }
@@ -1435,26 +1439,44 @@ func (m *Mmap) copyTo(dst *Mmap, buf []byte, blockSize int64) error {
 }
 
 func (m *Mmap) path() string {
+	if m.pinnedPath != "" {
+		return m.pinnedPath
+	}
 	return filepath.Join(m.dataDir, ChunkName(m.Offset, m.dirty))
+}
+
+// Path returns the on-disk path backing this chunk (either a pinned filecache
+// path or a file inside dataDir).
+func (m *Mmap) Path() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.path()
 }
 
 // Fetch fetches the chunk from cache if applicable.
 func (m *Mmap) Fetch() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.fetch(m.path())
+	return m.fetch()
 }
 
-func (m *Mmap) fetch(path string) error {
+func (m *Mmap) fetch() error {
+	if m.closed {
+		return status.InternalError("store is closed")
+	}
 	if m.fetched {
 		return nil
 	}
 	if m.lazyDigest == nil {
 		return status.InternalError("attempted to fetch chunk with nil digest")
 	}
-	src, err := snaputil.GetArtifact(m.ctx, m.env.GetFileCache(), m.env.GetByteStreamClient(), m.remoteEnabled, m.lazyDigest, m.remoteInstanceName, path)
+	path, unpin, src, err := snaputil.PinArtifact(m.ctx, m.env.GetFileCache(), m.env.GetByteStreamClient(), m.remoteEnabled, m.lazyDigest, m.remoteInstanceName, m.path())
 	if err != nil {
 		return status.WrapErrorf(err, "fetch snapshot chunk for offset %d digest %s", m.Offset, m.lazyDigest.Hash)
+	}
+	if unpin != nil {
+		m.pinnedPath = path
+		m.unpin = unpin
 	}
 	m.source = src
 	m.fetched = true
@@ -1494,6 +1516,9 @@ func (m *Mmap) WriteAt(p []byte, off int64) (n int, err error) {
 	defer m.mu.Unlock()
 	if err := m.initMap(); err != nil {
 		return 0, err
+	}
+	if m.pinnedPath != "" {
+		return 0, status.FailedPreconditionError("cannot write to pinned read-only mmap")
 	}
 	if err := checkBounds("write", int64(len(m.data)), p, off); err != nil {
 		return 0, err
@@ -1569,11 +1594,17 @@ func (m *Mmap) Close() error {
 	m.mu.Lock()
 	alreadyClosed := m.closed
 	m.closed = true
+	unpin := m.unpin
+	m.unpin = nil
 	m.mu.Unlock()
 	if alreadyClosed {
 		return status.FailedPreconditionError("mmap is already closed")
 	}
-	return m.Unmap()
+	err := m.Unmap()
+	if unpin != nil {
+		unpin()
+	}
+	return err
 }
 
 func (m *Mmap) SizeBytes() (int64, error) {
@@ -1823,7 +1854,7 @@ func (ml *MmapLRU) touchShared(s *sharedMmap) {
 	ml.mu.Unlock()
 }
 
-func (ml *MmapLRU) pinShared(m *Mmap, hash string) ([]byte, func(), error) {
+func (ml *MmapLRU) pinShared(path, fileName string, sizeBytes int64, hash string) ([]byte, func(), error) {
 	for {
 		if v, ok := ml.shared.Load(hash); ok {
 			s := v.(*sharedMmap)
@@ -1835,15 +1866,14 @@ func (ml *MmapLRU) pinShared(m *Mmap, hash string) ([]byte, func(), error) {
 			s.mu.RUnlock()
 		}
 
-		fileName := filepath.Base(m.dataDir)
-		data, err := mmapDataFromPath(m.path(), m.sizeBytes, true /*=readOnly*/, fileName)
+		data, err := mmapDataFromPath(path, sizeBytes, true /*=readOnly*/, fileName)
 		if err != nil {
 			return nil, nil, err
 		}
 		s := &sharedMmap{
 			hash:      hash,
 			fileName:  fileName,
-			sizeBytes: m.sizeBytes,
+			sizeBytes: sizeBytes,
 			data:      data,
 		}
 		// Pin before publishing so an immediate eviction cannot unmap s before
