@@ -140,15 +140,19 @@ func BenchmarkCtxInfof(b *testing.B) {
 
 	withRecord := context.WithValue(context.Background(), recordKey{}, newTestRecord(nil))
 	for _, tc := range []struct {
-		name string
-		hook log.CtxLogHook
-		ctx  context.Context
+		name  string
+		hook  log.CtxLogHook
+		ctx   context.Context
+		level zerolog.Level
 	}{
-		{"NoHook", nil, withRecord},
-		{"HookNoRecord", mirrorLog, context.Background()},
-		{"HookWithRecord", mirrorLog, withRecord},
+		{"NoHook", nil, withRecord, zerolog.InfoLevel},
+		{"HookNoRecord", mirrorLog, context.Background(), zerolog.InfoLevel},
+		{"HookWithRecord", mirrorLog, withRecord, zerolog.InfoLevel},
+		{"FilteredNoHook", nil, withRecord, zerolog.WarnLevel},
+		{"FilteredHookWithRecord", mirrorLog, withRecord, zerolog.WarnLevel},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
+			zlog.Logger = zerolog.New(io.Discard).Level(tc.level)
 			log.SetCtxLogHook(tc.hook)
 			b.ReportAllocs()
 			for b.Loop() {
