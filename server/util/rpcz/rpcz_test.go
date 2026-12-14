@@ -377,7 +377,7 @@ func TestLogLinesShownOnRPCPage(t *testing.T) {
 	go func() {
 		done <- s.conn.Invoke(ctx, logMethod, &pspb.PingRequest{}, &pspb.PingResponse{})
 	}()
-	s.waitFor(t, logMethod, func(i []rpcz.Info) bool { return len(i) == 1 && countKind(i[0].Timeline, rpcz.EventLog) == 3 })
+	s.waitFor(t, logMethod, func(i []rpcz.Info) bool { return len(i) == 1 && len(i[0].Logs) == 3 })
 
 	rec := httptest.NewRecorder()
 	s.tracker.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+logMethod, nil))
@@ -389,20 +389,10 @@ func TestLogLinesShownOnRPCPage(t *testing.T) {
 	require.True(t, 0 <= i1 && i1 < i2 && i2 < i3, body)
 	// Added by the handler after the interceptor stored the fields.
 	require.Contains(t, body, "late_field=late-value")
-	require.Regexp(t, `recv +\d+ B`, body)
+	require.Regexp(t, `recv \d+ B`, body)
 
 	s.release()
 	require.NoError(t, <-done)
-}
-
-func countKind(events []rpcz.Event, kind string) int {
-	n := 0
-	for _, e := range events {
-		if e.Kind == kind {
-			n++
-		}
-	}
-	return n
 }
 
 // beginRPC starts an RPC on a stats handler directly, without a server.
@@ -412,27 +402,18 @@ func beginRPC(h stats.Handler) context.Context {
 	return ctx
 }
 
-type timelineEntry struct {
-	offset time.Duration
-	kind   string
-	text   string
-}
-
-func timeline(t *testing.T, tr *rpcz.Tracker) []timelineEntry {
+func onlyInfo(t *testing.T, tr *rpcz.Tracker) rpcz.Info {
 	infos := tr.Snapshot()
 	require.Len(t, infos, 1)
-	var out []timelineEntry
-	for _, e := range infos[0].Timeline {
-		out = append(out, timelineEntry{e.Time.Sub(infos[0].Start), e.Kind, e.Text})
-	}
-	return out
+	return infos[0]
 }
 
-func TestTimelineMergesMessagesPhasesAndLogs(t *testing.T) {
+func TestHistories(t *testing.T) {
 	clock := clockwork.NewFakeClock()
 	tr := rpcz.New(clock)
 	h := tr.StatsHandler()
 	ctx := beginRPC(h)
+	t0 := clock.Now().Round(0) // Strip the monotonic reading so times compare equal.
 	clock.Advance(time.Second)
 	h.HandleRPC(ctx, &stats.InPayload{Length: 10})
 	clock.Advance(time.Second)
@@ -442,76 +423,78 @@ func TestTimelineMergesMessagesPhasesAndLogs(t *testing.T) {
 	clock.Advance(time.Second)
 	h.HandleRPC(ctx, &stats.OutPayload{Length: 20})
 
-	require.Equal(t, []timelineEntry{
-		{1 * time.Second, rpcz.EventRecv, "10 B"},
-		{2 * time.Second, rpcz.EventPhase, "working"},
-		{3 * time.Second, rpcz.EventLog, "info hello"},
-		{4 * time.Second, rpcz.EventSent, "20 B"},
-	}, timeline(t, tr))
+	in := onlyInfo(t, tr)
+	require.Equal(t, []rpcz.Message{
+		{Time: t0.Add(1 * time.Second), Size: 10},
+		{Time: t0.Add(4 * time.Second), Sent: true, Size: 20},
+	}, in.Messages)
+	require.Equal(t, []rpcz.PhaseChange{{Time: t0.Add(2 * time.Second), Phase: "working"}}, in.PhaseChanges)
+	require.EqualValues(t, 1, in.TotalPhaseChanges)
+	require.Equal(t, []rpcz.LogLine{{Time: t0.Add(3 * time.Second), Level: "info", Msg: "hello"}}, in.Logs)
+	require.EqualValues(t, 1, in.TotalLogs)
 }
 
-func TestTimelineKeepsFirstAndLastMessages(t *testing.T) {
+func TestKeepsFirstAndLastMessages(t *testing.T) {
 	clock := clockwork.NewFakeClock()
 	tr := rpcz.New(clock)
 	h := tr.StatsHandler()
 	ctx := beginRPC(h)
+	t0 := clock.Now().Round(0)
 	for i := 1; i <= 23; i++ {
 		clock.Advance(time.Second)
 		h.HandleRPC(ctx, &stats.InPayload{Length: i})
 	}
 
-	want := []timelineEntry{
-		{1 * time.Second, rpcz.EventRecv, "1 B"},
-		{2 * time.Second, rpcz.EventRecv, "2 B"},
-		{8 * time.Second, rpcz.EventDropped, "5 earlier messages dropped"},
+	var want []rpcz.Message
+	for _, i := range []int{1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23} {
+		want = append(want, rpcz.Message{Time: t0.Add(time.Duration(i) * time.Second), Size: i})
 	}
-	for i := 8; i <= 23; i++ {
-		want = append(want, timelineEntry{time.Duration(i) * time.Second, rpcz.EventRecv, fmt.Sprintf("%d B", i)})
-	}
-	require.Equal(t, want, timeline(t, tr))
+	in := onlyInfo(t, tr)
+	require.Equal(t, want, in.Messages)
+	require.EqualValues(t, 23, in.MsgsIn)
+
+	rec := httptest.NewRecorder()
+	tr.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/a.B/C", nil))
+	require.Contains(t, rec.Body.String(), "messages: 23 (5 in between not kept)")
 }
 
-func TestTimelineKeepsLastPhases(t *testing.T) {
+func TestKeepsLastPhaseChanges(t *testing.T) {
 	clock := clockwork.NewFakeClock()
 	tr := rpcz.New(clock)
 	ctx := beginRPC(tr.StatsHandler())
-	phases := make([]string, 20)
-	for i := range phases {
-		phases[i] = fmt.Sprintf("phase %d", i)
+	t0 := clock.Now().Round(0)
+	var want []rpcz.PhaseChange
+	for i := range 20 {
 		clock.Advance(time.Second)
-		rpcz.SetPhase(ctx, phases[i])
+		phase := fmt.Sprintf("phase %d", i)
+		rpcz.SetPhase(ctx, phase)
+		if i >= 4 {
+			want = append(want, rpcz.PhaseChange{Time: t0.Add(time.Duration(i+1) * time.Second), Phase: phase})
+		}
 	}
 
-	want := []timelineEntry{{5 * time.Second, rpcz.EventDropped, "4 earlier phase changes dropped"}}
-	for i := 4; i < 20; i++ {
-		want = append(want, timelineEntry{time.Duration(i+1) * time.Second, rpcz.EventPhase, phases[i]})
-	}
-	require.Equal(t, want, timeline(t, tr))
+	in := onlyInfo(t, tr)
+	require.Equal(t, want, in.PhaseChanges)
+	require.EqualValues(t, 20, in.TotalPhaseChanges)
+	require.Equal(t, "phase 19", in.HandlerPhase)
 }
 
 // A stream's sender and receiver record messages concurrently with the page
 // reading them.
-func TestTimelineConcurrentMessages(t *testing.T) {
+func TestConcurrentMessages(t *testing.T) {
 	tr := rpcz.New(nil)
 	h := tr.StatsHandler()
 	ctx := beginRPC(h)
 	const perWriter = 2000
 	stop := make(chan struct{})
 	var readers sync.WaitGroup
-	check := func() {
-		for _, e := range tr.Snapshot()[0].Timeline {
-			if (e.Kind == rpcz.EventRecv && e.Size != 1) || (e.Kind == rpcz.EventSent && e.Size != 2) {
-				t.Errorf("mixed-up message event: %+v", e)
-			}
-		}
-	}
 	readers.Go(func() {
 		for {
 			select {
 			case <-stop:
 				return
 			default:
-				check()
+				tr.Snapshot()
 			}
 		}
 	})
@@ -530,10 +513,13 @@ func TestTimelineConcurrentMessages(t *testing.T) {
 	writers.Wait()
 	close(stop)
 	readers.Wait()
-	check()
-	in := tr.Snapshot()[0]
+	in := onlyInfo(t, tr)
 	require.EqualValues(t, perWriter, in.MsgsIn)
 	require.EqualValues(t, perWriter, in.MsgsOut)
+	require.Len(t, in.Messages, 18)
+	for _, m := range in.Messages {
+		require.Equal(t, map[bool]int{false: 1, true: 2}[m.Sent], m.Size)
+	}
 }
 
 func TestPage(t *testing.T) {
