@@ -713,13 +713,17 @@ func testGetTree(t *testing.T, withCaching bool) {
 }
 
 // gatedCache blocks reads while a gate is installed, so tests can hold a
-// shadow walk open.
+// shadow walk open. Only reads with a deadline are held: shadow walks have one,
+// and requests from the test client don't.
 type gatedCache struct {
 	interfaces.Cache
 	gate atomic.Pointer[chan struct{}]
 }
 
 func (c *gatedCache) wait(ctx context.Context) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		return ctx.Err()
+	}
 	if g := c.gate.Load(); g != nil {
 		<-*g
 	}
@@ -782,12 +786,27 @@ func (st *shadowTest) waitForShadow(t *testing.T) {
 	}
 }
 
-func (st *shadowTest) expectNoShadow(t *testing.T) {
-	select {
-	case <-st.shadowDone:
-		require.FailNow(t, "unexpected shadow walk")
-	default:
-	}
+// holdShadowWalks blocks local cache reads until the test ends, so a shadow
+// walk that wrongly starts stays in flight.
+func (st *shadowTest) holdShadowWalks(t *testing.T) {
+	gate := make(chan struct{})
+	var closeGate sync.Once
+	t.Cleanup(func() { closeGate.Do(func() { close(gate) }) })
+	st.cache.gate.Store(&gate)
+}
+
+func shadowWalksInFlight() float64 {
+	return testutil.ToFloat64(metrics.ProxyGetTreeShadowWalksInFlight)
+}
+
+// expectNoShadow reads the tree and checks that no shadow walk was started.
+// The gauge is incremented before the request is forwarded, and a started walk
+// is held by the gate, so it would still be counted when ReadTree returns.
+func (st *shadowTest) expectNoShadow(t *testing.T, root *repb.Digest, files []string) {
+	st.holdShadowWalks(t)
+	before := shadowWalksInFlight()
+	require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
+	require.Equal(t, before, shadowWalksInFlight())
 }
 
 func shadowOutcomeCount(outcome string) float64 {
@@ -870,6 +889,13 @@ func TestGetTreeShadow(t *testing.T) {
 			return m.GetHistogram().GetSampleSum()
 		}
 		before := sampleSum()
+		durationCount := func(h *prometheus.HistogramVec) uint64 {
+			m := &dto.Metric{}
+			require.NoError(t, h.WithLabelValues("would_serve").(prometheus.Metric).Write(m))
+			return m.GetHistogram().GetSampleCount()
+		}
+		localBefore := durationCount(metrics.ProxyGetTreeShadowLocalDurationUsec)
+		forwardBefore := durationCount(metrics.ProxyGetTreeShadowForwardDurationUsec)
 
 		stream, err := st.proxyCAS.GetTree(st.ctx, &repb.GetTreeRequest{RootDigest: root, DigestFunction: repb.DigestFunction_SHA256})
 		require.NoError(t, err)
@@ -886,24 +912,20 @@ func TestGetTreeShadow(t *testing.T) {
 
 		require.Greater(t, directories, 0)
 		require.Equal(t, float64(directories), sampleSum()-before)
+		require.Equal(t, localBefore+1, durationCount(metrics.ProxyGetTreeShadowLocalDurationUsec))
+		require.Equal(t, forwardBefore+1, durationCount(metrics.ProxyGetTreeShadowForwardDurationUsec))
 	})
 
 	t.Run("sample rate 0", func(t *testing.T) {
 		st := newShadowTest(t, "shadow", 0, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
-		before := shadowOutcomeTotal()
-		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
-		st.expectNoShadow(t)
-		require.Equal(t, before, shadowOutcomeTotal())
+		st.expectNoShadow(t, root, files)
 	})
 
 	t.Run("mode off", func(t *testing.T) {
 		st := newShadowTest(t, "off", 1, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
-		before := shadowOutcomeTotal()
-		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
-		st.expectNoShadow(t)
-		require.Equal(t, before, shadowOutcomeTotal())
+		st.expectNoShadow(t, root, files)
 	})
 
 	t.Run("shadow walk survives request completion", func(t *testing.T) {
@@ -911,15 +933,15 @@ func TestGetTreeShadow(t *testing.T) {
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		before := shadowOutcomeCount("would_serve")
 
-		// Hold the walk open until the request, and its context, are done.
+		// Deterministic: grpc-go cancels the server stream's context
+		// (http2Server.finishStream calls s.cancel()) before queuing trailers,
+		// so ReadTree returns only after the handler's context is canceled.
 		gate := make(chan struct{})
 		var closeGate sync.Once
 		release := func() { closeGate.Do(func() { close(gate) }) }
 		t.Cleanup(release)
 		st.cache.gate.Store(&gate)
-		ctx, cancel := context.WithCancel(st.ctx)
-		require.ElementsMatch(t, files, cas.ReadTree(ctx, t, st.proxyCAS, "", root))
-		cancel()
+		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
 		release()
 		st.waitForShadow(t)
 
@@ -948,10 +970,14 @@ func TestGetTreeShadow(t *testing.T) {
 	t.Run("encrypted group without proxy encryption support", func(t *testing.T) {
 		st := newShadowTest(t, "shadow", 1, true)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
-		before := shadowOutcomeTotal()
-		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
-		st.expectNoShadow(t)
-		require.Equal(t, before, shadowOutcomeTotal())
+		st.expectNoShadow(t, root, files)
+	})
+
+	t.Run("get tree caching enabled", func(t *testing.T) {
+		flags.Set(t, "cache_proxy.enable_get_tree_caching", true)
+		st := newShadowTest(t, "shadow", 1, false)
+		root, files := makeTree(st.ctx, st.proxyBS, t)
+		st.expectNoShadow(t, root, files)
 	})
 }
 
