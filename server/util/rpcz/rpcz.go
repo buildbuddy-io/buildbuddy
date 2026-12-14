@@ -201,8 +201,7 @@ func (m *msgLog) snapshot(start int64) (in, out int64, msgs []Message) {
 const phaseRingSize = 16
 
 // phaseLog holds the phases a handler set with SetPhase: the current one and
-// the most recent changes. Phases are rare enough that a mutex, uncontended
-// except while the page is read, is simpler than a lock-free ring.
+// the most recent changes.
 type phaseLog struct {
 	mu    sync.Mutex
 	total uint64
