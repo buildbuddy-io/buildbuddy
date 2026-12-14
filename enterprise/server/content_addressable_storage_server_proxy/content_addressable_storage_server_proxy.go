@@ -529,11 +529,19 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 		return s.getTree(req, stream)
 	}
 	ctx := stream.Context()
+	var forwardDone chan<- forwardResult
 	if getTreeMode.Get(ctx) == "shadow" && rand.Float64() < getTreeShadowSampleRate.Get(ctx) &&
 		!s.shouldBypassLocalCacheForEncryption(ctx) {
-		return s.getTreeWithShadow(req, stream)
+		forwardDone = s.startGetTreeShadow(ctx, req)
 	}
-	_, err := s.getTreeWithoutCaching(req, stream)
+	start := time.Now()
+	var bytes int
+	if forwardDone != nil {
+		// Deferred so the shadow goroutine is unblocked even if the forward panics.
+		defer func() { forwardDone <- forwardResult{duration: time.Since(start), bytes: bytes} }()
+	}
+	var err error
+	bytes, err = s.getTreeWithoutCaching(req, stream)
 	return err
 }
 
@@ -555,13 +563,14 @@ type forwardResult struct {
 	bytes    int
 }
 
-// getTreeWithShadow forwards the request as usual while walking the same tree
-// over the local cache in the background, to measure whether the proxy could
-// have served it. The walk's result is never sent to the client.
-func (s *CASServerProxy) getTreeWithShadow(req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer) error {
+// startGetTreeShadow walks the requested tree over the local cache in the
+// background, to measure whether the proxy could have served it, and records
+// metrics once the caller sends the forward's result on the returned channel.
+// The walk's result is never sent to the client.
+func (s *CASServerProxy) startGetTreeShadow(reqCtx context.Context, req *repb.GetTreeRequest) chan<- forwardResult {
 	// The shadow walk must outlive the request, which is canceled when the
 	// forward returns.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(stream.Context()), getTreeShadowWalkTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), getTreeShadowWalkTimeout)
 	forwardDone := make(chan forwardResult, 1)
 	metrics.ProxyGetTreeShadowWalksInFlight.Inc()
 	go func() {
@@ -586,17 +595,7 @@ func (s *CASServerProxy) getTreeWithShadow(req *repb.GetTreeRequest, stream repb
 		metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(outcome).Add(float64(fwd.bytes))
 		metrics.ProxyGetTreeShadowLocalDirectories.WithLabelValues(outcome).Observe(float64(local.directories))
 	}()
-
-	var fwd forwardResult
-	start := time.Now()
-	// Deferred so the shadow goroutine is unblocked even if the forward panics.
-	defer func() {
-		fwd.duration = time.Since(start)
-		forwardDone <- fwd
-	}()
-	var err error
-	fwd.bytes, err = s.getTreeWithoutCaching(req, stream)
-	return err
+	return forwardDone
 }
 
 func getTreeShadowOutcome(ctx context.Context, root *repb.Digest, err error) string {
