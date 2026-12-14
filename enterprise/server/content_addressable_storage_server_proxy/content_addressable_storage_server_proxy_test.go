@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,7 +31,9 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"github.com/jonboulle/clockwork"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -856,6 +860,34 @@ func TestGetTreeShadow(t *testing.T) {
 		})
 	}
 
+	t.Run("all local records the directory count", func(t *testing.T) {
+		st := newShadowTest(t, "shadow", 1, false)
+		root, _ := makeTree(st.ctx, st.proxyBS, t)
+		sampleSum := func() float64 {
+			m := &dto.Metric{}
+			h := metrics.ProxyGetTreeShadowLocalDirectories.WithLabelValues("would_serve").(prometheus.Metric)
+			require.NoError(t, h.Write(m))
+			return m.GetHistogram().GetSampleSum()
+		}
+		before := sampleSum()
+
+		stream, err := st.proxyCAS.GetTree(st.ctx, &repb.GetTreeRequest{RootDigest: root, DigestFunction: repb.DigestFunction_SHA256})
+		require.NoError(t, err)
+		directories := 0
+		for {
+			rsp, err := stream.Recv()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			directories += len(rsp.GetDirectories())
+		}
+		st.waitForShadow(t)
+
+		require.Greater(t, directories, 0)
+		require.Equal(t, float64(directories), sampleSum()-before)
+	})
+
 	t.Run("sample rate 0", func(t *testing.T) {
 		st := newShadowTest(t, "shadow", 0, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
@@ -881,14 +913,46 @@ func TestGetTreeShadow(t *testing.T) {
 
 		// Hold the walk open until the request, and its context, are done.
 		gate := make(chan struct{})
+		var closeGate sync.Once
+		release := func() { closeGate.Do(func() { close(gate) }) }
+		t.Cleanup(release)
 		st.cache.gate.Store(&gate)
 		ctx, cancel := context.WithCancel(st.ctx)
 		require.ElementsMatch(t, files, cas.ReadTree(ctx, t, st.proxyCAS, "", root))
 		cancel()
-		close(gate)
+		release()
 		st.waitForShadow(t)
 
 		require.Equal(t, before+1, shadowOutcomeCount("would_serve"))
+	})
+
+	t.Run("concurrent walks are bounded", func(t *testing.T) {
+		st := newShadowTest(t, "shadow", 1, false)
+		root, files := makeTree(st.ctx, st.proxyBS, t)
+		var closeGate sync.Once
+		gate := make(chan struct{})
+		release := func() { closeGate.Do(func() { close(gate) }) }
+		t.Cleanup(release)
+		st.cache.gate.Store(&gate)
+
+		// Forwards complete while the walks hold their slots.
+		for range maxConcurrentGetTreeShadowWalks {
+			require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
+		}
+		skippedBefore := shadowOutcomeCount("skipped")
+		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
+		require.Equal(t, skippedBefore+1, shadowOutcomeCount("skipped"))
+
+		release()
+		for range maxConcurrentGetTreeShadowWalks {
+			st.waitForShadow(t)
+		}
+		st.expectNoShadow(t)
+
+		// The slots are free again.
+		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
+		st.waitForShadow(t)
+		require.Equal(t, skippedBefore+1, shadowOutcomeCount("skipped"))
 	})
 
 	t.Run("encrypted group without proxy encryption support", func(t *testing.T) {
