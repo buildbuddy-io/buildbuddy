@@ -756,6 +756,7 @@ type shadowTest struct {
 
 func newShadowTest(t *testing.T, enabled bool, encrypted bool) *shadowTest {
 	flags.Set(t, "cache_proxy.shadow_get_tree", enabled)
+	flags.Set(t, "metrics.observed_group_ids", []string{"GR1"})
 	ctx := testContext()
 	conn, _, _ := runRemoteCASS(ctx, testenv.GetTestEnv(t), t)
 	proxyEnv := testenv.GetTestEnv(t)
@@ -809,7 +810,7 @@ func (st *shadowTest) expectNoShadow(t *testing.T, root *repb.Digest, files []st
 }
 
 func shadowOutcomeCount(outcome string) float64 {
-	return testutil.ToFloat64(metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome))
+	return testutil.ToFloat64(metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome, "GR1"))
 }
 
 func shadowOutcomeTotal() float64 {
@@ -868,13 +869,13 @@ func TestGetTreeShadow(t *testing.T) {
 			st := newShadowTest(t, true, false)
 			root, files := tc.setup(t, st)
 			before := shadowOutcomeCount(tc.outcome)
-			bytesBefore := testutil.ToFloat64(metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(tc.outcome))
+			bytesBefore := testutil.ToFloat64(metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(tc.outcome, "GR1"))
 
 			require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
 			st.waitForShadow(t)
 
 			require.Equal(t, before+1, shadowOutcomeCount(tc.outcome))
-			require.Greater(t, testutil.ToFloat64(metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(tc.outcome)), bytesBefore)
+			require.Greater(t, testutil.ToFloat64(metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(tc.outcome, "GR1")), bytesBefore)
 		})
 	}
 

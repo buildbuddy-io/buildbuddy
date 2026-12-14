@@ -22,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
+	"github.com/buildbuddy-io/buildbuddy/server/util/metricsutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
@@ -579,10 +580,15 @@ func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.Ge
 		outcome := getTreeShadowOutcome(ctx, req.GetRootDigest(), err)
 		fwd := <-forwardDone
 
-		metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome).Inc()
+		groupID := ""
+		if user, err := s.authenticator.AuthenticatedUser(ctx); err == nil {
+			groupID = user.GetGroupID()
+		}
+		groupLabel := metricsutil.FilteredGroupIDLabel(groupID)
+		metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome, groupLabel).Inc()
 		metrics.ProxyGetTreeShadowLocalDurationUsec.WithLabelValues(outcome).Observe(float64(localDuration.Microseconds()))
 		metrics.ProxyGetTreeShadowForwardDurationUsec.WithLabelValues(outcome).Observe(float64(fwd.duration.Microseconds()))
-		metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(outcome).Add(float64(fwd.bytes))
+		metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(outcome, groupLabel).Add(float64(fwd.bytes))
 		metrics.ProxyGetTreeShadowLocalDirectories.WithLabelValues(outcome).Observe(float64(local.directories))
 	}()
 	forwardStart := time.Now()

@@ -23,6 +23,7 @@ go_library(
         "//server/util/findmissing",
         "//server/util/log",
         "//server/util/lru",
+        "//server/util/metricsutil",
         "//server/util/proto",
         "//server/util/rpcutil",
         "//server/util/status",

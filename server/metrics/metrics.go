@@ -4892,6 +4892,7 @@ var (
 		Help:      "Number of sampled GetTree requests the Cache Proxy also walked over its local cache without serving, by outcome.",
 	}, []string{
 		GetTreeShadowOutcomeLabel,
+		GroupID,
 	})
 
 	ProxyGetTreeShadowWalksInFlight = promauto.NewGauge(prometheus.GaugeOpts{
@@ -4928,6 +4929,7 @@ var (
 		Help:      "Response bytes of forwarded GetTree requests that were also shadow-walked, by shadow outcome. Serving locally would remove this egress.",
 	}, []string{
 		GetTreeShadowOutcomeLabel,
+		GroupID,
 	})
 
 	ProxyGetTreeShadowLocalDirectories = promauto.NewHistogramVec(prometheus.HistogramOpts{
