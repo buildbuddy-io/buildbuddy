@@ -465,7 +465,7 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		}
 	}
 
-	// Include VFS stats, if VFS is enabled.
+	// Add on-demand downloads to the inputs fetched by the workspace.
 	if vs := cmdResult.VfsStats; vs != nil {
 		md.IoStats.FileDownloadCount += vs.FileDownloadCount
 		md.IoStats.FileDownloadSizeBytes += vs.FileDownloadSizeBytes
@@ -475,9 +475,11 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		metrics.VFSCASFilesAccessedCount.Add(float64(vs.CasFilesAccessedCount))
 		metrics.VFSCASFilesSizeBytes.Add(float64(vs.CasFilesSizeBytes))
 		metrics.VFSCASFilesAccessedBytes.Add(float64(vs.CasFilesAccessedBytes))
-		log.CtxInfof(ctx, "VFS CAS inputs used count %d/%d (%.2f) used size %s/%s (%.2f)",
-			vs.CasFilesAccessedCount, vs.CasFilesCount, float64(vs.CasFilesAccessedCount)/float64(vs.CasFilesCount),
-			units.HumanSize(float64(vs.CasFilesAccessedBytes)), units.HumanSize(float64(vs.CasFilesSizeBytes)), float64(vs.CasFilesAccessedBytes)/float64(vs.CasFilesSizeBytes))
+		if vs.CasFilesCount > 0 && vs.CasFilesSizeBytes > 0 {
+			log.CtxInfof(ctx, "VFS CAS inputs used count %d/%d (%.2f) used size %s/%s (%.2f)",
+				vs.CasFilesAccessedCount, vs.CasFilesCount, float64(vs.CasFilesAccessedCount)/float64(vs.CasFilesCount),
+				units.HumanSize(float64(vs.CasFilesAccessedBytes)), units.HumanSize(float64(vs.CasFilesSizeBytes)), float64(vs.CasFilesAccessedBytes)/float64(vs.CasFilesSizeBytes))
+		}
 	}
 
 	if cmdResult.ExitCode != 0 {
