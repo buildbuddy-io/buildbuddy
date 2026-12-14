@@ -43,7 +43,8 @@ type BlockDevice interface {
 }
 
 // FS represents a handle on a VBD FS. Once mounted, the mounted directory
-// exposes FileName backed by the initial BlockDevice; AddFile adds more devices.
+// exposes FileName backed by the initial BlockDevice (if non-nil); AddFile
+// adds more devices.
 type FS struct {
 	store     BlockDevice
 	root      *Node
@@ -55,7 +56,7 @@ type FS struct {
 	liveFiles atomic.Int64
 }
 
-// New returns a new FS serving the given file.
+// New returns a new FS serving the given file, or an empty FS if store is nil.
 func New(store BlockDevice) (*FS, error) {
 	f := &FS{store: store}
 	f.root = &Node{fs: f}
@@ -66,18 +67,20 @@ func (f *FS) SetFile(file BlockDevice) {
 	f.store = file
 }
 
-// File returns the BlockDevice that the FS serves.
+// File returns the BlockDevice exposed under FileName, or nil if absent.
 func (f *FS) File() BlockDevice {
+	if f.mountPath != "" {
+		return f.GetFile(FileName)
+	}
 	return f.store
 }
 
 // Mount mounts the FS to the given directory path.
 // It exposes the initial BlockDevice as FileName.
-func (f *FS) Mount(ctx context.Context, path string) error {
+func (f *FS) Mount(ctx context.Context, path string) (retErr error) {
 	if f.mountPath != "" {
 		return status.InternalErrorf("vbd is already mounted")
 	}
-	f.mountPath = path
 
 	if err := os.MkdirAll(path, 0755); err != nil {
 		return err
@@ -91,9 +94,28 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 		return status.WrapError(err, "create file lock")
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lockFile.Close()
 		return status.WrapError(err, "acquire file lock")
 	}
-	f.lockFile = lockFile
+
+	var server *fuse.Server
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		if server != nil {
+			if err := server.Unmount(); err != nil {
+				log.CtxErrorf(ctx, "Failed to unmount VBD %s after mount error: %s", path, err)
+			}
+		}
+		if err := os.Remove(lockFile.Name()); err != nil && !os.IsNotExist(err) {
+			log.CtxErrorf(ctx, "Failed to remove vbd lock file: %s", err)
+		}
+		if err := lockFile.Close(); err != nil {
+			log.CtxErrorf(ctx, "Failed to close vbd lock file: %s", err)
+		}
+		f.mountPath, f.lockFile, f.server = "", nil, nil
+	}()
 
 	nodeAttrTimeout := 6 * time.Hour
 	opts := &fusefs.Options{
@@ -110,7 +132,7 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 		MaxWrite:          fuse.MAX_KERNEL_WRITE,
 	}
 	nodeFS := fusefs.NewNodeFS(f.root, opts)
-	server, err := fuse.NewServer(nodeFS, path, &opts.MountOptions)
+	server, err = fuse.NewServer(nodeFS, path, &opts.MountOptions)
 	if err != nil {
 		return status.UnavailableErrorf("could not mount VBD to %q: %s", path, err)
 	}
@@ -120,15 +142,31 @@ func (f *FS) Mount(ctx context.Context, path string) error {
 		return status.UnavailableErrorf("waiting for VBD mount failed: %s", err)
 	}
 
+	f.mountPath = path
+	f.lockFile = lockFile
 	f.server = server
 
-	attr := fusefs.StableAttr{Mode: fuse.S_IFREG}
-	child := &Node{fs: f, file: f.store}
-	f.liveFiles.Add(1)
-	inode := f.root.NewPersistentInode(ctx, child, attr)
-	f.root.AddChild(FileName, inode, false /*=overwrite*/)
+	if f.store != nil {
+		return f.AddFile(ctx, FileName, f.store)
+	}
 
 	return nil
+}
+
+// GetFile returns the BlockDevice exposed under name, or nil if absent.
+func (f *FS) GetFile(name string) BlockDevice {
+	if f.server == nil {
+		return nil
+	}
+	inode := f.root.GetChild(name)
+	if inode == nil {
+		return nil
+	}
+	node, ok := inode.Operations().(*Node)
+	if !ok {
+		return nil
+	}
+	return node.file
 }
 
 // AddFile exposes another block device on this mount.
@@ -197,11 +235,14 @@ func (f *FS) Unmount(ctx context.Context) error {
 	}
 }
 
-// FilePath returns the path to the mounted VBD file.
-// It returns an error if the VBD is not mounted.
+// FilePath returns the path to the mounted VBD file (FileName).
+// It returns an error if the VBD is not mounted or does not expose FileName.
 func (f *FS) FilePath() (string, error) {
-	if f.mountPath == "" {
+	if f.server == nil {
 		return "", status.UnavailableError("VBD is not mounted")
+	}
+	if f.GetFile(FileName) == nil {
+		return "", status.NotFoundErrorf("VBD file %q not found", FileName)
 	}
 	return filepath.Join(f.mountPath, FileName), nil
 }
