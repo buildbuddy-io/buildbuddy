@@ -91,7 +91,6 @@ type Record struct {
 	// For client RPCs, the ID of the server RPC it was made from. 0 for server
 	// RPCs and client RPCs made outside one.
 	parentID uint64
-	// Zero if the RPC has no deadline.
 	deadline time.Time
 	tracker  *Tracker
 	// Atomic because a client's peer is only known after the RPC begins.
@@ -173,14 +172,12 @@ func (m *msgLog) add(offset int64, sent bool, size int) {
 	m.ring[(seq-numFirstMsgs)%msgRingSize] = e
 }
 
-// Message is a message an RPC received or sent.
 type Message struct {
 	Time time.Time
 	Sent bool
 	Size int
 }
 
-// snapshot returns the message counts and the kept messages, oldest first.
 // start is the RPC start in unix nanos.
 func (m *msgLog) snapshot(start int64) (in, out int64, msgs []Message) {
 	m.mu.Lock()
@@ -224,15 +221,12 @@ func (p *phaseLog) set(now int64, phase string) {
 	p.total++
 }
 
-// PhaseChange is a phase set with SetPhase.
 type PhaseChange struct {
 	Time  time.Time
 	Phase string
 }
 
-// snapshot returns the current phase and when it was set, which is
-// PhaseRunning at start if none was, the kept changes, oldest first, and how
-// many changes there were in total.
+// If no phase was set, current is PhaseRunning since start.
 func (p *phaseLog) snapshot(start int64) (current string, since int64, changes []PhaseChange, total uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -297,15 +291,13 @@ func (l *logRing) append(now int64, level zerolog.Level, msg string) {
 	l.slots[seq%logRingSize].Store(&logEntry{seq: seq, time: now, level: level, msg: msg})
 }
 
-// LogLine is a line logged with an RPC's context.
 type LogLine struct {
 	Time  time.Time
 	Level string
 	Msg   string
 }
 
-// lines returns the kept lines, oldest first, and how many were logged in
-// total. Nil-safe.
+// total includes lines no longer kept. Nil-safe.
 func (l *logRing) lines() (lines []LogLine, total uint64) {
 	if l == nil {
 		return nil, 0
@@ -344,7 +336,6 @@ type shard struct {
 	_    [48]byte // Avoid false sharing between shard locks.
 }
 
-// Tracker tracks in-flight RPCs.
 type Tracker struct {
 	// If nil, real time is used and event timestamps from gRPC are reused
 	// instead of reading the clock.
@@ -603,7 +594,6 @@ type Info struct {
 	TotalLogs         uint64
 }
 
-// Snapshot returns all in-flight RPCs.
 func (t *Tracker) Snapshot() []Info {
 	now := t.now()
 	var recs []*Record
@@ -741,7 +731,6 @@ func (t *Tracker) summarize() summaries {
 	return m
 }
 
-// Collect implements prometheus.Collector.
 func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
 	for _, s := range t.summarize().sorted() {
 		// Method names come from clients and can be invalid UTF-8, which

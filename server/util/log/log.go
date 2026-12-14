@@ -447,7 +447,6 @@ const logMetaKey = "log-meta"
 // A nil *Fields is empty.
 type Fields logMeta
 
-// ContextFields returns the fields added to ctx by EnrichContext.
 func ContextFields(ctx context.Context) *Fields {
 	m, _ := ctx.Value(logMetaKey).(*logMeta)
 	return (*Fields)(m)
