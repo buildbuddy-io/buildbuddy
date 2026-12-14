@@ -309,7 +309,7 @@ layer_from_tar(
 image_manifest(
     name = "image_manifest",
     annotations = {
-        "org.opencontainers.image.title": "Enterprise BuildBuddy Server (unconfigured)",
+        "org.opencontainers.image.title": "Enterprise BuildBuddy Server",
         "org.opencontainers.image.description": (
             "Contains the BuildBuddy binary, runfiles, configuration files, " +
             "and symlinks necessary to run the enterprise BuildBuddy server."
