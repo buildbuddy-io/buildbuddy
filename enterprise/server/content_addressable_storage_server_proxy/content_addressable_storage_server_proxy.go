@@ -565,7 +565,6 @@ func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.Ge
 	forwardDone := make(chan forwardResult, 1)
 	metrics.ProxyGetTreeShadowWalksInFlight.Inc()
 	go func() {
-		// Runs last, after the gauge is decremented.
 		defer func() {
 			if s.getTreeShadowDone != nil {
 				s.getTreeShadowDone()
