@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"html/template"
-	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -101,10 +100,11 @@ type Record struct {
 	recvWaitingCount atomic.Int32
 	sendBlockedCount atomic.Int32
 
-	msgs   msgLog
-	phases phaseLog
-	// Allocated on the first mirrored log line; most RPCs never log.
-	logs atomic.Pointer[logRing]
+	msgsIn, msgsOut atomic.Int64
+	msgs            history[Message]
+	// Allocated on first use; most RPCs never set a phase or log.
+	phases atomic.Pointer[history[PhaseChange]]
+	logs   atomic.Pointer[history[LogLine]]
 
 	links listLinks
 }
@@ -117,7 +117,7 @@ type listLinks struct {
 }
 
 // SetPhase records what the RPC is currently doing, such as "waiting for
-// task to be scheduled", and counts as progress. Use a constant: the last 16
+// task to be scheduled", and counts as progress. Use a constant: recent
 // phases are kept for the page, so building one per call costs an allocation
 // and memory; put dynamic detail in a log line. Nil-safe, so it can be called
 // on the result of FromContext.
@@ -125,51 +125,71 @@ func (r *Record) SetPhase(phase string) {
 	if r == nil {
 		return
 	}
-	now := r.tracker.now().UnixNano()
-	r.phases.set(now, phase)
-	r.lastProgress.Store(now)
+	now := r.tracker.now()
+	loadOrNew(&r.phases).push(PhaseChange{now, phase})
+	r.lastProgress.Store(now.UnixNano())
+}
+
+// currentPhase is PhaseRunning since the start if the handler never set one.
+func (r *Record) currentPhase(changes []PhaseChange) (phase string, since time.Time) {
+	if len(changes) == 0 {
+		return PhaseRunning, time.Unix(0, r.start)
+	}
+	last := changes[len(changes)-1]
+	return last.Phase, last.Time
 }
 
 const (
-	numFirstMsgs = 2
-	msgRingSize  = 16
+	historyFirst = 2
+	historyLast  = 16
 )
 
-// msgLog counts an RPC's messages and keeps when the first and the most
-// recent ones were received or sent, and their sizes.
-type msgLog struct {
-	mu      sync.Mutex
-	in, out int64
-	// Inline, so RPCs with few messages, such as all unary ones, never
-	// allocate the ring.
-	first [numFirstMsgs]msgEntry
-	ring  *[msgRingSize]msgEntry
+// history keeps the first and the last items pushed, and how many were pushed
+// in total. Safe for concurrent use.
+type history[T any] struct {
+	mu    sync.Mutex
+	total uint64
+	first [historyFirst]T
+	// Allocated once first is full, so short histories, such as a unary RPC's
+	// two messages, don't allocate it.
+	last *[historyLast]T
 }
 
-type msgEntry struct {
-	offset int64 // nanos since the RPC started
-	size   int32
-	sent   bool
-}
-
-func (m *msgLog) add(offset int64, sent bool, size int) {
-	e := msgEntry{offset, int32(min(size, math.MaxInt32)), sent}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	seq := m.in + m.out
-	if sent {
-		m.out++
+func (h *history[T]) push(v T) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.total < historyFirst {
+		h.first[h.total] = v
 	} else {
-		m.in++
+		if h.last == nil {
+			h.last = new([historyLast]T)
+		}
+		h.last[(h.total-historyFirst)%historyLast] = v
 	}
-	if seq < numFirstMsgs {
-		m.first[seq] = e
-		return
+	h.total++
+}
+
+// snapshot returns the kept items, oldest first; those between the first and
+// the last ones weren't kept. Nil-safe.
+func (h *history[T]) snapshot() (items []T, total uint64) {
+	if h == nil {
+		return nil, 0
 	}
-	if m.ring == nil {
-		m.ring = &[msgRingSize]msgEntry{}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	items = append(items, h.first[:min(h.total, historyFirst)]...)
+	for seq := max(h.total, historyFirst+historyLast) - historyLast; seq < h.total; seq++ {
+		items = append(items, h.last[(seq-historyFirst)%historyLast])
 	}
-	m.ring[(seq-numFirstMsgs)%msgRingSize] = e
+	return items, h.total
+}
+
+func loadOrNew[T any](p *atomic.Pointer[T]) *T {
+	if v := p.Load(); v != nil {
+		return v
+	}
+	p.CompareAndSwap(nil, new(T))
+	return p.Load()
 }
 
 type Message struct {
@@ -178,86 +198,18 @@ type Message struct {
 	Size int
 }
 
-// start is the RPC start in unix nanos.
-func (m *msgLog) snapshot(start int64) (in, out int64, msgs []Message) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	total := m.in + m.out
-	toMessage := func(e msgEntry) Message {
-		return Message{time.Unix(0, start+e.offset), e.sent, int(e.size)}
-	}
-	for _, e := range m.first[:min(total, numFirstMsgs)] {
-		msgs = append(msgs, toMessage(e))
-	}
-	for seq := max(total-msgRingSize, numFirstMsgs); seq < total; seq++ {
-		msgs = append(msgs, toMessage(m.ring[(seq-numFirstMsgs)%msgRingSize]))
-	}
-	return m.in, m.out, msgs
-}
-
-const phaseRingSize = 16
-
-// phaseLog holds the phases a handler set with SetPhase: the current one and
-// the most recent changes.
-type phaseLog struct {
-	mu    sync.Mutex
-	total uint64
-	// Allocated on the first set; most handlers never set a phase.
-	ring *[phaseRingSize]phaseEntry
-}
-
-type phaseEntry struct {
-	time  int64 // unix nanos
-	phase string
-}
-
-func (p *phaseLog) set(now int64, phase string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.ring == nil {
-		p.ring = &[phaseRingSize]phaseEntry{}
-	}
-	p.ring[p.total%phaseRingSize] = phaseEntry{now, phase}
-	p.total++
-}
-
 type PhaseChange struct {
 	Time  time.Time
 	Phase string
 }
 
-// If no phase was set, current is PhaseRunning since start.
-func (p *phaseLog) snapshot(start int64) (current string, since int64, changes []PhaseChange, total uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.total == 0 {
-		return PhaseRunning, start, nil, 0
-	}
-	for seq := p.total - min(p.total, phaseRingSize); seq < p.total; seq++ {
-		e := p.ring[seq%phaseRingSize]
-		changes = append(changes, PhaseChange{time.Unix(0, e.time), e.phase})
-	}
-	last := changes[len(changes)-1]
-	return last.Phase, last.Time.UnixNano(), changes, p.total
+type LogLine struct {
+	Time  time.Time
+	Level string
+	Msg   string
 }
 
-const (
-	logRingSize = 16
-	maxLogBytes = 1 << 10
-)
-
-// logRing keeps the last logRingSize lines logged with an RPC's context.
-type logRing struct {
-	slots [logRingSize]atomic.Pointer[logEntry]
-	total atomic.Uint64
-}
-
-type logEntry struct {
-	seq   uint64
-	time  int64 // unix nanos
-	level zerolog.Level
-	msg   string
-}
+const maxLogBytes = 1 << 10
 
 // MirrorLogs makes log.Ctx* lines logged with the context of a tracked RPC
 // show up on that RPC's page.
@@ -272,47 +224,13 @@ func mirrorLog(ctx context.Context, level zerolog.Level, msg string) {
 	}
 	// Handlers may add fields after the interceptor stored them.
 	r.fields.Store(log.ContextFields(ctx))
-	ring := r.logs.Load()
-	if ring == nil {
-		r.logs.CompareAndSwap(nil, &logRing{})
-		ring = r.logs.Load()
-	}
-	ring.append(r.tracker.now().UnixNano(), level, msg)
-}
-
-func (l *logRing) append(now int64, level zerolog.Level, msg string) {
 	if len(msg) > maxLogBytes {
 		msg = msg[:maxLogBytes] + "..."
 	} else {
 		// Don't pin the backing array of a larger string.
 		msg = strings.Clone(msg)
 	}
-	seq := l.total.Add(1) - 1
-	l.slots[seq%logRingSize].Store(&logEntry{seq: seq, time: now, level: level, msg: msg})
-}
-
-type LogLine struct {
-	Time  time.Time
-	Level string
-	Msg   string
-}
-
-// total includes lines no longer kept. Nil-safe.
-func (l *logRing) lines() (lines []LogLine, total uint64) {
-	if l == nil {
-		return nil, 0
-	}
-	total = l.total.Load()
-	for seq := total - min(total, logRingSize); seq < total; seq++ {
-		// A concurrent append may not have stored its entry yet, or a newer
-		// one may have replaced the slot.
-		e := l.slots[seq%logRingSize].Load()
-		if e == nil || e.seq != seq {
-			continue
-		}
-		lines = append(lines, LogLine{time.Unix(0, e.time), e.level.String(), e.msg})
-	}
-	return lines, total
+	loadOrNew(&r.logs).push(LogLine{r.tracker.now(), level.String(), msg})
 }
 
 // FromContext returns the tracked RPC of ctx, or nil. Hot paths that set
@@ -450,11 +368,13 @@ func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 	case *stats.InPayload:
 		now := h.t.at(ev.RecvTime)
 		r.lastProgress.Store(now)
-		r.msgs.add(now-r.start, false, ev.Length)
+		r.msgsIn.Add(1)
+		r.msgs.push(Message{time.Unix(0, now), false, ev.Length})
 	case *stats.OutPayload:
 		now := h.t.at(ev.SentTime)
 		r.lastProgress.Store(now)
-		r.msgs.add(now-r.start, true, ev.Length)
+		r.msgsOut.Add(1)
+		r.msgs.push(Message{time.Unix(0, now), true, ev.Length})
 	case *stats.End:
 		// With request forwarding, clients can send any method name; the
 		// backend rejects made-up ones as Unimplemented.
@@ -583,11 +503,11 @@ type Info struct {
 	MsgsIn     int64
 	MsgsOut    int64
 	Fields     *log.Fields
-	// The first and the most recent messages, oldest first; those in between
-	// weren't kept.
-	Messages []Message
-	// The most recent phase changes and log lines, oldest first, and how many
-	// there were in total.
+	// The first and the most recent messages, phase changes and log lines,
+	// oldest first, and how many there were in total; those in between weren't
+	// kept.
+	Messages          []Message
+	TotalMessages     uint64
 	PhaseChanges      []PhaseChange
 	TotalPhaseChanges uint64
 	Logs              []LogLine
@@ -614,8 +534,8 @@ func (t *Tracker) Snapshot() []Info {
 
 func (r *Record) info(now time.Time) Info {
 	n := now.UnixNano()
-	phase, since, phaseChanges, totalPhaseChanges := r.phases.snapshot(r.start)
-	msgsIn, msgsOut, msgs := r.msgs.snapshot(r.start)
+	phaseChanges, totalPhaseChanges := r.phases.Load().snapshot()
+	phase, since := r.currentPhase(phaseChanges)
 	in := Info{
 		ID:           r.id,
 		Method:       r.method,
@@ -625,18 +545,18 @@ func (r *Record) info(now time.Time) Info {
 		Stalled:      r.stalled(n),
 		Phase:        phase,
 		HandlerPhase: phase,
-		PhaseAge:     time.Duration(n - since),
+		PhaseAge:     now.Sub(since),
 		Deadline:     r.deadline,
-		MsgsIn:       msgsIn,
-		MsgsOut:      msgsOut,
+		MsgsIn:       r.msgsIn.Load(),
+		MsgsOut:      r.msgsOut.Load(),
 		ParentID:     r.parentID,
 		Fields:       r.fields.Load(),
-		Messages:     msgs,
 
 		PhaseChanges:      phaseChanges,
 		TotalPhaseChanges: totalPhaseChanges,
 	}
-	in.Logs, in.TotalLogs = r.logs.Load().lines()
+	in.Messages, in.TotalMessages = r.msgs.snapshot()
+	in.Logs, in.TotalLogs = r.logs.Load().snapshot()
 	if r.sendBlockedCount.Load() > 0 {
 		in.Phase = PhaseSending
 	} else if r.recvWaitingCount.Load() > 0 {
@@ -768,13 +688,17 @@ var pageTemplate = template.Must(template.New("rpcz").Funcs(template.FuncMap{
 		f.Range(func(k, v string) { parts = append(parts, k+"="+v) })
 		return parts
 	},
-	"ts":          func(t time.Time) string { return t.Format("15:04:05.000") },
-	"tsus":        func(t time.Time) string { return t.Format("15:04:05.000000") },
-	"since":       func(start, t time.Time) string { return fmt.Sprintf("+%.6fs", t.Sub(start).Seconds()) },
-	"msgsTotal":   func(in Info) int64 { return in.MsgsIn + in.MsgsOut },
-	"msgsNotKept": func(in Info) int64 { return in.MsgsIn + in.MsgsOut - int64(len(in.Messages)) },
-	"notKept":     func(total uint64, kept int) uint64 { return total - uint64(kept) },
-	"dur":         func(d time.Duration) string { return fmt.Sprintf("%.3fs", d.Seconds()) },
+	"ts":    func(t time.Time) string { return t.Format("15:04:05.000") },
+	"tsus":  func(t time.Time) string { return t.Format("15:04:05.000000") },
+	"since": func(start, t time.Time) string { return fmt.Sprintf("+%.6fs", t.Sub(start).Seconds()) },
+	// The line before the kept items after the first two, if any weren't kept.
+	"gap": func(i, kept int, total uint64) string {
+		if i != historyFirst || total == uint64(kept) {
+			return ""
+		}
+		return fmt.Sprintf("  ... %d not kept\n", total-uint64(kept))
+	},
+	"dur": func(d time.Duration) string { return fmt.Sprintf("%.3fs", d.Seconds()) },
 }).Parse(`{{define "help"}}<span class="help">?<span class="tip">{{.}}</span></span>{{end}}<!DOCTYPE html>
 <html><head><title>rpcz</title>
 <style>
@@ -826,7 +750,7 @@ function toggleHistory(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r
 <p><a href="/debug/pprof/goroutine?debug=2">goroutine dump</a>{{if .HandlerName}}; search it for {{.HandlerName}}{{end}}</p>
 {{if .Method}}
 <table>
-<thead onclick="sortBy(event)"><tr><th class="nosort">{{template "help" "Click an arrow to show the RPC's history: the first 2 and last 16 messages received and sent, the last 16 phases set with rpcz.SetPhase, and the last 16 lines logged with this RPC's context, each cut to 1 KiB."}}</th>
+<thead onclick="sortBy(event)"><tr><th class="nosort">{{template "help" "Click an arrow to show the RPC's history: messages received and sent, phases set with rpcz.SetPhase, and lines logged with the RPC's context (each cut to 1 KiB). Each keeps its first 2 and last 16 entries."}}</th>
 <th>started</th>
 <th class="n">age{{template "help" "Time since the RPC started."}}</th>
 {{if eq .Side "client"}}<th class="n">stalled{{template "help" "Time since the RPC last made progress: started, or sent or received a message."}}</th>
@@ -843,15 +767,14 @@ function toggleHistory(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r
 <tbody>
 {{range $in := .Infos}}<tr id="rpc-{{.ID}}"><td>{{if or .Messages .PhaseChanges .Logs}}<a href="#" class="tl" title="history" onclick="return toggleHistory(this)">&#9656;</a>{{end}}</td><td>{{ts .Start}}</td><td class="n">{{dur .Age}}</td><td class="n">{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} ({{.HandlerPhase}}){{end}}</td><td class="n">{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td class="n">{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td class="n">{{.MsgsIn}}</td><td class="n">{{.MsgsOut}}</td><td class="wrap">{{range fields .Fields}}<span class="f">{{.}}</span> {{end}}</td><td>{{range index $.Children .ID}}<a href="?side=client&amp;method={{.Method}}#rpc-{{.ID}}">{{.Method}}</a> -&gt; {{.Peer}} (age {{dur .Age}}, stalled {{dur .Stalled}})<br>{{end}}</td></tr>
 {{if or .Messages .PhaseChanges .Logs}}<tr class="logs" hidden><td></td><td colspan="11"><pre>
-{{- if .Messages}}{{$notKept := msgsNotKept $in}}messages: {{msgsTotal $in}}{{if $notKept}} ({{$notKept}} in between not kept){{end}}
-{{range $i, $m := .Messages}}{{if and (eq $i 2) $notKept}}  ...
-{{end}}  {{tsus .Time}} {{since $in.Start .Time}} {{if .Sent}}sent{{else}}recv{{end}} {{.Size}} B
+{{- if .Messages}}messages: {{.TotalMessages}}
+{{range $i, $m := .Messages}}{{gap $i (len $in.Messages) $in.TotalMessages}}  {{tsus .Time}} {{since $in.Start .Time}} {{if .Sent}}sent{{else}}recv{{end}} {{.Size}} B
 {{end}}{{end}}
-{{- if .PhaseChanges}}phase changes: {{.TotalPhaseChanges}}{{with notKept .TotalPhaseChanges (len .PhaseChanges)}} (last {{len $in.PhaseChanges}} shown){{end}}
-{{range .PhaseChanges}}  {{tsus .Time}} {{since $in.Start .Time}} {{.Phase}}
+{{- if .PhaseChanges}}phase changes: {{.TotalPhaseChanges}}
+{{range $i, $p := .PhaseChanges}}{{gap $i (len $in.PhaseChanges) $in.TotalPhaseChanges}}  {{tsus .Time}} {{since $in.Start .Time}} {{.Phase}}
 {{end}}{{end}}
-{{- if .Logs}}log lines: {{.TotalLogs}}{{with notKept .TotalLogs (len .Logs)}} (last {{len $in.Logs}} shown){{end}}
-{{range .Logs}}  {{tsus .Time}} {{since $in.Start .Time}} {{.Level}} {{.Msg}}
+{{- if .Logs}}log lines: {{.TotalLogs}}
+{{range $i, $l := .Logs}}{{gap $i (len $in.Logs) $in.TotalLogs}}  {{tsus .Time}} {{since $in.Start .Time}} {{.Level}} {{.Msg}}
 {{end}}{{end}}</pre></td></tr>{{end}}
 {{end}}</tbody></table>
 {{else}}

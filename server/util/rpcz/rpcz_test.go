@@ -402,10 +402,22 @@ func beginRPC(h stats.Handler) context.Context {
 	return ctx
 }
 
+// onlyInfo returns the only tracked RPC, with history times stripped of their
+// monotonic clock reading so they compare equal to expected times.
 func onlyInfo(t *testing.T, tr *rpcz.Tracker) rpcz.Info {
 	infos := tr.Snapshot()
 	require.Len(t, infos, 1)
-	return infos[0]
+	in := infos[0]
+	for i := range in.Messages {
+		in.Messages[i].Time = in.Messages[i].Time.Round(0)
+	}
+	for i := range in.PhaseChanges {
+		in.PhaseChanges[i].Time = in.PhaseChanges[i].Time.Round(0)
+	}
+	for i := range in.Logs {
+		in.Logs[i].Time = in.Logs[i].Time.Round(0)
+	}
+	return in
 }
 
 func TestHistories(t *testing.T) {
@@ -413,7 +425,7 @@ func TestHistories(t *testing.T) {
 	tr := rpcz.New(clock)
 	h := tr.StatsHandler()
 	ctx := beginRPC(h)
-	t0 := clock.Now().Round(0) // Strip the monotonic reading so times compare equal.
+	t0 := clock.Now().Round(0)
 	clock.Advance(time.Second)
 	h.HandleRPC(ctx, &stats.InPayload{Length: 10})
 	clock.Advance(time.Second)
@@ -452,13 +464,15 @@ func TestKeepsFirstAndLastMessages(t *testing.T) {
 	in := onlyInfo(t, tr)
 	require.Equal(t, want, in.Messages)
 	require.EqualValues(t, 23, in.MsgsIn)
+	require.EqualValues(t, 23, in.TotalMessages)
 
 	rec := httptest.NewRecorder()
 	tr.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/a.B/C", nil))
-	require.Contains(t, rec.Body.String(), "messages: 23 (5 in between not kept)")
+	require.Contains(t, rec.Body.String(), "messages: 23\n")
+	require.Contains(t, rec.Body.String(), "  ... 5 not kept\n")
 }
 
-func TestKeepsLastPhaseChanges(t *testing.T) {
+func TestKeepsFirstAndLastPhaseChanges(t *testing.T) {
 	clock := clockwork.NewFakeClock()
 	tr := rpcz.New(clock)
 	ctx := beginRPC(tr.StatsHandler())
@@ -468,7 +482,7 @@ func TestKeepsLastPhaseChanges(t *testing.T) {
 		clock.Advance(time.Second)
 		phase := fmt.Sprintf("phase %d", i)
 		rpcz.SetPhase(ctx, phase)
-		if i >= 4 {
+		if i < 2 || i >= 4 {
 			want = append(want, rpcz.PhaseChange{Time: t0.Add(time.Duration(i+1) * time.Second), Phase: phase})
 		}
 	}

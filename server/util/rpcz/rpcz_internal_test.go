@@ -57,22 +57,25 @@ func TestSeenIsCapped(t *testing.T) {
 	require.Equal(t, 1, tr.summarize()[methodKey{SideServer, "/a.B/Late"}].Active)
 }
 
-func TestLogRingOverflow(t *testing.T) {
-	clock := clockwork.NewFakeClock()
-	r := newTestRecord(clock)
-	t0 := clock.Now()
-	for i := 1; i <= 20; i++ {
-		appendLog(r, zerolog.InfoLevel, fmt.Sprintf("line %d", i))
-		clock.Advance(time.Second)
+func TestHistoryKeepsFirstAndLast(t *testing.T) {
+	var h history[int]
+	for i := range 3 {
+		h.push(i)
 	}
-	lines, total := r.logs.Load().lines()
-	require.EqualValues(t, 20, total)
-	require.Len(t, lines, 16)
-	for i, l := range lines {
-		require.Equal(t, "info", l.Level)
-		require.Equal(t, fmt.Sprintf("line %d", i+5), l.Msg)
+	items, total := h.snapshot()
+	require.Equal(t, []int{0, 1, 2}, items)
+	require.EqualValues(t, 3, total)
+
+	for i := 3; i < 40; i++ {
+		h.push(i)
 	}
-	require.True(t, t0.Add(4*time.Second).Equal(lines[0].Time))
+	items, total = h.snapshot()
+	want := []int{0, 1}
+	for i := 24; i < 40; i++ {
+		want = append(want, i)
+	}
+	require.Equal(t, want, items)
+	require.EqualValues(t, 40, total)
 }
 
 // The mirror hook is installed by TestMain.
@@ -97,15 +100,14 @@ func TestMirrorIgnoresFilteredLevelsAndMissingRecord(t *testing.T) {
 func TestLogLineTruncated(t *testing.T) {
 	r := newTestRecord(nil)
 	appendLog(r, zerolog.InfoLevel, strings.Repeat("x", 5000))
-	lines, _ := r.logs.Load().lines()
+	lines, _ := r.logs.Load().snapshot()
 	require.Len(t, lines, 1)
 	require.Equal(t, strings.Repeat("x", maxLogBytes)+"...", lines[0].Msg)
 }
 
-func TestLogRingConcurrent(t *testing.T) {
-	r := newTestRecord(nil)
+func TestHistoryConcurrent(t *testing.T) {
+	var h history[int]
 	const writers, perWriter = 8, 500
-	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	readerDone := make(chan struct{})
 	go func() {
@@ -115,23 +117,23 @@ func TestLogRingConcurrent(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				r.info(time.Now())
+				h.snapshot()
 			}
 		}
 	}()
+	var wg sync.WaitGroup
 	for range writers {
 		wg.Go(func() {
 			for i := range perWriter {
-				appendLog(r, zerolog.InfoLevel, fmt.Sprint(i))
+				h.push(i)
 			}
 		})
 	}
 	wg.Wait()
 	close(stop)
 	<-readerDone
-	require.EqualValues(t, writers*perWriter, r.logs.Load().total.Load())
-	lines, total := r.logs.Load().lines()
-	require.Len(t, lines, logRingSize)
+	items, total := h.snapshot()
+	require.Len(t, items, historyFirst+historyLast)
 	require.EqualValues(t, writers*perWriter, total)
 }
 
