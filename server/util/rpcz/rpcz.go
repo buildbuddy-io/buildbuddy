@@ -816,6 +816,8 @@ td.wrap{white-space:normal;min-width:20em}
 .f{white-space:nowrap;margin-right:1em}
 .idle td{color:#aaa}
 tr.logs td{background:#fafafa}
+a.tl{text-decoration:none;font-size:14px}
+th.nosort{cursor:default}
 pre{margin:2px 0;white-space:pre-wrap;word-break:break-all}
 .help{display:inline-block;position:relative;width:13px;height:13px;margin-left:4px;border:1px solid #999;border-radius:50%;color:#777;font:10px/13px system-ui,sans-serif;text-align:center;cursor:help;vertical-align:1px}
 .tip{display:none;position:absolute;top:18px;left:-10px;z-index:1;width:26em;padding:8px 10px;border-radius:4px;background:#333;color:#fff;font:12px/1.45 system-ui,sans-serif;text-align:left;white-space:pre-line}
@@ -827,7 +829,7 @@ th.r .tip{left:auto;right:-10px}
 // cells sort last.
 function sortBy(ev){
   const th=ev.target.closest("th");
-  if(!th||ev.target.closest(".help"))return;
+  if(!th||th.classList.contains("nosort")||ev.target.closest(".help"))return;
   const b=th.closest("table").tBodies[0],i=th.cellIndex,num=th.classList.contains("n");
   const dir=th.dataset.dir==="asc"?"desc":"asc";
   for(const h of th.parentNode.cells)delete h.dataset.dir;
@@ -843,14 +845,15 @@ function sortBy(ev){
   });
   for(const g of groups)b.append(...g);
 }
-function toggleLogs(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r.hidden;a.textContent=r.hidden?"show "+a.dataset.n:"hide";return false}
+function toggleTimeline(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r.hidden;a.textContent=r.hidden?"\u25B8":"\u25BE";return false}
 </script></head>
 <body>
 <h2><a href="?">rpcz</a>{{if .Method}}: {{.Side}} {{.Method}}{{end}}</h2>
 <p><a href="/debug/pprof/goroutine?debug=2">goroutine dump</a>{{if .HandlerName}}; search it for {{.HandlerName}}{{end}}</p>
 {{if .Method}}
 <table>
-<thead onclick="sortBy(event)"><tr><th>started</th>
+<thead onclick="sortBy(event)"><tr><th class="nosort">{{template "help" "Click an arrow to show the RPC's timeline: messages received and sent (the first 2 and last 16), the last 16 phases set with rpcz.SetPhase, and the last 16 lines logged with this RPC's context (each cut to 1 KiB), merged by time."}}</th>
+<th>started</th>
 <th class="n">age{{template "help" "Time since the RPC started."}}</th>
 {{if eq .Side "client"}}<th class="n">stalled{{template "help" "Time since the RPC last made progress: started, or sent or received a message."}}</th>
 <th>phase{{template "help" "Always running for client RPCs: the call is in flight."}}</th>
@@ -862,10 +865,9 @@ function toggleLogs(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r.hi
 <th class="n">msgs in</th>
 <th class="n">msgs out</th>
 <th class="r">fields{{template "help" "Log fields on the RPC's context, such as invocation and request IDs."}}</th>
-<th class="r">in-flight client RPCs{{template "help" "Outgoing gRPC calls this RPC made that are still in flight."}}</th>
-<th class="r">timeline{{template "help" "Messages received and sent (the first 2 and last 16), the last 16 phases set with rpcz.SetPhase, and the last 16 lines logged with this RPC's context (each cut to 1 KiB), merged by time."}}</th></tr></thead>
+<th class="r">in-flight client RPCs{{template "help" "Outgoing gRPC calls this RPC made that are still in flight."}}</th></tr></thead>
 <tbody>
-{{range $in := .Infos}}<tr id="rpc-{{.ID}}"><td>{{ts .Start}}</td><td class="n">{{dur .Age}}</td><td class="n">{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} ({{.HandlerPhase}}){{end}}</td><td class="n">{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td class="n">{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td class="n">{{.MsgsIn}}</td><td class="n">{{.MsgsOut}}</td><td class="wrap">{{range fields .Fields}}<span class="f">{{.}}</span> {{end}}</td><td>{{range index $.Children .ID}}<a href="?side=client&amp;method={{.Method}}#rpc-{{.ID}}">{{.Method}}</a> -&gt; {{.Peer}} (age {{dur .Age}}, stalled {{dur .Stalled}})<br>{{end}}</td><td>{{if .Timeline}}<a href="#" data-n="{{len .Timeline}}" onclick="return toggleLogs(this)">show {{len .Timeline}}</a>{{end}}</td></tr>
+{{range $in := .Infos}}<tr id="rpc-{{.ID}}"><td>{{if .Timeline}}<a href="#" class="tl" title="timeline" onclick="return toggleTimeline(this)">&#9656;</a>{{end}}</td><td>{{ts .Start}}</td><td class="n">{{dur .Age}}</td><td class="n">{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} ({{.HandlerPhase}}){{end}}</td><td class="n">{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td class="n">{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td class="n">{{.MsgsIn}}</td><td class="n">{{.MsgsOut}}</td><td class="wrap">{{range fields .Fields}}<span class="f">{{.}}</span> {{end}}</td><td>{{range index $.Children .ID}}<a href="?side=client&amp;method={{.Method}}#rpc-{{.ID}}">{{.Method}}</a> -&gt; {{.Peer}} (age {{dur .Age}}, stalled {{dur .Stalled}})<br>{{end}}</td></tr>
 {{if .Timeline}}<tr class="logs" hidden><td></td><td colspan="11"><pre>{{range .Timeline}}{{tsus .Time}} {{since $in.Start .Time}} {{printf "%-7s" .Kind}} {{.Text}}
 {{end}}</pre></td></tr>{{end}}
 {{end}}</tbody></table>
