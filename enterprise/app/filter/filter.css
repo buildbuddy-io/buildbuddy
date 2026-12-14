@@ -146,7 +146,7 @@
 }
 
 .global-filter .filter-menu-button {
-  max-width: 400px;
+  max-width: 1000px;
   flex-shrink: 1;
 }
 
@@ -156,7 +156,7 @@
 }
 
 .global-filter .advanced-badge {
-  max-width: 100px;
+  max-width: 500px;
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 14px;
