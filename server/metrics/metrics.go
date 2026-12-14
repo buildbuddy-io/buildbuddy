@@ -4932,16 +4932,6 @@ var (
 		GroupID,
 	})
 
-	ProxyGetTreeShadowLocalDirectories = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: bbNamespace,
-		Subsystem: "proxy",
-		Name:      "get_tree_shadow_local_directories",
-		Buckets:   exponentialBucketRange(1, 100_000, 1.5),
-		Help:      "Number of directories returned by the local GetTree shadow walk. With send_cached_subtree_digests (which executors set), cached subtrees are returned as subtree digests and are not counted.",
-	}, []string{
-		GetTreeShadowOutcomeLabel,
-	})
-
 	FindMissingBlobsCacheLookups = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: bbNamespace,
 		Subsystem: "proxy",

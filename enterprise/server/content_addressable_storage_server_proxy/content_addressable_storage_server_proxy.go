@@ -539,14 +539,12 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 
 type discardingGetTreeStream struct {
 	grpc.ServerStream
-	ctx         context.Context
-	directories int
+	ctx context.Context
 }
 
 func (d *discardingGetTreeStream) Context() context.Context { return d.ctx }
 
-func (d *discardingGetTreeStream) Send(rsp *repb.GetTreeResponse) error {
-	d.directories += len(rsp.GetDirectories())
+func (d *discardingGetTreeStream) Send(*repb.GetTreeResponse) error {
 	return nil
 }
 
@@ -588,7 +586,6 @@ func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.Ge
 		metrics.ProxyGetTreeShadowLocalDurationUsec.WithLabelValues(outcome).Observe(float64(localDuration.Microseconds()))
 		metrics.ProxyGetTreeShadowForwardDurationUsec.WithLabelValues(outcome).Observe(float64(fwd.duration.Microseconds()))
 		metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(outcome, groupLabel).Add(float64(fwd.bytes))
-		metrics.ProxyGetTreeShadowLocalDirectories.WithLabelValues(outcome).Observe(float64(local.directories))
 	}()
 	forwardStart := time.Now()
 	return func(forwardedBytes int) {
