@@ -227,6 +227,7 @@ var (
 	bazelCommand      = flag.String("bazel_command", "", "Bazel command to use.")
 	bazelStartupFlags = flag.String("bazel_startup_flags", "", "Startup flags to pass to bazel. The value can include spaces and will be properly tokenized.")
 	extraBazelArgs    = flag.String("extra_bazel_args", "", "Extra flags to pass to the bazel command. The value can include spaces and will be properly tokenized.")
+	appendOnlyOutput  = flag.Bool("append_only_output", false, "If true, tells the server that the runner's logs are append-only: lines that are complete are never rewritten. The server then shows each log line as soon as it ends, instead of holding back recent lines in case they are redrawn.")
 	debug             = flag.Bool("debug", false, "Print additional debug information in the action logs.")
 
 	ptyRows = flag.Int("pty_rows", 20, "Terminal height, in rows")
@@ -423,7 +424,7 @@ func parseBazelArgs(cmd string) (*parsedBazelArgs, error) {
 	return parsedArgs, nil
 }
 
-func (r *buildEventReporter) Start(startTime time.Time) error {
+func (r *buildEventReporter) Start(startTime time.Time, runID string) error {
 	if !r.startTime.IsZero() {
 		// Already started.
 		return nil
@@ -500,6 +501,12 @@ func (r *buildEventReporter) Start(startTime time.Time) error {
 		return err
 	}
 
+	// Publish build metadata before any logs, because the server needs to read
+	// APPEND_ONLY_OUTPUT metadata to initialize the log writer screen size before it starts writing any logs.
+	if err := r.bep.Publish(r.buildMetadataEvent(runID)); err != nil {
+		return err
+	}
+
 	r.log.writeListener = func(s string) {
 		r.emitBuildEventsForBazelCommands(s)
 		// Flush whenever the log buffer fills past a certain threshold.
@@ -511,6 +518,35 @@ func (r *buildEventReporter) Start(startTime time.Time) error {
 	stopFlushingProgress := r.startBackgroundProgressFlush()
 	r.cancelBackgroundFlush = stopFlushingProgress
 	return nil
+}
+
+func (r *buildEventReporter) buildMetadataEvent(runID string) *bespb.BuildEvent {
+	buildMetadata := &bespb.BuildMetadata{
+		Metadata: map[string]string{},
+	}
+	if r.isWorkflow {
+		buildMetadata.Metadata["ROLE"] = "CI_RUNNER"
+	} else {
+		buildMetadata.Metadata["ROLE"] = "HOSTED_BAZEL"
+	}
+	if *prNumber != 0 {
+		buildMetadata.Metadata["PULL_REQUEST_NUMBER"] = fmt.Sprintf("%d", *prNumber)
+	}
+	if isPushedRefInFork() {
+		buildMetadata.Metadata["FORK_REPO_URL"] = *pushedRepoURL
+	}
+	buildMetadata.Metadata["REPO_URL"] = baseRepoURL()
+	if *visibility != "" {
+		buildMetadata.Metadata["VISIBILITY"] = *visibility
+	}
+	buildMetadata.Metadata["RUN_ID"] = runID
+	if *appendOnlyOutput {
+		buildMetadata.Metadata["APPEND_ONLY_OUTPUT"] = "true"
+	}
+	return &bespb.BuildEvent{
+		Id:      &bespb.BuildEventId{Id: &bespb.BuildEventId_BuildMetadata{BuildMetadata: &bespb.BuildEventId_BuildMetadataId{}}},
+		Payload: &bespb.BuildEvent_BuildMetadata{BuildMetadata: buildMetadata},
+	}
 }
 
 func (r *buildEventReporter) PublishFinishedEvent(exitCode int, exitCodeName string) {
@@ -875,7 +911,7 @@ func run() error {
 		return nil
 	}
 
-	if err := buildEventReporter.Start(ws.startTime); err != nil {
+	if err := buildEventReporter.Start(ws.startTime, ws.runID); err != nil {
 		return status.WrapError(err, "could not publish started event")
 	}
 	result, err := ws.RunAction(ctx, buildEventReporter)
@@ -1079,33 +1115,6 @@ func (ar *actionRunner) Run(ctx context.Context, ws *workspace) error {
 		if err := ar.reporter.Publish(wfcEvent); err != nil {
 			return nil
 		}
-	}
-
-	buildMetadata := &bespb.BuildMetadata{
-		Metadata: map[string]string{},
-	}
-	if ar.isWorkflow {
-		buildMetadata.Metadata["ROLE"] = "CI_RUNNER"
-	} else {
-		buildMetadata.Metadata["ROLE"] = "HOSTED_BAZEL"
-	}
-	if *prNumber != 0 {
-		buildMetadata.Metadata["PULL_REQUEST_NUMBER"] = fmt.Sprintf("%d", *prNumber)
-	}
-	if isPushedRefInFork() {
-		buildMetadata.Metadata["FORK_REPO_URL"] = *pushedRepoURL
-	}
-	buildMetadata.Metadata["REPO_URL"] = baseRepoURL()
-	if *visibility != "" {
-		buildMetadata.Metadata["VISIBILITY"] = *visibility
-	}
-	buildMetadata.Metadata["RUN_ID"] = ws.runID
-	buildMetadataEvent := &bespb.BuildEvent{
-		Id:      &bespb.BuildEventId{Id: &bespb.BuildEventId_BuildMetadata{BuildMetadata: &bespb.BuildEventId_BuildMetadataId{}}},
-		Payload: &bespb.BuildEvent_BuildMetadata{BuildMetadata: buildMetadata},
-	}
-	if err := ar.reporter.Publish(buildMetadataEvent); err != nil {
-		return nil
 	}
 
 	// Publish WorkspaceStatus eagerly if the git repo state is specified
