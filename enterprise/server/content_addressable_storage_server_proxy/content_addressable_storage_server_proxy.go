@@ -47,7 +47,7 @@ var (
 )
 
 const (
-	getTreeShadowWalkTimeout = 60 * time.Second
+	getTreeShadowWalkTimeout = 10 * time.Second
 )
 
 type CASServerProxy struct {

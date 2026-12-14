@@ -4905,7 +4905,7 @@ var (
 		Namespace: bbNamespace,
 		Subsystem: "proxy",
 		Name:      "get_tree_shadow_local_duration_usec",
-		Buckets:   durationUsecBuckets(1*time.Millisecond, 1*time.Minute, 1.3),
+		Buckets:   durationUsecBuckets(1*time.Millisecond, 10*time.Second, 1.3),
 		Help:      "Duration of the local GetTree shadow walk, in **microseconds**.",
 	}, []string{
 		GetTreeShadowOutcomeLabel,
