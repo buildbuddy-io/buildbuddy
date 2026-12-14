@@ -319,6 +319,16 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 	if !*enableVFS {
 		platformProps.EnableVFS = false
 	}
+	if platformProps.InputPrefetchMode == "" {
+		mode := execution_experiments.DefaultInputPrefetchMode.Get(ctx)
+		switch mode {
+		case platform.InputPrefetchModeAll, platform.InputPrefetchModeNone:
+			platformProps.InputPrefetchMode = mode
+		default:
+			log.CtxWarningf(ctx, "Invalid default input prefetch mode %q, falling back to all", mode)
+			platformProps.InputPrefetchMode = platform.InputPrefetchModeAll
+		}
+	}
 
 	// If forcedNetworkIsolationType is set, force isolation (usually to
 	// firecracker) for this command.

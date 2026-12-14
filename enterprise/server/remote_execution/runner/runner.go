@@ -1358,6 +1358,11 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 			r.schedulingMetadata = st.GetSchedulingMetadata()
 			r.metadata.TaskNumber++
 			r.PlatformProperties = props
+			if r.Workspace.Opts.UseVFS {
+				// Update the prefetch mode for the workspace to match the current
+				// task's settings.
+				r.Workspace.Opts.InputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
+			}
 			p.mu.Unlock()
 			log.CtxInfof(ctx, "Reusing existing runner %s for task", r)
 			metrics.RecycleRunnerRequests.With(prometheus.Labels{

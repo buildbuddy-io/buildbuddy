@@ -445,6 +445,37 @@ func TestApplyOverrides_XcodeSelectors(t *testing.T) {
 	}
 }
 
+func TestApplyOverrides_DefaultInputPrefetchMode(t *testing.T) {
+	env := testenv.GetTestEnv(t)
+	for _, tc := range []struct {
+		name, defaultMode, property, override, want string
+	}{
+		{name: "default", want: "all"},
+		{name: "experiment", defaultMode: "none", want: "none"},
+		{name: "explicit all", defaultMode: "none", property: "all", want: "all"},
+		{name: "header override", defaultMode: "none", property: "none", override: "all", want: "all"},
+		{name: "invalid default", defaultMode: "invalid", want: "all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.defaultMode != "" {
+				flags.Set(t, execution_experiments.DefaultInputPrefetchMode.Name(), tc.defaultMode)
+			}
+			task := &repb.ExecutionTask{Command: &repb.Command{}}
+			if tc.property != "" {
+				platform.SetValueForTask(task, platform.InputPrefetchModePropertyName, tc.property)
+			}
+			if tc.override != "" {
+				task.PlatformOverrides = &repb.Platform{}
+				platform.SetValue(task.PlatformOverrides, platform.InputPrefetchModePropertyName, tc.override)
+			}
+			props, err := platform.ParseProperties(task)
+			require.NoError(t, err)
+			require.NoError(t, ApplyOverrides(t.Context(), env, bare, props, task))
+			require.Equal(t, tc.want, props.InputPrefetchMode)
+		})
+	}
+}
+
 func TestApplyOverrides_PersistentVolumesExperiment(t *testing.T) {
 	expflag.SetFlagProvider(expflag.NewContextProvider())
 	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
