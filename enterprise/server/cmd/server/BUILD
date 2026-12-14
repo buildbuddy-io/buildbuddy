@@ -312,8 +312,7 @@ image_manifest(
         "org.opencontainers.image.title": "Enterprise BuildBuddy Server (unconfigured)",
         "org.opencontainers.image.description": (
             "Contains the BuildBuddy binary, runfiles, configuration files, " +
-            "and symlinks necessary to run the enterprise BuildBuddy server. " +
-            "Does not include configuration files."
+            "and symlinks necessary to run the enterprise BuildBuddy server."
         ),
         "org.opencontainers.image.vendor": "BuildBuddy",
     },
