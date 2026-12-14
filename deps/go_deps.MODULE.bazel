@@ -103,6 +103,15 @@ go_deps.module_override(
     ],
     path = "github.com/cockroachdb/pebble/v2",
 )
+
+# Shrinks the stack frame of attribute.newSet from 3.5 KiB to 48 bytes. Remove
+# when upgrading to a release that includes
+# https://github.com/open-telemetry/opentelemetry-go/pull/9826.
+go_deps.module_override(
+    patch_strip = 1,
+    patches = ["@com_github_buildbuddy_io_buildbuddy//buildpatches:io_opentelemetry_go_otel_attribute_newset_stack.patch"],
+    path = "go.opentelemetry.io/otel",
+)
 go_deps.module_override(
     patch_strip = 1,
     path = "google.golang.org/grpc",
