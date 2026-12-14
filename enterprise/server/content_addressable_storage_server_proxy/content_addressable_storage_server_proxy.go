@@ -530,8 +530,8 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 	}
 	ctx := stream.Context()
 	var bytes int
-	if shadowGetTree.Get(ctx) {
-		finishShadow := s.maybeShadowGetTree(ctx, req)
+	if shadowGetTree.Get(ctx) && rand.Float64() < shadowGetTreeSampleRate.Get(ctx) && !s.shouldBypassLocalCacheForEncryption(ctx) {
+		finishShadow := s.startShadowGetTree(ctx, req)
 		defer func() { finishShadow(bytes) }()
 	}
 	bytes, err := s.getTreeWithoutCaching(req, stream)
@@ -551,15 +551,11 @@ func (d *discardingGetTreeStream) Send(rsp *repb.GetTreeResponse) error {
 	return nil
 }
 
-// maybeShadowGetTree samples the request and, if chosen, walks the requested
-// tree over the local cache in the background, to measure whether the proxy
-// could have served it. The walk's result is never sent to the client. The
-// caller must call the returned function with the forward's response size once
-// the forward is done.
-func (s *CASServerProxy) maybeShadowGetTree(reqCtx context.Context, req *repb.GetTreeRequest) func(forwardedBytes int) {
-	if rand.Float64() >= shadowGetTreeSampleRate.Get(reqCtx) || s.shouldBypassLocalCacheForEncryption(reqCtx) {
-		return func(int) {}
-	}
+// startShadowGetTree walks the requested tree over the local cache in the
+// background, to measure whether the proxy could have served it. The walk's
+// result is never sent to the client. The caller must call the returned
+// function with the forward's response size once the forward is done.
+func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.GetTreeRequest) func(forwardedBytes int) {
 	// The shadow walk must outlive the request, which is canceled when the
 	// forward returns.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), getTreeShadowWalkTimeout)
