@@ -82,7 +82,8 @@ type findMissingCacheCounters struct {
 }
 
 // SetGetTreeShadowDoneHook sets a function that is called each time a GetTree
-// shadow walk's metrics have been recorded. Exposed for tests.
+// shadow walk's metrics have been recorded. Exposed for tests. Must be called
+// before the server starts serving requests.
 func (s *CASServerProxy) SetGetTreeShadowDoneHook(done func()) {
 	s.getTreeShadowDone = done
 }
@@ -528,12 +529,14 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 		return s.getTree(req, stream)
 	}
 	ctx := stream.Context()
-	var bytes int
+	var finishShadow func(int)
 	if shadowGetTree.Get(ctx) && !s.shouldBypassLocalCacheForEncryption(ctx) {
-		finishShadow := s.startShadowGetTree(ctx, req)
-		defer func() { finishShadow(bytes) }()
+		finishShadow = s.startShadowGetTree(ctx, req)
 	}
 	bytes, err := s.getTreeWithoutCaching(req, stream)
+	if finishShadow != nil {
+		finishShadow(bytes)
+	}
 	return err
 }
 
