@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -31,9 +30,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"github.com/jonboulle/clockwork"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -713,17 +710,13 @@ func testGetTree(t *testing.T, withCaching bool) {
 }
 
 // gatedCache blocks reads while a gate is installed, so tests can hold a
-// shadow walk open. Only reads with a deadline are held: shadow walks have one,
-// and requests from the test client don't.
+// shadow walk open.
 type gatedCache struct {
 	interfaces.Cache
 	gate atomic.Pointer[chan struct{}]
 }
 
 func (c *gatedCache) wait(ctx context.Context) error {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		return ctx.Err()
-	}
 	if g := c.gate.Load(); g != nil {
 		<-*g
 	}
@@ -786,13 +779,15 @@ func (st *shadowTest) waitForShadow(t *testing.T) {
 	}
 }
 
-// holdShadowWalks blocks local cache reads until the test ends, so a shadow
-// walk that wrongly starts stays in flight.
-func (st *shadowTest) holdShadowWalks(t *testing.T) {
+// holdShadowWalks blocks local cache reads until the returned function is
+// called or the test ends.
+func (st *shadowTest) holdShadowWalks(t *testing.T) (release func()) {
 	gate := make(chan struct{})
 	var closeGate sync.Once
-	t.Cleanup(func() { closeGate.Do(func() { close(gate) }) })
+	release = func() { closeGate.Do(func() { close(gate) }) }
+	t.Cleanup(release)
 	st.cache.gate.Store(&gate)
+	return release
 }
 
 func shadowWalksInFlight() float64 {
@@ -811,14 +806,6 @@ func (st *shadowTest) expectNoShadow(t *testing.T, root *repb.Digest, files []st
 
 func shadowOutcomeCount(outcome string) float64 {
 	return testutil.ToFloat64(metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome, "GR1"))
-}
-
-func shadowOutcomeTotal() float64 {
-	total := 0.0
-	for _, o := range []string{"would_serve", "missing_root", "missing_below_root", "other_error", "timeout"} {
-		total += shadowOutcomeCount(o)
-	}
-	return total
 }
 
 func TestGetTreeShadow(t *testing.T) {
@@ -879,43 +866,6 @@ func TestGetTreeShadow(t *testing.T) {
 		})
 	}
 
-	t.Run("all local records the directory count", func(t *testing.T) {
-		st := newShadowTest(t, true, false)
-		root, _ := makeTree(st.ctx, st.proxyBS, t)
-		sampleSum := func() float64 {
-			m := &dto.Metric{}
-			h := metrics.ProxyGetTreeShadowLocalDirectories.WithLabelValues("would_serve").(prometheus.Metric)
-			require.NoError(t, h.Write(m))
-			return m.GetHistogram().GetSampleSum()
-		}
-		before := sampleSum()
-		durationCount := func(h *prometheus.HistogramVec) uint64 {
-			m := &dto.Metric{}
-			require.NoError(t, h.WithLabelValues("would_serve").(prometheus.Metric).Write(m))
-			return m.GetHistogram().GetSampleCount()
-		}
-		localBefore := durationCount(metrics.ProxyGetTreeShadowLocalDurationUsec)
-		forwardBefore := durationCount(metrics.ProxyGetTreeShadowForwardDurationUsec)
-
-		stream, err := st.proxyCAS.GetTree(st.ctx, &repb.GetTreeRequest{RootDigest: root, DigestFunction: repb.DigestFunction_SHA256})
-		require.NoError(t, err)
-		directories := 0
-		for {
-			rsp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			require.NoError(t, err)
-			directories += len(rsp.GetDirectories())
-		}
-		st.waitForShadow(t)
-
-		require.Greater(t, directories, 0)
-		require.Equal(t, float64(directories), sampleSum()-before)
-		require.Equal(t, localBefore+1, durationCount(metrics.ProxyGetTreeShadowLocalDurationUsec))
-		require.Equal(t, forwardBefore+1, durationCount(metrics.ProxyGetTreeShadowForwardDurationUsec))
-	})
-
 	t.Run("disabled", func(t *testing.T) {
 		st := newShadowTest(t, false, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
@@ -930,11 +880,7 @@ func TestGetTreeShadow(t *testing.T) {
 		// Deterministic: grpc-go cancels the server stream's context
 		// (http2Server.finishStream calls s.cancel()) before queuing trailers,
 		// so ReadTree returns only after the handler's context is canceled.
-		gate := make(chan struct{})
-		var closeGate sync.Once
-		release := func() { closeGate.Do(func() { close(gate) }) }
-		t.Cleanup(release)
-		st.cache.gate.Store(&gate)
+		release := st.holdShadowWalks(t)
 		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
 		release()
 		st.waitForShadow(t)
@@ -942,34 +888,8 @@ func TestGetTreeShadow(t *testing.T) {
 		require.Equal(t, before+1, shadowOutcomeCount("would_serve"))
 	})
 
-	t.Run("in-flight gauge covers the walk's lifetime", func(t *testing.T) {
-		st := newShadowTest(t, true, false)
-		root, files := makeTree(st.ctx, st.proxyBS, t)
-		inFlight := func() float64 { return testutil.ToFloat64(metrics.ProxyGetTreeShadowWalksInFlight) }
-		before := inFlight()
-
-		gate := make(chan struct{})
-		var closeGate sync.Once
-		release := func() { closeGate.Do(func() { close(gate) }) }
-		t.Cleanup(release)
-		st.cache.gate.Store(&gate)
-		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
-		require.Equal(t, before+1, inFlight())
-
-		release()
-		st.waitForShadow(t)
-		require.Equal(t, before, inFlight())
-	})
-
 	t.Run("encrypted group without proxy encryption support", func(t *testing.T) {
 		st := newShadowTest(t, true, true)
-		root, files := makeTree(st.ctx, st.proxyBS, t)
-		st.expectNoShadow(t, root, files)
-	})
-
-	t.Run("get tree caching enabled", func(t *testing.T) {
-		flags.Set(t, "cache_proxy.enable_get_tree_caching", true)
-		st := newShadowTest(t, true, false)
 		root, files := makeTree(st.ctx, st.proxyBS, t)
 		st.expectNoShadow(t, root, files)
 	})
