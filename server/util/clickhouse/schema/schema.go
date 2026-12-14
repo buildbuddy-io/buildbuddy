@@ -272,6 +272,10 @@ type Execution struct {
 	CachedResult    bool
 	DoNotCache      bool
 	SkipCacheLookup bool
+	// Number of times the scheduler handed the execution to an executor,
+	// including the attempt that completed it. 0 if the executor did not
+	// report it.
+	AttemptCount int64 `gorm:"codec:T64,ZSTD(1)"`
 
 	ExecutionPriority int32 `gorm:"codec:T64,ZSTD(1)"`
 
@@ -416,6 +420,7 @@ func (e *Execution) AdditionalFields() []string {
 		"PredictedMilliCPU",
 		"PredictedFreeDiskBytes",
 		"SkipCacheLookup",
+		"AttemptCount",
 		"RecycleRunner",
 		"ExecutionPriority",
 		"RequestedIsolationType",

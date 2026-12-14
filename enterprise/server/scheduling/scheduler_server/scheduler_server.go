@@ -2614,7 +2614,10 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 			// task in the response), so an error here would needlessly fail the
 			// lease.
 			if req.GetReconnectToken() == "" {
-				task.serializedTask, err = s.modifyTaskForLease(ctx, req.GetExecutorHostname(), req.GetSupportsExperimentFlags(), key, task.serializedTask, task.metadata.GetTaskGroupId())
+				// The task was read before the claim, and the claim counted
+				// this lease as a new attempt.
+				attemptNumber := task.attemptCount + 1
+				task.serializedTask, err = s.modifyTaskForLease(ctx, req.GetExecutorHostname(), req.GetSupportsExperimentFlags(), key, task.serializedTask, task.metadata.GetTaskGroupId(), attemptNumber)
 				if err != nil {
 					return status.WrapError(err, "modify task for lease")
 				}
@@ -2803,13 +2806,14 @@ func (s *SchedulerServer) checkTaskAccess(ctx context.Context, task *persistedTa
 // for things like experiments and token refreshes.
 // This is important for tasks that are queued for a long time or are retried
 // after some time, as values computed at initial enqueue can be stale.
-func (s *SchedulerServer) modifyTaskForLease(ctx context.Context, executorHostname string, supportsExperimentFlags bool, poolKey nodePoolKey, task []byte, taskGroupID string) ([]byte, error) {
+func (s *SchedulerServer) modifyTaskForLease(ctx context.Context, executorHostname string, supportsExperimentFlags bool, poolKey nodePoolKey, task []byte, taskGroupID string, attemptNumber int64) ([]byte, error) {
 	taskProto := &repb.ExecutionTask{}
 	if err := proto.Unmarshal(task, taskProto); err != nil {
 		// This should never happen. Alert and return a retryable error.
 		alert.CtxUnexpectedEvent(ctx, "task_proto_unmarshal_error", "Failed to unmarshal execution task: %s", err)
 		return nil, status.UnavailableErrorf("unmarshal ExecutionTask: %s", err)
 	}
+	taskProto.AttemptNumber = attemptNumber
 
 	taskProto = s.modifyTaskForExperiments(ctx, executorHostname, supportsExperimentFlags, poolKey, taskProto)
 

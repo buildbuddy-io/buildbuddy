@@ -229,6 +229,7 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		ExecutorHostname:      s.hostname,
 		Experiments:           task.GetExperiments(),
 		ExperimentFlags:       task.GetExperimentFlags(),
+		AttemptNumber:         task.GetAttemptNumber(),
 	}
 	actionMetrics.AuxMetadata = auxMetadata
 	opStateChangeFn := operation.GetStateChangeFunc(stream, taskID, adInstanceDigest.GetDigest())

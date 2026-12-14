@@ -1005,6 +1005,26 @@ func TestExecutorReEnqueue_MatchingLeaseID(t *testing.T) {
 	fe.WaitForTask(taskID)
 }
 
+func TestLeaseTask_AttemptNumber(t *testing.T) {
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+
+	fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	fe.Register()
+
+	taskID := scheduleTask(ctx, t, env, map[string]string{})
+	fe.WaitForTask(taskID)
+	lease := fe.Claim(taskID)
+	require.EqualValues(t, 1, lease.task.GetAttemptNumber())
+
+	// The task that the next lease hands out should count the retry.
+	fe.ResetTasks()
+	require.NoError(t, lease.ReEnqueue())
+	fe.WaitForTask(taskID)
+	lease = fe.Claim(taskID)
+	require.EqualValues(t, 2, lease.task.GetAttemptNumber())
+	require.NoError(t, lease.Finalize())
+}
+
 func TestExecutorReEnqueue_NonMatchingLeaseID(t *testing.T) {
 	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 
