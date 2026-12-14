@@ -44,10 +44,13 @@ go_test(
     deps = [
         "//enterprise/server/clientidentity",
         "//enterprise/server/util/proxy_util",
+        "//proto:bytestream_go_proto",
         "//proto:remote_execution_go_proto",
         "//proto:resource_go_proto",
         "//server/interfaces",
         "//server/remote_cache/action_cache_server",
+        "//server/remote_cache/byte_stream_server",
+        "//server/remote_cache/cachetools",
         "//server/remote_cache/digest",
         "//server/rpc/interceptors",
         "//server/testutil/testauth",
