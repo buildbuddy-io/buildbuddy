@@ -82,6 +82,8 @@ func Default() *Tracker {
 
 type recordKey struct{}
 
+// Record is the tracker's state for one in-flight RPC: a row on the rpcz page.
+// It lives in the RPC's context from when gRPC tags the RPC until it ends.
 type Record struct {
 	id     uint64
 	method string
@@ -93,224 +95,37 @@ type Record struct {
 	// Zero if the RPC has no deadline.
 	deadline time.Time
 	tracker  *Tracker
-
-	msgsIn, msgsOut atomic.Int64
-	// The first messages are kept inline, so RPCs with few messages never
-	// allocate the ring.
-	firstMsgs [numFirstMsgs]msgSlot
-	msgs      atomic.Pointer[[msgRingSize]msgSlot]
-	msgTotal  atomic.Uint64
-	fields    atomic.Pointer[log.Fields]
-	// Allocated on the first mirrored log line; most RPCs never log.
-	logs atomic.Pointer[logRing]
+	// A client's peer is only known after the RPC begins.
+	peer   atomic.Pointer[net.Addr]
+	fields atomic.Pointer[log.Fields]
 
 	lastProgress atomic.Int64 // unix nanos
-
-	// Outstanding stream calls. They are counters rather than phases because
-	// a handler may Recv and Send from different goroutines.
+	// Outstanding Recv and Send calls of a server stream handler. They are
+	// counters rather than phases because a handler may Recv and Send from
+	// different goroutines.
 	recvWaiting atomic.Int32
 	sendBlocked atomic.Int32
 
-	// Guards peer and the handler-set phases. A client's peer is only known
-	// after the RPC begins.
-	mu         sync.Mutex
-	peer       net.Addr
-	phase      string
-	phaseSince int64 // unix nanos
-	// Allocated on the first SetPhase.
-	phases     *[phaseRingSize]phaseEntry
-	phaseTotal uint64
+	msgs   msgLog
+	phases phaseLog
+	// Allocated on the first mirrored log line; most RPCs never log.
+	logs atomic.Pointer[logRing]
 
 	// Guarded by the shard mutex.
 	prev, next *Record
 	inserted   bool
 }
 
-// SetPhase records what the RPC is currently doing and counts as progress.
-// phase must be a static string. Nil-safe, so it can be called on the result
-// of FromContext.
+// SetPhase records what the RPC is currently doing, such as "waiting for
+// task to be scheduled", and counts as progress. phase must be a static
+// string. Nil-safe, so it can be called on the result of FromContext.
 func (r *Record) SetPhase(phase string) {
 	if r == nil {
 		return
 	}
 	now := r.tracker.now().UnixNano()
-	r.mu.Lock()
-	r.phase = phase
-	r.phaseSince = now
-	if r.phases == nil {
-		r.phases = &[phaseRingSize]phaseEntry{}
-	}
-	r.phases[r.phaseTotal%phaseRingSize] = phaseEntry{now, phase}
-	r.phaseTotal++
-	r.mu.Unlock()
+	r.phases.set(now, phase)
 	r.lastProgress.Store(now)
-}
-
-const (
-	numFirstMsgs  = 2
-	msgRingSize   = 16
-	phaseRingSize = 16
-
-	msgTagBits = 8
-	msgTagMask = 1<<msgTagBits - 1
-)
-
-type phaseEntry struct {
-	time  int64 // unix nanos
-	phase string
-}
-
-// msgSlot holds a message event in two words: meta is the offset from the RPC
-// start in nanos, a tag and the direction bit; size is the size and the tag.
-// The tag is the low bits of the sequence number plus one (so that a never
-// written slot doesn't match seq 0), and lets readers skip a slot whose words
-// come from different writes.
-type msgSlot struct {
-	meta, size atomic.Uint64
-}
-
-func msgTag(seq uint64) uint64 {
-	return (seq + 1) & msgTagMask
-}
-
-func (r *Record) addMsg(now int64, sent bool, size int) {
-	seq := r.msgTotal.Add(1) - 1
-	var s *msgSlot
-	if seq < numFirstMsgs {
-		s = &r.firstMsgs[seq]
-	} else {
-		ring := r.msgs.Load()
-		if ring == nil {
-			r.msgs.CompareAndSwap(nil, &[msgRingSize]msgSlot{})
-			ring = r.msgs.Load()
-		}
-		s = &ring[(seq-numFirstMsgs)%msgRingSize]
-	}
-	tag := msgTag(seq)
-	var dir uint64
-	if sent {
-		dir = 1
-	}
-	s.size.Store(uint64(size)<<msgTagBits | tag)
-	s.meta.Store(uint64(max(now-r.start, 0))<<(msgTagBits+1) | tag<<1 | dir)
-}
-
-func (r *Record) readMsg(s *msgSlot, seq uint64) (Event, bool) {
-	meta, size := s.meta.Load(), s.size.Load()
-	tag := msgTag(seq)
-	if (meta>>1)&msgTagMask != tag || size&msgTagMask != tag {
-		return Event{}, false
-	}
-	e := Event{
-		Time: time.Unix(0, r.start+int64(meta>>(msgTagBits+1))),
-		Kind: EventRecv,
-		Size: int(size >> msgTagBits),
-	}
-	if meta&1 == 1 {
-		e.Kind = EventSent
-	}
-	e.Text = fmt.Sprintf("%d B", e.Size)
-	return e, true
-}
-
-// msgEvents returns the first numFirstMsgs and the last msgRingSize messages.
-func (r *Record) msgEvents() []Event {
-	var out []Event
-	total := r.msgTotal.Load()
-	for seq := range min(total, numFirstMsgs) {
-		if e, ok := r.readMsg(&r.firstMsgs[seq], seq); ok {
-			out = append(out, e)
-		}
-	}
-	ring := r.msgs.Load()
-	if ring == nil {
-		return out
-	}
-	from := max(total, numFirstMsgs+msgRingSize) - msgRingSize
-	tail := len(out)
-	for seq := from; seq < total; seq++ {
-		if e, ok := r.readMsg(&ring[(seq-numFirstMsgs)%msgRingSize], seq); ok {
-			out = append(out, e)
-		}
-	}
-	return withDropped(out, tail, from-numFirstMsgs, "messages")
-}
-
-// withDropped inserts a marker for dropped events before events[i].
-func withDropped(events []Event, i int, dropped uint64, what string) []Event {
-	if dropped == 0 || i >= len(events) {
-		return events
-	}
-	return slices.Insert(events, i, Event{
-		Time: events[i].Time,
-		Kind: EventDropped,
-		Text: fmt.Sprintf("%d earlier %s dropped", dropped, what),
-	})
-}
-
-// phaseEvents must be called with r.mu held.
-func (r *Record) phaseEvents() []Event {
-	if r.phases == nil {
-		return nil
-	}
-	var out []Event
-	from := r.phaseTotal - min(r.phaseTotal, phaseRingSize)
-	for seq := from; seq < r.phaseTotal; seq++ {
-		p := r.phases[seq%phaseRingSize]
-		out = append(out, Event{Time: time.Unix(0, p.time), Kind: EventPhase, Text: p.phase})
-	}
-	return withDropped(out, 0, from, "phase changes")
-}
-
-const (
-	logRingSize = 16
-	maxLogBytes = 1 << 10
-)
-
-type logEntry struct {
-	seq   uint64
-	time  int64 // unix nanos
-	level zerolog.Level
-	msg   string
-}
-
-// logRing keeps the last logRingSize log lines of an RPC.
-type logRing struct {
-	slots [logRingSize]atomic.Pointer[logEntry]
-	total atomic.Uint64
-}
-
-// MirrorLogs makes log.Ctx* lines logged with the context of a tracked RPC
-// show up on that RPC's page.
-func MirrorLogs() {
-	log.SetCtxLogHook(mirrorLog)
-}
-
-func mirrorLog(ctx context.Context, level zerolog.Level, msg string) {
-	r := FromContext(ctx)
-	if r == nil {
-		return
-	}
-	// Handlers may add fields after the interceptor stored them.
-	r.fields.Store(log.ContextFields(ctx))
-	r.appendLog(level, msg)
-}
-
-func (r *Record) appendLog(level zerolog.Level, msg string) {
-	if len(msg) > maxLogBytes {
-		msg = msg[:maxLogBytes] + "..."
-	} else {
-		// Don't pin the backing array of a larger string.
-		msg = strings.Clone(msg)
-	}
-	ring := r.logs.Load()
-	if ring == nil {
-		r.logs.CompareAndSwap(nil, &logRing{})
-		ring = r.logs.Load()
-	}
-	now := r.tracker.now().UnixNano()
-	seq := ring.total.Add(1) - 1
-	ring.slots[seq%logRingSize].Store(&logEntry{seq: seq, time: now, level: level, msg: msg})
 }
 
 const (
@@ -332,19 +147,225 @@ type Event struct {
 	Text string
 }
 
-// logEvents returns the retained lines, oldest first.
-func (r *Record) logEvents() []Event {
+// withDropped inserts a marker for dropped events before events[i].
+func withDropped(events []Event, i int, dropped uint64, what string) []Event {
+	if dropped == 0 || i >= len(events) {
+		return events
+	}
+	return slices.Insert(events, i, Event{
+		Time: events[i].Time,
+		Kind: EventDropped,
+		Text: fmt.Sprintf("%d earlier %s dropped", dropped, what),
+	})
+}
+
+const (
+	numFirstMsgs = 2
+	msgRingSize  = 16
+
+	msgTagBits = 8
+	msgTagMask = 1<<msgTagBits - 1
+)
+
+// msgLog counts an RPC's messages and keeps the time, direction and size of
+// the first and the most recent ones. It is written without locks or
+// allocations, because it is updated for every message.
+type msgLog struct {
+	in, out atomic.Int64
+	total   atomic.Uint64
+	// Inline, so RPCs with few messages, such as all unary ones, never
+	// allocate the ring.
+	first [numFirstMsgs]msgSlot
+	ring  atomic.Pointer[[msgRingSize]msgSlot]
+}
+
+// msgSlot is one message in a msgLog, packed into two words that are each
+// written atomically. meta holds the offset from the RPC start in nanos, a
+// tag and the direction bit; size holds the size and the tag. The tag is the
+// low bits of the sequence number plus one (so that a never written slot
+// doesn't match seq 0), and lets readers skip a slot whose words come from
+// different writes.
+type msgSlot struct {
+	meta, size atomic.Uint64
+}
+
+func msgTag(seq uint64) uint64 {
+	return (seq + 1) & msgTagMask
+}
+
+func (m *msgLog) add(offset int64, sent bool, size int) {
+	var dir uint64
+	if sent {
+		m.out.Add(1)
+		dir = 1
+	} else {
+		m.in.Add(1)
+	}
+	seq := m.total.Add(1) - 1
+	var s *msgSlot
+	if seq < numFirstMsgs {
+		s = &m.first[seq]
+	} else {
+		ring := m.ring.Load()
+		if ring == nil {
+			m.ring.CompareAndSwap(nil, &[msgRingSize]msgSlot{})
+			ring = m.ring.Load()
+		}
+		s = &ring[(seq-numFirstMsgs)%msgRingSize]
+	}
+	tag := msgTag(seq)
+	s.size.Store(uint64(size)<<msgTagBits | tag)
+	s.meta.Store(uint64(max(offset, 0))<<(msgTagBits+1) | tag<<1 | dir)
+}
+
+func readMsg(s *msgSlot, seq uint64, start int64) (Event, bool) {
+	meta, size := s.meta.Load(), s.size.Load()
+	tag := msgTag(seq)
+	if (meta>>1)&msgTagMask != tag || size&msgTagMask != tag {
+		return Event{}, false
+	}
+	e := Event{
+		Time: time.Unix(0, start+int64(meta>>(msgTagBits+1))),
+		Kind: EventRecv,
+		Size: int(size >> msgTagBits),
+	}
+	if meta&1 == 1 {
+		e.Kind = EventSent
+	}
+	e.Text = fmt.Sprintf("%d B", e.Size)
+	return e, true
+}
+
+// events returns the retained messages, oldest first. start is the RPC start
+// in unix nanos.
+func (m *msgLog) events(start int64) []Event {
+	var out []Event
+	total := m.total.Load()
+	for seq := range min(total, numFirstMsgs) {
+		if e, ok := readMsg(&m.first[seq], seq, start); ok {
+			out = append(out, e)
+		}
+	}
+	ring := m.ring.Load()
+	if ring == nil {
+		return out
+	}
+	from := max(total, numFirstMsgs+msgRingSize) - msgRingSize
+	tail := len(out)
+	for seq := from; seq < total; seq++ {
+		if e, ok := readMsg(&ring[(seq-numFirstMsgs)%msgRingSize], seq, start); ok {
+			out = append(out, e)
+		}
+	}
+	return withDropped(out, tail, from-numFirstMsgs, "messages")
+}
+
+const phaseRingSize = 16
+
+// phaseLog holds the phases a handler set with SetPhase: the current one and
+// the most recent changes. Phases are rare enough that a mutex, uncontended
+// except while the page is read, is simpler than a lock-free ring.
+type phaseLog struct {
+	mu    sync.Mutex
+	total uint64
+	// Allocated on the first set; most handlers never set a phase.
+	ring *[phaseRingSize]phaseEntry
+}
+
+type phaseEntry struct {
+	time  int64 // unix nanos
+	phase string
+}
+
+func (p *phaseLog) set(now int64, phase string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ring == nil {
+		p.ring = &[phaseRingSize]phaseEntry{}
+	}
+	p.ring[p.total%phaseRingSize] = phaseEntry{now, phase}
+	p.total++
+}
+
+// snapshot returns the current phase and when it was set, which is
+// PhaseRunning at start if none was, and the retained changes, oldest first.
+func (p *phaseLog) snapshot(start int64) (current string, since int64, events []Event) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.total == 0 {
+		return PhaseRunning, start, nil
+	}
+	last := p.ring[(p.total-1)%phaseRingSize]
+	from := p.total - min(p.total, phaseRingSize)
+	for seq := from; seq < p.total; seq++ {
+		e := p.ring[seq%phaseRingSize]
+		events = append(events, Event{Time: time.Unix(0, e.time), Kind: EventPhase, Text: e.phase})
+	}
+	return last.phase, last.time, withDropped(events, 0, from, "phase changes")
+}
+
+const (
+	logRingSize = 16
+	maxLogBytes = 1 << 10
+)
+
+// logRing keeps the last logRingSize lines logged with an RPC's context.
+type logRing struct {
+	slots [logRingSize]atomic.Pointer[logEntry]
+	total atomic.Uint64
+}
+
+type logEntry struct {
+	seq   uint64
+	time  int64 // unix nanos
+	level zerolog.Level
+	msg   string
+}
+
+// MirrorLogs makes log.Ctx* lines logged with the context of a tracked RPC
+// show up on that RPC's page.
+func MirrorLogs() {
+	log.SetCtxLogHook(mirrorLog)
+}
+
+func mirrorLog(ctx context.Context, level zerolog.Level, msg string) {
+	r := FromContext(ctx)
+	if r == nil {
+		return
+	}
+	// Handlers may add fields after the interceptor stored them.
+	r.fields.Store(log.ContextFields(ctx))
 	ring := r.logs.Load()
 	if ring == nil {
+		r.logs.CompareAndSwap(nil, &logRing{})
+		ring = r.logs.Load()
+	}
+	ring.append(r.tracker.now().UnixNano(), level, msg)
+}
+
+func (l *logRing) append(now int64, level zerolog.Level, msg string) {
+	if len(msg) > maxLogBytes {
+		msg = msg[:maxLogBytes] + "..."
+	} else {
+		// Don't pin the backing array of a larger string.
+		msg = strings.Clone(msg)
+	}
+	seq := l.total.Add(1) - 1
+	l.slots[seq%logRingSize].Store(&logEntry{seq: seq, time: now, level: level, msg: msg})
+}
+
+// events returns the retained lines, oldest first. Nil-safe.
+func (l *logRing) events() []Event {
+	if l == nil {
 		return nil
 	}
 	var out []Event
-	total := ring.total.Load()
+	total := l.total.Load()
 	from := total - min(total, logRingSize)
 	for seq := from; seq < total; seq++ {
 		// A concurrent append may not have stored its entry yet, or a newer
 		// one may have replaced the slot.
-		e := ring.slots[seq%logRingSize].Load()
+		e := l.slots[seq%logRingSize].Load()
 		if e == nil || e.seq != seq {
 			continue
 		}
@@ -452,11 +473,10 @@ func (h handler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Con
 		method:  info.FullMethodName,
 		side:    h.side,
 		tracker: h.t,
-		phase:   PhaseRunning,
 	}
 	if h.side == SideServer {
 		if p, ok := peer.FromContext(ctx); ok {
-			r.peer = p.Addr
+			r.peer.Store(&p.Addr)
 		}
 	} else {
 		// The record is only in the returned ctx, so handlers still see the
@@ -479,25 +499,22 @@ func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 		// Inserted here rather than at TagRPC: gRPC tags unknown methods but
 		// never ends them.
 		now := h.t.at(ev.BeginTime)
-		r.start, r.phaseSince = now, now
+		r.start = now
 		r.lastProgress.Store(now)
 		h.t.insert(r)
 	case *stats.OutHeader:
 		if h.side == SideClient && ev.RemoteAddr != nil {
-			r.mu.Lock()
-			r.peer = ev.RemoteAddr
-			r.mu.Unlock()
+			addr := ev.RemoteAddr
+			r.peer.Store(&addr)
 		}
 	case *stats.InPayload:
 		now := h.t.at(ev.RecvTime)
 		r.lastProgress.Store(now)
-		r.msgsIn.Add(1)
-		r.addMsg(now, false, ev.Length)
+		r.msgs.add(now-r.start, false, ev.Length)
 	case *stats.OutPayload:
 		now := h.t.at(ev.SentTime)
 		r.lastProgress.Store(now)
-		r.msgsOut.Add(1)
-		r.addMsg(now, true, ev.Length)
+		r.msgs.add(now-r.start, true, ev.Length)
 	case *stats.End:
 		// With request forwarding, clients can send any method name; the
 		// backend rejects made-up ones as Unimplemented.
@@ -651,10 +668,7 @@ func (t *Tracker) Snapshot() []Info {
 
 func (r *Record) info(now time.Time) Info {
 	n := now.UnixNano()
-	r.mu.Lock()
-	phase, since, peer := r.phase, r.phaseSince, r.peer
-	phases := r.phaseEvents()
-	r.mu.Unlock()
+	phase, since, phases := r.phases.snapshot(r.start)
 	in := Info{
 		ID:           r.id,
 		Method:       r.method,
@@ -666,12 +680,12 @@ func (r *Record) info(now time.Time) Info {
 		HandlerPhase: phase,
 		PhaseAge:     time.Duration(n - since),
 		Deadline:     r.deadline,
-		MsgsIn:       r.msgsIn.Load(),
-		MsgsOut:      r.msgsOut.Load(),
+		MsgsIn:       r.msgs.in.Load(),
+		MsgsOut:      r.msgs.out.Load(),
 		ParentID:     r.parentID,
 		Fields:       r.fields.Load(),
 	}
-	in.Timeline = slices.Concat(r.msgEvents(), phases, r.logEvents())
+	in.Timeline = slices.Concat(r.msgs.events(r.start), phases, r.logs.Load().events())
 	// Stable, so a dropped marker stays before the event it shares a time with.
 	slices.SortStableFunc(in.Timeline, func(a, b Event) int { return a.Time.Compare(b.Time) })
 	if r.sendBlocked.Load() > 0 {
@@ -679,8 +693,8 @@ func (r *Record) info(now time.Time) Info {
 	} else if r.recvWaiting.Load() > 0 {
 		in.Phase = PhaseWaitingOnClient
 	}
-	if peer != nil {
-		in.Peer = peer.String()
+	if p := r.peer.Load(); p != nil {
+		in.Peer = (*p).String()
 	}
 	if !r.deadline.IsZero() {
 		in.DeadlineIn = r.deadline.Sub(now)
@@ -859,10 +873,12 @@ function toggleLogs(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r.hi
 <p><a href="/debug/pprof/goroutine?debug=2">goroutine dump</a>{{if .HandlerName}}; search it for {{.HandlerName}}{{end}}</p>
 {{if .Method}}
 <table>
-<thead onclick="sortBy(event)"><tr><th class="n">id{{template "help" "Tracker ID, unique within this process."}}</th>
+<thead onclick="sortBy(event)"><tr><th>started</th>
 <th class="n">age{{template "help" "Time since the RPC started."}}</th>
-<th class="n">stalled{{template "help" "Time since the RPC last made progress: started, received or sent a message, or changed phase.\nAlways 0 while a stream is only waiting for the client's next message."}}</th>
-<th>phase{{template "help" "running: in the handler. For client RPCs, waiting on the server.\nwaiting on client: a stream handler is blocked waiting for the client's next message.\nsending (flow control): a stream handler is blocked until the peer reads what was already sent.\n\nAnything else was set by the handler with rpcz.SetPhase. While a stream call overrides it, the handler's phase is shown in parentheses."}}</th>
+{{if eq .Side "client"}}<th class="n">stalled{{template "help" "Time since the RPC last made progress: started, or sent or received a message."}}</th>
+<th>phase{{template "help" "Always running for client RPCs: the call is in flight."}}</th>
+{{else}}<th class="n">stalled{{template "help" "Time since the RPC last made progress: started, received or sent a message, or changed phase.\nAlways 0 while a stream is only waiting for the client's next message."}}</th>
+<th>phase{{template "help" "running: in the handler.\nwaiting on client: a stream handler is blocked waiting for the client's next message.\nsending (flow control): a stream handler is blocked until the client reads what was already sent.\n\nAnything else was set by the handler with rpcz.SetPhase. While a stream call overrides it, the handler's phase is shown in parentheses."}}</th>{{end}}
 <th class="n">phase age{{template "help" "Time since the handler last set its phase, or since the RPC started if it never did."}}</th>
 <th>peer{{template "help" "Remote address of the client (server RPCs) or server (client RPCs)."}}</th>
 <th class="n">deadline in{{template "help" "Time left before the RPC's deadline. Empty if it has none."}}</th>
@@ -872,7 +888,7 @@ function toggleLogs(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r.hi
 <th class="r">in-flight client RPCs{{template "help" "Outgoing gRPC calls this RPC made that are still in flight."}}</th>
 <th class="r">timeline{{template "help" "Messages received and sent (the first 2 and last 16), the last 16 phases set with rpcz.SetPhase, and the last 16 lines logged with this RPC's context (each cut to 1 KiB), merged by time."}}</th></tr></thead>
 <tbody>
-{{range $in := .Infos}}<tr id="rpc-{{.ID}}"><td class="n">{{.ID}}</td><td class="n">{{dur .Age}}</td><td class="n">{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} ({{.HandlerPhase}}){{end}}</td><td class="n">{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td class="n">{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td class="n">{{.MsgsIn}}</td><td class="n">{{.MsgsOut}}</td><td class="wrap">{{range fields .Fields}}<span class="f">{{.}}</span> {{end}}</td><td>{{range index $.Children .ID}}<a href="?side=client&amp;method={{.Method}}#rpc-{{.ID}}">{{.Method}}</a> -&gt; {{.Peer}} (age {{dur .Age}}, stalled {{dur .Stalled}})<br>{{end}}</td><td>{{if .Timeline}}<a href="#" data-n="{{len .Timeline}}" onclick="return toggleLogs(this)">show {{len .Timeline}}</a>{{end}}</td></tr>
+{{range $in := .Infos}}<tr id="rpc-{{.ID}}"><td>{{ts .Start}}</td><td class="n">{{dur .Age}}</td><td class="n">{{dur .Stalled}}</td><td>{{.Phase}}{{if ne .Phase .HandlerPhase}} ({{.HandlerPhase}}){{end}}</td><td class="n">{{dur .PhaseAge}}</td><td>{{.Peer}}</td><td class="n">{{if not .Deadline.IsZero}}{{dur .DeadlineIn}}{{end}}</td><td class="n">{{.MsgsIn}}</td><td class="n">{{.MsgsOut}}</td><td class="wrap">{{range fields .Fields}}<span class="f">{{.}}</span> {{end}}</td><td>{{range index $.Children .ID}}<a href="?side=client&amp;method={{.Method}}#rpc-{{.ID}}">{{.Method}}</a> -&gt; {{.Peer}} (age {{dur .Age}}, stalled {{dur .Stalled}})<br>{{end}}</td><td>{{if .Timeline}}<a href="#" data-n="{{len .Timeline}}" onclick="return toggleLogs(this)">show {{len .Timeline}}</a>{{end}}</td></tr>
 {{if .Timeline}}<tr class="logs" hidden><td></td><td colspan="11"><pre>{{range .Timeline}}{{tsus .Time}} {{since $in.Start .Time}} {{printf "%-7s" .Kind}} {{.Text}}
 {{end}}</pre></td></tr>{{end}}
 {{end}}</tbody></table>
@@ -882,7 +898,7 @@ function toggleLogs(a){const r=a.closest("tr").nextElementSibling;r.hidden=!r.hi
 <thead onclick="sortBy(event)"><tr><th>method</th>
 <th class="n">active{{template "help" "RPCs of this method in flight now."}}</th>
 <th class="n">oldest{{template "help" "Age of the longest-running in-flight RPC."}}</th>
-<th class="n r">max stalled{{template "help" "Longest time any in-flight RPC has gone without progress.\nStreams only waiting for the client's next message count as 0."}}</th></tr></thead>
+<th class="n r">max stalled{{template "help" "Longest time any in-flight RPC has gone without progress.\nServer streams only waiting for the client's next message count as 0."}}</th></tr></thead>
 <tbody>
 {{range .Summaries}}{{if .Active}}<tr><td><a href="?side={{.Side}}&amp;method={{.Method}}">{{.Method}}</a></td><td class="n">{{.Active}}</td><td class="n">{{dur .OldestAge}}</td><td class="n">{{dur .MaxStalled}}</td></tr>
 {{else}}<tr class="idle"><td>{{.Method}}</td><td class="n">0</td><td></td><td></td></tr>{{end}}

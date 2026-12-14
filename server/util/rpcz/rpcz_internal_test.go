@@ -24,6 +24,10 @@ func newTestRecord(clock clockwork.Clock) *Record {
 	return &Record{tracker: New(clock)}
 }
 
+func appendLog(r *Record, level zerolog.Level, msg string) {
+	mirrorLog(context.WithValue(context.Background(), recordKey{}, r), level, msg)
+}
+
 func endRPC(h stats.Handler, method string, err error) {
 	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
 	h.HandleRPC(ctx, &stats.Begin{})
@@ -58,10 +62,10 @@ func TestLogRingOverflow(t *testing.T) {
 	r := newTestRecord(clock)
 	t0 := clock.Now()
 	for i := 1; i <= 20; i++ {
-		r.appendLog(zerolog.InfoLevel, fmt.Sprintf("line %d", i))
+		appendLog(r, zerolog.InfoLevel, fmt.Sprintf("line %d", i))
 		clock.Advance(time.Second)
 	}
-	events := r.logEvents()
+	events := r.logs.Load().events()
 	require.Len(t, events, 17)
 	require.Equal(t, EventDropped, events[0].Kind)
 	require.Equal(t, "4 earlier log lines dropped", events[0].Text)
@@ -94,8 +98,8 @@ func TestMirrorIgnoresFilteredLevelsAndMissingRecord(t *testing.T) {
 
 func TestLogLineTruncated(t *testing.T) {
 	r := newTestRecord(nil)
-	r.appendLog(zerolog.InfoLevel, strings.Repeat("x", 5000))
-	events := r.logEvents()
+	appendLog(r, zerolog.InfoLevel, strings.Repeat("x", 5000))
+	events := r.logs.Load().events()
 	require.Len(t, events, 1)
 	require.Equal(t, "info "+strings.Repeat("x", maxLogBytes)+"...", events[0].Text)
 }
@@ -120,7 +124,7 @@ func TestLogRingConcurrent(t *testing.T) {
 	for range writers {
 		wg.Go(func() {
 			for i := range perWriter {
-				r.appendLog(zerolog.InfoLevel, fmt.Sprint(i))
+				appendLog(r, zerolog.InfoLevel, fmt.Sprint(i))
 			}
 		})
 	}
@@ -128,7 +132,7 @@ func TestLogRingConcurrent(t *testing.T) {
 	close(stop)
 	<-readerDone
 	require.EqualValues(t, writers*perWriter, r.logs.Load().total.Load())
-	events := r.logEvents()
+	events := r.logs.Load().events()
 	require.Len(t, events, logRingSize+1)
 	require.Equal(t, fmt.Sprintf("%d earlier log lines dropped", writers*perWriter-logRingSize), events[0].Text)
 }
@@ -170,7 +174,7 @@ func trackRecords(tr *Tracker, method string, n int, withLogs func(i int) bool) 
 		ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: method})
 		h.HandleRPC(ctx, &stats.Begin{})
 		if withLogs(i) {
-			FromContext(ctx).appendLog(zerolog.InfoLevel, "line")
+			appendLog(FromContext(ctx), zerolog.InfoLevel, "line")
 		}
 	}
 }
