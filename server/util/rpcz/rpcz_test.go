@@ -359,10 +359,6 @@ func TestGaugesEmitZeroForIdleSeenMethods(t *testing.T) {
 		require.Equal(t, 0.0, got, name)
 	}
 	require.Len(t, v, 2)
-
-	rec := httptest.NewRecorder()
-	page.Handler(tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz", nil))
-	require.Contains(t, rec.Body.String(), `<tr class="idle"><td>/a.B/Seen</td><td class="n">0</td>`)
 }
 
 func TestMain(m *testing.M) {
@@ -466,11 +462,6 @@ func TestKeepsFirstAndLastMessages(t *testing.T) {
 	require.Equal(t, want, in.Messages)
 	require.EqualValues(t, 23, in.MsgsIn)
 	require.EqualValues(t, 23, in.TotalMessages)
-
-	rec := httptest.NewRecorder()
-	page.Handler(tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/a.B/C", nil))
-	require.Contains(t, rec.Body.String(), "messages: 23\n")
-	require.Contains(t, rec.Body.String(), "  ... 5 not kept\n")
 }
 
 func TestKeepsFirstAndLastPhaseChanges(t *testing.T) {
@@ -561,8 +552,6 @@ func TestPage(t *testing.T) {
 	require.Contains(t, body, "test: blocked")
 	require.Contains(t, body, "req-123")
 	require.Contains(t, body, "127.0.0.1")
-	require.NotContains(t, get("/debug/rpcz?method="+blockMethod+"&min_stalled=1h", 200), "req-123")
-	get("/debug/rpcz?min_stalled=bogus", 400)
 
 	s.release()
 	require.NoError(t, <-done)
@@ -778,15 +767,6 @@ func TestClientStreamProgress(t *testing.T) {
 	l.clock.Advance(10 * time.Minute)
 	got := l.waitFor(t, rpcz.SideClient, svc2Count, func(i []rpcz.Info) bool { return len(i) == 1 })
 	require.Equal(t, 10*time.Minute, got[0].Stalled)
-}
-
-func TestPageShowsHandlerName(t *testing.T) {
-	tr := rpcz.New(nil)
-	rec := httptest.NewRecorder()
-	page.Handler(tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method=/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs", nil))
-	require.Equal(t, 200, rec.Code)
-	require.Contains(t, rec.Body.String(), "_ContentAddressableStorage_FindMissingBlobs_Handler")
-	require.Contains(t, rec.Body.String(), "/debug/pprof/goroutine?debug=2")
 }
 
 func TestConcurrentTrackAndRead(t *testing.T) {

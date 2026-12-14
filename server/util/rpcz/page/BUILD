@@ -1,4 +1,4 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "page",
@@ -9,5 +9,17 @@ go_library(
     deps = [
         "//server/util/log",
         "//server/util/rpcz",
+    ],
+)
+
+go_test(
+    name = "page_test",
+    srcs = ["page_test.go"],
+    deps = [
+        ":page",
+        "//server/util/rpcz",
+        "@com_github_jonboulle_clockwork//:clockwork",
+        "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//stats",
     ],
 )
