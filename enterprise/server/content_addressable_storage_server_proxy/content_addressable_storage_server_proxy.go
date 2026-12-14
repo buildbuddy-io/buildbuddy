@@ -82,7 +82,7 @@ type findMissingCacheCounters struct {
 }
 
 // SetGetTreeShadowDoneHook sets a function that is called each time a GetTree
-// shadow walk's metrics have been recorded. For tests.
+// shadow walk's metrics have been recorded. Exposed for tests.
 func (s *CASServerProxy) SetGetTreeShadowDoneHook(done func()) {
 	s.getTreeShadowDone = done
 }
