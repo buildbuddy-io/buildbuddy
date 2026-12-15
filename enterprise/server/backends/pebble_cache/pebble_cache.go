@@ -702,7 +702,15 @@ func ratchetV1DBIfNeeded(dbDir string, name string) error {
 		}
 		return v1Err
 	}
-	if !v1Desc.Exists || v1Desc.FormatMajorVersion >= pebblev1.FormatFlushableIngest {
+	// If no DB exists yet, let Pebble v2 initialize a fresh directory directly.
+	if !v1Desc.Exists {
+		return nil
+	}
+	// Defensive guard: if pebblev2.Peek did not take the fast path above but
+	// pebblev1.Peek sees a format already supported by v2 (>= 013), skip the
+	// v1 bridge.
+	if v1Desc.FormatMajorVersion >= pebblev1.FormatFlushableIngest {
+		log.Warningf("Pebble Cache [%s]: skipping v1 ratchet because v1 peek found format %s (v2 peek err: %v)", name, v1Desc.FormatMajorVersion, err)
 		return nil
 	}
 
@@ -727,10 +735,14 @@ func ratchetV1DBIfNeeded(dbDir string, name string) error {
 			{FilterPolicy: v1bloom.FilterPolicy(10)},
 		}
 	}
+	// pebblev1.Open synchronously ratchets the DB to v1Opts.FormatMajorVersion
+	// (013) before returning.
+	start := time.Now()
 	v1DB, err := pebblev1.Open(dbDir, v1Opts)
 	if err != nil {
 		return status.InternalErrorf("ratcheting legacy pebble v1 database from %s to %s: %w", v1Desc.FormatMajorVersion, pebblev1.FormatFlushableIngest, err)
 	}
+	openDuration := time.Since(start)
 	if err := v1DB.Flush(); err != nil {
 		_ = v1DB.Close()
 		return status.InternalErrorf("flushing legacy pebble v1 database after ratchet: %w", err)
@@ -738,6 +750,7 @@ func ratchetV1DBIfNeeded(dbDir string, name string) error {
 	if err := v1DB.Close(); err != nil {
 		return status.InternalErrorf("closing legacy pebble v1 database after ratchet: %w", err)
 	}
+	log.Infof("Pebble Cache [%s]: upgraded legacy v1 format from %s to %s in %s (open/ratchet: %s)", name, v1Desc.FormatMajorVersion, pebblev1.FormatFlushableIngest, time.Since(start), openDuration)
 	return nil
 }
 
