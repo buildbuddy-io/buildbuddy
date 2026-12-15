@@ -1603,8 +1603,6 @@ func (s *ExecutionServer) recordFailedExecution(ctx context.Context, taskID stri
 	if err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: get additional metadata for %q for clickhouse: %s", taskID, err)
 	}
-	// No executor reported a result, so the only auxiliary metadata we have
-	// is what the scheduler passed in, if anything.
 	if err := s.updateExecution(ctx, taskID, repb.ExecutionStage_COMPLETED, executeRsp, auxMeta, properties, action, cmd); err != nil {
 		return err
 	}
