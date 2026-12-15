@@ -62,7 +62,26 @@ pkg_tar(
 )
 
 pkg_tar(
-    name = "var_symlinks",
+    name = "run_dir",
+    mode = "0755",
+    empty_dirs = [
+        "run",
+    ],
+    tags = ["manual"],
+)
+
+pkg_tar(
+    name = "run_lock_dir",
+    create_parents = False,
+    mode = "1755",
+    empty_dirs = [
+        "run/lock",
+    ],
+    tags = ["manual"],
+)
+
+pkg_tar(
+    name = "symlinks",
     mode = "0755",
     symlinks = {
         "/var/run": "/run",
@@ -92,6 +111,8 @@ pkg_tar(
             ":passwd",
             ":nsswitch_conf",
             ":ca_certificates",
+            ":run_dir",
+            ":run_lock_dir",
             ":var_symlinks",
         ],
     )
