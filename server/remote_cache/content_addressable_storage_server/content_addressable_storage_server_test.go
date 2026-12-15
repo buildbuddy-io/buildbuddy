@@ -728,50 +728,39 @@ func (c *maxReplicasCache) GetMulti(ctx context.Context, resources []*rspb.Resou
 	return c.Cache.GetMulti(ctx, resources)
 }
 
+// Only the pointer read is limited to the nearest replica.
 func TestGetTreeTreeCachePointerMaxReadReplicas(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		flagOn      bool
-		wantPointer int
-	}{
-		{name: "flag on limits only the pointer read", flagOn: true, wantPointer: 1},
-		{name: "flag off sets no limit", flagOn: false, wantPointer: 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			flags.Set(t, "cache.tree_cache_write_probability", 1.0)
-			flags.Set(t, "cache.tree_cache_pointer_nearest_replica_only", tc.flagOn)
-			instanceName := ""
-			ctx := context.Background()
-			te := testenv.GetTestEnv(t)
-			rc := &maxReplicasCache{Cache: te.GetCache()}
-			te.SetCache(rc)
-			ctx, err := prefix.AttachUserPrefixToContext(ctx, te.GetAuthenticator())
-			require.NoError(t, err)
+	flags.Set(t, "cache.tree_cache_write_probability", 1.0)
+	instanceName := ""
+	ctx := context.Background()
+	te := testenv.GetTestEnv(t)
+	rc := &maxReplicasCache{Cache: te.GetCache()}
+	te.SetCache(rc)
+	ctx, err := prefix.AttachUserPrefixToContext(ctx, te.GetAuthenticator())
+	require.NoError(t, err)
 
-			clientConn := runCASServer(ctx, t, te)
-			bsClient := bspb.NewByteStreamClient(clientConn)
-			casClient := repb.NewContentAddressableStorageClient(clientConn)
-			rootDigest, _ := cas.MakeTree(ctx, t, bsClient, instanceName, 5, 2)
+	clientConn := runCASServer(ctx, t, te)
+	bsClient := bspb.NewByteStreamClient(clientConn)
+	casClient := repb.NewContentAddressableStorageClient(clientConn)
+	rootDigest, _ := cas.MakeTree(ctx, t, bsClient, instanceName, 5, 2)
 
-			// The first walk writes the tree cache; the second hits it and reads
-			// the cached nodes from the CAS.
-			cas.ReadTree(ctx, t, casClient, instanceName, rootDigest)
-			rc.mu.Lock()
-			rc.pointer, rc.treeCacheCAS, rc.otherCAS = nil, nil, nil
-			rc.mu.Unlock()
-			cas.ReadTree(ctx, t, casClient, instanceName, rootDigest)
+	// The first walk writes the tree cache; the second hits it and reads
+	// the cached nodes from the CAS.
+	cas.ReadTree(ctx, t, casClient, instanceName, rootDigest)
+	rc.mu.Lock()
+	rc.pointer, rc.treeCacheCAS, rc.otherCAS = nil, nil, nil
+	rc.mu.Unlock()
+	cas.ReadTree(ctx, t, casClient, instanceName, rootDigest)
 
-			rc.mu.Lock()
-			defer rc.mu.Unlock()
-			require.NotEmpty(t, rc.pointer)
-			require.NotEmpty(t, rc.treeCacheCAS)
-			for _, n := range rc.pointer {
-				require.Equal(t, tc.wantPointer, n)
-			}
-			for _, n := range append(rc.treeCacheCAS, rc.otherCAS...) {
-				require.Zero(t, n)
-			}
-		})
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	require.NotEmpty(t, rc.pointer)
+	require.NotEmpty(t, rc.treeCacheCAS)
+	for _, n := range rc.pointer {
+		require.Equal(t, 1, n)
+	}
+	for _, n := range append(rc.treeCacheCAS, rc.otherCAS...) {
+		require.Zero(t, n)
 	}
 }
 
