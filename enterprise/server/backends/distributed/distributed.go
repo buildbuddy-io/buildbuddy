@@ -1004,15 +1004,15 @@ func (c *Cache) remoteWriter(ctx context.Context, peer, handoffPeer string, r *r
 
 // remoteReferenceWriter is remoteWriter's counterpart for writing r to peer
 // by reference; the write happens when the returned writer is committed.
-func (c *Cache) remoteReferenceWriter(ctx context.Context, peer, handoffPeer string, r *rspb.ResourceName, ref *refpb.Reference, mustClone bool) (interfaces.CommittedWriteCloser, error) {
+func (c *Cache) remoteReferenceWriter(ctx context.Context, peer, handoffPeer string, r *rspb.ResourceName, ref *refpb.Reference) (interfaces.CommittedWriteCloser, error) {
 	if c.opts.EnableLocalWrites && peer == c.opts.ListenAddr {
 		refCache, ok := c.local.(interfaces.ReferenceCache)
 		if !ok {
 			return nil, status.UnimplementedErrorf("the local cache (%T) cannot accept references", c.local)
 		}
-		return &localReferenceWriteCloser{ctx: ctx, refCache: refCache, ref: ref, rn: r, mustClone: mustClone}, nil
+		return &localReferenceWriteCloser{ctx: ctx, refCache: refCache, ref: ref, rn: r}, nil
 	}
-	return c.distributedProxy.RemoteReferenceWriter(ctx, peer, handoffPeer, r, ref, mustClone)
+	return c.distributedProxy.RemoteReferenceWriter(ctx, peer, handoffPeer, r, ref)
 }
 
 func (c *Cache) remoteDelete(ctx context.Context, peer string, r *rspb.ResourceName) error {
@@ -1127,10 +1127,9 @@ func (c *Cache) copyBytes(ctx context.Context, r io.Reader, dest string, rn *rsp
 }
 
 // copyReference writes rn to dest by reference. The source peer keeps its own
-// record of the referenced blob, so unless the blob is shared, dest must clone.
+// record of the referenced blob, which dest then shares.
 func (c *Cache) copyReference(ctx context.Context, ref *refpb.Reference, dest string, rn *rspb.ResourceName) error {
-	mustClone := !ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetShared()
-	rwc, err := c.remoteReferenceWriter(ctx, dest, "", rn, ref, mustClone)
+	rwc, err := c.remoteReferenceWriter(ctx, dest, "", rn, ref)
 	if err != nil {
 		return err
 	}
@@ -1932,11 +1931,10 @@ func (c *Cache) byteMultiWriter(ctx context.Context, r *rspb.ResourceName) (inte
 // CommittedWriteCloser shape used by multiWriteCloser. Reference writes carry
 // no bytes; the write happens at Commit.
 type localReferenceWriteCloser struct {
-	ctx       context.Context
-	refCache  interfaces.ReferenceCache
-	ref       *refpb.Reference
-	rn        *rspb.ResourceName
-	mustClone bool
+	ctx      context.Context
+	refCache interfaces.ReferenceCache
+	ref      *refpb.Reference
+	rn       *rspb.ResourceName
 }
 
 func (l *localReferenceWriteCloser) Write(p []byte) (int, error) {
@@ -1944,7 +1942,7 @@ func (l *localReferenceWriteCloser) Write(p []byte) (int, error) {
 }
 
 func (l *localReferenceWriteCloser) Commit() error {
-	return l.refCache.WriteReference(l.ctx, l.ref, l.rn, l.mustClone)
+	return l.refCache.WriteReference(l.ctx, l.ref, l.rn)
 }
 
 func (l *localReferenceWriteCloser) Close() error {
@@ -1955,35 +1953,11 @@ func (l *localReferenceWriteCloser) Close() error {
 // the reference; committing the returned writer performs the reference
 // writes.
 func (c *Cache) referenceMultiWriter(ctx context.Context, refCache interfaces.ReferenceCache, r *rspb.ResourceName, ref *refpb.Reference) (interfaces.CommittedWriteCloser, error) {
-	shared := false
-	if ref.GetMetadata().GetStorageMetadata().GetGcsMetadata() != nil || ref.GetGcs() != nil {
-		ref = ref.CloneVT()
-		if gcs := ref.GetMetadata().GetStorageMetadata().GetGcsMetadata(); gcs != nil {
-			gcs.Shared = true
-		}
-		if gcs := ref.GetGcs(); gcs != nil {
-			gcs.Shared = true
-		}
-		shared = true
-	}
-	refMustBeCloned := false
 	return c.openMultiWriter(ctx, r, func(peer, hintedHandoff string) (interfaces.CommittedWriteCloser, error) {
-		var wc interfaces.CommittedWriteCloser
 		if c.opts.EnableLocalWrites && peer == c.opts.ListenAddr {
-			wc = &localReferenceWriteCloser{ctx: ctx, refCache: refCache, ref: ref, rn: r, mustClone: refMustBeCloned}
-		} else {
-			var err error
-			wc, err = c.distributedProxy.RemoteReferenceWriter(ctx, peer, hintedHandoff, r, ref, refMustBeCloned)
-			if err != nil {
-				return nil, err
-			}
+			return &localReferenceWriteCloser{ctx: ctx, refCache: refCache, ref: ref, rn: r}, nil
 		}
-		// Unless the blob is shared, at most one peer can own the reference
-		// and other peers must clone.
-		if !shared {
-			refMustBeCloned = true
-		}
-		return wc, nil
+		return c.distributedProxy.RemoteReferenceWriter(ctx, peer, hintedHandoff, r, ref)
 	})
 }
 

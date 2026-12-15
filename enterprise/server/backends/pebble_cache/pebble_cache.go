@@ -2460,7 +2460,6 @@ func (p *PebbleCache) newReference(md *sgpb.FileMetadata) *refpb.Reference {
 			Bucket:             p.gcsBucket,
 			BlobName:           gcs.GetBlobName(),
 			LastCustomTimeUsec: gcs.GetLastCustomTimeUsec(),
-			Shared:             gcs.GetShared(),
 		}
 	}
 	return ref
@@ -2559,7 +2558,7 @@ func (p *PebbleCache) Dereference(ctx context.Context, ref *refpb.Reference, r *
 	return rc, err
 }
 
-func (p *PebbleCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, mustClone bool) error {
+func (p *PebbleCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName) error {
 	ctx, spn := tracing.StartSpan(ctx)
 	defer spn.End()
 
@@ -2607,21 +2606,10 @@ func (p *PebbleCache) WriteReference(ctx context.Context, ref *refpb.Reference, 
 		return err
 	}
 
-	var storageMD *sgpb.StorageMetadata
-	if mustClone {
-		storageMD, err = p.fileStorer.CloneBlob(ctx, refMD.GetStorageMetadata().GetGcsMetadata(), fileRecord)
-		p.recordGCSOperation("clone", fileRecord, err)
-		if err != nil {
-			return err
-		}
-	} else {
-		storageMD = refMD.GetStorageMetadata().CloneVT()
-	}
-
 	now := p.clock.Now().UnixMicro()
 	md := &sgpb.FileMetadata{
 		FileRecord:         fileRecord,
-		StorageMetadata:    storageMD,
+		StorageMetadata:    refMD.GetStorageMetadata().CloneVT(),
 		EncryptionMetadata: refMD.GetEncryptionMetadata().CloneVT(),
 		StoredSizeBytes:    refMD.GetStoredSizeBytes(),
 		LastAccessUsec:     now,

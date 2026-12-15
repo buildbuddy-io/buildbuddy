@@ -32,7 +32,7 @@ message ReadResponse {
 // Next Tag: 11
 message WriteRequest {
   option (vtproto.mempool) = true;
-  reserved 1, 2, 6;
+  reserved 1, 2, 6, 10;
   bool finish_write = 3;
 
   // If check_already_exists, the server should return an ALREADY_EXISTS error
@@ -49,17 +49,6 @@ message WriteRequest {
   // is present on the first message with no `data` and `finish_write` set to
   // true, the write will be applied by reference. Otherwise, `data` is used.
   reference.Reference reference = 9;
-
-  // If true, the provided reference must be cloned by the server that handles
-  // this request. Because eviction is not synchronized across distributed cache
-  // peers, each peer must store its own copy of data in GCS to coordinate
-  // eviction between its pebble cache and GCS. This means that if writes are
-  // done using references, at most one of the distributed cache peers may
-  // assume ownership of the reference that is written. The other peers must
-  // clone the reference to obtain their own copy. This bit is set by the
-  // distributed cache coordinator (the pod serving the client's write) to
-  // indicate which peers must clone the provided reference.
-  bool reference_must_be_cloned = 10;
 }
 
 message WriteResponse {

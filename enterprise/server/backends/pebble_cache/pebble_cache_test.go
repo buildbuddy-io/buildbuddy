@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3566,7 +3565,6 @@ func requireReferenceFieldsMatchMetadata(t *testing.T, ref *refpb.Reference, buc
 	require.Equal(t, bucket, ref.GetGcs().GetBucket())
 	require.Equal(t, gcs.GetBlobName(), ref.GetGcs().GetBlobName())
 	require.Equal(t, gcs.GetLastCustomTimeUsec(), ref.GetGcs().GetLastCustomTimeUsec())
-	require.Equal(t, gcs.GetShared(), ref.GetGcs().GetShared())
 }
 
 func TestReadReference(t *testing.T) {
@@ -3703,7 +3701,7 @@ func TestCreateReference(t *testing.T) {
 
 	// A cache that stores the reference takes ownership of the staged blob,
 	// and the blob becomes readable from it.
-	require.NoError(t, pc.WriteReference(ctx, ref, gcsRN, false /*=mustClone*/))
+	require.NoError(t, pc.WriteReference(ctx, ref, gcsRN))
 	got, err = pc.Get(ctx, gcsRN)
 	require.NoError(t, err)
 	require.Equal(t, gcsBuf, got)
@@ -4733,8 +4731,7 @@ func TestWriteReference(t *testing.T) {
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
-		clonesBefore := pebbleGCSOps(t, "clone")
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 		got, err := dst.Get(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, buf, got)
@@ -4743,7 +4740,6 @@ func TestWriteReference(t *testing.T) {
 		dstRef, err := dst.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, blobName(ref), blobName(dstRef))
-		require.Equal(t, clonesBefore, pebbleGCSOps(t, "clone"))
 	})
 
 	t.Run("take ownership inherits the blob TTL", func(t *testing.T) {
@@ -4759,7 +4755,7 @@ func TestWriteReference(t *testing.T) {
 
 		// Accept the reference when the blob has burned most of its 24h TTL.
 		clock.Advance(20 * time.Hour)
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 
 		// Taking ownership does not touch the blob, so the record keeps the
 		// custom time it was written with.
@@ -4775,7 +4771,7 @@ func TestWriteReference(t *testing.T) {
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 	})
 
-	t.Run("unshared blob survives delete", func(t *testing.T) {
+	t.Run("blob survives delete", func(t *testing.T) {
 		te := testenv.GetTestEnv(t)
 		te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
 		ctx := getAnonContext(t, te)
@@ -4785,71 +4781,14 @@ func TestWriteReference(t *testing.T) {
 		require.NoError(t, src.Set(ctx, rn, buf))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 
-		// Even though the accepting cache's record is not marked as shared,
-		// deleting it leaves the blob in place for the source cache.
+		// Deleting the accepting cache's record leaves the blob in place for
+		// the source cache.
 		require.NoError(t, dst.Delete(ctx, rn))
 		_, err = dst.Get(ctx, rn)
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 		got, err := src.Get(ctx, rn)
-		require.NoError(t, err)
-		require.Equal(t, buf, got)
-	})
-
-	t.Run("shared blob survives delete", func(t *testing.T) {
-		te := testenv.GetTestEnv(t)
-		te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
-		ctx := getAnonContext(t, te)
-		src, dst, _ := setup(t, te, minAutoZstd)
-
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
-		ref, err := src.ReadReference(ctx, rn)
-		require.NoError(t, err)
-		ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().Shared = true
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
-
-		// The shared bit is stored with the accepting cache's record.
-		dstRef, err := dst.ReadReference(ctx, rn)
-		require.NoError(t, err)
-		require.True(t, dstRef.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetShared())
-
-		// Deleting a record for a shared blob leaves the blob in place for
-		// the other records that refer to it.
-		require.NoError(t, dst.Delete(ctx, rn))
-		_, err = dst.Get(ctx, rn)
-		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
-		got, err := src.Get(ctx, rn)
-		require.NoError(t, err)
-		require.Equal(t, buf, got)
-	})
-
-	t.Run("clone", func(t *testing.T) {
-		te := testenv.GetTestEnv(t)
-		te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
-		ctx := getAnonContext(t, te)
-		src, dst, _ := setup(t, te, minAutoZstd)
-
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
-		ref, err := src.ReadReference(ctx, rn)
-		require.NoError(t, err)
-
-		clonesBefore := pebbleGCSOps(t, "clone")
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, true /*=mustClone*/))
-		require.Equal(t, clonesBefore+1, pebbleGCSOps(t, "clone"))
-		got, err := dst.Get(ctx, rn)
-		require.NoError(t, err)
-		require.Equal(t, buf, got)
-
-		// The accepting cache stored its own copy of the blob; the source
-		// cache's blob is untouched.
-		dstRef, err := dst.ReadReference(ctx, rn)
-		require.NoError(t, err)
-		require.NotEqual(t, blobName(ref), blobName(dstRef))
-		require.True(t, strings.HasPrefix(blobName(dstRef), "app-dst/"), "unexpected blob name %q", blobName(dstRef))
-		got, err = src.Get(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, buf, got)
 	})
@@ -4868,7 +4807,7 @@ func TestWriteReference(t *testing.T) {
 
 		// The stored compressor travels with the reference, so reads through
 		// the accepting cache decompress transparently.
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, true /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 		got, err := dst.Get(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, buf, got)
@@ -4886,7 +4825,7 @@ func TestWriteReference(t *testing.T) {
 		require.NoError(t, err)
 
 		otherRN, _ := testdigest.RandomCASResourceBuf(t, 100)
-		err = dst.WriteReference(ctx, ref, otherRN, false /*=mustClone*/)
+		err = dst.WriteReference(ctx, ref, otherRN)
 		require.Error(t, err)
 		require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgumentError, got %s", err)
 	})
@@ -4898,7 +4837,7 @@ func TestWriteReference(t *testing.T) {
 		_, dst, _ := setup(t, te, minAutoZstd)
 
 		rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-		err := dst.WriteReference(ctx, &refpb.Reference{}, rn, false /*=mustClone*/)
+		err := dst.WriteReference(ctx, &refpb.Reference{}, rn)
 		require.Error(t, err)
 		require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgumentError, got %s", err)
 	})
@@ -4917,7 +4856,7 @@ func TestWriteReference(t *testing.T) {
 		// Once the referenced blob is past its GCS lifecycle TTL, it may be
 		// deleted at any moment, so accepting the reference is not safe.
 		clock.Advance(25 * time.Hour)
-		err = dst.WriteReference(ctx, ref, rn, false /*=mustClone*/)
+		err = dst.WriteReference(ctx, ref, rn)
 		require.Error(t, err)
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 	})
@@ -4952,7 +4891,7 @@ func TestWriteReference(t *testing.T) {
 		// Accepting it under a context with active encryption would store a
 		// record whose encryption metadata cannot match the pebble key; it
 		// must be rejected before anything is stored.
-		err = dst.WriteReference(encCtx, ref, rn, false /*=mustClone*/)
+		err = dst.WriteReference(encCtx, ref, rn)
 		require.Error(t, err)
 		require.True(t, status.IsFailedPreconditionError(err), "expected FailedPreconditionError, got %s", err)
 		exists, err := dst.Contains(encCtx, rn)
@@ -4969,7 +4908,7 @@ func TestWriteReference(t *testing.T) {
 		})
 		require.NoError(t, err)
 		rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-		err = pc.WriteReference(context.Background(), &refpb.Reference{}, rn, false /*=mustClone*/)
+		err = pc.WriteReference(context.Background(), &refpb.Reference{}, rn)
 		require.Error(t, err)
 		require.True(t, status.IsFailedPreconditionError(err), "expected FailedPreconditionError, got %s", err)
 	})
