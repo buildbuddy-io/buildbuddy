@@ -2628,13 +2628,34 @@ func TestLookasideLimits(t *testing.T) {
 		peer3: len(memoryCache3.ops),
 	}
 
+	lookasideLookups := func() float64 {
+		return testmetrics.CounterValueForLabels(t, metrics.LookasideCacheLookupCount, prometheus.Labels{metrics.LookasideCacheLookupStatus: metrics.HitStatusLabel}) +
+			testmetrics.CounterValueForLabels(t, metrics.LookasideCacheLookupCount, prometheus.Labels{metrics.LookasideCacheLookupStatus: metrics.MissStatusLabel})
+	}
+	lookupsBefore := lookasideLookups()
+
 	// Now read all of the digests again -- none should be served
-	// from the lookaside cache because they were all large files.
+	// from, or even looked up in, the lookaside cache because they were all
+	// large files.
 	for _, rn := range allResources {
 		for _, distributedCache := range distributedCaches {
 			readAndCompareDigest(t, ctx, distributedCache, rn)
+			_, err := distributedCache.Get(ctx, rn)
+			require.NoError(t, err)
+			exists, err := distributedCache.Contains(ctx, rn)
+			require.NoError(t, err)
+			require.True(t, exists)
 		}
 	}
+	for _, distributedCache := range distributedCaches {
+		got, err := distributedCache.GetMulti(ctx, allResources)
+		require.NoError(t, err)
+		require.Len(t, got, len(allResources))
+		missing, err := distributedCache.FindMissing(ctx, allResources)
+		require.NoError(t, err)
+		require.Empty(t, missing)
+	}
+	assert.Equal(t, lookupsBefore, lookasideLookups())
 
 	assert.NotEqual(t, opCountBefore[peer1], len(memoryCache1.ops))
 	assert.NotEqual(t, opCountBefore[peer2], len(memoryCache2.ops))

@@ -411,6 +411,9 @@ func isLocalReadthroughCacheableResource(r *rspb.ResourceName) bool {
 // lookasideKey returns the resource's key in the lookaside cache and true,
 // or "" and false if the resource shouldn't be stored in the lookaside cache.
 func (c *Cache) lookasideKey(ctx context.Context, r *rspb.ResourceName) (key string, ok bool) {
+	if !c.lookasideCacheEnabled() || r.GetDigest().GetSizeBytes() > *maxLookasideEntryBytes {
+		return "", false
+	}
 	// Don't store contents for encrypted users/groups in the lookaside cache
 	// to avoid cache inconsistencies between the group's cache and the
 	// lookaside cache.
@@ -504,19 +507,13 @@ func (c *Cache) watchLookasideRightsizeConfig(shutDownChan chan struct{}) {
 }
 
 func (c *Cache) addLookasideEntry(ctx context.Context, r *rspb.ResourceName, data []byte) {
-	if !c.lookasideCacheEnabled() {
-		return
-	}
-	if r.GetDigest().GetSizeBytes() > *maxLookasideEntryBytes {
+	k, ok := c.lookasideKey(ctx, r)
+	if !ok {
+		c.log.Debugf("Not setting lookaside entry for resource: %s", r)
 		return
 	}
 	if len(data) == 0 {
 		c.log.Infof("Attempted to set zero-length lookaside entry. Key %q", r)
-		return
-	}
-	k, ok := c.lookasideKey(ctx, r)
-	if !ok {
-		c.log.Debugf("Not setting lookaside entry for resource: %s", r)
 		return
 	}
 	c.setLookasideEntry(k, data)
@@ -562,9 +559,6 @@ func init() {
 // getLookasideEntry returns the resource and if it was found in the lookaside
 // cache.
 func (c *Cache) getLookasideEntry(ctx context.Context, r *rspb.ResourceName) ([]byte, bool) {
-	if !c.lookasideCacheEnabled() {
-		return nil, false
-	}
 	k, ok := c.lookasideKey(ctx, r)
 	if !ok {
 		return nil, false
@@ -941,11 +935,9 @@ func (c *Cache) remoteReader(ctx context.Context, peer string, r *rspb.ResourceN
 			recordRead("Reader", "lookaside", r.GetDigest())
 			return io.NopCloser(bytes.NewReader(buf)), nil
 		}
-		if c.lookasideCacheEnabled() && r.GetDigest().GetSizeBytes() <= *maxLookasideEntryBytes {
-			if k, ok := c.lookasideKey(ctx, r); ok {
-				if lwc, err := c.lookasideWriter(r, k); err == nil {
-					lookasideWriter = lwc
-				}
+		if k, ok := c.lookasideKey(ctx, r); ok {
+			if lwc, err := c.lookasideWriter(r, k); err == nil {
+				lookasideWriter = lwc
 			}
 		}
 	}
@@ -2072,11 +2064,8 @@ func (c *Cache) Delete(ctx context.Context, r *rspb.ResourceName) error {
 			return err
 		}
 	}
-	if c.lookasideCacheEnabled() {
-		key, ok := c.lookasideKey(ctx, r)
-		if ok {
-			c.lookaside.Remove(key)
-		}
+	if key, ok := c.lookasideKey(ctx, r); ok {
+		c.lookaside.Remove(key)
 	}
 	return nil
 }
