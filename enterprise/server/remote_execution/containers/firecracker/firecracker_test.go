@@ -179,10 +179,13 @@ func TestGuestAPIVersion(t *testing.T) {
 	//
 	// Note that if you go with option 1, ALL VM snapshots will be invalidated
 	// which will negatively affect customer experience. Be careful!
-	// Compatible change: only generic VMs (which are keyed by InitrdVersion)
-	// set InitializeRequest.dockerd or mount overlay container roots.
+	// Compatible change: MountWorkspaceRequest.mount_path is only sent when
+	// execroot-path is customized (not empty or /workspace), non-generic
+	// snapshots with a custom execroot-path use a distinct GuestApiVersion
+	// suffix so stale snapshots aren't resumed, and the host verifies
+	// MountWorkspaceResponse.mount_path matches.
 	const (
-		expectedHash    = "b230a4d06a2862d708b13a3a3e9401667a2eff1304caa3a2237e0c0ac7c70bfb"
+		expectedHash    = "56212fcde13ce02c8a9a1d5acb97253b2e9f418196ea1666f8ee7af6e44213d1"
 		expectedVersion = "20"
 	)
 	assert.Equal(t, expectedHash, firecracker.GuestAPIHash)
@@ -6783,6 +6786,146 @@ func TestFirecrackerProviderDockerRunAsRoot(t *testing.T) {
 			require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
 			require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
 			require.Regexp(t, regexp.MustCompile(tc.wantUIDPattern), string(res.Stdout))
+			if tc.useGenericSnapshot {
+				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+			}
+		})
+	}
+}
+
+func TestFirecrackerProviderExecrootPath(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+	setExecutorSize(t, 1000, 64e9)
+	env := getTestEnv(ctx, t, envOpts{})
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	root := executorRootDir(t)
+	p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name               string
+		execrootPath       string
+		workingDir         string
+		enableVFS          bool
+		useGenericSnapshot bool
+		wantMountPath      string
+		wantPwd            string
+		wantGuestAPISuffix string
+		wantErr            bool
+	}{
+		{
+			name:          "default mount path",
+			wantMountPath: "/workspace",
+			wantPwd:       "/workspace",
+		},
+		{
+			name:               "custom execroot path",
+			execrootPath:       "/custom-execroot",
+			wantMountPath:      "/custom-execroot",
+			wantPwd:            "/custom-execroot",
+			wantGuestAPISuffix: "-execroot",
+		},
+		{
+			name:               "nested custom execroot path with working directory",
+			execrootPath:       "/a/b/execroot/",
+			workingDir:         "sub",
+			wantMountPath:      "/a/b/execroot",
+			wantPwd:            "/a/b/execroot/sub",
+			wantGuestAPISuffix: "-execroot",
+		},
+		{
+			name:               "generic snapshot with custom execroot path",
+			execrootPath:       "/custom-execroot",
+			useGenericSnapshot: true,
+			wantMountPath:      "/custom-execroot",
+			wantPwd:            "/custom-execroot",
+		},
+		{
+			name:         "rejects relative path",
+			execrootPath: "relative/path",
+			wantErr:      true,
+		},
+		{
+			name:         "rejects root path",
+			execrootPath: "/",
+			wantErr:      true,
+		},
+		{
+			name:         "rejects cleaned root path",
+			execrootPath: "/a/..",
+			wantErr:      true,
+		},
+		{
+			name:         "rejects custom execroot with VFS enabled",
+			execrootPath: "/custom-execroot",
+			enableVFS:    true,
+			wantErr:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := testfs.MakeTempDir(t)
+			inputRel := "input.txt"
+			outputRel := "output.txt"
+			if tc.workingDir != "" {
+				inputRel = filepath.Join(tc.workingDir, "input.txt")
+				outputRel = filepath.Join(tc.workingDir, "output.txt")
+			}
+			testfs.WriteFile(t, workDir, inputRel, "hello\n")
+
+			cmd := &repb.Command{
+				Arguments:        []string{"sh", "-c", "pwd && cat input.txt && printf out > output.txt"},
+				WorkingDirectory: tc.workingDir,
+				OutputFiles:      []string{outputRel},
+			}
+			props := &platform.Properties{
+				ContainerImage:     busyboxImage,
+				ExecrootPath:       tc.execrootPath,
+				EnableVFS:          tc.enableVFS,
+				Network:            "off",
+				UseGenericSnapshot: tc.useGenericSnapshot,
+			}
+			c, err := p.New(ctx, &container.Init{
+				WorkDir: workDir,
+				Task: &repb.ScheduledTask{
+					ExecutionTask: &repb.ExecutionTask{Command: cmd},
+					SchedulingMetadata: &scpb.SchedulingMetadata{
+						TaskSize: &scpb.TaskSize{
+							EstimatedMilliCpu:      1000,
+							EstimatedMemoryBytes:   1e9,
+							EstimatedFreeDiskBytes: 1e8,
+						},
+					},
+				},
+				Props: props,
+			})
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.True(t, status.IsInvalidArgumentError(err), "got err: %v", err)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+			assert.Equal(t, firecracker.GuestAPIVersion+tc.wantGuestAPISuffix, c.(*firecracker.FirecrackerContainer).VMConfig().GetGuestApiVersion())
+
+			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+			require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
+			require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
+			assert.Equal(t, tc.wantPwd+"\nhello\n", string(res.Stdout))
+
+			gotOut, err := os.ReadFile(filepath.Join(workDir, outputRel))
+			require.NoError(t, err)
+			assert.Equal(t, "out", string(gotOut))
+
+			var fsTargets []string
+			for _, fsu := range res.UsageStats.GetPeakFileSystemUsage() {
+				fsTargets = append(fsTargets, fsu.GetTarget())
+			}
+			assert.Contains(t, fsTargets, tc.wantMountPath)
+
 			if tc.useGenericSnapshot {
 				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
 			}
