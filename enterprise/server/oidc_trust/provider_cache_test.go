@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,6 +63,8 @@ type fakeIssuer struct {
 	beforeDiscovery func()
 	// jwksStatus overrides the status of the key set response.
 	jwksStatus atomic.Int32
+	// extraKeys are served before key in the key set.
+	extraKeys []map[string]string
 
 	discoveries atomic.Int32
 	jwksFetches atomic.Int32
@@ -93,13 +97,12 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 		}
 		coord := func(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"keys": []map[string]string{{
-				"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "key1",
-				"x": coord(f.key.X.FillBytes(make([]byte, 32))),
-				"y": coord(f.key.Y.FillBytes(make([]byte, 32))),
-			}},
+		keys := append(slices.Clone(f.extraKeys), map[string]string{
+			"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "key1",
+			"x": coord(f.key.X.FillBytes(make([]byte, 32))),
+			"y": coord(f.key.Y.FillBytes(make([]byte, 32))),
 		})
+		json.NewEncoder(w).Encode(map[string]any{"keys": keys})
 	})
 	f.Server = httptest.NewTLSServer(mux)
 	t.Cleanup(f.Close)
@@ -238,6 +241,33 @@ func TestIssuerCache_KeysAreFetchedBeforeReturning(t *testing.T) {
 	// Verifying uses the cached keys, without contacting the issuer.
 	require.NoError(t, verify(iss, issuer.URL, issuer.key))
 	require.EqualValues(t, 1, issuer.jwksFetches.Load())
+}
+
+func TestIssuerCache_SkipsUnsupportedKeys(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	issuer.extraKeys = []map[string]string{
+		{"kty": "unknown", "kid": "unknown-type"},
+		{"kty": "EC", "crv": "secp256k1", "kid": "unsupported-curve", "x": "AA", "y": "AA"},
+		{"kty": "OKP", "crv": "X448", "kid": "unsupported-okp-curve", "x": "AA"},
+	}
+	cache, _ := newTestIssuerCache(t, issuer)
+
+	iss, err := cache.Get(context.Background(), issuer.URL, "")
+	require.NoError(t, err)
+	require.NoError(t, verify(iss, issuer.URL, issuer.key))
+}
+
+func TestIssuerCache_RejectsKeySetWithoutUsableKeys(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	// A key set at jwks_url with only an unsupported key.
+	keys := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"keys": [{"kty": "unknown", "kid": "unknown-type"}]}`)
+	}))
+	t.Cleanup(keys.Close)
+	cache, _ := newTestIssuerCache(t, issuer)
+
+	_, err := cache.Get(context.Background(), issuer.URL, keys.URL)
+	require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
 }
 
 // verify checks a token from issuerURL, signed with key, using the issuer's

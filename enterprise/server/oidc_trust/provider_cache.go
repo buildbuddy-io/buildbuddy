@@ -228,12 +228,21 @@ func (c *IssuerCache) fetchKeys(ctx context.Context, issuerURL, jwksURL string) 
 	if rsp.StatusCode != http.StatusOK {
 		return nil, status.UnavailableErrorf("fetch keys from %q: %s", jwksURL, rsp.Status)
 	}
-	var jwks jose.JSONWebKeySet
+	// Decode each key separately: decoding a jose.JSONWebKeySet fails if any
+	// key has a type or curve that go-jose doesn't support.
+	var jwks struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
 	if err := json.NewDecoder(rsp.Body).Decode(&jwks); err != nil {
 		return nil, status.InvalidArgumentErrorf("%q does not serve a valid JSON Web Key Set: %s", jwksURL, err)
 	}
 	keys := &oidc.StaticKeySet{}
-	for _, k := range jwks.Keys {
+	for _, raw := range jwks.Keys {
+		var k jose.JSONWebKey
+		if err := k.UnmarshalJSON(raw); err != nil {
+			// Skip keys we can't use, and use the rest.
+			continue
+		}
 		// Keys marked "enc" are for encrypting messages to the issuer, not
 		// for verifying its signatures. Keys without a use can be either.
 		if k.Use == "enc" {
