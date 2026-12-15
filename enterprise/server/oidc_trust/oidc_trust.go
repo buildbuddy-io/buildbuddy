@@ -176,6 +176,11 @@ func (s *Service) validateTrustRule(ctx context.Context, rule *opb.TrustRule) er
 		return err
 	}
 	rule.IssuerUrl = issuerURL
+	jwksURL, err := normalizeJWKSURL(rule.GetJwksUrl())
+	if err != nil {
+		return err
+	}
+	rule.JwksUrl = jwksURL
 	if err := validateConditions(rule.GetConditions()); err != nil {
 		return err
 	}
@@ -201,20 +206,50 @@ func normalizeIssuerURL(raw string) (string, error) {
 	if raw == "" {
 		return "", status.InvalidArgumentError("issuer_url is required")
 	}
+	u, err := parseHTTPSURL("issuer_url", raw)
+	if err != nil {
+		return "", err
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must not include a query or a fragment", raw)
+	}
+	return u.String(), nil
+}
+
+// parseHTTPSURL parses a URL that BuildBuddy will fetch, checking that it uses
+// HTTPS, has a host, and has no user info, and lowercases its host. field
+// names the URL in errors.
+func parseHTTPSURL(field, raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", status.InvalidArgumentErrorf("invalid issuer_url %q: %s", raw, err)
+		return nil, status.InvalidArgumentErrorf("invalid %s %q: %s", field, raw, err)
 	}
 	if u.Scheme != "https" {
-		return "", status.InvalidArgumentErrorf("issuer_url %q must use https", raw)
+		return nil, status.InvalidArgumentErrorf("%s %q must use https", field, raw)
 	}
 	if u.Host == "" {
-		return "", status.InvalidArgumentErrorf("issuer_url %q must include a host", raw)
+		return nil, status.InvalidArgumentErrorf("%s %q must include a host", field, raw)
 	}
-	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
-		return "", status.InvalidArgumentErrorf("issuer_url %q must not include user info, a query or a fragment", raw)
+	if u.User != nil {
+		return nil, status.InvalidArgumentErrorf("%s %q must not include user info", field, raw)
 	}
 	u.Host = strings.ToLower(u.Host)
+	return u, nil
+}
+
+// normalizeJWKSURL checks that a JWKS URL, if set, is an HTTPS URL with a host
+// and no user info, and trims whitespace and lowercases its host. Unlike an
+// issuer URL, it may have a query, since it is only fetched and never compared
+// to a token.
+func normalizeJWKSURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := parseHTTPSURL("jwks_url", raw)
+	if err != nil {
+		return "", err
+	}
 	return u.String(), nil
 }
 

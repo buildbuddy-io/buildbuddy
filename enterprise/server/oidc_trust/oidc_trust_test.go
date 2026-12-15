@@ -366,6 +366,51 @@ func TestValidation_IssuerURL(t *testing.T) {
 	}
 }
 
+func TestValidation_JWKSURL(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name    string
+		jwksURL string
+		valid   bool
+		// want is the stored JWKS URL, if the URL is valid.
+		want string
+	}{
+		{name: "unset", jwksURL: "", valid: true, want: ""},
+		{name: "whitespace only", jwksURL: "  ", valid: true, want: ""},
+		{name: "unchanged", jwksURL: "https://keys.example.com/jwks", valid: true, want: "https://keys.example.com/jwks"},
+		{name: "trims whitespace", jwksURL: " https://keys.example.com/jwks\n", valid: true, want: "https://keys.example.com/jwks"},
+		{name: "lowercases scheme and host", jwksURL: "HTTPS://Keys.Example.COM/JWKS", valid: true, want: "https://keys.example.com/JWKS"},
+		{name: "keeps query", jwksURL: "https://keys.example.com/jwks?tenant=1", valid: true, want: "https://keys.example.com/jwks?tenant=1"},
+		{name: "http", jwksURL: "http://keys.example.com/jwks"},
+		{name: "no host", jwksURL: "https:///jwks"},
+		{name: "user info", jwksURL: "https://user:pass@keys.example.com/jwks"},
+		{name: "unparseable", jwksURL: "https://keys.example.com/%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.JwksUrl = tc.jwksURL
+			rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if !tc.valid {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, rsp.GetTrustRule().GetJwksUrl())
+
+			// Updates are normalized the same way. Create normalized rule in
+			// place, so send a fresh one.
+			rule = mainBranchRule()
+			rule.JwksUrl = tc.jwksURL
+			rule.TrustRuleId = rsp.GetTrustRule().GetTrustRuleId()
+			updateRsp, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, updateRsp.GetTrustRule().GetJwksUrl())
+		})
+	}
+}
+
 func TestValidation_Conditions(t *testing.T) {
 	svc, env := setup(t)
 	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
