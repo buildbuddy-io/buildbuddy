@@ -1431,7 +1431,8 @@ type CommandResult struct {
 	// resource measurement is not implemented by the command's isolation type.
 	UsageStats *repb.UsageStats
 
-	// VfsStats holds VFS-specific stats if VFS workspaces are enabled.
+	// VfsStats holds VFS stats. Firecracker also uses it to report
+	// on-demand downloads for lazy inputs.
 	VfsStats *repb.VfsStats
 
 	// InputFetchMetadata describes which action inputs were fetched from

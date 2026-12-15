@@ -665,6 +665,9 @@ func TestFirecrackerRun_LazyInputs_ServesInputsAndCopiesOutputs(t *testing.T) {
 	require.NoError(t, res.Error)
 	require.Equal(t, 0, res.ExitCode)
 	require.Equal(t, inputContents, res.Stdout)
+	require.Equal(t, int64(1), res.VfsStats.GetFileDownloadCount())
+	require.Equal(t, int64(len(inputContents)), res.VfsStats.GetFileDownloadSizeBytes())
+	require.Positive(t, res.VfsStats.GetFileDownloadDurationUsec())
 	require.Equal(t, "result", testfs.ReadFileAsString(t, workDir, "out/result.txt"))
 	// The input never reaches the workspace directory, and only the declared
 	// outputs are copied back to it.

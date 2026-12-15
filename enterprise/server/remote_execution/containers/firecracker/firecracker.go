@@ -3962,6 +3962,8 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 			}
 		}
 		if c.lazyInputOpener != nil {
+			result.VfsStats = &repb.VfsStats{}
+			c.lazyInputOpener.UpdateIOStats(result.VfsStats)
 			if err := c.lazyInputOpener.TaskError(); err != nil {
 				result.Error = err
 				result.ExitCode = commandutil.NoExitCode
