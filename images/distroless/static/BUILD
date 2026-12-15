@@ -61,6 +61,16 @@ pkg_tar(
     tags = ["manual"],
 )
 
+pkg_tar(
+    name = "var_symlinks",
+    mode = "0755",
+    symlinks = {
+        "/var/run": "/run",
+        "/var/lock": "/run/lock",
+    },
+    tags = ["manual"],
+)
+
 [
     flatten(
         name = "tar_%s" % arch,
@@ -82,6 +92,7 @@ pkg_tar(
             ":passwd",
             ":nsswitch_conf",
             ":ca_certificates",
+            ":var_symlinks",
         ],
     )
     for arch in [
