@@ -73,7 +73,7 @@ pkg_tar(
 pkg_tar(
     name = "run_lock_dir",
     create_parents = False,
-    mode = "1755",
+    mode = "1777",
     empty_dirs = [
         "run/lock",
     ],
@@ -113,7 +113,7 @@ pkg_tar(
             ":ca_certificates",
             ":run_dir",
             ":run_lock_dir",
-            ":var_symlinks",
+            ":symlinks",
         ],
     )
     for arch in [
