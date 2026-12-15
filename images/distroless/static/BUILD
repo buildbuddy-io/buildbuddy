@@ -63,20 +63,20 @@ pkg_tar(
 
 pkg_tar(
     name = "run_dir",
-    mode = "0755",
     empty_dirs = [
         "run",
     ],
+    mode = "0755",
     tags = ["manual"],
 )
 
 pkg_tar(
     name = "run_lock_dir",
     create_parents = False,
-    mode = "1777",
     empty_dirs = [
         "run/lock",
     ],
+    mode = "1777",
     tags = ["manual"],
 )
 
