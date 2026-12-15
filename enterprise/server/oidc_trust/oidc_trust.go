@@ -367,3 +367,24 @@ func (s *Service) DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleR
 	}
 	return &opb.DeleteTrustRuleResponse{}, nil
 }
+
+// ExchangeToken exchanges an OIDC token from an external issuer for a
+// short-lived BuildBuddy credential. The caller has no BuildBuddy credential,
+// so the OIDC token is the only thing that authorizes the request.
+func (s *Service) ExchangeToken(ctx context.Context, req *opb.ExchangeTokenRequest) (*opb.ExchangeTokenResponse, error) {
+	if req.GetOidcToken() == "" {
+		return nil, status.InvalidArgumentError("oidc_token is required")
+	}
+	if req.GetGroupId() == "" {
+		return nil, status.InvalidArgumentError("group_id is required")
+	}
+	// TODO: Implement the exchange:
+	// - Verify the OIDC token's signature with its issuer's keys, and check
+	//   its expiry and audience.
+	// - Find the group's trust rules for its issuer, and match its claims
+	//   against their conditions.
+	// - Check that a matching rule grants every requested capability.
+	// - Choose the TTL: default it when unset, and cap it.
+	// - Mint a credential with the requested capabilities.
+	return nil, status.UnimplementedError("OIDC token exchange is not implemented")
+}
