@@ -539,6 +539,7 @@ func (c *Cache) setLookasideEntry(lookasideKey string, data []byte) {
 
 var lookasideCacheLookupCount map[bool]prometheus.Counter
 var lookasideCacheLookupBytes map[bool]prometheus.Counter
+var lookasideCacheTooLargeCount, lookasideCacheTooLargeBytes prometheus.Counter
 
 func init() {
 	// Calling LookasideCacheLookupCount.With is a large portion of the time
@@ -557,6 +558,12 @@ func init() {
 	lookasideCacheLookupBytes[false] = metrics.LookasideCacheLookupBytes.With(prometheus.Labels{
 		metrics.LookasideCacheLookupStatus: metrics.MissStatusLabel,
 	})
+	lookasideCacheTooLargeCount = metrics.LookasideCacheLookupCount.With(prometheus.Labels{
+		metrics.LookasideCacheLookupStatus: metrics.TooLargeStatusLabel,
+	})
+	lookasideCacheTooLargeBytes = metrics.LookasideCacheLookupBytes.With(prometheus.Labels{
+		metrics.LookasideCacheLookupStatus: metrics.TooLargeStatusLabel,
+	})
 }
 
 // getLookasideEntry returns the resource and if it was found in the lookaside
@@ -570,14 +577,13 @@ func (c *Cache) getLookasideEntry(ctx context.Context, r *rspb.ResourceName) ([]
 		return nil, false
 	}
 
-	var entry lookasideCacheEntry
-	found := false
-	// Oversized blobs still count as misses so the hit rate covers all
-	// lookups, but they skip the LRU lock.
-	if r.GetDigest().GetSizeBytes() <= *maxLookasideEntryBytes {
-		entry, found = c.lookaside.Get(k)
+	if r.GetDigest().GetSizeBytes() > *maxLookasideEntryBytes {
+		lookasideCacheTooLargeCount.Inc()
+		lookasideCacheTooLargeBytes.Add(float64(r.GetDigest().GetSizeBytes()))
+		return nil, false
 	}
 
+	entry, found := c.lookaside.Get(k)
 	lookasideCacheLookupCount[found].Inc()
 	lookasideCacheLookupBytes[found].Add(float64(r.GetDigest().GetSizeBytes()))
 	if found {
