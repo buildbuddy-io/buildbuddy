@@ -8,14 +8,11 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
 )
 
-// ServerOptions returns the options that track a server's RPCs with t. The
-// interceptors should be installed after any that enrich the context's log
+// These interceptors should be installed after any that enrich the context's log
 // fields.
 func ServerOptions(t *tracker.Tracker) []grpc.ServerOption {
 	return []grpc.ServerOption{
@@ -25,9 +22,7 @@ func ServerOptions(t *tracker.Tracker) []grpc.ServerOption {
 	}
 }
 
-// ClientStatsHandler returns the stats handler that tracks a client's RPCs
-// with t. Client RPCs made with the context of a tracked server RPC are linked
-// to it. It should be registered after other stats handlers on the connection.
+// This should be registered after other stats handlers on the connection.
 func ClientStatsHandler(t *tracker.Tracker) stats.Handler {
 	return handler{t, tracker.SideClient}
 }
@@ -66,9 +61,7 @@ func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 	case *stats.OutPayload:
 		r.Sent(ev.SentTime, ev.Length)
 	case *stats.End:
-		// With request forwarding, the backend rejects made-up methods as
-		// Unimplemented.
-		r.End(status.Code(ev.Error) != codes.Unimplemented)
+		r.End()
 	}
 }
 

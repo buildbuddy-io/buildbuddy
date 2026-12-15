@@ -278,31 +278,6 @@ func TestUnknownMethodNotTracked(t *testing.T) {
 	require.Empty(t, e.tr.Snapshot())
 }
 
-// A forwarding server handles every method name, and rejects made-up ones as
-// Unimplemented. Those aren't remembered as idle methods.
-func TestUnimplementedMethodNotRemembered(t *testing.T) {
-	tr := tracker.New(nil)
-	forward := grpc.UnknownServiceHandler(func(_ any, ss grpc.ServerStream) error {
-		method, _ := grpc.MethodFromServerStream(ss)
-		if method == "/test.Svc/MadeUp" {
-			return status.Error(codes.Unimplemented, "unknown method")
-		}
-		return status.Error(codes.NotFound, "not found")
-	})
-	conn := dial(t, serve(t, append(grpctrack.ServerOptions(tr), forward), nil))
-
-	for _, method := range []string{"/test.Svc/MadeUp", "/test.Svc/Real"} {
-		_ = conn.Invoke(context.Background(), method, &pspb.PingRequest{}, &pspb.PingResponse{})
-	}
-	// The server may end an RPC after the client has its response.
-	require.Eventually(t, func() bool { return len(tr.Snapshot()) == 0 }, pollTimeout, pollTick)
-	var methods []string
-	for _, s := range tr.Summaries() {
-		methods = append(methods, s.Method)
-	}
-	require.Equal(t, []string{"/test.Svc/Real"}, methods)
-}
-
 func TestStreamFields(t *testing.T) {
 	enrich := grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
 		return h(srv, &ctxStream{ServerStream: ss, ctx: log.EnrichContext(ss.Context(), "request_id", "stream-req-1")})

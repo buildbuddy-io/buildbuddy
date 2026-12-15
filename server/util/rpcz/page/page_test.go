@@ -91,15 +91,11 @@ func TestSummaryPage(t *testing.T) {
 	e := newEnv()
 	e.begin(t, context.Background(), tracker.SideServer, "/a.B/Server")
 	e.begin(t, context.Background(), tracker.SideClient, "/a.B/Client")
-	idleCtx, _ := e.begin(t, context.Background(), tracker.SideServer, "/a.B/Idle")
-	tracker.FromContext(idleCtx).End(true)
 
 	body := e.get(t, "/debug/rpcz")
 	requireInOrder(t, body,
 		"<h3>Server</h3>", `href="?side=server&amp;method=%2fa.B%2fServer"`,
 		"<h3>Client</h3>", `href="?side=client&amp;method=%2fa.B%2fClient"`)
-	// Methods seen since startup stay listed, without a link, once idle.
-	requireInOrder(t, body, `<tr class="idle">`, `<td>/a.B/Idle</td>`, `<td class="n">0</td>`)
 }
 
 func TestMethodPageListsMostStalledFirst(t *testing.T) {

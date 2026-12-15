@@ -9,10 +9,8 @@ go_library(
         "//server/util/log",
         "//server/util/rpcz/tracker",
         "@org_golang_google_grpc//:grpc",
-        "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//peer",
         "@org_golang_google_grpc//stats",
-        "@org_golang_google_grpc//status",
     ],
 )
 

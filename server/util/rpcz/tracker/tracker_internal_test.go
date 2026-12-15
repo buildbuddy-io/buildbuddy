@@ -2,7 +2,6 @@ package tracker
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -29,18 +28,6 @@ func beginRecord(tr *Tracker, method string) *Record {
 	_, r := tr.NewRecord(context.Background(), method, SideServer)
 	r.Begin(time.Now())
 	return r
-}
-
-func TestSeenIsCapped(t *testing.T) {
-	tr := New(clockwork.NewFakeClock())
-	for i := range maxSeen + 10 {
-		beginRecord(tr, fmt.Sprintf("/a.B/M%d", i)).End(true)
-	}
-	require.Len(t, *tr.seen.Load(), maxSeen)
-
-	// Active RPCs of methods past the cap are still summarized.
-	beginRecord(tr, "/a.B/Late")
-	require.Equal(t, 1, tr.summarize()[methodKey{SideServer, "/a.B/Late"}].Active)
 }
 
 func TestHistoryKeepsFirstAndLast(t *testing.T) {
@@ -183,10 +170,10 @@ func BenchmarkCollect(b *testing.B) {
 	// 4000 in-flight RPCs, 1% with log rings.
 	tr := New(nil)
 	trackRecords(tr, "/a.B/C", 4000, func(i int) bool { return i%100 == 0 })
-	b.Run("summarizeActive", func(b *testing.B) {
+	b.Run("summarize", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			tr.summarizeActive()
+			tr.summarize()
 		}
 	})
 }

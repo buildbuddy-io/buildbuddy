@@ -130,9 +130,6 @@ func methodPage(infos []tracker.Info, q query) pageData {
 	return data
 }
 
-// handlerName is the generated gRPC handler function to look for in a
-// goroutine dump: _<Service>_<Method>_Handler, Service being the last
-// component of the service name.
 func handlerName(full string) string {
 	service, method, _ := strings.Cut(strings.TrimPrefix(full, "/"), "/")
 	if i := strings.LastIndex(service, "."); i >= 0 {
@@ -147,8 +144,6 @@ func fieldStrings(f *log.Fields) []string {
 	return parts
 }
 
-// gapLine goes before history item i: after the first tracker.HistoryFirst items,
-// if any weren't kept.
 func gapLine(i, kept int, total uint64) string {
 	if i != tracker.HistoryFirst || total == uint64(kept) {
 		return ""

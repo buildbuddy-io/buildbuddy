@@ -36,9 +36,6 @@ const (
 
 const numShards = 64
 
-// Bounds the methods remembered for idle rows and zero-valued gauges.
-const maxSeen = 1000
-
 type shard struct {
 	mu   sync.Mutex
 	head *Record
@@ -47,21 +44,17 @@ type shard struct {
 	_ [48]byte
 }
 
+// Tracker tracks all in-flight RPCs, holding a sharded linked list of Records.
+// It is optimized for low overhead and low contention, even at high
+// request rates.
 type Tracker struct {
-	// If nil, real time is used and event times passed to Record methods are
-	// used instead of reading the clock.
+	// Set by tests to control time. Nil in production; system time is used instead.
 	clock  clockwork.Clock
 	nextID atomic.Uint64
 	shards [numShards]shard
-
-	// Every method seen so far, so the gauges can report 0 for idle methods
-	// instead of dropping their series. Copy-on-write: reads are lock-free.
-	seen   atomic.Pointer[map[methodKey]struct{}]
-	seenMu sync.Mutex
 }
 
-// New returns a tracker. Pass a nil clock in production: event times passed to
-// Record methods are then used as is. A clock is for tests, and replaces them.
+// New returns a new Tracker, with a clock dependency-injected for testing.
 func New(clock clockwork.Clock) *Tracker {
 	return &Tracker{clock: clock}
 }
@@ -82,6 +75,8 @@ func (t *Tracker) NewRecord(ctx context.Context, method string, side Side) (cont
 	return context.WithValue(ctx, recordKey{}, r), r
 }
 
+// Snapshot returns a copy of the full Info for each in-flight RPCs, so that
+// callers can use the data without holding the Tracker's locks.
 func (t *Tracker) Snapshot() []Info {
 	now := t.now()
 	var recs []*Record
@@ -100,8 +95,8 @@ func (t *Tracker) Snapshot() []Info {
 	return out
 }
 
-// Summaries summarizes in-flight RPCs by method, sorted by method, including
-// idle methods seen before. Cheaper than Snapshot: it copies nothing per RPC.
+// Summaries summarizes in-flight RPCs by method, sorted by method. Cheaper
+// than Snapshot: it copies nothing per RPC.
 func (t *Tracker) Summaries() []*MethodSummary {
 	return t.summarize().sorted()
 }
@@ -155,28 +150,6 @@ func (t *Tracker) remove(r *Record) {
 	*l = listLinks{}
 }
 
-func (t *Tracker) markSeen(r *Record) {
-	k := methodKey{r.side, r.method}
-	if m := t.seen.Load(); m != nil {
-		if _, ok := (*m)[k]; ok || len(*m) >= maxSeen {
-			return
-		}
-	}
-	t.seenMu.Lock()
-	defer t.seenMu.Unlock()
-	old := t.seen.Load()
-	if old != nil && len(*old) >= maxSeen {
-		return
-	}
-	next := map[methodKey]struct{}{k: {}}
-	if old != nil {
-		for k := range *old {
-			next[k] = struct{}{}
-		}
-	}
-	t.seen.Store(&next)
-}
-
 type recordKey struct{}
 
 // Record is the tracker's state for one in-flight RPC: a row on the rpcz page.
@@ -225,10 +198,7 @@ func SetPhase(ctx context.Context, phase string) {
 }
 
 // SetPhase records what the RPC is currently doing, such as "waiting for
-// task to be scheduled", and counts as progress. Use a constant: recent
-// phases are kept for the page, so building one per call costs an allocation
-// and memory; put dynamic detail in a log line. Nil-safe, so it can be called
-// on the result of FromContext.
+// task to be scheduled", and counts as progress. Nil-safe.
 func (r *Record) SetPhase(phase string) {
 	if r == nil {
 		return
@@ -238,7 +208,6 @@ func (r *Record) SetPhase(phase string) {
 	r.lastProgress.Store(now.UnixNano())
 }
 
-// Begin lists the RPC as started at start.
 func (r *Record) Begin(start time.Time) {
 	now := r.tracker.at(start)
 	r.start = now
@@ -246,12 +215,7 @@ func (r *Record) Begin(start time.Time) {
 	r.tracker.insert(r)
 }
 
-// End unlists the RPC. Its method stays on the page and in the gauges, idle,
-// unless known is false: clients can send any method name.
-func (r *Record) End(known bool) {
-	if known {
-		r.tracker.markSeen(r)
-	}
+func (r *Record) End() {
 	r.tracker.remove(r)
 }
 
@@ -265,12 +229,10 @@ func (r *Record) SetFields(f *log.Fields) {
 	r.fields.Store(f)
 }
 
-// Received records a message received at at, which counts as progress.
 func (r *Record) Received(at time.Time, size int) {
 	r.message(at, false, size)
 }
 
-// Sent records a message sent at at, which counts as progress.
 func (r *Record) Sent(at time.Time, size int) {
 	r.message(at, true, size)
 }
@@ -446,24 +408,10 @@ func (m summaries) sorted() []*MethodSummary {
 	return out
 }
 
-// summarize is summarizeActive plus empty summaries for idle methods seen
-// before.
-func (t *Tracker) summarize() summaries {
-	m := t.summarizeActive()
-	if seen := t.seen.Load(); seen != nil {
-		for k := range *seen {
-			if m[k] == nil {
-				m[k] = &MethodSummary{Side: k.side, Method: k.method}
-			}
-		}
-	}
-	return m
-}
-
-// summarizeActive summarizes in-flight RPCs by method without building an
+// summarize summarizes in-flight RPCs by method without building an
 // Info per RPC or copying log rings; it only reads atomics under each shard
 // lock.
-func (t *Tracker) summarizeActive() summaries {
+func (t *Tracker) summarize() summaries {
 	n := t.now().UnixNano()
 	m := summaries{}
 	for i := range t.shards {

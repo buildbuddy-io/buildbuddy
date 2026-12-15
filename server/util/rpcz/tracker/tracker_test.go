@@ -65,7 +65,7 @@ func TestListedFromBeginUntilEnd(t *testing.T) {
 	require.Equal(t, 59*time.Second, in.DeadlineIn)
 	require.Equal(t, tracker.PhaseRunning, in.Phase)
 
-	r.End(true)
+	r.End()
 	require.Empty(t, tr.Snapshot())
 }
 
@@ -187,11 +187,11 @@ func TestGauges(t *testing.T) {
 	require.Equal(t, 1.0, v["buildbuddy_rpc_inflight/Stuck"])
 	require.Equal(t, 1.0, v["buildbuddy_rpc_inflight/Waiting"])
 
-	// Ending an RPC leaves 0-valued series for its method.
-	stuck.End(true)
+	// A method with nothing in flight has no series.
+	stuck.End()
 	v = gaugeValues(t, reg)
-	require.Equal(t, 0.0, v["buildbuddy_rpc_inflight/Stuck"])
-	require.Equal(t, 0.0, v["buildbuddy_rpc_inflight_max_stalled_seconds/Stuck"])
+	require.NotContains(t, v, "buildbuddy_rpc_inflight/Stuck")
+	require.NotContains(t, v, "buildbuddy_rpc_inflight_max_stalled_seconds/Stuck")
 }
 
 func TestGaugesSkipInvalidUTF8Methods(t *testing.T) {
@@ -204,22 +204,6 @@ func TestGaugesSkipInvalidUTF8Methods(t *testing.T) {
 	v := gaugeValues(t, reg)
 	require.Equal(t, 1.0, v["buildbuddy_rpc_inflight/Good"])
 	require.Len(t, v, 2)
-}
-
-func TestUnknownMethodsNotRemembered(t *testing.T) {
-	tr := tracker.New(clockwork.NewFakeClock())
-	reg := prometheus.NewPedanticRegistry()
-	require.NoError(t, reg.Register(tr))
-	_, known := begin(tr, "/a.B/Known")
-	known.End(true)
-	_, unknown := begin(tr, "/a.B/MadeUp")
-	unknown.End(false)
-
-	v := gaugeValues(t, reg)
-	require.Equal(t, map[string]float64{
-		"buildbuddy_rpc_inflight/Known":                     0,
-		"buildbuddy_rpc_inflight_max_stalled_seconds/Known": 0,
-	}, v)
 }
 
 func TestHistories(t *testing.T) {
@@ -357,7 +341,7 @@ func TestConcurrentTrackAndRead(t *testing.T) {
 			for range 500 {
 				ctx, r := begin(tr, "/a.B/C")
 				tracker.SetPhase(ctx, "p")
-				r.End(true)
+				r.End()
 			}
 		})
 	}
@@ -374,7 +358,7 @@ func BenchmarkTrackUnary(b *testing.B) {
 		for pb.Next() {
 			_, r := tr.NewRecord(context.Background(), "/a.B/C", tracker.SideServer)
 			r.Begin(time.Now())
-			r.End(true)
+			r.End()
 		}
 	})
 }

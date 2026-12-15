@@ -20,7 +20,6 @@
     td.n, th.n { text-align: right; }
     td.wrap { white-space: normal; min-width: 20em; }
     .f { white-space: nowrap; margin-right: 1em; }
-    .idle td { color: #aaa; }
     tr.logs td { background: #fafafa; }
     a.tl { text-decoration: none; font-size: 14px; }
     pre { margin: 2px 0; white-space: pre-wrap; word-break: break-all; }
@@ -157,21 +156,12 @@
     </thead>
     <tbody>
     {{- range .Summaries}}
-      {{- if .Active}}
       <tr>
         <td><a href="?side={{.Side}}&amp;method={{.Method}}">{{.Method}}</a></td>
         <td class="n">{{.Active}}</td>
         <td class="n">{{dur .OldestAge}}</td>
         <td class="n">{{dur .MaxStalled}}</td>
       </tr>
-      {{- else}}
-      <tr class="idle">
-        <td>{{.Method}}</td>
-        <td class="n">0</td>
-        <td></td>
-        <td></td>
-      </tr>
-      {{- end}}
     {{- end}}
     </tbody>
   </table>

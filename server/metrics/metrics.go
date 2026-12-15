@@ -5106,8 +5106,7 @@ var (
 	//
 	// Exported by the `/debug/rpcz` in-flight RPC tracker (`--rpcz.enabled`).
 	// These are defined in `server/util/rpcz` rather than in this file.
-	// Series exist for every method that has been called at least once and
-	// are 0 while the method is idle.
+	// A method has series only while it has RPCs in flight.
 	//
 	// ### `buildbuddy_rpc_inflight`
 	//
