@@ -517,8 +517,6 @@ image_layer(
         "/usr/sbin/ip6tables": "/usr/sbin/ip6tables-nft",
         "/usr/sbin/ip6tables-restore": "/usr/sbin/ip6tables-nft-restore",
         "/usr/sbin/ip6tables-save": "/usr/sbin/ip6tables-nft-save",
-        "/var/run": "/run",
-        "/var/lock": "/run/lock",
     },
     tags = ["manual"],
 )
