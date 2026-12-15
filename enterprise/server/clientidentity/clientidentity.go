@@ -370,6 +370,10 @@ func (s *Service) configureFederation() error {
 	if *privateKey == "" {
 		return nil // predeploy verification keys before changing senders
 	}
+	// Without these, every outgoing RPC would fail to sign the app's identity.
+	if *client == "" || *origin == "" {
+		return status.InvalidArgumentError("app.client_identity.private_key requires app.client_identity.client and app.client_identity.origin")
+	}
 	if *required {
 		return status.InvalidArgumentError("client_identity.required prevents client identity bootstrap")
 	}

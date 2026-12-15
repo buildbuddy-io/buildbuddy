@@ -18,6 +18,8 @@ func TestGetPublicKeysAfterStartup(t *testing.T) {
 		"--auth.jwt_es256_private_key="+user.PrivateKeyPEM,
 		"--app.client_identity.environment=dev",
 		"--app.client_identity.private_key="+identity.PrivateKeyPEM,
+		"--app.client_identity.client=app",
+		"--app.client_identity.origin=internal",
 	)
 	conn, err := grpc_client.DialSimple(app.GRPCAddress())
 	require.NoError(t, err)

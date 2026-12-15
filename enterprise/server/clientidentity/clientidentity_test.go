@@ -382,6 +382,8 @@ func app(t *testing.T, clock clockwork.Clock) *Service {
 	require.NoError(t, err)
 	flags.Set(t, "app.client_identity.environment", "dev")
 	flags.Set(t, "app.client_identity.private_key", string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})))
+	flags.Set(t, "app.client_identity.client", interfaces.ClientIdentityApp)
+	flags.Set(t, "app.client_identity.origin", interfaces.ClientIdentityInternalOrigin)
 	s, err := New(clock)
 	require.NoError(t, err)
 	return s
@@ -395,6 +397,8 @@ func TestEnvironmentName(t *testing.T) {
 	der, err := x509.MarshalECPrivateKey(ecKey(t, elliptic.P384()))
 	require.NoError(t, err)
 	flags.Set(t, "app.client_identity.private_key", string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})))
+	flags.Set(t, "app.client_identity.client", interfaces.ClientIdentityApp)
+	flags.Set(t, "app.client_identity.origin", interfaces.ClientIdentityInternalOrigin)
 	for _, env := range []string{"dev", "prod", "us-west1"} {
 		flags.Set(t, "app.client_identity.environment", env)
 		_, err = New(clockwork.NewFakeClock())
@@ -407,8 +411,21 @@ func TestEnvironmentName(t *testing.T) {
 	}
 }
 
+func TestPrivateKeyRequiresClientAndOrigin(t *testing.T) {
+	app(t, clockwork.NewFakeClock())
+	for _, flag := range []string{"app.client_identity.client", "app.client_identity.origin"} {
+		t.Run(flag, func(t *testing.T) {
+			flags.Set(t, flag, "")
+			_, err := New(clockwork.NewFakeClock())
+			require.True(t, status.IsInvalidArgumentError(err), err)
+		})
+	}
+}
+
 func TestP256KeysRejected(t *testing.T) {
 	flags.Set(t, "app.client_identity.environment", "dev")
+	flags.Set(t, "app.client_identity.client", interfaces.ClientIdentityApp)
+	flags.Set(t, "app.client_identity.origin", interfaces.ClientIdentityInternalOrigin)
 	k := ecKey(t, elliptic.P256())
 	der, err := x509.MarshalECPrivateKey(k)
 	require.NoError(t, err)
