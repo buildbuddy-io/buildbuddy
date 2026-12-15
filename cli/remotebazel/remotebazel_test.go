@@ -1061,9 +1061,14 @@ func TestParseArgs_CursesDisabled(t *testing.T) {
 
 			// Go through parseArgs, which canonicalizes the args first. Skip
 			// the system rc file, which could set --curses on the test machine.
-			_, _, opts, err := parseArgs(append([]string{"--nosystem_rc"}, tc.args...))
+			bazelArgs, _, opts, err := parseArgs(append([]string{"--nosystem_rc"}, tc.args...))
 			require.NoError(t, err)
 			require.Equal(t, tc.want, opts.CursesDisabled)
+			// The runner doesn't have local rc files, so --curses=no must be
+			// forwarded explicitly for the remote command to use it.
+			if tc.want {
+				require.Contains(t, bazelArgs, "--curses=no")
+			}
 		})
 	}
 }

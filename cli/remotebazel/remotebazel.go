@@ -1701,6 +1701,12 @@ func parseArgs(commandLineArgs []string) ([]string, []string, bazelArgOptions, e
 	if !*runRemotely && bazelCmd == "run" {
 		requiredArgs = append(requiredArgs, runScriptPathFlag)
 	}
+	// --curses=no may come from local rc files that the remote runner doesn't
+	// have (e.g. a git-ignored user.bazelrc), so pass it explicitly. This keeps
+	// the remote bazel output consistent with --append_only_output.
+	if opts.CursesDisabled {
+		requiredArgs = append(requiredArgs, "--curses=no")
+	}
 	for _, extraArg := range extraArgs {
 		if err := bazelArgsStruct.Prepend(extraArg); err != nil {
 			return nil, nil, bazelArgOptions{}, fmt.Errorf("add remote bazel arg: %w", err)
