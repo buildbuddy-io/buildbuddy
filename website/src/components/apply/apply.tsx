@@ -7,6 +7,7 @@ let form = {
   firstName: React.createRef<HTMLInputElement>(),
   lastName: React.createRef<HTMLInputElement>(),
   email: React.createRef<HTMLInputElement>(),
+  location: React.createRef<HTMLInputElement>(),
   linkedin: React.createRef<HTMLInputElement>(),
   github: React.createRef<HTMLInputElement>(),
   blurb: React.createRef<HTMLTextAreaElement>(),
@@ -15,7 +16,7 @@ let form = {
 
 const MAX_BLURB_WORDS = 500;
 
-type Errors = { name?: string; email?: string; blurb?: string };
+type Errors = { name?: string; email?: string; location?: string; blurb?: string };
 
 function countWords(text: string): number {
   const trimmed = text.trim();
@@ -35,6 +36,9 @@ function validate(): Errors {
     errors.email = "Email is required";
   } else if (!email.includes("@")) {
     errors.email = "Please enter a valid email address";
+  }
+  if (!form.location.current?.value?.trim()) {
+    errors.location = "Location is required";
   }
   if (countWords(form.blurb.current?.value || "") > MAX_BLURB_WORDS) {
     errors.blurb = `Please keep your note to ${MAX_BLURB_WORDS} words or less.`;
@@ -56,10 +60,11 @@ function Component() {
 
   return (
     <div className={styles.form}>
-      {(errors.name || errors.email || errors.blurb) && (
+      {(errors.name || errors.email || errors.location || errors.blurb) && (
         <div className={`${styles.errorSummary} ${styles.span2}`}>
           {errors.name && <div>{errors.name}</div>}
           {errors.email && <div>{errors.email}</div>}
+          {errors.location && <div>{errors.location}</div>}
           {errors.blurb && <div>{errors.blurb}</div>}
         </div>
       )}
@@ -73,11 +78,8 @@ function Component() {
         placeholder="Last name"
         className={errors.name && !form.lastName.current?.value.trim() ? styles.inputError : ""}
       />
-      <input
-        ref={form.email}
-        placeholder="Email address"
-        className={`${styles.span2} ${errors.email ? styles.inputError : ""}`}
-      />
+      <input ref={form.email} placeholder="Email address" className={errors.email ? styles.inputError : ""} />
+      <input ref={form.location} placeholder="Location" className={errors.location ? styles.inputError : ""} />
       <input ref={form.linkedin} placeholder="[Optional] LinkedIn Profile" />
       <input ref={form.github} placeholder="[Optional] Github Profile" />
       <textarea
@@ -101,6 +103,7 @@ function sendMessage() {
     ["URL", window.location.href],
     ["Name", `${form.firstName.current?.value.trim() ?? ""} ${form.lastName.current?.value.trim() ?? ""}`],
     ["Email", form.email.current?.value ?? ""],
+    ["Location", form.location.current?.value ?? ""],
     ["LinkedIn", form.linkedin.current?.value ?? ""],
     ["Github", form.github.current?.value ?? ""],
     ["Blurb", form.blurb.current?.value ?? ""],
@@ -111,6 +114,7 @@ function sendMessage() {
   form.firstName.current.disabled = true;
   form.lastName.current.disabled = true;
   form.email.current.disabled = true;
+  form.location.current.disabled = true;
   form.linkedin.current.disabled = true;
   form.github.current.disabled = true;
   form.blurb.current.disabled = true;
