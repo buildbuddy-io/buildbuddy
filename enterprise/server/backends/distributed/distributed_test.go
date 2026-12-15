@@ -2665,6 +2665,64 @@ func TestLookasideLimits(t *testing.T) {
 	assert.NotEqual(t, opCountBefore[peer3], len(memoryCache3.ops))
 }
 
+func startSingleNodeLookasideDCache(t *testing.T) (context.Context, *Cache, *tracedCache) {
+	env, _, ctx := getEnvAuthAndCtx(t)
+	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	config := Options{
+		ReplicationFactor:       1,
+		Nodes:                   []string{peer},
+		DisableLocalLookup:      true,
+		LookasideCacheSizeBytes: 100_000,
+		ListenAddr:              peer,
+	}
+	memoryCache := traceCache(newMemoryCache(t, 1_000_000))
+	dc := startNewDCache(t, env, config, memoryCache)
+	waitForReady(t, config.ListenAddr)
+	return ctx, dc, memoryCache
+}
+
+func TestLookasideMaxEntrySize(t *testing.T) {
+	flags.Set(t, "cache.distributed_cache.max_lookaside_entry_bytes", 1000)
+	ctx, dc, memoryCache := startSingleNodeLookasideDCache(t)
+
+	atLimitRN, atLimitBuf := testdigest.RandomCASResourceBuf(t, 1000)
+	overLimitRN, overLimitBuf := testdigest.RandomCASResourceBuf(t, 1001)
+	for _, rb := range []struct {
+		rn  *rspb.ResourceName
+		buf []byte
+	}{{atLimitRN, atLimitBuf}, {overLimitRN, overLimitBuf}} {
+		require.NoError(t, dc.Set(ctx, rb.rn, rb.buf))
+		// Populates the lookaside cache if the blob fits.
+		_, err := dc.Get(ctx, rb.rn)
+		require.NoError(t, err)
+	}
+
+	opsBefore := len(memoryCache.ops)
+	got, err := dc.Get(ctx, atLimitRN)
+	require.NoError(t, err)
+	require.Equal(t, atLimitBuf, got)
+	require.Equal(t, opsBefore, len(memoryCache.ops), "blob at the size limit should be served from the lookaside cache")
+
+	got, err = dc.Get(ctx, overLimitRN)
+	require.NoError(t, err)
+	require.Equal(t, overLimitBuf, got)
+	require.Greater(t, len(memoryCache.ops), opsBefore, "blob over the size limit should not be served from the lookaside cache")
+}
+
+func TestDeleteRemovesFromLookaside(t *testing.T) {
+	ctx, dc, _ := startSingleNodeLookasideDCache(t)
+
+	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+	require.NoError(t, dc.Set(ctx, rn, buf))
+	// Populates the lookaside cache.
+	_, err := dc.Get(ctx, rn)
+	require.NoError(t, err)
+
+	require.NoError(t, dc.Delete(ctx, rn))
+	_, err = dc.Get(ctx, rn)
+	require.True(t, status.IsNotFoundError(err), "Get after Delete should be NotFound, got %v", err)
+}
+
 func TestTreeCacheLookaside(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)

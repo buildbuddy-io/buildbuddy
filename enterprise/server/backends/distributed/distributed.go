@@ -408,13 +408,8 @@ func isLocalReadthroughCacheableResource(r *rspb.ResourceName) bool {
 	return r.GetCacheType() == rspb.CacheType_CAS || isTreeCacheResource(r)
 }
 
-func fitsInLookaside(r *rspb.ResourceName) bool {
-	return r.GetDigest().GetSizeBytes() <= *maxLookasideEntryBytes
-}
-
 // lookasideKey returns the resource's key in the lookaside cache and true,
-// or "" and false if the resource's type shouldn't be stored in the
-// lookaside cache. It doesn't check the size; see fitsInLookaside.
+// or "" and false if the resource shouldn't be stored in the lookaside cache.
 func (c *Cache) lookasideKey(ctx context.Context, r *rspb.ResourceName) (key string, ok bool) {
 	// Don't store contents for encrypted users/groups in the lookaside cache
 	// to avoid cache inconsistencies between the group's cache and the
@@ -509,16 +504,19 @@ func (c *Cache) watchLookasideRightsizeConfig(shutDownChan chan struct{}) {
 }
 
 func (c *Cache) addLookasideEntry(ctx context.Context, r *rspb.ResourceName, data []byte) {
-	if !c.lookasideCacheEnabled() || !fitsInLookaside(r) {
+	if !c.lookasideCacheEnabled() {
+		return
+	}
+	if r.GetDigest().GetSizeBytes() > *maxLookasideEntryBytes {
+		return
+	}
+	if len(data) == 0 {
+		c.log.Infof("Attempted to set zero-length lookaside entry. Key %q", r)
 		return
 	}
 	k, ok := c.lookasideKey(ctx, r)
 	if !ok {
 		c.log.Debugf("Not setting lookaside entry for resource: %s", r)
-		return
-	}
-	if len(data) == 0 {
-		c.log.Infof("Attempted to set zero-length lookaside entry. Key %q", r)
 		return
 	}
 	c.setLookasideEntry(k, data)
@@ -576,7 +574,7 @@ func (c *Cache) getLookasideEntry(ctx context.Context, r *rspb.ResourceName) ([]
 	found := false
 	// Oversized blobs still count as misses so the hit rate covers all
 	// lookups, but they skip the LRU lock.
-	if fitsInLookaside(r) {
+	if r.GetDigest().GetSizeBytes() <= *maxLookasideEntryBytes {
 		entry, found = c.lookaside.Get(k)
 	}
 
@@ -949,7 +947,7 @@ func (c *Cache) remoteReader(ctx context.Context, peer string, r *rspb.ResourceN
 			recordRead("Reader", "lookaside", r.GetDigest())
 			return io.NopCloser(bytes.NewReader(buf)), nil
 		}
-		if c.lookasideCacheEnabled() && fitsInLookaside(r) {
+		if c.lookasideCacheEnabled() && r.GetDigest().GetSizeBytes() <= *maxLookasideEntryBytes {
 			if k, ok := c.lookasideKey(ctx, r); ok {
 				if lwc, err := c.lookasideWriter(r, k); err == nil {
 					lookasideWriter = lwc
@@ -2080,8 +2078,9 @@ func (c *Cache) Delete(ctx context.Context, r *rspb.ResourceName) error {
 			return err
 		}
 	}
-	if c.lookasideCacheEnabled() && fitsInLookaside(r) {
-		if key, ok := c.lookasideKey(ctx, r); ok {
+	if c.lookasideCacheEnabled() && r.GetDigest().GetSizeBytes() <= *maxLookasideEntryBytes {
+		key, ok := c.lookasideKey(ctx, r)
+		if ok {
 			c.lookaside.Remove(key)
 		}
 	}
