@@ -280,7 +280,7 @@ func TestSSTIngest(t *testing.T) {
 	sstPath := filepath.Join(rootDir, "batch.sst")
 	w, err := db.NewSSTWriter(sstPath)
 	require.NoError(t, err)
-	defer w.Abort()
+	defer w.Close()
 
 	require.Equal(t, sstPath, w.Path())
 	require.Equal(t, 0, w.Count())
@@ -289,10 +289,10 @@ func TestSSTIngest(t *testing.T) {
 	require.NoError(t, w.Set([]byte("k2"), []byte("val-2")))
 	require.NoError(t, w.Set([]byte("k3"), []byte("")))
 	require.Equal(t, 3, w.Count())
-	require.NoError(t, w.Close())
+	require.NoError(t, w.Commit())
 
-	// Abort after Close must be a no-op and keep the finalized SST intact.
-	w.Abort()
+	// Close after Commit must be a no-op and keep the finalized SST intact.
+	require.NoError(t, w.Close())
 	_, err = os.Stat(sstPath)
 	require.NoError(t, err)
 
@@ -329,18 +329,18 @@ func TestSSTIngestMultipleDisjointFiles(t *testing.T) {
 	atimePath := filepath.Join(rootDir, "atime.sst")
 	aw, err := db.NewSSTWriter(atimePath)
 	require.NoError(t, err)
-	defer aw.Abort()
+	defer aw.Close()
 	require.NoError(t, aw.Set([]byte("\x01atidx/default/0001/c2n1-a"), nil))
 	require.NoError(t, aw.Set([]byte("\x01atidx/default/0002/c2n1-b"), nil))
-	require.NoError(t, aw.Close())
+	require.NoError(t, aw.Commit())
 
 	dataPath := filepath.Join(rootDir, "data.sst")
 	dw, err := db.NewSSTWriter(dataPath)
 	require.NoError(t, err)
-	defer dw.Abort()
+	defer dw.Close()
 	require.NoError(t, dw.Set([]byte("c2n1-a"), []byte("va")))
 	require.NoError(t, dw.Set([]byte("c2n1-b"), []byte("vb")))
-	require.NoError(t, dw.Close())
+	require.NoError(t, dw.Commit())
 
 	require.NoError(t, db.Ingest(ctx, []string{atimePath, dataPath}))
 
@@ -350,29 +350,29 @@ func TestSSTIngestMultipleDisjointFiles(t *testing.T) {
 	requireValue(t, db, "c2n1-b", "vb")
 }
 
-func TestSSTWriterAbortAndErrors(t *testing.T) {
+func TestSSTWriterCloseAndErrors(t *testing.T) {
 	ctx := context.Background()
 	rootDir := testfs.MakeTempDir(t)
 	db, err := pebblev2.Open(filepath.Join(rootDir, "db"), "test", &pebblev2.Options{})
 	require.NoError(t, err)
 	defer db.Close()
 
-	// Abort before Close removes the partial SST file.
+	// Close before Commit removes the partial SST file.
 	abortPath := filepath.Join(rootDir, "abort.sst")
 	w, err := db.NewSSTWriter(abortPath)
 	require.NoError(t, err)
 	require.NoError(t, w.Set([]byte("a"), []byte("1")))
-	w.Abort()
+	require.NoError(t, w.Close())
 	_, err = os.Stat(abortPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
 
-	// Out-of-order keys fail Set and Abort cleans up.
+	// Out-of-order keys fail Set and Close cleans up.
 	unorderedPath := filepath.Join(rootDir, "unordered.sst")
 	uw, err := db.NewSSTWriter(unorderedPath)
 	require.NoError(t, err)
 	require.NoError(t, uw.Set([]byte("b"), []byte("2")))
 	require.Error(t, uw.Set([]byte("a"), []byte("1")))
-	uw.Abort()
+	_ = uw.Close()
 	_, err = os.Stat(unorderedPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
 
@@ -382,13 +382,13 @@ func TestSSTWriterAbortAndErrors(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w1.Set([]byte("a"), []byte("1")))
 	require.NoError(t, w1.Set([]byte("c"), []byte("3")))
-	require.NoError(t, w1.Close())
+	require.NoError(t, w1.Commit())
 
 	p2 := filepath.Join(rootDir, "overlap2.sst")
 	w2, err := db.NewSSTWriter(p2)
 	require.NoError(t, err)
 	require.NoError(t, w2.Set([]byte("b"), []byte("2")))
-	require.NoError(t, w2.Close())
+	require.NoError(t, w2.Commit())
 
 	require.Error(t, db.Ingest(ctx, []string{p1, p2}))
 	// On error, Ingest leaves input files for the caller to clean up or retry.
@@ -409,7 +409,7 @@ func TestIngestEmptySSTRemovesFile(t *testing.T) {
 	emptyOnly := filepath.Join(rootDir, "empty-only.sst")
 	w, err := db.NewSSTWriter(emptyOnly)
 	require.NoError(t, err)
-	require.NoError(t, w.Close())
+	require.NoError(t, w.Commit())
 	require.NoError(t, db.Ingest(ctx, []string{emptyOnly}))
 	_, err = os.Stat(emptyOnly)
 	require.ErrorIs(t, err, os.ErrNotExist)
@@ -418,13 +418,13 @@ func TestIngestEmptySSTRemovesFile(t *testing.T) {
 	emptyMixed := filepath.Join(rootDir, "empty-mixed.sst")
 	ew, err := db.NewSSTWriter(emptyMixed)
 	require.NoError(t, err)
-	require.NoError(t, ew.Close())
+	require.NoError(t, ew.Commit())
 
 	nonEmpty := filepath.Join(rootDir, "non-empty.sst")
 	nw, err := db.NewSSTWriter(nonEmpty)
 	require.NoError(t, err)
 	require.NoError(t, nw.Set([]byte("k1"), []byte("v1")))
-	require.NoError(t, nw.Close())
+	require.NoError(t, nw.Commit())
 
 	require.NoError(t, db.Ingest(ctx, []string{emptyMixed, nonEmpty}))
 	_, err = os.Stat(emptyMixed)

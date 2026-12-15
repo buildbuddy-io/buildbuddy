@@ -217,10 +217,15 @@ type IPebbleDB interface {
 	// Returns the major version of the underlying pebble DB.
 	FormatMajorVersion() pebble.FormatMajorVersion
 
-	// Ingest atomically ingests the given external SST files into the DB. On
-	// success, all input files (including empty SSTs) are removed. On error,
-	// input files are left on disk and the caller is responsible for removing
-	// or retrying them.
+	// Ingest atomically adds all given external SST files to the DB in a
+	// single manifest edit. Pebble hard-links (or copies) each file into the
+	// DB directory before committing the manifest edit and unlinks the
+	// original paths only after it succeeds; on error, internal links are
+	// cleaned up and the original input files remain on disk for the caller to
+	// remove or retry. On success, all input files (including empty SSTs) are
+	// removed. External SSTs must store values inline (no external blob
+	// references), which works whether or not value separation is enabled on
+	// the DB.
 	Ingest(ctx context.Context, paths []string) error
 
 	// NewSSTWriter creates a writer for a new external SST file at path on the
@@ -258,9 +263,9 @@ func (sw *SSTWriter) Path() string {
 	return sw.path
 }
 
-// Close finalizes and closes the SST file so it can be passed to Ingest. If
-// finalizing fails, the partial file is removed.
-func (sw *SSTWriter) Close() error {
+// Commit finalizes, syncs, and closes the SST file so it can be passed to
+// Ingest. If finalizing fails, the partial file is removed.
+func (sw *SSTWriter) Commit() error {
 	if sw.closed {
 		return nil
 	}
@@ -272,16 +277,17 @@ func (sw *SSTWriter) Close() error {
 	return nil
 }
 
-// Abort closes the writer if not yet closed and removes the partial SST file.
-// It is a no-op if Close has already been called, so callers can safely defer
-// Abort before calling Close.
-func (sw *SSTWriter) Abort() {
+// Close aborts an uncommitted writer, closing it and removing the partial SST
+// file. It is a no-op if Commit has already been called, so callers can safely
+// defer Close before calling Commit.
+func (sw *SSTWriter) Close() error {
 	if sw.closed {
-		return
+		return nil
 	}
 	sw.closed = true
-	_ = sw.w.Close()
+	err := sw.w.Close()
 	_ = sw.fs.Remove(sw.path)
+	return err
 }
 
 type instrumentedIter struct {
