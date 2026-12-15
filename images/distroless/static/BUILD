@@ -61,6 +61,36 @@ pkg_tar(
     tags = ["manual"],
 )
 
+pkg_tar(
+    name = "run_dir",
+    empty_dirs = [
+        "run",
+    ],
+    mode = "0755",
+    tags = ["manual"],
+)
+
+pkg_tar(
+    name = "run_lock_dir",
+    create_parents = False,
+    empty_dirs = [
+        "run/lock",
+    ],
+    mode = "1777",
+    tags = ["manual"],
+)
+
+pkg_tar(
+    name = "symlinks",
+    create_parents = False,
+    mode = "0755",
+    symlinks = {
+        "/var/run": "/run",
+        "/var/lock": "/run/lock",
+    },
+    tags = ["manual"],
+)
+
 [
     flatten(
         name = "tar_%s" % arch,
@@ -82,6 +112,9 @@ pkg_tar(
             ":passwd",
             ":nsswitch_conf",
             ":ca_certificates",
+            ":run_dir",
+            ":run_lock_dir",
+            ":symlinks",
         ],
     )
     for arch in [
