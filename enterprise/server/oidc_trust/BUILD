@@ -33,6 +33,7 @@ go_library(
 go_test(
     name = "oidc_trust_test",
     srcs = [
+        "export_test.go",
         "oidc_trust_test.go",
         "provider_cache_test.go",
     ],
@@ -48,10 +49,13 @@ go_test(
         "//server/util/status",
         "//server/util/testing/flags",
         "@com_github_coreos_go_oidc_v3//oidc",
+        "@com_github_go_jose_go_jose_v4//:go-jose",
         "@com_github_golang_jwt_jwt_v4//:jwt",
         "@com_github_google_go_cmp//cmp",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
         "@org_golang_google_protobuf//testing/protocmp",
     ],
 )

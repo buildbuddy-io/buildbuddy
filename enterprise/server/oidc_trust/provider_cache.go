@@ -137,6 +137,13 @@ func (c *IssuerCache) Get(ctx context.Context, issuerURL, jwksURL string) (*Issu
 	return iss, err
 }
 
+// CheckIssuer checks that we'll be able to verify tokens from an issuer.
+// It verifies that the issuer publishes at least one public key.
+func (c *IssuerCache) CheckIssuer(ctx context.Context, issuerURL, jwksURL string) error {
+	_, err := c.Get(ctx, issuerURL, jwksURL)
+	return err
+}
+
 // fetch fetches an issuer's keys and caches them.
 func (c *IssuerCache) fetch(ctx context.Context, key, issuerURL, jwksURL string) (*Issuer, error) {
 	keys, err := c.fetchKeys(ctx, issuerURL, jwksURL)

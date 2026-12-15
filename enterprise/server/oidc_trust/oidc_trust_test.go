@@ -2,6 +2,14 @@ package oidc_trust_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust"
@@ -11,12 +19,15 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
+	gstatus "google.golang.org/grpc/status"
 )
 
 func TestCreateListUpdateDelete(t *testing.T) {
@@ -82,7 +93,63 @@ func TestCreateListUpdateDelete(t *testing.T) {
 func setup(t *testing.T) (*oidc_trust.Service, environment.Env) {
 	env := enterprise_testenv.New(t)
 	enterprise_testauth.Configure(t, env)
-	return oidc_trust.New(env), env
+	issuers, err := oidc_trust.NewIssuerCacheForTest(newFakeIssuerClient(t), env.GetClock())
+	require.NoError(t, err)
+	return oidc_trust.New(env, issuers), env
+}
+
+// missingIssuerHost is a host that the fake issuer serves no documents for.
+const missingIssuerHost = "missing.example.com"
+
+// newFakeIssuerClient returns an HTTP client that sends every request to a
+// local server, which acts as an OIDC issuer at any URL: it serves a discovery
+// document whose issuer matches the requested URL, and a valid key set at
+// most other paths.
+func newFakeIssuerClient(t *testing.T) *http.Client {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == missingIssuerHost {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if prefix, ok := strings.CutSuffix(r.URL.Path, "/.well-known/openid-configuration"); ok {
+			json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   "https://" + r.Host + prefix,
+				"jwks_uri": "https://" + r.Host + "/jwks",
+			})
+			return
+		}
+		switch r.URL.Path {
+		case "/no-keys":
+			io.WriteString(w, `{"keys": []}`)
+		case "/not-json":
+			io.WriteString(w, "not json")
+		default:
+			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+				{Key: &key.PublicKey, KeyID: "key1", Algorithm: "ES256", Use: "sig"},
+			}})
+		}
+	}))
+	t.Cleanup(server.Close)
+	return &http.Client{Transport: &routeToServer{
+		addr:  server.Listener.Addr().String(),
+		inner: server.Client().Transport,
+	}}
+}
+
+// routeToServer sends requests to addr, while keeping the original host in
+// the Host header.
+type routeToServer struct {
+	addr  string
+	inner http.RoundTripper
+}
+
+func (t *routeToServer) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.URL.Host = t.addr
+	return t.inner.RoundTrip(req)
 }
 
 // authenticatedAdmin creates a user who is an admin of a new group, and
@@ -190,4 +257,54 @@ func TestOtherGroupCannotAccessRules(t *testing.T) {
 	rules := listRules(t, ctx1, svc)
 	require.Len(t, rules, 1)
 	require.Empty(t, cmp.Diff(rule, rules[0], protocmp.Transform()))
+}
+
+func TestValidation_IssuerServesKeys(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+	created, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name      string
+		issuerURL string
+		jwksURL   string
+		// wantCode is OK if the rule is valid. Invalid key sets are
+		// InvalidArgument, and failed requests are Unavailable.
+		wantCode codes.Code
+	}{
+		{name: "keys found through discovery", issuerURL: oidc_trust.GitHubActionsIssuer, wantCode: codes.OK},
+		{name: "keys at jwks_url", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/jwks", wantCode: codes.OK},
+		{name: "issuer has no discovery document", issuerURL: "https://" + missingIssuerHost, wantCode: codes.Unavailable},
+		{name: "jwks_url not found", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://" + missingIssuerHost + "/jwks", wantCode: codes.Unavailable},
+		{name: "jwks_url serves no keys", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/no-keys", wantCode: codes.InvalidArgument},
+		{name: "jwks_url serves invalid JSON", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/not-json", wantCode: codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.IssuerUrl = tc.issuerURL
+			rule.JwksUrl = tc.jwksURL
+			createRsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			require.Equal(t, tc.wantCode, gstatus.Code(err), "got %v", err)
+			if tc.wantCode == codes.OK {
+				// Updates to a rule with this issuer pass validation too.
+				rule.TrustRuleId = createRsp.GetTrustRule().GetTrustRuleId()
+				_, err = svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+				require.NoError(t, err)
+
+				_, err = svc.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: rule.GetTrustRuleId()})
+				require.NoError(t, err)
+				return
+			}
+
+			rule.TrustRuleId = created.GetTrustRule().GetTrustRuleId()
+			_, err = svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+			require.Equal(t, tc.wantCode, gstatus.Code(err), "got %v", err)
+
+			// Neither request changed the stored rules.
+			rules := listRules(t, ctx, svc)
+			require.Len(t, rules, 1)
+			require.Empty(t, cmp.Diff(created.GetTrustRule(), rules[0], protocmp.Transform()))
+		})
+	}
 }

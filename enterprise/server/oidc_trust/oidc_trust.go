@@ -30,18 +30,23 @@ const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
 var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables OIDC trust, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
 
 type Service struct {
-	env environment.Env
+	env     environment.Env
+	issuers *IssuerCache
 }
 
-func New(env environment.Env) *Service {
-	return &Service{env: env}
+func New(env environment.Env, issuers *IssuerCache) *Service {
+	return &Service{env: env, issuers: issuers}
 }
 
 func Register(env *real_environment.RealEnv) error {
 	if !*enabled {
 		return nil
 	}
-	env.SetOIDCTrustService(New(env))
+	issuers, err := NewIssuerCache(env.GetClock())
+	if err != nil {
+		return err
+	}
+	env.SetOIDCTrustService(New(env, issuers))
 	return nil
 }
 
@@ -126,7 +131,7 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 		return nil, err
 	}
 	rule := req.GetTrustRule()
-	if err := validateTrustRule(rule); err != nil {
+	if err := s.validateTrustRule(ctx, rule); err != nil {
 		return nil, err
 	}
 	conditions, err := marshalConditions(rule.GetConditions())
@@ -158,15 +163,12 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 }
 
 // validateTrustRule checks that a rule is safe to store.
-func validateTrustRule(rule *opb.TrustRule) error {
+func (s *Service) validateTrustRule(ctx context.Context, rule *opb.TrustRule) error {
 	if rule == nil {
 		return status.InvalidArgumentError("trust_rule is required")
 	}
 	// TODO: Validate the rule before it is stored:
 	// - Normalize issuer_url and require HTTPS.
-	// - Check that the issuer is reachable and serves a valid discovery
-	//   document (or that jwks_url serves valid keys), using an HTTP client
-	//   that blocks private and internal IPs.
 	// - Require at least one condition, each with a non-empty claim, a known
 	//   operator, and at least one value.
 	// - Apply issuer-specific safeguards. For example, for shared issuers like
@@ -174,7 +176,9 @@ func validateTrustRule(rule *opb.TrustRule) error {
 	//   repository_id, and check the format of ref values.
 	// - Reject unknown values for capabilities. Otherwise passing -1 or 255 would grant
 	//   all capabilities.
-	return nil
+
+	// Contacting the issuer is the slowest check, so it runs last.
+	return s.issuers.CheckIssuer(ctx, rule.GetIssuerUrl(), rule.GetJwksUrl())
 }
 
 // marshalConditions encodes conditions as a JSON list of oidc.Condition protos.
@@ -200,11 +204,11 @@ func (s *Service) UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleR
 		return nil, err
 	}
 	rule := req.GetTrustRule()
-	if err := validateTrustRule(rule); err != nil {
-		return nil, err
-	}
 	if rule.GetTrustRuleId() == "" {
 		return nil, status.InvalidArgumentError("trust_rule_id is required")
+	}
+	if err := s.validateTrustRule(ctx, rule); err != nil {
+		return nil, err
 	}
 	conditions, err := marshalConditions(rule.GetConditions())
 	if err != nil {
