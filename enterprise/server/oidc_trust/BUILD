@@ -19,6 +19,7 @@ go_library(
         "//server/util/db",
         "//server/util/flag",
         "//server/util/status",
+        "@com_github_go_jose_go_jose_v4//:go-jose",
         "@org_golang_google_protobuf//encoding/protojson",
     ],
 )
@@ -26,8 +27,8 @@ go_library(
 go_test(
     name = "oidc_trust_test",
     srcs = ["oidc_trust_test.go"],
+    embed = [":oidc_trust"],
     deps = [
-        ":oidc_trust",
         "//enterprise/server/testutil/enterprise_testauth",
         "//enterprise/server/testutil/enterprise_testenv",
         "//enterprise/server/util/oidcissuers",
@@ -38,6 +39,7 @@ go_test(
         "//server/testutil/testauth",
         "//server/util/status",
         "@com_github_go_jose_go_jose_v4//:go-jose",
+        "@com_github_golang_jwt_jwt_v4//:jwt",
         "@com_github_google_go_cmp//cmp",
         "@com_github_stretchr_testify//require",
         "@org_golang_google_grpc//codes",

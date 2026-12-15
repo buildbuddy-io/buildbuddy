@@ -1,4 +1,4 @@
-package oidc_trust_test
+package oidc_trust
 
 import (
 	"context"
@@ -11,8 +11,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testauth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testenv"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oidcissuers"
@@ -21,6 +21,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/go-jose/go-jose/v4"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -39,7 +40,7 @@ func TestCreateListUpdateDelete(t *testing.T) {
 
 	prRule := &opb.TrustRule{
 		Label:     "PR builds",
-		IssuerUrl: oidc_trust.GitHubActionsIssuer,
+		IssuerUrl: GitHubActionsIssuer,
 		JwksUrl:   "https://example.com/jwks.json",
 		Conditions: []*opb.Condition{
 			{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
@@ -91,12 +92,12 @@ func TestCreateListUpdateDelete(t *testing.T) {
 	require.Equal(t, "PR builds", rules[0].GetLabel())
 }
 
-func setup(t *testing.T) (*oidc_trust.Service, environment.Env) {
+func setup(t *testing.T) (*Service, environment.Env) {
 	env := enterprise_testenv.New(t)
 	enterprise_testauth.Configure(t, env)
 	issuers, err := oidcissuers.New(env.GetClock(), oidcissuers.Options{Name: "oidc_trust", HTTPClient: newFakeIssuerClient(t)})
 	require.NoError(t, err)
-	return oidc_trust.New(env, issuers), env
+	return New(env, issuers), env
 }
 
 // missingIssuerHost is a host that the fake issuer serves no documents for.
@@ -174,7 +175,7 @@ func authenticate(t *testing.T, env environment.Env, userID string) context.Cont
 	return ctx
 }
 
-func listRules(t *testing.T, ctx context.Context, svc *oidc_trust.Service) []*opb.TrustRule {
+func listRules(t *testing.T, ctx context.Context, svc *Service) []*opb.TrustRule {
 	rsp, err := svc.ListTrustRules(ctx, &opb.ListTrustRulesRequest{})
 	require.NoError(t, err)
 	return rsp.GetTrustRules()
@@ -183,7 +184,7 @@ func listRules(t *testing.T, ctx context.Context, svc *oidc_trust.Service) []*op
 func mainBranchRule() *opb.TrustRule {
 	return &opb.TrustRule{
 		Label:     "Main branch CI",
-		IssuerUrl: oidc_trust.GitHubActionsIssuer,
+		IssuerUrl: GitHubActionsIssuer,
 		Conditions: []*opb.Condition{
 			{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
 			{Claim: []string{"ref"}, Operator: opb.ConditionOperator_IN, Values: []string{"refs/heads/main"}},
@@ -282,12 +283,12 @@ func TestValidation_IssuerServesKeys(t *testing.T) {
 		// InvalidArgument, and failed requests are Unavailable.
 		wantCode codes.Code
 	}{
-		{name: "keys found through discovery", issuerURL: oidc_trust.GitHubActionsIssuer, wantCode: codes.OK},
-		{name: "keys at jwks_url", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/jwks", wantCode: codes.OK},
+		{name: "keys found through discovery", issuerURL: GitHubActionsIssuer, wantCode: codes.OK},
+		{name: "keys at jwks_url", issuerURL: GitHubActionsIssuer, jwksURL: "https://keys.example.com/jwks", wantCode: codes.OK},
 		{name: "issuer has no discovery document", issuerURL: "https://" + missingIssuerHost, wantCode: codes.Unavailable},
-		{name: "jwks_url not found", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://" + missingIssuerHost + "/jwks", wantCode: codes.Unavailable},
-		{name: "jwks_url serves no keys", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/no-keys", wantCode: codes.InvalidArgument},
-		{name: "jwks_url serves invalid JSON", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/not-json", wantCode: codes.InvalidArgument},
+		{name: "jwks_url not found", issuerURL: GitHubActionsIssuer, jwksURL: "https://" + missingIssuerHost + "/jwks", wantCode: codes.Unavailable},
+		{name: "jwks_url serves no keys", issuerURL: GitHubActionsIssuer, jwksURL: "https://keys.example.com/no-keys", wantCode: codes.InvalidArgument},
+		{name: "jwks_url serves invalid JSON", issuerURL: GitHubActionsIssuer, jwksURL: "https://keys.example.com/not-json", wantCode: codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := mainBranchRule()
@@ -328,7 +329,7 @@ func TestValidation_IssuerURL(t *testing.T) {
 		// want is the stored issuer URL, or empty if the URL is invalid.
 		want string
 	}{
-		{name: "unchanged", issuerURL: oidc_trust.GitHubActionsIssuer, want: oidc_trust.GitHubActionsIssuer},
+		{name: "unchanged", issuerURL: GitHubActionsIssuer, want: GitHubActionsIssuer},
 		{name: "trims whitespace", issuerURL: " https://issuer.example.com\n", want: "https://issuer.example.com"},
 		{name: "lowercases scheme and host", issuerURL: "HTTPS://Issuer.Example.COM/Tenant", want: "https://issuer.example.com/Tenant"},
 		{name: "keeps trailing slash", issuerURL: "https://" + trailingSlashIssuerHost + "/", want: "https://" + trailingSlashIssuerHost + "/"},
@@ -507,4 +508,58 @@ func TestValidation_Capabilities(t *testing.T) {
 			}
 		})
 	}
+}
+
+const testAudience = "https://app.buildbuddy.io"
+
+// validTokenClaims returns the claims of a token from GitHub Actions that
+// verifyToken accepts.
+func validTokenClaims() jwt.MapClaims {
+	now := time.Now()
+	return jwt.MapClaims{
+		"iss":           GitHubActionsIssuer,
+		"aud":           testAudience,
+		"sub":           "repo:octo-org/octo-repo:ref:refs/heads/main",
+		"repository_id": "74",
+		// Larger than float64 can hold exactly.
+		"large_id": uint64(12345678901234567890),
+		"iat":      now.Unix(),
+		"nbf":      now.Unix(),
+		"exp":      now.Add(5 * time.Minute).Unix(),
+	}
+}
+
+func signToken(t *testing.T, method jwt.SigningMethod, key any, claims jwt.MapClaims) string {
+	token, err := jwt.NewWithClaims(method, claims).SignedString(key)
+	require.NoError(t, err)
+	return token
+}
+
+func TestParseToken(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	issuer, claims, err := parseToken(signToken(t, jwt.SigningMethodES256, key, validTokenClaims()))
+	require.NoError(t, err)
+	require.Equal(t, GitHubActionsIssuer, issuer)
+	require.Equal(t, "repo:octo-org/octo-repo:ref:refs/heads/main", claims["sub"])
+	require.Equal(t, "74", claims["repository_id"])
+	require.Equal(t, json.Number("12345678901234567890"), claims["large_id"])
+
+	noIssuer := validTokenClaims()
+	delete(noIssuer, "iss")
+	_, _, err = parseToken(signToken(t, jwt.SigningMethodES256, key, noIssuer))
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+
+	nonStringIssuer := validTokenClaims()
+	nonStringIssuer["iss"] = 123
+	_, _, err = parseToken(signToken(t, jwt.SigningMethodES256, key, nonStringIssuer))
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+
+	// Symmetric algorithms aren't accepted.
+	_, _, err = parseToken(signToken(t, jwt.SigningMethodHS256, []byte("secret"), validTokenClaims()))
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+
+	_, _, err = parseToken("not a token")
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 }

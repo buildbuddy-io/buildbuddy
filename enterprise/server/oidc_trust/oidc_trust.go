@@ -5,6 +5,7 @@
 package oidc_trust
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/db"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/go-jose/go-jose/v4"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
@@ -378,13 +380,77 @@ func (s *Service) ExchangeToken(ctx context.Context, req *opb.ExchangeTokenReque
 	if req.GetGroupId() == "" {
 		return nil, status.InvalidArgumentError("group_id is required")
 	}
-	// TODO: Implement the exchange:
-	// - Verify the OIDC token's signature with its issuer's keys, and check
-	//   its expiry and audience.
-	// - Find the group's trust rules for its issuer, and match its claims
-	//   against their conditions.
-	// - Check that a matching rule grants every requested capability.
+	issuerURL, claims, err := parseToken(req.GetOidcToken())
+	if err != nil {
+		return nil, err
+	}
+	candidates, err := s.findMatchingRules(ctx, req.GetGroupId(), issuerURL, claims)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		// Don't say why, so callers can't probe a group's rules.
+		return nil, status.PermissionDeniedError("the token does not match any trust rule")
+	}
+
+	// TODO: Finish the exchange:
+	// - Verify the token with each candidate's keys (once per jwks_url), and
+	//   keep only the candidates whose keys verify it. Until then, nothing
+	//   here can be trusted.
+	// - Check that a verified rule grants every requested capability.
 	// - Choose the TTL: default it when unset, and cap it.
 	// - Mint a credential with the requested capabilities.
 	return nil, status.UnimplementedError("OIDC token exchange is not implemented")
+}
+
+// parseToken returns the issuer and claims from a token.
+// They should not be trusted until the token is verified.
+func parseToken(token string) (string, map[string]any, error) {
+	jws, err := jose.ParseSignedCompact(token, joseSigningAlgorithms)
+	if err != nil {
+		return "", nil, status.UnauthenticatedErrorf("invalid OIDC token: %s", err)
+	}
+	// Keep numbers as json.Number, so large numeric IDs aren't rounded.
+	d := json.NewDecoder(bytes.NewReader(jws.UnsafePayloadWithoutVerification()))
+	d.UseNumber()
+	var claims map[string]any
+	if err := d.Decode(&claims); err != nil {
+		return "", nil, status.UnauthenticatedErrorf("invalid OIDC token claims: %s", err)
+	}
+	issuer, ok := claims["iss"].(string)
+	if !ok || issuer == "" {
+		return "", nil, status.UnauthenticatedError("OIDC token has no issuer")
+	}
+	return issuer, claims, nil
+}
+
+// joseSigningAlgorithms are oidcissuers.SigningAlgorithms, in the type go-jose
+// takes.
+var joseSigningAlgorithms = func() []jose.SignatureAlgorithm {
+	algs := make([]jose.SignatureAlgorithm, 0, len(oidcissuers.SigningAlgorithms))
+	for _, alg := range oidcissuers.SigningAlgorithms {
+		algs = append(algs, jose.SignatureAlgorithm(alg))
+	}
+	return algs
+}()
+
+// findMatchingRules returns the group's trust rules for issuerURL.
+func (s *Service) findMatchingRules(ctx context.Context, groupID, issuerURL string, claims map[string]any) ([]*opb.TrustRule, error) {
+	rq := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_find_for_issuer").Raw(
+		`SELECT * FROM "OIDCTrustRules" WHERE group_id = ? AND issuer_url = ? ORDER BY trust_rule_id`,
+		groupID, issuerURL)
+	rows, err := db.ScanAll(rq, &tables.OIDCTrustRule{})
+	if err != nil {
+		return nil, err
+	}
+	var matches []*opb.TrustRule
+	for _, r := range rows {
+		rule, err := toProto(r)
+		if err != nil {
+			return nil, err
+		}
+		// TODO: Only keep rules whose conditions the claims satisfy.
+		matches = append(matches, rule)
+	}
+	return matches, nil
 }
