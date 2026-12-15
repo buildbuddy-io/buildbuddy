@@ -24,6 +24,7 @@ go_library(
         "//server/util/status",
         "//third_party/singleflight",
         "@com_github_coreos_go_oidc_v3//oidc",
+        "@com_github_go_jose_go_jose_v4//:go-jose",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@org_golang_google_protobuf//encoding/protojson",
     ],
