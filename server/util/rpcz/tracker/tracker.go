@@ -1,5 +1,6 @@
-// Package tracker tracks in-flight RPCs so that stuck ones can be found, and
-// exports per-method in-flight and max-stalled gauges.
+// Package tracker has the core of rpcz: a Record tracks a single RPC, and a
+// Tracker tracks all in-flight RPCs and exports per-method in-flight and
+// max-stalled gauges.
 package tracker
 
 import (
@@ -38,16 +39,143 @@ const numShards = 64
 // Bounds the methods remembered for idle rows and zero-valued gauges.
 const maxSeen = 1000
 
-var (
-	inflightDesc = prometheus.NewDesc(
-		"buildbuddy_rpc_inflight",
-		"Number of in-flight RPCs.",
-		[]string{"side", "grpc_service", "grpc_method"}, nil)
-	maxStalledDesc = prometheus.NewDesc(
-		"buildbuddy_rpc_inflight_max_stalled_seconds",
-		"Longest time since any in-flight RPC made progress. Streams blocked waiting on the client are not stalled.",
-		[]string{"side", "grpc_service", "grpc_method"}, nil)
-)
+type shard struct {
+	mu   sync.Mutex
+	head *Record
+	// Pads a shard to a 64-byte cache line, so cores locking adjacent shards
+	// don't contend for one line: tracking is ~15% faster on 12 cores.
+	_ [48]byte
+}
+
+type Tracker struct {
+	// If nil, real time is used and event times passed to Record methods are
+	// used instead of reading the clock.
+	clock  clockwork.Clock
+	nextID atomic.Uint64
+	shards [numShards]shard
+
+	// Every method seen so far, so the gauges can report 0 for idle methods
+	// instead of dropping their series. Copy-on-write: reads are lock-free.
+	seen   atomic.Pointer[map[methodKey]struct{}]
+	seenMu sync.Mutex
+}
+
+// New returns a tracker. Pass a nil clock in production: event times passed to
+// Record methods are then used as is. A clock is for tests, and replaces them.
+func New(clock clockwork.Clock) *Tracker {
+	return &Tracker{clock: clock}
+}
+
+func (t *Tracker) NewRecord(ctx context.Context, method string, side Side) (context.Context, *Record) {
+	r := &Record{
+		id:      t.nextID.Add(1),
+		method:  method,
+		side:    side,
+		tracker: t,
+	}
+	if side == SideClient {
+		if parent := FromContext(ctx); parent != nil {
+			r.parentID = parent.id
+		}
+	}
+	r.deadline, _ = ctx.Deadline()
+	return context.WithValue(ctx, recordKey{}, r), r
+}
+
+func (t *Tracker) Snapshot() []Info {
+	now := t.now()
+	var recs []*Record
+	for i := range t.shards {
+		s := &t.shards[i]
+		s.mu.Lock()
+		for r := s.head; r != nil; r = r.links.next {
+			recs = append(recs, r)
+		}
+		s.mu.Unlock()
+	}
+	out := make([]Info, len(recs))
+	for i, r := range recs {
+		out[i] = r.info(now)
+	}
+	return out
+}
+
+// Summaries summarizes in-flight RPCs by method, sorted by method, including
+// idle methods seen before. Cheaper than Snapshot: it copies nothing per RPC.
+func (t *Tracker) Summaries() []*MethodSummary {
+	return t.summarize().sorted()
+}
+
+func (t *Tracker) now() time.Time {
+	if t.clock == nil {
+		return time.Now()
+	}
+	return t.clock.Now()
+}
+
+func (t *Tracker) at(event time.Time) int64 {
+	if t.clock == nil {
+		return event.UnixNano()
+	}
+	return t.clock.Now().UnixNano()
+}
+
+func (t *Tracker) shardFor(r *Record) *shard {
+	return &t.shards[r.id%numShards]
+}
+
+func (t *Tracker) insert(r *Record) {
+	s := t.shardFor(r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r.links.next = s.head
+	if s.head != nil {
+		s.head.links.prev = r
+	}
+	s.head = r
+	r.links.inserted = true
+}
+
+func (t *Tracker) remove(r *Record) {
+	s := t.shardFor(r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := &r.links
+	if !l.inserted {
+		return
+	}
+	if l.prev != nil {
+		l.prev.links.next = l.next
+	} else {
+		s.head = l.next
+	}
+	if l.next != nil {
+		l.next.links.prev = l.prev
+	}
+	*l = listLinks{}
+}
+
+func (t *Tracker) markSeen(r *Record) {
+	k := methodKey{r.side, r.method}
+	if m := t.seen.Load(); m != nil {
+		if _, ok := (*m)[k]; ok || len(*m) >= maxSeen {
+			return
+		}
+	}
+	t.seenMu.Lock()
+	defer t.seenMu.Unlock()
+	old := t.seen.Load()
+	if old != nil && len(*old) >= maxSeen {
+		return
+	}
+	next := map[methodKey]struct{}{k: {}}
+	if old != nil {
+		for k := range *old {
+			next[k] = struct{}{}
+		}
+	}
+	t.seen.Store(&next)
+}
 
 type recordKey struct{}
 
@@ -87,6 +215,15 @@ type listLinks struct {
 	inserted   bool
 }
 
+func FromContext(ctx context.Context) *Record {
+	r, _ := ctx.Value(recordKey{}).(*Record)
+	return r
+}
+
+func SetPhase(ctx context.Context, phase string) {
+	FromContext(ctx).SetPhase(phase)
+}
+
 // SetPhase records what the RPC is currently doing, such as "waiting for
 // task to be scheduled", and counts as progress. Use a constant: recent
 // phases are kept for the page, so building one per call costs an allocation
@@ -99,197 +236,6 @@ func (r *Record) SetPhase(phase string) {
 	now := r.tracker.now()
 	loadOrNew(&r.phases).push(PhaseChange{now, phase})
 	r.lastProgress.Store(now.UnixNano())
-}
-
-// currentPhase is PhaseRunning since the start if the handler never set one.
-func (r *Record) currentPhase(changes []PhaseChange) (phase string, since time.Time) {
-	if len(changes) == 0 {
-		return PhaseRunning, time.Unix(0, r.start)
-	}
-	last := changes[len(changes)-1]
-	return last.Phase, last.Time
-}
-
-// Each history keeps its first HistoryFirst and last HistoryLast entries.
-const (
-	HistoryFirst = 2
-	HistoryLast  = 16
-)
-
-// history keeps the first and the last items pushed, and how many were pushed
-// in total. Safe for concurrent use.
-type history[T any] struct {
-	mu    sync.Mutex
-	total uint64
-	first [HistoryFirst]T
-	// Allocated once first is full, so short histories, such as a unary RPC's
-	// two messages, don't allocate it.
-	last *[HistoryLast]T
-}
-
-func (h *history[T]) push(v T) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.total < HistoryFirst {
-		h.first[h.total] = v
-	} else {
-		if h.last == nil {
-			h.last = new([HistoryLast]T)
-		}
-		h.last[(h.total-HistoryFirst)%HistoryLast] = v
-	}
-	h.total++
-}
-
-// snapshot returns the kept items, oldest first; those between the first and
-// the last ones weren't kept. Nil-safe.
-func (h *history[T]) snapshot() (items []T, total uint64) {
-	if h == nil {
-		return nil, 0
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	items = append(items, h.first[:min(h.total, HistoryFirst)]...)
-	for seq := max(h.total, HistoryFirst+HistoryLast) - HistoryLast; seq < h.total; seq++ {
-		items = append(items, h.last[(seq-HistoryFirst)%HistoryLast])
-	}
-	return items, h.total
-}
-
-func loadOrNew[T any](p *atomic.Pointer[T]) *T {
-	if v := p.Load(); v != nil {
-		return v
-	}
-	p.CompareAndSwap(nil, new(T))
-	return p.Load()
-}
-
-type Message struct {
-	Time time.Time
-	Sent bool
-	Size int
-}
-
-type PhaseChange struct {
-	Time  time.Time
-	Phase string
-}
-
-type LogLine struct {
-	Time  time.Time
-	Level string
-	Msg   string
-}
-
-const maxLogBytes = 1 << 10
-
-// MirrorLogs makes log.Ctx* lines logged with the context of a tracked RPC
-// show up on that RPC's page.
-func MirrorLogs() {
-	log.SetCtxLogHook(mirrorLog)
-}
-
-func mirrorLog(ctx context.Context, level zerolog.Level, msg string) {
-	r := FromContext(ctx)
-	if r == nil {
-		return
-	}
-	// Handlers may add fields after the interceptor stored them.
-	r.fields.Store(log.ContextFields(ctx))
-	if len(msg) > maxLogBytes {
-		msg = msg[:maxLogBytes] + "..."
-	} else {
-		// Don't pin the backing array of a larger string.
-		msg = strings.Clone(msg)
-	}
-	loadOrNew(&r.logs).push(LogLine{r.tracker.now(), level.String(), msg})
-}
-
-// FromContext returns the tracked RPC of ctx, or nil. Hot paths that set
-// several phases can look it up once.
-func FromContext(ctx context.Context) *Record {
-	r, _ := ctx.Value(recordKey{}).(*Record)
-	return r
-}
-
-// stalled is zero while the stream is only waiting on the client.
-func (r *Record) stalled(now int64) time.Duration {
-	if r.recvWaitingCount.Load() > 0 && r.sendBlockedCount.Load() == 0 {
-		return 0
-	}
-	return time.Duration(now - r.lastProgress.Load())
-}
-
-type shard struct {
-	mu   sync.Mutex
-	head *Record
-	// Pads a shard to a 64-byte cache line, so cores locking adjacent shards
-	// don't contend for one line: tracking is ~15% faster on 12 cores.
-	_ [48]byte
-}
-
-type Tracker struct {
-	// If nil, real time is used and event times passed to Record methods are
-	// used instead of reading the clock.
-	clock  clockwork.Clock
-	nextID atomic.Uint64
-	shards [numShards]shard
-
-	// Every method seen so far, so the gauges can report 0 for idle methods
-	// instead of dropping their series. Copy-on-write: reads are lock-free.
-	seen   atomic.Pointer[map[methodKey]struct{}]
-	seenMu sync.Mutex
-}
-
-// New returns a tracker. A nil clock means real time, and the event times
-// passed to Record methods are used as is; with a clock, its time is used
-// instead.
-func New(clock clockwork.Clock) *Tracker {
-	return &Tracker{clock: clock}
-}
-
-func (t *Tracker) now() time.Time {
-	if t.clock == nil {
-		return time.Now()
-	}
-	return t.clock.Now()
-}
-
-// at returns the unix nanos to use for an event timestamped by its source.
-func (t *Tracker) at(event time.Time) int64 {
-	if t.clock == nil {
-		return event.UnixNano()
-	}
-	return t.clock.Now().UnixNano()
-}
-
-// SetPhase is FromContext(ctx).SetPhase(phase). It does nothing if ctx has no
-// tracked RPC.
-func SetPhase(ctx context.Context, phase string) {
-	FromContext(ctx).SetPhase(phase)
-}
-
-func (t *Tracker) shardFor(r *Record) *shard {
-	return &t.shards[r.id%numShards]
-}
-
-// NewRecord returns ctx carrying a new record for an RPC of method, and the
-// record. The RPC is listed from Begin until End. A client RPC whose ctx
-// carries a server RPC's record is linked to that RPC.
-func (t *Tracker) NewRecord(ctx context.Context, method string, side Side) (context.Context, *Record) {
-	r := &Record{
-		id:      t.nextID.Add(1),
-		method:  method,
-		side:    side,
-		tracker: t,
-	}
-	if side == SideClient {
-		if parent := FromContext(ctx); parent != nil {
-			r.parentID = parent.id
-		}
-	}
-	r.deadline, _ = ctx.Deadline()
-	return context.WithValue(ctx, recordKey{}, r), r
 }
 
 // Begin lists the RPC as started at start.
@@ -329,6 +275,16 @@ func (r *Record) Sent(at time.Time, size int) {
 	r.message(at, true, size)
 }
 
+// StartRecv and EndRecv bracket a stream's wait for the peer's next message.
+// While one is outstanding and no send is blocked, the RPC isn't stalled.
+func (r *Record) StartRecv() { r.recvWaitingCount.Add(1) }
+func (r *Record) EndRecv()   { r.recvWaitingCount.Add(-1) }
+
+// StartSend and EndSend bracket a stream's send, which blocks while the peer
+// isn't reading.
+func (r *Record) StartSend() { r.sendBlockedCount.Add(1) }
+func (r *Record) EndSend()   { r.sendBlockedCount.Add(-1) }
+
 func (r *Record) message(at time.Time, sent bool, size int) {
 	now := r.tracker.at(at)
 	r.lastProgress.Store(now)
@@ -340,67 +296,21 @@ func (r *Record) message(at time.Time, sent bool, size int) {
 	r.msgs.push(Message{time.Unix(0, now), sent, size})
 }
 
-// StartRecv and EndRecv bracket a stream's wait for the peer's next message.
-// While one is outstanding and no send is blocked, the RPC isn't stalled.
-func (r *Record) StartRecv() { r.recvWaitingCount.Add(1) }
-func (r *Record) EndRecv()   { r.recvWaitingCount.Add(-1) }
-
-// StartSend and EndSend bracket a stream's send, which blocks while the peer
-// isn't reading.
-func (r *Record) StartSend() { r.sendBlockedCount.Add(1) }
-func (r *Record) EndSend()   { r.sendBlockedCount.Add(-1) }
-
-func (t *Tracker) markSeen(r *Record) {
-	k := methodKey{r.side, r.method}
-	if m := t.seen.Load(); m != nil {
-		if _, ok := (*m)[k]; ok || len(*m) >= maxSeen {
-			return
-		}
+// Length of time since the RPC made progress, or 0 if it is waiting on the
+// client and not blocked sending.
+func (r *Record) stalled(now int64) time.Duration {
+	if r.recvWaitingCount.Load() > 0 && r.sendBlockedCount.Load() == 0 {
+		return 0
 	}
-	t.seenMu.Lock()
-	defer t.seenMu.Unlock()
-	old := t.seen.Load()
-	if old != nil && len(*old) >= maxSeen {
-		return
-	}
-	next := map[methodKey]struct{}{k: {}}
-	if old != nil {
-		for k := range *old {
-			next[k] = struct{}{}
-		}
-	}
-	t.seen.Store(&next)
+	return time.Duration(now - r.lastProgress.Load())
 }
 
-func (t *Tracker) insert(r *Record) {
-	s := t.shardFor(r)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r.links.next = s.head
-	if s.head != nil {
-		s.head.links.prev = r
+func (r *Record) currentPhase(changes []PhaseChange) (phase string, since time.Time) {
+	if len(changes) == 0 {
+		return PhaseRunning, time.Unix(0, r.start)
 	}
-	s.head = r
-	r.links.inserted = true
-}
-
-func (t *Tracker) remove(r *Record) {
-	s := t.shardFor(r)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	l := &r.links
-	if !l.inserted {
-		return
-	}
-	if l.prev != nil {
-		l.prev.links.next = l.next
-	} else {
-		s.head = l.next
-	}
-	if l.next != nil {
-		l.next.links.prev = l.prev
-	}
-	*l = listLinks{}
+	last := changes[len(changes)-1]
+	return last.Phase, last.Time
 }
 
 // Info is a point-in-time copy of an in-flight RPC.
@@ -438,22 +348,21 @@ type Info struct {
 	TotalLogs         uint64
 }
 
-func (t *Tracker) Snapshot() []Info {
-	now := t.now()
-	var recs []*Record
-	for i := range t.shards {
-		s := &t.shards[i]
-		s.mu.Lock()
-		for r := s.head; r != nil; r = r.links.next {
-			recs = append(recs, r)
-		}
-		s.mu.Unlock()
-	}
-	out := make([]Info, len(recs))
-	for i, r := range recs {
-		out[i] = r.info(now)
-	}
-	return out
+type Message struct {
+	Time time.Time
+	Sent bool
+	Size int
+}
+
+type PhaseChange struct {
+	Time  time.Time
+	Phase string
+}
+
+type LogLine struct {
+	Time  time.Time
+	Level string
+	Msg   string
 }
 
 func (r *Record) info(now time.Time) Info {
@@ -495,11 +404,6 @@ func (r *Record) info(now time.Time) Info {
 	return in
 }
 
-type methodKey struct {
-	side   Side
-	method string
-}
-
 // MethodSummary summarizes the in-flight RPCs of one method.
 type MethodSummary struct {
 	Side       Side
@@ -507,6 +411,11 @@ type MethodSummary struct {
 	Active     int
 	OldestAge  time.Duration
 	MaxStalled time.Duration
+}
+
+type methodKey struct {
+	side   Side
+	method string
 }
 
 type summaries map[methodKey]*MethodSummary
@@ -537,6 +446,20 @@ func (m summaries) sorted() []*MethodSummary {
 	return out
 }
 
+// summarize is summarizeActive plus empty summaries for idle methods seen
+// before.
+func (t *Tracker) summarize() summaries {
+	m := t.summarizeActive()
+	if seen := t.seen.Load(); seen != nil {
+		for k := range *seen {
+			if m[k] == nil {
+				m[k] = &MethodSummary{Side: k.side, Method: k.method}
+			}
+		}
+	}
+	return m
+}
+
 // summarizeActive summarizes in-flight RPCs by method without building an
 // Info per RPC or copying log rings; it only reads atomics under each shard
 // lock.
@@ -554,33 +477,19 @@ func (t *Tracker) summarizeActive() summaries {
 	return m
 }
 
-func splitMethod(full string) (service, method string) {
-	service, method, _ = strings.Cut(strings.TrimPrefix(full, "/"), "/")
-	return service, method
-}
-
-// Summaries summarizes in-flight RPCs by method, sorted by method, including
-// idle methods seen before. Cheaper than Snapshot: it copies nothing per RPC.
-func (t *Tracker) Summaries() []*MethodSummary {
-	return t.summarize().sorted()
-}
+var (
+	inflightDesc = prometheus.NewDesc(
+		"buildbuddy_rpc_inflight",
+		"Number of in-flight RPCs.",
+		[]string{"side", "grpc_service", "grpc_method"}, nil)
+	maxStalledDesc = prometheus.NewDesc(
+		"buildbuddy_rpc_inflight_max_stalled_seconds",
+		"Longest time since any in-flight RPC made progress. Streams blocked waiting on the client are not stalled.",
+		[]string{"side", "grpc_service", "grpc_method"}, nil)
+)
 
 // Describe sends nothing: the series set is dynamic.
 func (t *Tracker) Describe(chan<- *prometheus.Desc) {}
-
-// summarize is summarizeActive plus empty summaries for idle methods seen
-// before.
-func (t *Tracker) summarize() summaries {
-	m := t.summarizeActive()
-	if seen := t.seen.Load(); seen != nil {
-		for k := range *seen {
-			if m[k] == nil {
-				m[k] = &MethodSummary{Side: k.side, Method: k.method}
-			}
-		}
-	}
-	return m
-}
 
 func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
 	for _, s := range t.summarize().sorted() {
@@ -594,4 +503,87 @@ func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(inflightDesc, prometheus.GaugeValue, float64(s.Active), side, service, method)
 		ch <- prometheus.MustNewConstMetric(maxStalledDesc, prometheus.GaugeValue, s.MaxStalled.Seconds(), side, service, method)
 	}
+}
+
+func splitMethod(full string) (service, method string) {
+	service, method, _ = strings.Cut(strings.TrimPrefix(full, "/"), "/")
+	return service, method
+}
+
+const (
+	HistoryFirst = 2  // Number of first items to keep forever
+	HistoryLast  = 16 // Number of most recent items to keep in a ring
+)
+
+// history is primarily a ring buffer, but it also keeps the first `HistoryFirst` items
+// forever. For histories that fit entirely in `HistoryFirst`, `last` is never allocated.
+// Safe for concurrent use.
+type history[T any] struct {
+	mu    sync.Mutex
+	total uint64
+	first [HistoryFirst]T
+	// Allocated once first is full, so short histories, such as a unary RPC's
+	// two messages, don't allocate it.
+	last *[HistoryLast]T
+}
+
+func (h *history[T]) push(v T) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.total < HistoryFirst {
+		h.first[h.total] = v
+	} else {
+		if h.last == nil {
+			h.last = new([HistoryLast]T)
+		}
+		h.last[(h.total-HistoryFirst)%HistoryLast] = v
+	}
+	h.total++
+}
+
+// snapshot copies the kept items, oldest first, so they can be used without
+// holding the history's lock. Nil-safe.
+func (h *history[T]) snapshot() (items []T, total uint64) {
+	if h == nil {
+		return nil, 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	items = append(items, h.first[:min(h.total, HistoryFirst)]...)
+	for seq := max(h.total, HistoryFirst+HistoryLast) - HistoryLast; seq < h.total; seq++ {
+		items = append(items, h.last[(seq-HistoryFirst)%HistoryLast])
+	}
+	return items, h.total
+}
+
+func loadOrNew[T any](p *atomic.Pointer[T]) *T {
+	if v := p.Load(); v != nil {
+		return v
+	}
+	p.CompareAndSwap(nil, new(T))
+	return p.Load()
+}
+
+const maxLogBytes = 1 << 10
+
+// MirrorLogs makes log.Ctx* lines logged with the context of a tracked RPC
+// show up on that RPC's page.
+func MirrorLogs() {
+	log.SetCtxLogHook(mirrorLog)
+}
+
+func mirrorLog(ctx context.Context, level zerolog.Level, msg string) {
+	r := FromContext(ctx)
+	if r == nil {
+		return
+	}
+	// Handlers may add fields after the interceptor stored them.
+	r.fields.Store(log.ContextFields(ctx))
+	if len(msg) > maxLogBytes {
+		msg = msg[:maxLogBytes] + "..."
+	} else {
+		// Don't pin the backing array of a larger string.
+		msg = strings.Clone(msg)
+	}
+	loadOrNew(&r.logs).push(LogLine{r.tracker.now(), level.String(), msg})
 }

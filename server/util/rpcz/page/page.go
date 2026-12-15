@@ -1,4 +1,4 @@
-// Package page serves the /debug/rpcz page for an tracker.Tracker.
+// Package page has the rendering logic and html template for the /debug/rpcz page.
 package page
 
 import (

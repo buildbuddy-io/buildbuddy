@@ -1,6 +1,9 @@
-// Package rpcz tracks in-flight RPCs so that stuck ones can be found: it
-// serves a /debug/rpcz page and exports per-method in-flight and max-stalled
-// gauges. Enabled with --rpcz.enabled.
+// Package rpcz tracks in-flight RPCs and exposes a /debug/rpcz page showing them.
+// This is useful for identifying stuck RPCs. Enabled with --rpcz.enabled.
+// Most implementation is contained in the 3 subpackages:
+//   - tracker: the core objects (Tracker and Record) used for tracking
+//   - grpctrack: gRPC integration
+//   - page: rendering logic and html template for the /debug/rpcz page.
 package rpcz
 
 import (

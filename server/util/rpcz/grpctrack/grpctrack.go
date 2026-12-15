@@ -1,4 +1,5 @@
-// Package grpctrack tracks gRPC server and client RPCs with a tracker.Tracker.
+// Package grpctrack contains the gRPC stats handler and interceptors
+// needed to integrate a tracker.Tracker into gRPC servers and clients.
 package grpctrack
 
 import (
