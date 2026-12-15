@@ -61,6 +61,26 @@ func TestBazelChildProcessResult_StartError(t *testing.T) {
 	require.False(t, errors.As(err, &result))
 }
 
+func TestMarkSnapshotIfDiskFull(t *testing.T) {
+	log := newInvocationLog(nil)
+	log.writer = io.Discard
+	ws := &workspace{
+		rootDir:          t.TempDir(),
+		taskWorkspaceDir: t.TempDir(),
+		log:              &buildEventReporter{log: log},
+	}
+	marker := filepath.Join(ws.taskWorkspaceDir, platform.InvalidateSnapshotMarkerFile)
+
+	require.False(t, ws.markSnapshotIfDiskFull(&diskUsageStats{usageFraction: 0.989}))
+	require.NoFileExists(t, marker)
+	require.True(t, ws.markSnapshotIfDiskFull(&diskUsageStats{usageFraction: 0.99}))
+	require.FileExists(t, marker)
+
+	// Don't retry an ordinary failure if we couldn't request invalidation.
+	ws.taskWorkspaceDir = filepath.Join(ws.rootDir, "missing")
+	require.False(t, ws.markSnapshotIfDiskFull(&diskUsageStats{usageFraction: 1}))
+}
+
 func TestParseRunScript_TrailingNewline(t *testing.T) {
 	wsRoot := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(wsRoot, "MODULE.bazel"), nil, 0644))

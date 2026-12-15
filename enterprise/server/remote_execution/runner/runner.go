@@ -126,10 +126,6 @@ const (
 	// Special file that actions can create in the workspace directory to
 	// prevent the runner from being recycled.
 	doNotRecycleMarkerFile = ".BUILDBUDDY_DO_NOT_RECYCLE"
-	// Special file that actions can create in the workspace directory to
-	// invalidate the snapshot the action was run in. This can be written
-	// if the action detects that the snapshot was corrupted upon startup.
-	invalidateSnapshotMarkerFile = ".BUILDBUDDY_INVALIDATE_SNAPSHOT"
 )
 
 func GetBuildRoot() string {
@@ -470,11 +466,11 @@ func (r *taskRunner) Run(ctx context.Context, ioStats *repb.IOStats) (res *inter
 			log.CtxInfof(ctx, "Action created %q file in workspace root; not recycling", doNotRecycleMarkerFile)
 			res.DoNotRecycle = true
 		} else {
-			exists, err = disk.FileExists(ctx, filepath.Join(r.Workspace.Path(), invalidateSnapshotMarkerFile))
+			exists, err = disk.FileExists(ctx, filepath.Join(r.Workspace.Path(), platform.InvalidateSnapshotMarkerFile))
 			if err != nil {
-				log.CtxWarningf(ctx, "Failed to check existence of %s: %s", invalidateSnapshotMarkerFile, err)
+				log.CtxWarningf(ctx, "Failed to check existence of %s: %s", platform.InvalidateSnapshotMarkerFile, err)
 			} else if exists {
-				log.CtxInfof(ctx, "Action created %q file in workspace root; not recycling", invalidateSnapshotMarkerFile)
+				log.CtxInfof(ctx, "Action created %q file in workspace root; not recycling", platform.InvalidateSnapshotMarkerFile)
 				res.DoNotRecycle = true
 			}
 		}

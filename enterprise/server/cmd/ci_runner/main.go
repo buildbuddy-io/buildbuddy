@@ -88,6 +88,9 @@ const (
 	// disk space.
 	highDiskUsageThreshold = 0.9
 
+	// Match the executor's cutoff for recycling a Firecracker VM.
+	diskFullRetryThreshold = 0.99
+
 	// Name of the dir where artifacts can be written.
 	// The CI runner provisions subdirectories under this directory, one per
 	// bazel command, e.g. artifacts/command-0/, artifacts/command-1/, etc.
@@ -277,6 +280,8 @@ type workspace struct {
 	// specified in the action config, but the CI runner itself will stay in
 	// "repo-root".
 	rootDir string
+	// The executor's workspace before applying WORKDIR_OVERRIDE.
+	taskWorkspaceDir string
 
 	// The machine's hostname.
 	hostname string
@@ -800,6 +805,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	ws.taskWorkspaceDir = taskWorkspaceDir
 	// Change the current working directory to respect WORKDIR_OVERRIDE, if set.
 	if wd := os.Getenv("WORKDIR_OVERRIDE"); wd != "" {
 		if err := os.MkdirAll(wd, 0755); err != nil {
@@ -1267,11 +1273,20 @@ func (ar *actionRunner) Run(ctx context.Context, ws *workspace) error {
 		}
 
 		// If this is a workflow, kill-signal the current process on certain
-		// exit codes (rather than exiting) so that the workflow action is
-		// retried. Note that we do this immediately after the Bazel command is
+		// failures (rather than exiting) so that the workflow action is
+		// retried. Note that we do this immediately after the command is
 		// completed so that the outer workflow invocation gets disconnected
 		// rather than finishing with an error.
-		if *workflowID != "" && exitCode == bazelLocalEnvironmentalErrorExitCode {
+		retry := ar.isWorkflow && exitCode == bazelLocalEnvironmentalErrorExitCode
+		if ar.isWorkflow && runErr != nil && ctx.Err() == nil {
+			usage, err := diskUsage()
+			if err != nil {
+				ar.reporter.Printf("WARNING: failed to check disk usage: %s", err)
+			} else if ws.markSnapshotIfDiskFull(usage) {
+				retry = true
+			}
+		}
+		if retry {
 			ar.reporter.Printf("Retryable error detected; killing ci_runner and retrying run...")
 			// Send logs and wait a little bit to give enough time for the
 			// server to receive them (best-effort). If the invocation is
@@ -1387,6 +1402,22 @@ func (ar *actionRunner) Run(ctx context.Context, ws *workspace) error {
 	}
 
 	return nil
+}
+
+// markSnapshotIfDiskFull reports whether we requested a clean retry.
+// Hosted VM workflows build on the scratch disk, but the executor reads
+// markers from the original task workspace, before WORKDIR_OVERRIDE.
+func (ws *workspace) markSnapshotIfDiskFull(usage *diskUsageStats) bool {
+	if usage.usageFraction < diskFullRetryThreshold {
+		return false
+	}
+	marker := filepath.Join(ws.taskWorkspaceDir, platform.InvalidateSnapshotMarkerFile)
+	if err := os.WriteFile(marker, nil, 0644); err != nil {
+		ws.log.Printf("WARNING: failed to mark runner for snapshot invalidation: %s", err)
+		return false
+	}
+	ws.log.Printf("Disk usage is %.2f%%, requesting snapshot invalidation", usage.usageFraction*100)
+	return true
 }
 
 func (ar *actionRunner) workspaceStatusEvent() *bespb.BuildEvent {
