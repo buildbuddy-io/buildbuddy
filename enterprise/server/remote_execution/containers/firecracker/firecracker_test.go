@@ -6715,12 +6715,18 @@ func TestFirecrackerProviderGenericSnapshotSizing(t *testing.T) {
 		verifyGuestLimit   bool
 	}{
 		{
-			name:               "default estimate fits 1-vCPU shape with 256 MiB kernel reserve",
+			name:               "small estimate fits 1-vCPU shape with bounded /task memory.max",
 			useGenericSnapshot: true,
-			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400 * mib, EstimatedFreeDiskBytes: 1e8},
 			wantMemSizeMB:      2386,
-			wantGuestMemMax:    (2386 - 256) * mib,
+			wantGuestMemMax:    (400*3/2 + 512) * mib,
 			verifyGuestLimit:   true,
+		},
+		{
+			name:               "1000 mCPU stays on 1-vCPU shape since vcpuCount already overprovisions",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 1000, EstimatedMemoryBytes: 400 * mib, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      2386,
 		},
 		{
 			name:               "memory near 1-vCPU shape is buffered up to 2-vCPU shape",
@@ -6729,21 +6735,25 @@ func TestFirecrackerProviderGenericSnapshotSizing(t *testing.T) {
 			wantMemSizeMB:      4770,
 		},
 		{
-			name:               "1000 mCPU is buffered up to 2-vCPU shape",
+			name:               "CPU-heavy low-RAM task on 2-vCPU shape still bounds /task memory.max by estimate",
 			useGenericSnapshot: true,
-			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 1000, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 2000, EstimatedMemoryBytes: 200 * mib, EstimatedFreeDiskBytes: 1e8},
 			wantMemSizeMB:      4770,
+			wantGuestMemMax:    (200*3/2 + 512) * mib,
+			verifyGuestLimit:   true,
 		},
 		{
-			name:               "buffer exceeding max executor shape falls back to unbuffered fit",
+			name:               "buffer exceeding max executor shape falls back to unbuffered fit with kernel reserve",
 			useGenericSnapshot: true,
-			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 2000, EstimatedMemoryBytes: 4e9, EstimatedFreeDiskBytes: 1e8},
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 2000, EstimatedMemoryBytes: 4000 * mib, EstimatedFreeDiskBytes: 1e8},
 			wantMemSizeMB:      4770,
+			wantGuestMemMax:    (4770 - 256) * mib,
+			verifyGuestLimit:   true,
 		},
 		{
 			name:               "lower cgroup memory limit clamps guest /task memory.max",
 			useGenericSnapshot: true,
-			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400e6, EstimatedFreeDiskBytes: 1e8},
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400 * mib, EstimatedFreeDiskBytes: 1e8},
 			cgroupMemLimit:     512 * mib,
 			wantMemSizeMB:      2386,
 			wantGuestMemMax:    512 * mib,

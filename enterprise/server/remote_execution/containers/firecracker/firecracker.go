@@ -223,10 +223,15 @@ const (
 	// task hits its memory limit.
 	genericGuestKernelReserveBytes = 256 * mib
 
-	// Growth buffer added to a task's estimate when picking a generic snapshot
-	// shape, mirroring the CPU leaser's overhead buffer.
+	// Growth buffer added to a task's memory estimate when picking a generic
+	// snapshot shape or non-generic fallback VM size.
 	genericSizeBufferFraction = 0.2
-	genericMaxCPUBufferMillis = 2000
+
+	// Guest /task memory.max bounds relative to the task's estimate so small or
+	// CPU-heavy VMs don't fill gigabytes of unreclaimable host RAM with guest
+	// page cache.
+	genericGuestMemLimitMultiplier = 1.5
+	genericGuestMemLimitAddBytes   = 512 * mib
 
 	// Chunk size to use when creating COW images from files.
 	cowChunkSizeInPages = 1000
@@ -756,15 +761,14 @@ func GenericSnapshotShape(size *scpb.TaskSize) *scpb.TaskSize {
 	return nil
 }
 
-// bufferedGenericSnapshotSize adds headroom to size when selecting a generic
-// snapshot shape so tasks can grow naturally without immediately OOM-ing.
+// bufferedGenericSnapshotSize adds memory headroom to size when selecting a
+// generic snapshot shape so tasks can grow naturally without immediately
+// OOM-ing. CPU is already overprovisioned by vcpuCount.
 func bufferedGenericSnapshotSize(size *scpb.TaskSize) *scpb.TaskSize {
 	if size == nil {
 		return nil
 	}
 	res := size.CloneVT()
-	cpuBuf := min(int64(float64(res.GetEstimatedMilliCpu())*genericSizeBufferFraction), genericMaxCPUBufferMillis)
-	res.EstimatedMilliCpu += cpuBuf
 	memBuf := int64(float64(res.GetEstimatedMemoryBytes()) * genericSizeBufferFraction)
 	res.EstimatedMemoryBytes += memBuf + genericGuestKernelReserveBytes
 	return res
@@ -972,10 +976,15 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	vmConfig.InitDockerd = props.InitDockerd
 	vmConfig.EnableDockerdTcp = props.EnableDockerdTCP
 	// The host memory limit is computed from the scheduled size, which the
-	// guest's memory exceeds, so the guest enforces the limit inside /task
-	// while keeping headroom below VM RAM so the guest kernel doesn't panic.
+	// guest's memory exceeds, so the guest enforces a limit inside /task that
+	// gives room for growth while bounding guest page cache and keeping 256 MiB
+	// below VM RAM so the guest kernel doesn't panic.
 	cgroupSettings := args.Task.GetSchedulingMetadata().GetCgroupSettings().CloneVT()
 	guestMemLimit := shape.GetEstimatedMemoryBytes() - genericGuestKernelReserveBytes
+	if estMem := sizeEstimate.GetEstimatedMemoryBytes(); estMem > 0 {
+		estCap := int64(float64(estMem)*genericGuestMemLimitMultiplier) + genericGuestMemLimitAddBytes
+		guestMemLimit = min(guestMemLimit, estCap)
+	}
 	if cgroupSettings != nil {
 		if cgroupLimit := cgroupSettings.GetMemoryLimitBytes(); cgroupLimit > 0 && cgroupLimit < guestMemLimit {
 			guestMemLimit = cgroupLimit
