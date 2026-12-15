@@ -1028,7 +1028,12 @@ type RemoteExecutionService interface {
 	Execute(req *repb.ExecuteRequest, stream repb.Execution_ExecuteServer) error
 	WaitExecution(req *repb.WaitExecutionRequest, stream repb.Execution_WaitExecutionServer) error
 	PublishOperation(stream repb.Execution_PublishOperationServer) error
-	MarkExecutionFailed(ctx context.Context, taskID string, reason error) error
+	// MarkExecutionFailed completes the execution with the given error.
+	// auxMeta is recorded in place of the metadata an executor would have
+	// reported, and may be nil. If set, it must include the task's scheduling
+	// metadata: an execution reported without it is assumed to be
+	// self-hosted.
+	MarkExecutionFailed(ctx context.Context, taskID string, reason error, auxMeta *espb.ExecutionAuxiliaryMetadata) error
 	Cancel(ctx context.Context, invocationID string) error
 	RedisAvailabilityMonitoringEnabled() bool
 }
@@ -1097,7 +1102,10 @@ type SchedulerService interface {
 	RegisterAndStreamWork(stream scpb.Scheduler_RegisterAndStreamWorkServer) error
 	LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 	ScheduleTask(ctx context.Context, req *scpb.ScheduleTaskRequest) (*scpb.ScheduleTaskResponse, error)
-	CancelTask(ctx context.Context, taskID string) (bool, error)
+	// CancelTask deletes the task. It returns whether the task existed, and
+	// if it did, what the scheduler knew about it, to be recorded with
+	// MarkExecutionFailed.
+	CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error)
 	ExistsTask(ctx context.Context, taskID string) (bool, error)
 	// AuthorizeTaskWrites returns nil if the caller may write updates for the
 	// task, NotFound if the task does not exist, and PermissionDenied

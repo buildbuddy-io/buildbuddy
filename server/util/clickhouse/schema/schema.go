@@ -273,6 +273,7 @@ type Execution struct {
 	DoNotCache      bool
 	SkipCacheLookup bool
 
+	AttemptNumber     int64 `gorm:"codec:T64,ZSTD(1)"`
 	ExecutionPriority int32 `gorm:"codec:T64,ZSTD(1)"`
 
 	// Platform properties
@@ -416,6 +417,7 @@ func (e *Execution) AdditionalFields() []string {
 		"PredictedMilliCPU",
 		"PredictedFreeDiskBytes",
 		"SkipCacheLookup",
+		"AttemptNumber",
 		"RecycleRunner",
 		"ExecutionPriority",
 		"RequestedIsolationType",
