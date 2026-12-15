@@ -24,7 +24,14 @@
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 0,
-  "links": [],
+  "links": [
+    {
+      "keepTime": true,
+      "title": "Mac Rack Temperatures",
+      "type": "link",
+      "url": "/d/mac-rack-thermal/mac-rack-temperatures"
+    }
+  ],
   "panels": [
     {
       "collapsed": true,
