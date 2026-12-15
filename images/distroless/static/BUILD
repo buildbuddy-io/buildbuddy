@@ -62,25 +62,6 @@ pkg_tar(
 )
 
 pkg_tar(
-    name = "run_dir",
-    empty_dirs = [
-        "run",
-    ],
-    mode = "0755",
-    tags = ["manual"],
-)
-
-pkg_tar(
-    name = "run_lock_dir",
-    create_parents = False,
-    empty_dirs = [
-        "run/lock",
-    ],
-    mode = "1777",
-    tags = ["manual"],
-)
-
-pkg_tar(
     name = "symlinks",
     create_parents = False,
     mode = "0755",
@@ -104,6 +85,7 @@ pkg_tar(
         ],
         tars = [
             "@debian13//base-files/%s" % arch,
+            ":symlinks",
             "@debian13//netbase/%s" % arch,
             "@debian13//tzdata/%s" % arch,
             "@debian13//tzdata-legacy/%s" % arch,
@@ -112,9 +94,6 @@ pkg_tar(
             ":passwd",
             ":nsswitch_conf",
             ":ca_certificates",
-            ":run_dir",
-            ":run_lock_dir",
-            ":symlinks",
         ],
     )
     for arch in [
