@@ -104,7 +104,8 @@ const (
 	executorMaxRegistrationStaleness = 10 * time.Minute
 
 	// Message attached to upgrade prompts returned by GetExecutionNodes.
-	upgradePromptMessage = "One or more of your executors are running an outdated version. The newest available version is %s."
+	pluralUpgradePromptMessage   = "One or more of your executors are running an outdated version. The newest available version is %s."
+	singularUpgradePromptMessage = "This executor is running an outdated version. The newest available version is %s."
 
 	// The maximum number of times a task may be re-enqueued.
 	maxTaskAttemptCount = 5
@@ -3720,23 +3721,21 @@ func (s *SchedulerServer) getRegisteredExecutionNodesFromRedis(ctx context.Conte
 // the given executors meets one of the configured upgrade triggers (see the
 // --remote_execution.upgrade_prompt_* flags), and nil otherwise. The urgency
 // reflects the most-outdated executor in the list.
-func (s *SchedulerServer) upgradePrompt(executors []*scpb.Executor) *uppb.Prompt {
+func (s *SchedulerServer) upgradePrompt(executors []*scpb.Executor, message string) *uppb.Prompt {
 	versions := make([]string, 0, len(executors))
 	for _, e := range executors {
 		versions = append(versions, e.GetNode().GetVersion())
 	}
-	return s.detector.Detect(versions, upgradePromptMessage)
+	return s.detector.Detect(versions, message)
 }
 
-// TODO(go/b/8434): implement.
-func (s *SchedulerServer) GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error) {
-	return nil, status.UnimplementedError("Not implemented")
-}
-
-func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetExecutionNodesRequest) (*scpb.GetExecutionNodesResponse, error) {
-	groupID := req.GetRequestContext().GetGroupId()
+// getExecutors returns the executors registered for the requested group that
+// the authenticated user may read, sorted by host and then executor ID. It
+// also returns the group ID the executors are registered under, which is
+// empty if executor auth is disabled.
+func (s *SchedulerServer) getExecutors(ctx context.Context, groupID string) ([]*scpb.Executor, string, error) {
 	if groupID == "" {
-		return nil, status.InvalidArgumentError("group not specified")
+		return nil, "", status.InvalidArgumentError("group not specified")
 	}
 
 	// If executor auth is not enabled, executors do not belong to any group.
@@ -3746,22 +3745,16 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 
 	registeredNodes, err := s.getRegisteredExecutionNodesFromRedis(ctx, groupID)
 	if err != nil {
-		return nil, err
-	}
-
-	userOwnedExecutorsEnabled := s.enableUserOwnedExecutors
-	// Don't report user owned executors as being enabled for the shared executor group ID (i.e. the BuildBuddy group)
-	if userOwnedExecutorsEnabled && groupID == *sharedExecutorPoolGroupID {
-		userOwnedExecutorsEnabled = false
+		return nil, "", err
 	}
 
 	u, err := s.env.GetAuthenticator().AuthenticatedUser(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	g, err := s.env.GetUserDB().GetGroupByID(ctx, u.GetGroupID())
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	executors := make([]*scpb.Executor, len(registeredNodes))
@@ -3786,11 +3779,45 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 		}
 		return strings.Compare(a.GetNode().GetExecutorId(), b.GetNode().GetExecutorId())
 	})
+	return executors, groupID, nil
+}
+
+func (s *SchedulerServer) GetExecutor(ctx context.Context, req *scpb.GetExecutorRequest) (*scpb.GetExecutorResponse, error) {
+	executorID := req.GetSelector().GetExecutorId()
+	if executorID == "" {
+		return nil, status.InvalidArgumentError("executor_id not specified")
+	}
+	executors, _, err := s.getExecutors(ctx, req.GetRequestContext().GetGroupId())
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range executors {
+		if e.GetNode().GetExecutorId() == executorID {
+			return &scpb.GetExecutorResponse{
+				Executor:      e,
+				UpgradePrompt: s.upgradePrompt([]*scpb.Executor{e}, singularUpgradePromptMessage),
+			}, nil
+		}
+	}
+	return nil, status.NotFoundErrorf("executor %q not found", executorID)
+}
+
+func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetExecutionNodesRequest) (*scpb.GetExecutionNodesResponse, error) {
+	executors, groupID, err := s.getExecutors(ctx, req.GetRequestContext().GetGroupId())
+	if err != nil {
+		return nil, err
+	}
+
+	userOwnedExecutorsEnabled := s.enableUserOwnedExecutors
+	// Don't report user owned executors as being enabled for the shared executor group ID (i.e. the BuildBuddy group)
+	if userOwnedExecutorsEnabled && groupID == *sharedExecutorPoolGroupID {
+		userOwnedExecutorsEnabled = false
+	}
 
 	return &scpb.GetExecutionNodesResponse{
 		Executor:                    executors,
 		UserOwnedExecutorsSupported: userOwnedExecutorsEnabled,
-		UpgradePrompt:               s.upgradePrompt(executors),
+		UpgradePrompt:               s.upgradePrompt(executors, pluralUpgradePromptMessage),
 	}, nil
 }
 
