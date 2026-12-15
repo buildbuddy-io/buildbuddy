@@ -6762,6 +6762,20 @@ func TestFirecrackerProviderGenericSnapshotSizing(t *testing.T) {
 			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 500e6, EstimatedFreeDiskBytes: 1e8},
 			wantMemSizeMB:    1600,
 		},
+		{
+			name:             "non-generic fallback caps VM RAM at cgroup limit without starving boot",
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 500e6, EstimatedFreeDiskBytes: 1e8},
+			cgroupMemLimit:   600e6,
+			wantMemSizeMB:    600,
+		},
+		{
+			name:             "non-generic fallback keeps boot overhead when cgroup limit is smaller",
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 20e6, EstimatedFreeDiskBytes: 1e8},
+			cgroupMemLimit:   24e6,
+			wantMemSizeMB:    200,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workDir := testfs.MakeTempDir(t)

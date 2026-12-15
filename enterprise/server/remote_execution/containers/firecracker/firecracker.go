@@ -866,6 +866,7 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 	sizeEstimate := args.Task.GetSchedulingMetadata().GetTaskSize()
 	retryOnGuestOOM := args.Task.GetSchedulingMetadata().GetOomResizeEnabled()
 	memBytes := sizeEstimate.GetEstimatedMemoryBytes()
+	cgroupSettings := args.Task.GetSchedulingMetadata().GetCgroupSettings()
 	if retryOnGuestOOM {
 		// Measured/predicted sizes are raw peaks without guest kernel/dockerd
 		// overhead or growth headroom.
@@ -876,6 +877,15 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		buffered := memBytes + int64(float64(memBytes)*genericSizeBufferFraction) + overhead
 		if maxRAM := resources.GetAllocatedRAMBytes(); maxRAM > 0 {
 			buffered = min(buffered, max(memBytes, maxRAM))
+		}
+		// Enforce any cgroup memory limit via guest VM RAM rather than the host
+		// cgroup so the guest OOM killer fires before the host crashes the VM.
+		if cgroupSettings != nil {
+			cgroupSettings = cgroupSettings.CloneVT()
+			if cgroupLimit := cgroupSettings.GetMemoryLimitBytes(); cgroupLimit > 0 {
+				buffered = min(buffered, max(overhead, cgroupLimit))
+			}
+			cgroupSettings.MemoryLimitBytes = nil
 		}
 		memBytes = buffered
 	}
@@ -911,7 +921,7 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		User:                   containerUser(args.Props),
 		ActionWorkingDirectory: args.WorkDir,
 		CgroupParent:           args.CgroupParent,
-		CgroupSettings:         args.Task.GetSchedulingMetadata().GetCgroupSettings(),
+		CgroupSettings:         cgroupSettings,
 		BlockDevice:            args.BlockDevice,
 		OverrideSnapshotKey:    args.Props.OverrideSnapshotKey,
 		ExecutorConfig:         p.executorConfig,
