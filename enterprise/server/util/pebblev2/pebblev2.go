@@ -44,7 +44,6 @@ var ErrNotFound = pebble.ErrNotFound
 
 var NewCache = pebble.NewCache
 var NewCacheWithShards = pebble.NewCacheWithShards
-var WithFlushedWAL = pebble.WithFlushedWAL
 var Peek = pebble.Peek
 var DefaultFS = vfs.Default
 
@@ -60,16 +59,10 @@ type ClockProStats = pebble.ClockProStats
 type Options = pebble.Options
 type WriteOptions = pebble.WriteOptions
 type IterOptions = pebble.IterOptions
-type LevelOptions = pebble.LevelOptions
 type BloomFilterPolicy = bloom.FilterPolicy
 type Snapshot = pebble.Snapshot
 type Metrics = pebble.Metrics
 type EventListener = pebble.EventListener
-type WriteStallBeginInfo = pebble.WriteStallBeginInfo
-type DiskSlowInfo = pebble.DiskSlowInfo
-type DBDesc = pebble.DBDesc
-
-type FS = vfs.FS
 
 type Iterator interface {
 	io.Closer
