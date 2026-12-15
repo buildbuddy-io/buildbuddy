@@ -883,19 +883,64 @@ func TestCredentialHelper_EmbedRepoTokenInRemoteURLFallback(t *testing.T) {
 }
 
 func TestLineTimestamper(t *testing.T) {
-	var buf bytes.Buffer
-	lt := &lineTimestamper{w: &buf}
-	for _, write := range []string{
-		"first line\r\nsecond ",
-		"line\r\n",
-		"\x1b[31mred\x1b[0m\r\n\r\nlast",
+	for _, tc := range []struct {
+		name   string
+		writes []string
+		want   string
+	}{
+		{
+			name:   "lines split across writes",
+			writes: []string{"first line\r\nsecond ", "line\r\n", "last"},
+			want:   "<T>first line\r\n<T>second line\r\n<T>last",
+		},
+		{
+			name:   "tag goes after leading escape sequences",
+			writes: []string{"\x1b[31mred\x1b[0m\r\n"},
+			want:   "\x1b[31m<T>red\x1b[0m\r\n",
+		},
+		{
+			name:   "blank lines are not tagged",
+			writes: []string{"a\n\n\nb"},
+			want:   "<T>a\n\n\n<T>b",
+		},
+		{
+			name:   "carriage return redraws are retagged",
+			writes: []string{"Receiving objects:  10%\r", "Receiving objects: 100%\n"},
+			want:   "<T>Receiving objects:  10%\r<T>Receiving objects: 100%\n",
+		},
+		{
+			name:   "tag goes after cursor-up-and-clear",
+			writes: []string{"(10 actions running)\n", "\r\x1b[1A\x1b[K(20 actions running)\n"},
+			want:   "<T>(10 actions running)\n\r\x1b[1A\x1b[K<T>(20 actions running)\n",
+		},
+		{
+			name:   "escape sequences split across writes are not split",
+			writes: []string{"a\n\x1b[", "1A\x1b", "[Kb"},
+			want:   "<T>a\n\x1b[1A\x1b[K<T>b",
+		},
+		{
+			name:   "string sequences are not split",
+			writes: []string{"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x07\n"},
+			want:   "\x1b]8;;https://example.com\x1b\\<T>link\x1b]8;;\x07\n",
+		},
+		{
+			name:   "charset designation is not split",
+			writes: []string{"\x1b(Bplain"},
+			want:   "\x1b(B<T>plain",
+		},
 	} {
-		n, err := lt.Write([]byte(write))
-		require.NoError(t, err)
-		require.Equal(t, len(write), n)
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			lt := &lineTimestamper{w: &buf}
+			for _, write := range tc.writes {
+				n, err := lt.Write([]byte(write))
+				require.NoError(t, err)
+				require.Equal(t, len(write), n)
+			}
+			got := regexp.MustCompile("\x1b_bk;t=[0-9]+\x07").ReplaceAllString(buf.String(), "<T>")
+			assert.Equal(t, tc.want, got)
+		})
 	}
-	got := regexp.MustCompile("\x1b_bk;t=[0-9]+\x07").ReplaceAllString(buf.String(), "<T>")
-	assert.Equal(t, "<T>first line\r\n<T>second line\r\n<T>\x1b[31mred\x1b[0m\r\n<T>\r\n<T>last", got)
 }
 
 func TestInvocationLogTimestamps(t *testing.T) {

@@ -1030,19 +1030,38 @@ func logTimestampsEnabled() bool {
 }
 
 // lineTimestamper inserts a Buildkite timestamp tag (ESC _bk;t=<unix millis>
-// BEL) before the first byte of each line written to w. The tag is invisible,
-// and the server's terminal emulator renders it as a timestamp prefix on that
-// line. Tags are only inserted at line starts, so they never split an ANSI
-// escape sequence or a multi-byte character.
+// BEL) before the first visible byte written after each line start ('\n' or
+// '\r') to w. The tag is invisible, and the server's terminal emulator renders
+// it as a timestamp prefix on the row the cursor is on, where the last tag on a
+// row wins. Deferring the tag past carriage returns and cursor-movement escapes
+// (like Bazel's cursor-up-and-clear) makes redrawn rows show the time of their
+// latest redraw. Tags are only inserted before printable bytes outside escape
+// sequences, so they never split an escape sequence or a multi-byte character.
 //
 // We use this tag format because our server renders logs with a fork of
 // Buildkite's terminal library, which supports this format.
 type lineTimestamper struct {
 	w io.Writer
 
-	mu      sync.Mutex
-	midLine bool
+	mu sync.Mutex
+	// tagged is set once the current line has been tagged.
+	tagged bool
+	// esc tracks progress through an escape sequence spanning writes.
+	esc escState
 }
+
+type escState int
+
+const (
+	escNone escState = iota
+	// escStart follows ESC, or ESC and intermediate bytes.
+	escStart
+	// escCSI is inside a control sequence (ESC [), ended by a final byte.
+	escCSI
+	// escString is inside a string sequence (OSC, APC, DCS, PM, SOS), ended by
+	// BEL or ESC \.
+	escString
+)
 
 func (t *lineTimestamper) Write(p []byte) (int, error) {
 	t.mu.Lock()
@@ -1050,17 +1069,44 @@ func (t *lineTimestamper) Write(p []byte) (int, error) {
 	var tag []byte
 	out := make([]byte, 0, len(p))
 	for _, b := range p {
-		if !t.midLine {
-			if tag == nil {
-				tag = fmt.Appendf(nil, "\x1b_bk;t=%d\x07", time.Now().UnixMilli())
+		switch t.esc {
+		case escNone:
+			switch {
+			case b == 0x1b:
+				t.esc = escStart
+			case b == '\n' || b == '\r':
+				t.tagged = false
+			case b >= 0x20 && b != 0x7f && !t.tagged:
+				if tag == nil {
+					tag = fmt.Appendf(nil, "\x1b_bk;t=%d\x07", time.Now().UnixMilli())
+				}
+				out = append(out, tag...)
+				t.tagged = true
 			}
-			out = append(out, tag...)
-			t.midLine = true
+		case escStart:
+			switch {
+			case b >= 0x20 && b <= 0x2f:
+				// Intermediate byte, e.g. ESC ( B: the sequence continues.
+			case b == '[':
+				t.esc = escCSI
+			case b == ']' || b == '_' || b == 'P' || b == '^' || b == 'X':
+				t.esc = escString
+			default:
+				t.esc = escNone
+			}
+		case escCSI:
+			if b >= 0x40 && b <= 0x7e {
+				t.esc = escNone
+			}
+		case escString:
+			if b == 0x07 {
+				t.esc = escNone
+			} else if b == 0x1b {
+				// Usually the start of the ST terminator (ESC \).
+				t.esc = escStart
+			}
 		}
 		out = append(out, b)
-		if b == '\n' {
-			t.midLine = false
-		}
 	}
 	if _, err := t.w.Write(out); err != nil {
 		return 0, err
