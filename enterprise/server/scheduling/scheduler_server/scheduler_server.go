@@ -188,16 +188,24 @@ var (
 	})
 	// Claim field is set only if task exists & claim field is not present, or
 	// if the current lease holder is reconnecting.
-	// Return values:
+	// Returns {code, attemptCount}. The attempt count includes this claim and
+	// is only set when the claim was successful.
+	// Codes:
 	//  - 0 claim failed for unknown reason (shouldn't happen)
 	//  - 1 claim successful
 	//  - 10 task doesn't exist
 	//  - 11 task already claimed
 	//  - 12 task is unclaimed but is waiting for another executor to reconnect
 	redisAcquireClaim = redis.NewScript(`
+		local function attemptCount()
+			-- Redis hget returns false if the field is missing, and
+			-- tonumber(false) returns nil.
+			return tonumber(redis.call("hget", KEYS[1], "attemptCount")) or 0
+		end
+
 		-- Task not found
 		if redis.call("exists", KEYS[1]) == 0 then
-			return 10
+			return {10, 0}
 		end
 	
 		-- Task already claimed.
@@ -207,9 +215,9 @@ var (
 			-- a new attempt.
 			if ARGV[1] == "true" and ARGV[2] ~= "" and redis.call("hget", KEYS[1], "leaseId") == ARGV[2] then
 				redis.call("hset", KEYS[1], "leaseId", ARGV[4])
-				return 1
+				return {1, attemptCount()}
 			end
-			return 11
+			return {11, 0}
 		end
 
 		-- If the client supports reconnect, validate reconnectToken if
@@ -237,7 +245,7 @@ var (
 				end
 
 				if not validToken then
-					return 12
+					return {12, 0}
 				end
 				isNewAttempt = false
 
@@ -258,7 +266,7 @@ var (
 		end
 		redis.call("hset", KEYS[1], "leaseId", ARGV[4])
 
-		return redis.call("hset", KEYS[1], "claimed", "1")
+		return {redis.call("hset", KEYS[1], "claimed", "1"), attemptCount()}
 		`)
 	// Releases a claim if currently claimed, placing the lease into
 	// "reconnecting" state if the reconnect token arg is set.
@@ -2187,27 +2195,28 @@ func (s *SchedulerServer) unclaimTask(ctx context.Context, taskID, expectedLease
 	return nil
 }
 
-func (s *SchedulerServer) claimTask(ctx context.Context, taskID, reconnectToken string, clientSupportsReconnect bool) (string, error) {
+// claimTask claims the task and returns the new lease ID and the task's attempt
+// count, which includes this claim.
+func (s *SchedulerServer) claimTask(ctx context.Context, taskID, reconnectToken string, clientSupportsReconnect bool) (string, int64, error) {
 	leaseId, err := random.RandomString(20)
 	if err != nil {
-		return "", status.InternalErrorf("could not generate lease ID: %s", err)
+		return "", 0, status.InternalErrorf("could not generate lease ID: %s", err)
 	}
 	checkTaskReconnectToken := *leaseReconnectGracePeriod > 0 && clientSupportsReconnect
 	r, err := redisAcquireClaim.Run(
 		ctx, s.rdb,
 		[]string{s.redisKeyForTask(taskID)},
 		strconv.FormatBool(checkTaskReconnectToken), reconnectToken, time.Now().UnixNano(), leaseId,
-	).Result()
+	).Int64Slice()
 	if err != nil {
 		log.CtxErrorf(ctx, "claimTask error: redis script failed: %s", err)
-		return "", err
+		return "", 0, err
 	}
-
-	c, ok := r.(int64)
-	if !ok {
-		log.CtxErrorf(ctx, "unexpected result from claim attempt: %v (type %T)", r, r)
-		return "", status.FailedPreconditionErrorf("unexpected result from claim attempt: %v", r)
+	if len(r) != 2 {
+		log.CtxErrorf(ctx, "unexpected result from claim attempt: %v", r)
+		return "", 0, status.FailedPreconditionErrorf("unexpected result from claim attempt: %v", r)
 	}
+	c, attemptCount := r[0], r[1]
 
 	switch c {
 	case 1:
@@ -2215,19 +2224,19 @@ func (s *SchedulerServer) claimTask(ctx context.Context, taskID, reconnectToken 
 		break
 	case 10:
 		log.CtxInfof(ctx, "claimTask %q error: task does not exist", taskID)
-		return "", status.NotFoundError("task does not exist")
+		return "", 0, status.NotFoundError("task does not exist")
 	case 11:
 		// Don't log this; it's extremely common.
-		return "", status.NotFoundError("task already claimed")
+		return "", 0, status.NotFoundError("task already claimed")
 	case 12:
 		// Don't log this either; it is common during rollouts.
-		return "", status.NotFoundError("task is waiting for another executor to reconnect")
+		return "", 0, status.NotFoundError("task is waiting for another executor to reconnect")
 	default:
 		log.CtxErrorf(ctx, "claimTask %q error: unknown error code: %d", taskID, c)
-		return "", status.UnknownErrorf("unknown error %d", c)
+		return "", 0, status.UnknownErrorf("unknown error %d", c)
 	}
 
-	return leaseId, nil
+	return leaseId, attemptCount, nil
 }
 
 func (s *SchedulerServer) readTasks(ctx context.Context, taskIDs []string) ([]*persistedTask, error) {
@@ -2585,7 +2594,8 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 			if err := s.checkTaskAccess(ctx, task, executorID); err != nil {
 				return err
 			}
-			leaseID, err = s.claimTask(ctx, taskID, req.GetReconnectToken(), req.GetSupportsReconnect())
+			var attemptNumber int64
+			leaseID, attemptNumber, err = s.claimTask(ctx, taskID, req.GetReconnectToken(), req.GetSupportsReconnect())
 			if err != nil {
 				log.CtxDebugf(ctx, "LeaseTask claim attempt (reconnect=%t) failed: %s", req.GetReconnectToken() != "", err)
 				return err
@@ -2614,9 +2624,6 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 			// task in the response), so an error here would needlessly fail the
 			// lease.
 			if req.GetReconnectToken() == "" {
-				// The task was read before the claim, and the claim counted
-				// this lease as a new attempt.
-				attemptNumber := task.attemptCount + 1
 				task.serializedTask, err = s.modifyTaskForLease(ctx, req.GetExecutorHostname(), req.GetSupportsExperimentFlags(), key, task.serializedTask, task.metadata.GetTaskGroupId(), attemptNumber)
 				if err != nil {
 					return status.WrapError(err, "modify task for lease")
