@@ -5701,7 +5701,7 @@ func TestStartShardWithIngestGuard(t *testing.T) {
 		sstPath := filepath.Join(n.SSTTempDir(), name)
 		w, err := db.NewSSTWriter(sstPath)
 		require.NoError(t, err)
-		defer w.Abort()
+		defer w.Close()
 		const staleAtime = int64(1234)
 		md := &sgpb.FileMetadata{
 			StorageMetadata: &sgpb.StorageMetadata{
@@ -5713,7 +5713,7 @@ func TestStartShardWithIngestGuard(t *testing.T) {
 		require.NoError(t, err)
 		dstKey := keys.ReplicaDataKey(rightRangeID, nReplicaID, logicalKey)
 		require.NoError(t, w.Set(dstKey, buf))
-		require.NoError(t, w.Close())
+		require.NoError(t, w.Commit())
 		partID := keys.PartitionIDFromRangeStart(logicalKey)
 		return sstPath, keys.AtimeIndexKey(partID, staleAtime, dstKey)
 	}

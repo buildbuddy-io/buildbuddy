@@ -1544,7 +1544,7 @@ func (sm *Replica) buildSplitData(db pebble.IPebbleDB, snap *pebble.Snapshot, tm
 	if err != nil {
 		return "", nil, err
 	}
-	defer dataWriter.Abort()
+	defer dataWriter.Close()
 
 	srcPrefix := sm.dataKeyPrefix()
 	var atimeKeys [][]byte
@@ -1567,10 +1567,10 @@ func (sm *Replica) buildSplitData(db pebble.IPebbleDB, snap *pebble.Snapshot, tm
 		return "", nil, err
 	}
 	if dataWriter.Count() == 0 {
-		// Nothing to ingest; defer dataWriter.Abort() removes the empty file.
+		// Nothing to ingest; defer dataWriter.Close() removes the empty file.
 		return "", nil, nil
 	}
-	if err := dataWriter.Close(); err != nil {
+	if err := dataWriter.Commit(); err != nil {
 		return "", nil, err
 	}
 	return dataPath, atimeKeys, nil
