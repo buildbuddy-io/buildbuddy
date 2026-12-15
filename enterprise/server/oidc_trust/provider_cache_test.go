@@ -59,6 +59,8 @@ type fakeIssuer struct {
 	discoveryStatus int
 	jwksURI         string
 	beforeDiscovery func()
+	// jwksStatus overrides the status of the key set response.
+	jwksStatus atomic.Int32
 
 	discoveries atomic.Int32
 	jwksFetches atomic.Int32
@@ -68,6 +70,7 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	f := &fakeIssuer{key: key, discoveryStatus: http.StatusOK}
+	f.jwksStatus.Store(http.StatusOK)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		f.discoveries.Add(1)
@@ -84,6 +87,10 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		f.jwksFetches.Add(1)
+		if s := int(f.jwksStatus.Load()); s != http.StatusOK {
+			w.WriteHeader(s)
+			return
+		}
 		coord := func(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
@@ -109,7 +116,7 @@ func newTestIssuerCache(t *testing.T, issuer *fakeIssuer) (*IssuerCache, *clockw
 	return cache, clock
 }
 
-func TestIssuerCache_CachesUntilTTL(t *testing.T) {
+func TestIssuerCache_RefreshesKeysInBackground(t *testing.T) {
 	issuer := newFakeIssuer(t)
 	cache, clock := newTestIssuerCache(t, issuer)
 	ctx := context.Background()
@@ -117,23 +124,91 @@ func TestIssuerCache_CachesUntilTTL(t *testing.T) {
 	iss1, err := cache.Get(ctx, issuer.URL, "")
 	require.NoError(t, err)
 
-	// Reading the keys doesn't extend their TTL, so they expire an hour after
-	// they were fetched even though they're used throughout.
-	for range 5 {
-		clock.Advance(10 * time.Minute)
-		iss2, err := cache.Get(ctx, issuer.URL, "")
-		require.NoError(t, err)
-		require.Same(t, iss1, iss2)
-	}
+	clock.Advance(keyRefreshInterval - time.Minute)
+	iss2, err := cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.Same(t, iss1, iss2)
 	require.EqualValues(t, 1, issuer.discoveries.Load())
 	require.EqualValues(t, 1, issuer.jwksFetches.Load())
 
-	clock.Advance(10 * time.Minute)
-	iss2, err := cache.Get(ctx, issuer.URL, "")
+	// The issuer replaces its key.
+	oldKey := issuer.key
+	newKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NotSame(t, iss1, iss2)
+	issuer.key = newKey
+
+	// Once the keys are due, callers keep getting the current keys while new
+	// ones are fetched in the background.
+	clock.Advance(time.Minute)
+	iss2, err = cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.Same(t, iss1, iss2)
+	var refreshed *Issuer
+	require.Eventually(t, func() bool {
+		refreshed, err = cache.Get(ctx, issuer.URL, "")
+		return err == nil && refreshed != iss1
+	}, 10*time.Second, time.Millisecond)
 	require.EqualValues(t, 2, issuer.discoveries.Load())
 	require.EqualValues(t, 2, issuer.jwksFetches.Load())
+
+	require.NoError(t, verify(refreshed, issuer.URL, newKey))
+	require.Error(t, verify(refreshed, issuer.URL, oldKey))
+
+	// The refresh restarted maxKeyAge. Make further refreshes fail, so only
+	// that refresh keeps the keys cached.
+	issuer.jwksStatus.Store(http.StatusInternalServerError)
+
+	// The first keys would have expired by now, maxKeyAge after the first
+	// fetch.
+	clock.Advance(maxKeyAge - keyRefreshInterval)
+	iss2, err = cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.Same(t, refreshed, iss2)
+	// Wait for the failed refresh that the Get started.
+	require.Eventually(t, func() bool { return issuer.jwksFetches.Load() == 3 }, 10*time.Second, time.Millisecond)
+
+	// The refreshed keys expire maxKeyAge after the refresh.
+	clock.Advance(keyRefreshInterval)
+	_, err = cache.Get(ctx, issuer.URL, "")
+	require.True(t, status.IsUnavailableError(err), "got %v", err)
+}
+
+func TestIssuerCache_KeepsKeysWhileRefreshFails(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	cache, clock := newTestIssuerCache(t, issuer)
+	ctx := context.Background()
+
+	iss1, err := cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	issuer.jwksStatus.Store(http.StatusInternalServerError)
+
+	clock.Advance(keyRefreshInterval)
+	iss2, err := cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.Same(t, iss1, iss2)
+	require.Eventually(t, func() bool { return issuer.jwksFetches.Load() == 2 }, 10*time.Second, time.Millisecond)
+
+	// A failed refresh is retried after a short wait.
+	clock.Advance(keyRefreshRetryInterval)
+	iss2, err = cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.Same(t, iss1, iss2)
+	require.Eventually(t, func() bool { return issuer.jwksFetches.Load() == 3 }, 10*time.Second, time.Millisecond)
+	require.NoError(t, verify(iss2, issuer.URL, issuer.key))
+
+	// Keys that haven't been fetched successfully for maxKeyAge are dropped.
+	clock.Advance(maxKeyAge - keyRefreshInterval - keyRefreshRetryInterval - time.Second)
+	iss2, err = cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.Same(t, iss1, iss2)
+	clock.Advance(time.Second)
+	_, err = cache.Get(ctx, issuer.URL, "")
+	require.True(t, status.IsUnavailableError(err), "got %v", err)
+
+	issuer.jwksStatus.Store(http.StatusOK)
+	iss2, err = cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.NotSame(t, iss1, iss2)
 }
 
 func TestIssuerCache_FailuresAreNotCached(t *testing.T) {
