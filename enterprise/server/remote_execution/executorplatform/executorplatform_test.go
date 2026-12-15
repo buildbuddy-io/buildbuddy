@@ -473,29 +473,39 @@ func TestApplyOverrides_PersistentVolumesExperiment(t *testing.T) {
 	require.Equal(t, want, platformProps.PersistentVolumes)
 }
 
-func TestApplyOverrides_PersistentVolumesExperiment_RBEOnlyKey(t *testing.T) {
+func TestApplyOverrides_PersistentVolumesExperiment_RBEOrCASOnlyKey(t *testing.T) {
 	expflag.SetFlagProvider(expflag.NewContextProvider())
 	t.Cleanup(func() { expflag.SetFlagProvider(nil) })
 
-	// Create a task authenticated with an RBE-only API key in a group with
-	// the persistent volumes experiment on.
-	platformProps, err := platform.ParseProperties(&repb.ExecutionTask{Command: &repb.Command{}})
-	require.NoError(t, err)
-	tokenString, err := claims.AssembleJWT(&claims.Claims{
-		GroupID:      "GR1",
-		Capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE, cappb.Capability_RBE_CACHE_WRITE},
-	}, jwt.SigningMethodHS256)
-	require.NoError(t, err)
-	ctx := auth.ContextWithTrustedJWT(t.Context(), tokenString)
-	ctx = expflag.ContextWithEvaluatedFlags(ctx, []*expb.EvaluatedFlag{
-		{Name: execution_experiments.PersistentVolumes.Name(), Variant: "treatment", Value: &expb.EvaluatedFlag_StringValue{StringValue: "cache:/tmp/.cache"}},
-	})
+	for _, testCase := range []struct {
+		name         string
+		capabilities []cappb.Capability
+	}{
+		{name: "RBE-only", capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE, cappb.Capability_RBE_CACHE_WRITE}},
+		{name: "CAS-only", capabilities: []cappb.Capability{cappb.Capability_CAS_WRITE}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			// Create a task authenticated with the API key in a group with the
+			// persistent volumes experiment on.
+			platformProps, err := platform.ParseProperties(&repb.ExecutionTask{Command: &repb.Command{}})
+			require.NoError(t, err)
+			tokenString, err := claims.AssembleJWT(&claims.Claims{
+				GroupID:      "GR1",
+				Capabilities: testCase.capabilities,
+			}, jwt.SigningMethodHS256)
+			require.NoError(t, err)
+			ctx := auth.ContextWithTrustedJWT(t.Context(), tokenString)
+			ctx = expflag.ContextWithEvaluatedFlags(ctx, []*expb.EvaluatedFlag{
+				{Name: execution_experiments.PersistentVolumes.Name(), Variant: "treatment", Value: &expb.EvaluatedFlag_StringValue{StringValue: "cache:/tmp/.cache"}},
+			})
 
-	// The task should fail rather than be allowed to use persistent volumes,
-	// since this is state that is shared between tasks.
-	err = ApplyOverrides(ctx, testenv.GetTestEnv(t), bare, platformProps, &repb.ExecutionTask{Command: &repb.Command{}})
-	require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDenied, got: %v", err)
-	require.Empty(t, platformProps.PersistentVolumes)
+			// The task should fail rather than be allowed to use persistent
+			// volumes, since this is state that is shared between tasks.
+			err = ApplyOverrides(ctx, testenv.GetTestEnv(t), bare, platformProps, &repb.ExecutionTask{Command: &repb.Command{}})
+			require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDenied, got: %v", err)
+			require.Empty(t, platformProps.PersistentVolumes)
+		})
+	}
 }
 
 func TestEnvAndArgOverrides(t *testing.T) {
