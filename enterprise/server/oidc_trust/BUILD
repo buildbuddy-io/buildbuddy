@@ -20,6 +20,7 @@ go_library(
         "//server/util/capabilities",
         "//server/util/db",
         "//server/util/flag",
+        "//server/util/log",
         "//server/util/lru",
         "//server/util/status",
         "//third_party/singleflight",

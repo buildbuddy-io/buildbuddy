@@ -7,9 +7,11 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/server/http/httpclient"
+	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/third_party/singleflight"
@@ -23,8 +25,19 @@ const (
 	// their own (such as a self-hosted GitLab).
 	maxCachedIssuers = 100
 
-	// The longest cached keys are used before being fetched again.
-	keyTTL = 1 * time.Hour
+	// How often an issuer's keys are refreshed in the background.
+	keyRefreshInterval = 1 * time.Hour
+
+	// How long to wait before retrying a failed refresh.
+	keyRefreshRetryInterval = 1 * time.Minute
+
+	// The longest keys can be used without a successful refresh. Past this, tokens
+	// from the issuer are rejected until its keys can be fetched again.
+	maxKeyAge = 24 * time.Hour
+
+	// keyRefreshTimeout limits a key refresh, which can make
+	// two requests: discovery, then keys.
+	keyRefreshTimeout = 10 * time.Second
 
 	issuerRequestTimeout   = 10 * time.Second
 	maxIssuerResponseBytes = 256 * 1024
@@ -49,14 +62,19 @@ var signingAlgorithms = []string{
 // TODO: Cache key lookup failures too.
 type IssuerCache struct {
 	httpClient *http.Client
+	clock      clockwork.Clock
 	issuers    lru.LRU[*Issuer]
 	lookups    singleflight.Group[string, *Issuer]
 }
 
 // Issuer holds the public keys fetched for an OIDC issuer.
 type Issuer struct {
-	url  string
-	keys *oidc.StaticKeySet
+	url     string
+	jwksURL string
+	keys    *oidc.StaticKeySet
+
+	// refreshAt is when to refresh the keys, in Unix microseconds.
+	refreshAt atomic.Int64
 }
 
 // Verifier returns a verifier for tokens from the issuer.
@@ -78,10 +96,12 @@ func NewIssuerCache(clock clockwork.Clock) (*IssuerCache, error) {
 
 func newIssuerCache(httpClient *http.Client, clock clockwork.Clock) (*IssuerCache, error) {
 	issuers, err := lru.New(&lru.Config[*Issuer]{
-		Name:       "oidc_trust_issuers",
-		MaxSize:    maxCachedIssuers,
-		SizeFn:     func(*Issuer) int64 { return 1 },
-		TTL:        keyTTL,
+		Name:    "oidc_trust_issuers",
+		MaxSize: maxCachedIssuers,
+		SizeFn:  func(*Issuer) int64 { return 1 },
+		// The TTL counts from when the keys were last fetched successfully,
+		// because each refresh bumps up the issuer's TTL.
+		TTL:        maxKeyAge,
 		Clock:      clock,
 		ThreadSafe: true,
 	})
@@ -90,6 +110,7 @@ func newIssuerCache(httpClient *http.Client, clock clockwork.Clock) (*IssuerCach
 	}
 	return &IssuerCache{
 		httpClient: restrictClient(httpClient),
+		clock:      clock,
 		issuers:    issuers,
 	}, nil
 }
@@ -121,10 +142,12 @@ func (t *issuerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return rsp, nil
 }
 
-// Get returns the keys for an issuer, fetching them if they aren't cached.
+// Get returns the keys for an issuer. Keys are fetched if they aren't cached,
+// and refreshed in the background if they're due.
 func (c *IssuerCache) Get(ctx context.Context, issuerURL, jwksURL string) (*Issuer, error) {
 	key := issuerKey(issuerURL, jwksURL)
 	if iss, ok := c.issuers.Get(key); ok {
+		c.maybeRefresh(key, iss)
 		return iss, nil
 	}
 	iss, _, err := c.lookups.Do(ctx, key, func(ctx context.Context) (*Issuer, error) {
@@ -144,13 +167,37 @@ func (c *IssuerCache) CheckIssuer(ctx context.Context, issuerURL, jwksURL string
 	return err
 }
 
+// maybeRefresh fetches an issuer's keys again in the background if they're
+// due. If the fetch fails, the current keys stay cached until they reach
+// maxKeyAge.
+func (c *IssuerCache) maybeRefresh(key string, iss *Issuer) {
+	now := c.clock.Now()
+	refreshAt := iss.refreshAt.Load()
+	if now.UnixMicro() < refreshAt {
+		return
+	}
+	// Only one caller starts the refresh. Pushing back refreshAt also sets
+	// when to retry if this refresh fails.
+	if !iss.refreshAt.CompareAndSwap(refreshAt, now.Add(keyRefreshRetryInterval).UnixMicro()) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), keyRefreshTimeout)
+		defer cancel()
+		if _, err := c.fetch(ctx, key, iss.url, iss.jwksURL); err != nil {
+			log.Warningf("Failed to refresh keys for OIDC issuer %q: %s", iss.url, err)
+		}
+	}()
+}
+
 // fetch fetches an issuer's keys and caches them.
 func (c *IssuerCache) fetch(ctx context.Context, key, issuerURL, jwksURL string) (*Issuer, error) {
 	keys, err := c.fetchKeys(ctx, issuerURL, jwksURL)
 	if err != nil {
 		return nil, err
 	}
-	iss := &Issuer{url: issuerURL, keys: keys}
+	iss := &Issuer{url: issuerURL, jwksURL: jwksURL, keys: keys}
+	iss.refreshAt.Store(c.clock.Now().Add(keyRefreshInterval).UnixMicro())
 	c.issuers.Add(key, iss)
 	return iss, nil
 }
