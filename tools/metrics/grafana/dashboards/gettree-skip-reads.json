@@ -33,11 +33,1805 @@
   "panels": [
     {
       "collapsed": false,
+      "id": 77,
+      "panels": [],
+      "title": "Cache proxy health (${proxy_region}): back out the GetTree shadow flag (#9378) if these degrade",
+      "type": "row",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 0
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 60,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(up{job=\"cache-proxy\", region=\"${proxy_region}\"})",
+          "legendFormat": "pods up",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(kube_pod_container_status_restarts_total{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\"}[${window}]))",
+          "legendFormat": "restarts",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Proxy pods up and restarts",
+      "type": "timeseries",
+      "description": "Any restart after the flip is a reason to back out until it's explained.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 61,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\"}[${window}]))",
+          "legendFormat": "cores",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Proxy CPU, all pods",
+      "type": "timeseries",
+      "description": "Shadow walks run alongside the forwarded request, so their cost shows up here first. In dev, 100% sampling cost ~20us of CPU per walk.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 62,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(rate(container_cpu_usage_seconds_total{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\"}[${window}]))",
+          "legendFormat": "busiest pod",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(kube_pod_container_resource_limits{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\", resource=\"cpu\"})",
+          "legendFormat": "limit",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(rate(container_cpu_usage_seconds_total{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Proxy CPU, busiest pod vs limit",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 63,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(container_memory_working_set_bytes{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\"})",
+          "legendFormat": "largest pod",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(kube_pod_container_resource_limits{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\", resource=\"memory\"})",
+          "legendFormat": "limit",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(container_memory_working_set_bytes{namespace=\"cache-proxy-prod\", region=\"${proxy_region}\", container=\"cache-proxy\"} offset ${compare})",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Proxy memory, largest pod vs limit",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 64,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum by (grpc_code) (rate(grpc_server_handled_total{job=\"cache-proxy\", region=\"${proxy_region}\", grpc_code!~\"OK|NotFound|AlreadyExists|Canceled\"}[${window}]))",
+          "legendFormat": "{{grpc_code}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(grpc_server_handled_total{job=\"cache-proxy\", region=\"${proxy_region}\", grpc_code!~\"OK|NotFound|AlreadyExists|Canceled\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago, all codes)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Proxy RPC errors by code",
+      "type": "timeseries",
+      "description": "Excludes NotFound, AlreadyExists and Canceled, which are normal at volume. Internal is mostly PublishOperation forwarding, unrelated to GetTree.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 19
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 65,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(grpc_server_handling_seconds_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", grpc_method=\"GetTree\"}[${window}])))",
+          "legendFormat": "p50",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(grpc_server_handling_seconds_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", grpc_method=\"GetTree\"}[${window}])))",
+          "legendFormat": "p99",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(grpc_server_handling_seconds_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", grpc_method=\"GetTree\"}[${window}] offset ${compare})))",
+          "legendFormat": "Before p99 (${compare} ago)",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Proxy GetTree latency",
+      "type": "timeseries",
+      "description": "Shadow walks shouldn't slow the forwarded GetTree; a rise here means they're competing for the proxy.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 19
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 66,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, grpc_method) (rate(grpc_server_handling_seconds_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", grpc_method=~\"FindMissingBlobs|BatchReadBlobs|Read\"}[${window}])))",
+          "legendFormat": "{{grpc_method}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, grpc_method) (rate(grpc_server_handling_seconds_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", grpc_method=~\"FindMissingBlobs|BatchReadBlobs|Read\"}[${window}] offset ${compare})))",
+          "legendFormat": "Before {{grpc_method}} (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Proxy read latency p99",
+      "type": "timeseries",
+      "description": "Shadow walks read Directory blobs from the proxy's local cache, so they compete with these reads.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 67,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(go_sched_latencies_seconds_bucket{job=\"cache-proxy\", region=\"${proxy_region}\"}[${window}])))",
+          "legendFormat": "p99",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(go_sched_latencies_seconds_bucket{job=\"cache-proxy\", region=\"${proxy_region}\"}[${window}] offset ${compare})))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Proxy Go scheduler latency p99",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 68,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(go_goroutines{job=\"cache-proxy\", region=\"${proxy_region}\"})",
+          "legendFormat": "busiest pod",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(go_goroutines{job=\"cache-proxy\", region=\"${proxy_region}\"} offset ${compare})",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Proxy goroutines, busiest pod",
+      "type": "timeseries",
+      "description": "Each shadow walk is one goroutine. Steady growth means walks are piling up (see in-flight walks below).",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 37
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 69,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(go_memstats_alloc_bytes_total{job=\"cache-proxy\", region=\"${proxy_region}\"}[${window}]))",
+          "legendFormat": "all pods",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(go_memstats_alloc_bytes_total{job=\"cache-proxy\", region=\"${proxy_region}\"}[${window}] offset ${compare}))",
+          "legendFormat": "Before (${compare} ago)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Proxy allocation rate",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 37
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 70,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "min(buildbuddy_remote_cache_disk_cache_last_eviction_age_usec{job=\"cache-proxy\", region=\"${proxy_region}\", partition_id=\"default\"}) / 1e6",
+          "legendFormat": "shortest pod",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "quantile(0.5, buildbuddy_remote_cache_disk_cache_last_eviction_age_usec{job=\"cache-proxy\", region=\"${proxy_region}\", partition_id=\"default\"}) / 1e6",
+          "legendFormat": "median pod",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "quantile(0.5, buildbuddy_remote_cache_disk_cache_last_eviction_age_usec{job=\"cache-proxy\", region=\"${proxy_region}\", partition_id=\"default\"} offset ${compare}) / 1e6",
+          "legendFormat": "Before median (${compare} ago)",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Proxy disk cache: age of the last evicted item (default partition)",
+      "type": "timeseries",
+      "description": "Shadow walks can write tree cache entries to the proxy's disk cache. If this drops, eviction is falling behind; SJC was ~9h shortest, ~12.5h median before the flip.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 46
+      }
+    },
+    {
+      "collapsed": false,
+      "id": 78,
+      "panels": [],
+      "title": "Cache proxy GetTree shadow results (0.1% on us-sjc, #9358)",
+      "type": "row",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 55
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 71,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum by (outcome) (rate(buildbuddy_proxy_get_tree_shadow_outcomes{job=\"cache-proxy\", region=\"${proxy_region}\"}[${window}]))",
+          "legendFormat": "{{outcome}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Shadow walks by outcome",
+      "type": "timeseries",
+      "description": "would_serve: the proxy had the whole tree. missing_root / missing_below_root: it didn't. timeout and other_error should stay near zero.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 72,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(buildbuddy_proxy_get_tree_shadow_walks_in_flight{job=\"cache-proxy\", region=\"${proxy_region}\"})",
+          "legendFormat": "all pods",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "max(buildbuddy_proxy_get_tree_shadow_walks_in_flight{job=\"cache-proxy\", region=\"${proxy_region}\"})",
+          "legendFormat": "busiest pod",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Shadow walks in flight",
+      "type": "timeseries",
+      "description": "Walks aren't capped; this should stay in the single digits. Includes walks waiting for the forwarded request to finish.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 73,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(buildbuddy_proxy_get_tree_shadow_outcomes{job=\"cache-proxy\", region=\"${proxy_region}\", outcome=\"would_serve\"}[${window}])) / sum(rate(buildbuddy_proxy_get_tree_shadow_outcomes{job=\"cache-proxy\", region=\"${proxy_region}\", outcome!=\"forward_error\"}[${window}]))",
+          "legendFormat": "would_serve share",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Share of shadowed GetTrees the proxy could have served",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 65
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 74,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(buildbuddy_proxy_get_tree_shadow_local_duration_usec_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", outcome=\"would_serve\"}[${window}]))) / 1e6",
+          "legendFormat": "local walk p50 (would_serve)",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(buildbuddy_proxy_get_tree_shadow_local_duration_usec_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", outcome=\"would_serve\"}[${window}]))) / 1e6",
+          "legendFormat": "local walk p99 (would_serve)",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(buildbuddy_proxy_get_tree_shadow_forward_duration_usec_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", outcome=\"would_serve\"}[${window}]))) / 1e6",
+          "legendFormat": "forwarded p50 (would_serve)",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(buildbuddy_proxy_get_tree_shadow_forward_duration_usec_bucket{job=\"cache-proxy\", region=\"${proxy_region}\", outcome=\"would_serve\"}[${window}]))) / 1e6",
+          "legendFormat": "forwarded p99 (would_serve)",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Shadow walk vs forwarded GetTree duration",
+      "type": "timeseries",
+      "description": "For trees the proxy could serve: would serving locally have been faster than forwarding?",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 65
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 75,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum by (outcome) (rate(buildbuddy_proxy_get_tree_shadow_forwarded_bytes{job=\"cache-proxy\", region=\"${proxy_region}\"}[${window}]))",
+          "legendFormat": "{{outcome}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Forwarded bytes on shadowed GetTrees, by outcome",
+      "type": "timeseries",
+      "description": "At 0.1% sampling, multiply would_serve by ~1000 for the app-to-proxy GetTree bytes the proxy could save.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 74
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "vm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          },
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Before/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    8,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 76,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "vm"
+          },
+          "editorMode": "code",
+          "expr": "sum by (group_id) (rate(buildbuddy_proxy_get_tree_shadow_outcomes{job=\"cache-proxy\", region=\"${proxy_region}\", outcome=\"would_serve\"}[1h])) / sum by (group_id) (rate(buildbuddy_proxy_get_tree_shadow_outcomes{job=\"cache-proxy\", region=\"${proxy_region}\", outcome!=\"forward_error\"}[1h]))",
+          "legendFormat": "{{group_id}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Share the proxy could have served, by group (1h)",
+      "type": "timeseries",
+      "description": "Only the proxy's observed groups get their own label; the rest are grouped together. Samples per group are small at 0.1%, so this uses a fixed 1h window.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 74
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 83
       },
       "id": 48,
       "panels": [],
@@ -101,7 +1895,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 1
+        "y": 84
       },
       "id": 10,
       "options": {
@@ -193,7 +1987,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 1
+        "y": 84
       },
       "id": 11,
       "options": {
@@ -296,7 +2090,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 10
+        "y": 93
       },
       "id": 12,
       "options": {
@@ -421,7 +2215,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 10
+        "y": 93
       },
       "id": 13,
       "options": {
@@ -524,7 +2318,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 19
+        "y": 102
       },
       "id": 15,
       "options": {
@@ -649,7 +2443,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 19
+        "y": 102
       },
       "id": 57,
       "options": {
@@ -752,7 +2546,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 28
+        "y": 111
       },
       "id": 36,
       "options": {
@@ -855,7 +2649,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 28
+        "y": 111
       },
       "id": 21,
       "options": {
@@ -958,7 +2752,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 37
+        "y": 120
       },
       "id": 37,
       "options": {
@@ -1061,7 +2855,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 37
+        "y": 120
       },
       "id": 14,
       "options": {
@@ -1113,7 +2907,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 129
       },
       "id": 49,
       "panels": [],
@@ -1177,7 +2971,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 47
+        "y": 130
       },
       "id": 38,
       "options": {
@@ -1280,7 +3074,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 47
+        "y": 130
       },
       "id": 54,
       "options": {
@@ -1384,7 +3178,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 56
+        "y": 139
       },
       "id": 39,
       "options": {
@@ -1475,7 +3269,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 56
+        "y": 139
       },
       "id": 26,
       "options": {
@@ -1578,7 +3372,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 65
+        "y": 148
       },
       "id": 40,
       "options": {
@@ -1670,7 +3464,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 65
+        "y": 148
       },
       "id": 28,
       "options": {
@@ -1773,7 +3567,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 74
+        "y": 157
       },
       "id": 29,
       "options": {
@@ -1876,7 +3670,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 74
+        "y": 157
       },
       "id": 19,
       "options": {
@@ -1979,7 +3773,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 83
+        "y": 166
       },
       "id": 58,
       "options": {
@@ -2082,7 +3876,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 83
+        "y": 166
       },
       "id": 20,
       "options": {
@@ -2185,7 +3979,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 92
+        "y": 175
       },
       "id": 31,
       "options": {
@@ -2277,7 +4071,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 92
+        "y": 175
       },
       "id": 41,
       "options": {
@@ -2402,7 +4196,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 101
+        "y": 184
       },
       "id": 32,
       "options": {
@@ -2495,7 +4289,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 101
+        "y": 184
       },
       "id": 42,
       "options": {
@@ -2598,7 +4392,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 110
+        "y": 193
       },
       "id": 33,
       "options": {
@@ -2701,7 +4495,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 110
+        "y": 193
       },
       "id": 56,
       "options": {
@@ -2753,7 +4547,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 119
+        "y": 202
       },
       "id": 50,
       "panels": [],
@@ -2817,7 +4611,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 120
+        "y": 203
       },
       "id": 43,
       "options": {
@@ -2909,7 +4703,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 120
+        "y": 203
       },
       "id": 44,
       "options": {
@@ -2961,7 +4755,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 129
+        "y": 212
       },
       "id": 51,
       "panels": [],
@@ -3025,7 +4819,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 130
+        "y": 213
       },
       "id": 45,
       "options": {
@@ -3128,7 +4922,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 130
+        "y": 213
       },
       "id": 46,
       "options": {
@@ -3253,7 +5047,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 139
+        "y": 222
       },
       "id": 23,
       "options": {
@@ -3378,7 +5172,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 139
+        "y": 222
       },
       "id": 59,
       "options": {
@@ -3523,6 +5317,38 @@
           }
         ],
         "query": "1d,1w,2w,3w,4w",
+        "type": "custom"
+      },
+      {
+        "current": {
+          "text": "us-sjc",
+          "value": "us-sjc"
+        },
+        "label": "proxy region",
+        "name": "proxy_region",
+        "options": [
+          {
+            "selected": true,
+            "text": "us-sjc",
+            "value": "us-sjc"
+          },
+          {
+            "selected": false,
+            "text": "us-nuq",
+            "value": "us-nuq"
+          },
+          {
+            "selected": false,
+            "text": "us-west-2",
+            "value": "us-west-2"
+          },
+          {
+            "selected": false,
+            "text": "us-east-1",
+            "value": "us-east-1"
+          }
+        ],
+        "query": "us-sjc,us-nuq,us-west-2,us-east-1",
         "type": "custom"
       }
     ]
