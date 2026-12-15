@@ -67,6 +67,7 @@ go_test(
     deps = [
         "//enterprise/server/backends/redis_execution_collector",
         "//enterprise/server/experiments",
+        "//enterprise/server/remote_execution/action_merger",
         "//enterprise/server/remote_execution/execution_server",
         "//enterprise/server/remote_execution/operation",
         "//enterprise/server/tasksize",
