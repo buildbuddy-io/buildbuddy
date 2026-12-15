@@ -110,7 +110,6 @@ export default class CacheProxyComponent extends React.Component<Props, State> {
         cache_proxy.GetCacheProxyRequest.create({
           selector: cache_proxy.CacheProxySelector.create({ proxyId: this.proxyId() }),
           includeConfiguredFlags: true,
-          includeStatistics: true,
         })
       );
       const host = response.details?.summary?.host;
@@ -156,7 +155,7 @@ export default class CacheProxyComponent extends React.Component<Props, State> {
 
   renderDetails(details: cache_proxy.ICacheProxyDetails) {
     const summary: cache_proxy.ICacheProxySummary = details.summary ?? {};
-    const stats = details.statistics;
+    const stats = summary.statistics;
     const hasLabels = Object.keys(summary.labels ?? {}).length > 0;
     const cpuMillis = toNumber(summary.allocatedCpuMillis);
     const memoryBytes = toNumber(summary.allocatedMemoryBytes);

@@ -10,8 +10,6 @@ import { google as google_timestamp } from "../../../proto/timestamp_ts_proto";
 
 interface Props {
   proxy: cache_proxy.CacheProxySummary;
-  lastCheckInTime?: google_timestamp.protobuf.Timestamp | null;
-  statistics?: cache_proxy.IStatistics | null;
   // The URL of this proxy's details page.
   href: string;
 }
@@ -47,8 +45,8 @@ function isFresh(t?: google_timestamp.protobuf.Timestamp | null): boolean {
 
 export default class CacheProxyCardComponent extends React.Component<Props> {
   render() {
-    const fresh = isFresh(this.props.lastCheckInTime);
-    const stats = this.props.statistics;
+    const fresh = isFresh(this.props.proxy.lastCheckInTime);
+    const stats = this.props.proxy.statistics;
     return (
       <Link className={`card ${fresh ? "card-success" : "card-neutral"} cache-proxy-card-link`} href={this.props.href}>
         <Cloud />
@@ -78,10 +76,10 @@ export default class CacheProxyCardComponent extends React.Component<Props> {
                 <div>{format.durationSince(this.props.proxy.startTime)}</div>
               </div>
             )}
-            {this.props.lastCheckInTime && (
+            {this.props.proxy.lastCheckInTime && (
               <div className="cache-proxy-section">
                 <div className="cache-proxy-section-title">Last Check-in:</div>
-                <div>{format.relativeTimeSeconds(this.props.lastCheckInTime)}</div>
+                <div>{format.relativeTimeSeconds(this.props.proxy.lastCheckInTime)}</div>
               </div>
             )}
             {toNumber(this.props.proxy.allocatedMemoryBytes) > 0 && (
