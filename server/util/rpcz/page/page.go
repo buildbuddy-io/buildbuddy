@@ -1,4 +1,4 @@
-// Package page serves the /debug/rpcz page for an rpcz.Tracker.
+// Package page serves the /debug/rpcz page for an tracker.Tracker.
 package page
 
 import (
@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 )
 
 //go:embed page.html
@@ -33,7 +33,7 @@ var pageTemplate = template.Must(template.New("rpcz").Funcs(template.FuncMap{
 // Query parameters: method=<full method> lists that method's RPCs (side=client
 // selects client RPCs), and min_stalled=<duration> hides RPCs stalled for less
 // than that.
-func Handler(t *rpcz.Tracker) http.Handler {
+func Handler(t *tracker.Tracker) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		q, err := parseQuery(req.URL.Query())
 		if err != nil {
@@ -55,14 +55,14 @@ func Handler(t *rpcz.Tracker) http.Handler {
 
 type query struct {
 	method     string
-	side       rpcz.Side
+	side       tracker.Side
 	minStalled time.Duration
 }
 
 func parseQuery(v url.Values) (query, error) {
-	q := query{method: v.Get("method"), side: rpcz.SideServer}
-	if v.Get("side") == string(rpcz.SideClient) {
-		q.side = rpcz.SideClient
+	q := query{method: v.Get("method"), side: tracker.SideServer}
+	if v.Get("side") == string(tracker.SideClient) {
+		q.side = tracker.SideClient
 	}
 	if s := v.Get("min_stalled"); s != "" {
 		d, err := time.ParseDuration(s)
@@ -80,15 +80,15 @@ type pageData struct {
 
 	// Set on a method's page.
 	Method      string
-	Side        rpcz.Side
+	Side        tracker.Side
 	HandlerName string
-	Infos       []rpcz.Info
+	Infos       []tracker.Info
 	Children    map[uint64][]childRPC
 }
 
 type section struct {
 	Title     string
-	Summaries []*rpcz.MethodSummary
+	Summaries []*tracker.MethodSummary
 }
 
 type childRPC struct {
@@ -97,10 +97,10 @@ type childRPC struct {
 	Age, Stalled time.Duration
 }
 
-func summaryPage(summaries []*rpcz.MethodSummary) pageData {
-	var server, client []*rpcz.MethodSummary
+func summaryPage(summaries []*tracker.MethodSummary) pageData {
+	var server, client []*tracker.MethodSummary
 	for _, s := range summaries {
-		if s.Side == rpcz.SideServer {
+		if s.Side == tracker.SideServer {
 			server = append(server, s)
 		} else {
 			client = append(client, s)
@@ -111,9 +111,9 @@ func summaryPage(summaries []*rpcz.MethodSummary) pageData {
 
 // methodPage lists q's RPCs, most stalled first, with the client RPCs each one
 // made.
-func methodPage(infos []rpcz.Info, q query) pageData {
+func methodPage(infos []tracker.Info, q query) pageData {
 	data := pageData{Method: q.method, Side: q.side, Children: map[uint64][]childRPC{}}
-	if q.side == rpcz.SideServer {
+	if q.side == tracker.SideServer {
 		data.HandlerName = handlerName(q.method)
 	}
 	for _, in := range infos {
@@ -147,10 +147,10 @@ func fieldStrings(f *log.Fields) []string {
 	return parts
 }
 
-// gapLine goes before history item i: after the first rpcz.HistoryFirst items,
+// gapLine goes before history item i: after the first tracker.HistoryFirst items,
 // if any weren't kept.
 func gapLine(i, kept int, total uint64) string {
-	if i != rpcz.HistoryFirst || total == uint64(kept) {
+	if i != tracker.HistoryFirst || total == uint64(kept) {
 		return ""
 	}
 	return fmt.Sprintf("  ... %d not kept\n", total-uint64(kept))

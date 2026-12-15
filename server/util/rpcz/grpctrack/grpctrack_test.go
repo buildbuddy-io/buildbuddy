@@ -11,9 +11,9 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/grpctrack"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -40,17 +40,17 @@ const (
 )
 
 func TestMain(m *testing.M) {
-	rpcz.MirrorLogs()
+	tracker.MirrorLogs()
 	os.Exit(m.Run())
 }
 
 // env is a tracked server of test.Svc, whose handlers block until gate is
 // closed.
 type env struct {
-	tracker *rpcz.Tracker
-	clock   *clockwork.FakeClock
-	gate    chan struct{}
-	addr    string
+	tr    *tracker.Tracker
+	clock *clockwork.FakeClock
+	gate  chan struct{}
+	addr  string
 	// conn's RPCs aren't tracked; trackedConn's are.
 	conn, trackedConn *grpc.ClientConn
 }
@@ -64,20 +64,20 @@ func (e *env) block(ctx context.Context) {
 	}
 }
 
-// start serves test.Svc with extra options installed before the tracker's. A
+// start serves test.Svc with extra options installed before the tr's. A
 // nil clock means real time.
 func start(t *testing.T, clock *clockwork.FakeClock, extra ...grpc.ServerOption) *env {
 	var c clockwork.Clock
 	if clock != nil {
 		c = clock
 	}
-	e := &env{tracker: rpcz.New(c), clock: clock, gate: make(chan struct{})}
+	e := &env{tr: tracker.New(c), clock: clock, gate: make(chan struct{})}
 	svc := grpc.ServiceDesc{
 		ServiceName: "test.Svc",
 		HandlerType: (*any)(nil),
 		Methods: []grpc.MethodDesc{
 			unaryMethod("Block", func(ctx context.Context) error {
-				rpcz.SetPhase(ctx, "test: blocked")
+				tracker.SetPhase(ctx, "test: blocked")
 				e.block(ctx)
 				return nil
 			}),
@@ -88,7 +88,7 @@ func start(t *testing.T, clock *clockwork.FakeClock, extra ...grpc.ServerOption)
 				if err := e.trackedConn.Invoke(ctx, quickMethod, &pspb.PingRequest{}, &pspb.PingResponse{}); err != nil {
 					return err
 				}
-				rpcz.SetPhase(ctx, "test: after quick call")
+				tracker.SetPhase(ctx, "test: after quick call")
 				return e.trackedConn.Invoke(ctx, blockMethod, &pspb.PingRequest{}, &pspb.PingResponse{})
 			}),
 		},
@@ -143,7 +143,7 @@ func start(t *testing.T, clock *clockwork.FakeClock, extra ...grpc.ServerOption)
 			},
 		},
 	}
-	e.addr = serve(t, append(extra, grpctrack.ServerOptions(e.tracker)...), &svc)
+	e.addr = serve(t, append(extra, grpctrack.ServerOptions(e.tr)...), &svc)
 	t.Cleanup(func() {
 		select {
 		case <-e.gate:
@@ -152,7 +152,7 @@ func start(t *testing.T, clock *clockwork.FakeClock, extra ...grpc.ServerOption)
 		}
 	})
 	e.conn = dial(t, e.addr)
-	e.trackedConn = dial(t, e.addr, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(e.tracker)))
+	e.trackedConn = dial(t, e.addr, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(e.tr)))
 	return e
 }
 
@@ -214,11 +214,11 @@ func (e *env) openStream(t *testing.T, conn *grpc.ClientConn, method string) grp
 }
 
 // waitFor waits until the one tracked RPC of method on side satisfies cond.
-func (e *env) waitFor(t *testing.T, side rpcz.Side, method string, cond func(rpcz.Info) bool) rpcz.Info {
-	var got rpcz.Info
+func (e *env) waitFor(t *testing.T, side tracker.Side, method string, cond func(tracker.Info) bool) tracker.Info {
+	var got tracker.Info
 	require.Eventually(t, func() bool {
-		var matches []rpcz.Info
-		for _, in := range e.tracker.Snapshot() {
+		var matches []tracker.Info
+		for _, in := range e.tr.Snapshot() {
 			if in.Side == side && in.Method == method {
 				matches = append(matches, in)
 			}
@@ -233,10 +233,10 @@ func (e *env) waitFor(t *testing.T, side rpcz.Side, method string, cond func(rpc
 }
 
 func (e *env) waitIdle(t *testing.T) {
-	require.Eventually(t, func() bool { return len(e.tracker.Snapshot()) == 0 }, pollTimeout, pollTick)
+	require.Eventually(t, func() bool { return len(e.tr.Snapshot()) == 0 }, pollTimeout, pollTick)
 }
 
-func maxStalled(t *testing.T, tr *rpcz.Tracker, method string) time.Duration {
+func maxStalled(t *testing.T, tr *tracker.Tracker, method string) time.Duration {
 	for _, s := range tr.Summaries() {
 		if s.Method == method {
 			return s.MaxStalled
@@ -252,7 +252,7 @@ func fieldMap(f *log.Fields) map[string]string {
 	return m
 }
 
-func anyInfo(rpcz.Info) bool { return true }
+func anyInfo(tracker.Info) bool { return true }
 
 func TestUnaryTracked(t *testing.T) {
 	enrich := grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
@@ -261,7 +261,7 @@ func TestUnaryTracked(t *testing.T) {
 	e := start(t, clockwork.NewFakeClock(), enrich)
 	done := e.invokeAsync(t, blockMethod)
 
-	in := e.waitFor(t, rpcz.SideServer, blockMethod, func(in rpcz.Info) bool { return in.Phase == "test: blocked" })
+	in := e.waitFor(t, tracker.SideServer, blockMethod, func(in tracker.Info) bool { return in.Phase == "test: blocked" })
 	require.NotEmpty(t, in.Peer)
 	require.False(t, in.Deadline.IsZero())
 	require.Equal(t, "req-1", fieldMap(in.Fields)["request_id"])
@@ -275,13 +275,13 @@ func TestUnknownMethodNotTracked(t *testing.T) {
 	e := start(t, clockwork.NewFakeClock())
 	err := e.conn.Invoke(context.Background(), unknownMethod, &pspb.PingRequest{}, &pspb.PingResponse{})
 	require.Equal(t, codes.Unimplemented, status.Code(err))
-	require.Empty(t, e.tracker.Snapshot())
+	require.Empty(t, e.tr.Snapshot())
 }
 
 // A forwarding server handles every method name, and rejects made-up ones as
 // Unimplemented. Those aren't remembered as idle methods.
 func TestUnimplementedMethodNotRemembered(t *testing.T) {
-	tracker := rpcz.New(nil)
+	tr := tracker.New(nil)
 	forward := grpc.UnknownServiceHandler(func(_ any, ss grpc.ServerStream) error {
 		method, _ := grpc.MethodFromServerStream(ss)
 		if method == "/test.Svc/MadeUp" {
@@ -289,15 +289,15 @@ func TestUnimplementedMethodNotRemembered(t *testing.T) {
 		}
 		return status.Error(codes.NotFound, "not found")
 	})
-	conn := dial(t, serve(t, append(grpctrack.ServerOptions(tracker), forward), nil))
+	conn := dial(t, serve(t, append(grpctrack.ServerOptions(tr), forward), nil))
 
 	for _, method := range []string{"/test.Svc/MadeUp", "/test.Svc/Real"} {
 		_ = conn.Invoke(context.Background(), method, &pspb.PingRequest{}, &pspb.PingResponse{})
 	}
 	// The server may end an RPC after the client has its response.
-	require.Eventually(t, func() bool { return len(tracker.Snapshot()) == 0 }, pollTimeout, pollTick)
+	require.Eventually(t, func() bool { return len(tr.Snapshot()) == 0 }, pollTimeout, pollTick)
 	var methods []string
-	for _, s := range tracker.Summaries() {
+	for _, s := range tr.Summaries() {
 		methods = append(methods, s.Method)
 	}
 	require.Equal(t, []string{"/test.Svc/Real"}, methods)
@@ -310,7 +310,7 @@ func TestStreamFields(t *testing.T) {
 	e := start(t, clockwork.NewFakeClock(), enrich)
 	e.openStream(t, e.conn, oneThenMethod)
 
-	in := e.waitFor(t, rpcz.SideServer, oneThenMethod, anyInfo)
+	in := e.waitFor(t, tracker.SideServer, oneThenMethod, anyInfo)
 	require.Equal(t, "stream-req-1", fieldMap(in.Fields)["request_id"])
 }
 
@@ -321,27 +321,27 @@ func TestIdleStreamIsNotStalledButWedgedStreamIs(t *testing.T) {
 	wedged := e.openStream(t, e.conn, oneThenMethod)
 	require.NoError(t, wedged.SendMsg(&pspb.PingRequest{}))
 
-	e.waitFor(t, rpcz.SideServer, bgRecvMethod, func(in rpcz.Info) bool {
-		return in.MsgsOut == 1 && in.Phase == rpcz.PhaseWaitingOnClient
+	e.waitFor(t, tracker.SideServer, bgRecvMethod, func(in tracker.Info) bool {
+		return in.MsgsOut == 1 && in.Phase == tracker.PhaseWaitingOnClient
 	})
-	e.waitFor(t, rpcz.SideServer, oneThenMethod, func(in rpcz.Info) bool {
-		return in.MsgsIn == 1 && in.Phase == rpcz.PhaseRunning
+	e.waitFor(t, tracker.SideServer, oneThenMethod, func(in tracker.Info) bool {
+		return in.MsgsIn == 1 && in.Phase == tracker.PhaseRunning
 	})
 	e.clock.Advance(10 * time.Minute)
 
-	require.Equal(t, time.Duration(0), maxStalled(t, e.tracker, bgRecvMethod))
-	require.Equal(t, 10*time.Minute, maxStalled(t, e.tracker, oneThenMethod))
+	require.Equal(t, time.Duration(0), maxStalled(t, e.tr, bgRecvMethod))
+	require.Equal(t, 10*time.Minute, maxStalled(t, e.tr, oneThenMethod))
 }
 
 func TestBlockedSendCountsAsStalled(t *testing.T) {
 	e := start(t, clockwork.NewFakeClock())
 	e.openStream(t, e.conn, sendBlockedMethod)
 
-	e.waitFor(t, rpcz.SideServer, sendBlockedMethod, func(in rpcz.Info) bool {
-		return in.Phase == rpcz.PhaseSending
+	e.waitFor(t, tracker.SideServer, sendBlockedMethod, func(in tracker.Info) bool {
+		return in.Phase == tracker.PhaseSending
 	})
 	e.clock.Advance(10 * time.Minute)
-	require.Equal(t, 10*time.Minute, maxStalled(t, e.tracker, sendBlockedMethod))
+	require.Equal(t, 10*time.Minute, maxStalled(t, e.tr, sendBlockedMethod))
 }
 
 // End to end: a server RPC stuck in a client call is found on the page with
@@ -351,15 +351,15 @@ func TestStuckRPCIsFoundWithItsLocation(t *testing.T) {
 	done := e.invokeAsync(t, parentMethod)
 
 	// The peer is only known once headers are sent, after the RPC is listed.
-	child := e.waitFor(t, rpcz.SideClient, blockMethod, func(in rpcz.Info) bool { return in.Peer != "" })
-	parent := e.waitFor(t, rpcz.SideServer, parentMethod, anyInfo)
+	child := e.waitFor(t, tracker.SideClient, blockMethod, func(in tracker.Info) bool { return in.Peer != "" })
+	parent := e.waitFor(t, tracker.SideServer, parentMethod, anyInfo)
 	require.Equal(t, parent.ID, child.ParentID)
 	require.Equal(t, e.addr, child.Peer)
 	// The handler's ctx is still the server RPC's after its client calls.
 	require.Equal(t, "test: after quick call", parent.Phase)
 
 	rec := httptest.NewRecorder()
-	page.Handler(e.tracker).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+parentMethod, nil))
+	page.Handler(e.tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+parentMethod, nil))
 	require.Equal(t, 200, rec.Code)
 	body := rec.Body.String()
 	require.Contains(t, body, "test: after quick call")
@@ -378,8 +378,8 @@ func TestRealClockTimestamps(t *testing.T) {
 	cs := e.openStream(t, e.trackedConn, oneThenMethod)
 	require.NoError(t, cs.SendMsg(&pspb.PingRequest{}))
 
-	for _, side := range []rpcz.Side{rpcz.SideServer, rpcz.SideClient} {
-		in := e.waitFor(t, side, oneThenMethod, func(in rpcz.Info) bool { return in.MsgsIn+in.MsgsOut == 1 })
+	for _, side := range []tracker.Side{tracker.SideServer, tracker.SideClient} {
+		in := e.waitFor(t, side, oneThenMethod, func(in tracker.Info) bool { return in.MsgsIn+in.MsgsOut == 1 })
 		require.GreaterOrEqual(t, in.Stalled, time.Duration(0), side)
 		require.LessOrEqual(t, in.Stalled, in.Age, side)
 		require.Less(t, in.Age, 30*time.Second, side)
@@ -423,7 +423,7 @@ var benchService = grpc.ServiceDesc{
 				return nil, err
 			}
 			h := func(ctx context.Context, _ any) (any, error) {
-				rpcz.SetPhase(ctx, "bench")
+				tracker.SetPhase(ctx, "bench")
 				return &pspb.PingResponse{}, nil
 			}
 			return ic(ctx, req, &grpc.UnaryServerInfo{FullMethod: "/bench.Svc/Echo"}, h)
@@ -459,7 +459,7 @@ func BenchmarkServer(b *testing.B) {
 		client  bool
 	}{
 		{"off", func() []grpc.ServerOption { return nil }, false, false},
-		{"rpcz", func() []grpc.ServerOption { return grpctrack.ServerOptions(rpcz.New(nil)) }, false, false},
+		{"rpcz", func() []grpc.ServerOption { return grpctrack.ServerOptions(tracker.New(nil)) }, false, false},
 		{"rpcz-client", func() []grpc.ServerOption { return nil }, false, true},
 		{"xnettrace", func() []grpc.ServerOption { return nil }, true, false},
 	}
@@ -482,7 +482,7 @@ func BenchmarkServer(b *testing.B) {
 				grpc.WithTransportCredentials(insecure.NewCredentials()),
 			}
 			if v.client {
-				dialOpts = append(dialOpts, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(rpcz.New(nil))))
+				dialOpts = append(dialOpts, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(tracker.New(nil))))
 			}
 			conn, err := grpc.NewClient("passthrough:///bufnet", dialOpts...)
 			require.NoError(b, err)

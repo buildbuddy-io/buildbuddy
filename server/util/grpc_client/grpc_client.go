@@ -19,7 +19,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/grpctrack"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
@@ -468,12 +467,9 @@ func CommonGRPCClientOptions() []grpc.DialOption {
 			PermitWithoutStream: true,
 		}),
 	}
-	if rpcz.Enabled() {
-		// Last, so its ctx value is closest to the top of the ctx used for
-		// payload events.
-		opts = append(opts, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(rpcz.Default())))
-	}
-	return opts
+	// Last, so rpcz's ctx value is closest to the top of the ctx used for
+	// payload events.
+	return append(opts, rpcz.DialOptions()...)
 }
 
 type ConnCacheOpts struct {

@@ -1,4 +1,4 @@
-package rpcz_test
+package tracker_test
 
 import (
 	"context"
@@ -10,27 +10,27 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMain(m *testing.M) {
-	rpcz.MirrorLogs()
+	tracker.MirrorLogs()
 	os.Exit(m.Run())
 }
 
 // begin starts a server RPC of method at the clock's time.
-func begin(tr *rpcz.Tracker, method string) (context.Context, *rpcz.Record) {
-	ctx, r := tr.NewRecord(context.Background(), method, rpcz.SideServer)
+func begin(tr *tracker.Tracker, method string) (context.Context, *tracker.Record) {
+	ctx, r := tr.NewRecord(context.Background(), method, tracker.SideServer)
 	r.Begin(time.Now())
 	return ctx, r
 }
 
 // onlyInfo returns the only tracked RPC, with history times stripped of their
 // monotonic clock reading so they compare equal to expected times.
-func onlyInfo(t *testing.T, tr *rpcz.Tracker) rpcz.Info {
+func onlyInfo(t *testing.T, tr *tracker.Tracker) tracker.Info {
 	infos := tr.Snapshot()
 	require.Len(t, infos, 1)
 	in := infos[0]
@@ -48,10 +48,10 @@ func onlyInfo(t *testing.T, tr *rpcz.Tracker) rpcz.Info {
 
 func TestListedFromBeginUntilEnd(t *testing.T) {
 	clock := clockwork.NewFakeClock()
-	tr := rpcz.New(clock)
+	tr := tracker.New(clock)
 	ctx, cancel := context.WithDeadline(context.Background(), clock.Now().Add(time.Minute))
 	defer cancel()
-	_, r := tr.NewRecord(ctx, "/a.B/C", rpcz.SideServer)
+	_, r := tr.NewRecord(ctx, "/a.B/C", tracker.SideServer)
 	r.SetPeer(&net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 80})
 	require.Empty(t, tr.Snapshot())
 
@@ -59,22 +59,22 @@ func TestListedFromBeginUntilEnd(t *testing.T) {
 	clock.Advance(time.Second)
 	in := onlyInfo(t, tr)
 	require.Equal(t, "/a.B/C", in.Method)
-	require.Equal(t, rpcz.SideServer, in.Side)
+	require.Equal(t, tracker.SideServer, in.Side)
 	require.Equal(t, "10.0.0.1:80", in.Peer)
 	require.Equal(t, time.Second, in.Age)
 	require.Equal(t, 59*time.Second, in.DeadlineIn)
-	require.Equal(t, rpcz.PhaseRunning, in.Phase)
+	require.Equal(t, tracker.PhaseRunning, in.Phase)
 
 	r.End(true)
 	require.Empty(t, tr.Snapshot())
 }
 
 func TestClientRecordLinkedToParent(t *testing.T) {
-	tr := rpcz.New(clockwork.NewFakeClock())
+	tr := tracker.New(clockwork.NewFakeClock())
 	parentCtx, parent := begin(tr, "/a.B/Parent")
-	childCtx, child := tr.NewRecord(parentCtx, "/a.B/Child", rpcz.SideClient)
+	childCtx, child := tr.NewRecord(parentCtx, "/a.B/Child", tracker.SideClient)
 	child.Begin(time.Now())
-	_, orphan := tr.NewRecord(context.Background(), "/a.B/Orphan", rpcz.SideClient)
+	_, orphan := tr.NewRecord(context.Background(), "/a.B/Orphan", tracker.SideClient)
 	orphan.Begin(time.Now())
 
 	parentIDs := map[string]uint64{}
@@ -86,17 +86,17 @@ func TestClientRecordLinkedToParent(t *testing.T) {
 		}
 	}
 	require.Equal(t, map[string]uint64{"/a.B/Parent": 0, "/a.B/Child": parentID, "/a.B/Orphan": 0}, parentIDs)
-	require.Same(t, child, rpcz.FromContext(childCtx))
-	require.Same(t, parent, rpcz.FromContext(parentCtx))
+	require.Same(t, child, tracker.FromContext(childCtx))
+	require.Same(t, parent, tracker.FromContext(parentCtx))
 }
 
 func TestSetPhase(t *testing.T) {
 	clock := clockwork.NewFakeClock()
-	tr := rpcz.New(clock)
+	tr := tracker.New(clock)
 	ctx, _ := begin(tr, "/a.B/C")
 
 	clock.Advance(5 * time.Minute)
-	rpcz.SetPhase(ctx, "x")
+	tracker.SetPhase(ctx, "x")
 	in := tr.Snapshot()[0]
 	require.Equal(t, "x", in.Phase)
 	require.Equal(t, time.Duration(0), in.PhaseAge)
@@ -106,26 +106,26 @@ func TestSetPhase(t *testing.T) {
 	require.Equal(t, time.Minute, tr.Snapshot()[0].Stalled)
 
 	// No record in ctx: must not panic.
-	rpcz.SetPhase(context.Background(), "y")
+	tracker.SetPhase(context.Background(), "y")
 }
 
 func TestWaitingOnPeerIsNotStalled(t *testing.T) {
 	clock := clockwork.NewFakeClock()
-	tr := rpcz.New(clock)
+	tr := tracker.New(clock)
 	ctx, r := begin(tr, "/a.B/C")
-	rpcz.SetPhase(ctx, "streaming")
+	tracker.SetPhase(ctx, "streaming")
 	clock.Advance(time.Minute)
 
 	r.StartRecv()
 	in := tr.Snapshot()[0]
-	require.Equal(t, rpcz.PhaseWaitingOnClient, in.Phase)
+	require.Equal(t, tracker.PhaseWaitingOnClient, in.Phase)
 	require.Equal(t, "streaming", in.HandlerPhase)
 	require.Equal(t, time.Duration(0), in.Stalled)
 
 	// A send blocked on flow control is stalled, even with a receive waiting.
 	r.StartSend()
 	in = tr.Snapshot()[0]
-	require.Equal(t, rpcz.PhaseSending, in.Phase)
+	require.Equal(t, tracker.PhaseSending, in.Phase)
 	require.Equal(t, time.Minute, in.Stalled)
 
 	r.EndSend()
@@ -136,7 +136,7 @@ func TestWaitingOnPeerIsNotStalled(t *testing.T) {
 }
 
 func TestFieldsUpdatedByMirroredLogs(t *testing.T) {
-	tr := rpcz.New(clockwork.NewFakeClock())
+	tr := tracker.New(clockwork.NewFakeClock())
 	ctx, r := begin(tr, "/a.B/C")
 	ctx = log.EnrichContext(ctx, "request_id", "req-1")
 	r.SetFields(log.ContextFields(ctx))
@@ -173,7 +173,7 @@ func gaugeValues(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 
 func TestGauges(t *testing.T) {
 	clock := clockwork.NewFakeClock()
-	tr := rpcz.New(clock)
+	tr := tracker.New(clock)
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, reg.Register(tr))
 	_, waiting := begin(tr, "/a.B/Waiting")
@@ -195,7 +195,7 @@ func TestGauges(t *testing.T) {
 }
 
 func TestGaugesSkipInvalidUTF8Methods(t *testing.T) {
-	tr := rpcz.New(clockwork.NewFakeClock())
+	tr := tracker.New(clockwork.NewFakeClock())
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, reg.Register(tr))
 	begin(tr, "/a.B/Good")
@@ -207,7 +207,7 @@ func TestGaugesSkipInvalidUTF8Methods(t *testing.T) {
 }
 
 func TestUnknownMethodsNotRemembered(t *testing.T) {
-	tr := rpcz.New(clockwork.NewFakeClock())
+	tr := tracker.New(clockwork.NewFakeClock())
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, reg.Register(tr))
 	_, known := begin(tr, "/a.B/Known")
@@ -224,34 +224,34 @@ func TestUnknownMethodsNotRemembered(t *testing.T) {
 
 func TestHistories(t *testing.T) {
 	clock := clockwork.NewFakeClock()
-	tr := rpcz.New(clock)
+	tr := tracker.New(clock)
 	ctx, r := begin(tr, "/a.B/C")
 	t0 := clock.Now().Round(0)
 	clock.Advance(time.Second)
 	r.Received(time.Now(), 10)
 	clock.Advance(time.Second)
-	rpcz.SetPhase(ctx, "working")
+	tracker.SetPhase(ctx, "working")
 	clock.Advance(time.Second)
 	log.CtxInfo(ctx, "hello")
 	clock.Advance(time.Second)
 	r.Sent(time.Now(), 20)
 
 	in := onlyInfo(t, tr)
-	require.Equal(t, []rpcz.Message{
+	require.Equal(t, []tracker.Message{
 		{Time: t0.Add(1 * time.Second), Size: 10},
 		{Time: t0.Add(4 * time.Second), Sent: true, Size: 20},
 	}, in.Messages)
 	require.EqualValues(t, 1, in.MsgsIn)
 	require.EqualValues(t, 1, in.MsgsOut)
-	require.Equal(t, []rpcz.PhaseChange{{Time: t0.Add(2 * time.Second), Phase: "working"}}, in.PhaseChanges)
+	require.Equal(t, []tracker.PhaseChange{{Time: t0.Add(2 * time.Second), Phase: "working"}}, in.PhaseChanges)
 	require.EqualValues(t, 1, in.TotalPhaseChanges)
-	require.Equal(t, []rpcz.LogLine{{Time: t0.Add(3 * time.Second), Level: "info", Msg: "hello"}}, in.Logs)
+	require.Equal(t, []tracker.LogLine{{Time: t0.Add(3 * time.Second), Level: "info", Msg: "hello"}}, in.Logs)
 	require.EqualValues(t, 1, in.TotalLogs)
 }
 
 func TestKeepsFirstAndLastMessages(t *testing.T) {
 	clock := clockwork.NewFakeClock()
-	tr := rpcz.New(clock)
+	tr := tracker.New(clock)
 	_, r := begin(tr, "/a.B/C")
 	t0 := clock.Now().Round(0)
 	for i := 1; i <= 23; i++ {
@@ -259,9 +259,9 @@ func TestKeepsFirstAndLastMessages(t *testing.T) {
 		r.Received(time.Now(), i)
 	}
 
-	var want []rpcz.Message
+	var want []tracker.Message
 	for _, i := range []int{1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23} {
-		want = append(want, rpcz.Message{Time: t0.Add(time.Duration(i) * time.Second), Size: i})
+		want = append(want, tracker.Message{Time: t0.Add(time.Duration(i) * time.Second), Size: i})
 	}
 	in := onlyInfo(t, tr)
 	require.Equal(t, want, in.Messages)
@@ -271,16 +271,16 @@ func TestKeepsFirstAndLastMessages(t *testing.T) {
 
 func TestKeepsFirstAndLastPhaseChanges(t *testing.T) {
 	clock := clockwork.NewFakeClock()
-	tr := rpcz.New(clock)
+	tr := tracker.New(clock)
 	ctx, _ := begin(tr, "/a.B/C")
 	t0 := clock.Now().Round(0)
-	var want []rpcz.PhaseChange
+	var want []tracker.PhaseChange
 	for i := range 20 {
 		clock.Advance(time.Second)
 		phase := fmt.Sprintf("phase %d", i)
-		rpcz.SetPhase(ctx, phase)
+		tracker.SetPhase(ctx, phase)
 		if i < 2 || i >= 4 {
-			want = append(want, rpcz.PhaseChange{Time: t0.Add(time.Duration(i+1) * time.Second), Phase: phase})
+			want = append(want, tracker.PhaseChange{Time: t0.Add(time.Duration(i+1) * time.Second), Phase: phase})
 		}
 	}
 
@@ -293,7 +293,7 @@ func TestKeepsFirstAndLastPhaseChanges(t *testing.T) {
 // A stream's sender and receiver record messages concurrently with the page
 // reading them.
 func TestConcurrentMessages(t *testing.T) {
-	tr := rpcz.New(nil)
+	tr := tracker.New(nil)
 	_, r := begin(tr, "/a.B/C")
 	const perWriter = 2000
 	stop := make(chan struct{})
@@ -326,14 +326,14 @@ func TestConcurrentMessages(t *testing.T) {
 	in := onlyInfo(t, tr)
 	require.EqualValues(t, perWriter, in.MsgsIn)
 	require.EqualValues(t, perWriter, in.MsgsOut)
-	require.Len(t, in.Messages, rpcz.HistoryFirst+rpcz.HistoryLast)
+	require.Len(t, in.Messages, tracker.HistoryFirst+tracker.HistoryLast)
 	for _, m := range in.Messages {
 		require.Equal(t, map[bool]int{false: 1, true: 2}[m.Sent], m.Size)
 	}
 }
 
 func TestConcurrentTrackAndRead(t *testing.T) {
-	tr := rpcz.New(nil)
+	tr := tracker.New(nil)
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, reg.Register(tr))
 
@@ -356,7 +356,7 @@ func TestConcurrentTrackAndRead(t *testing.T) {
 		wg.Go(func() {
 			for range 500 {
 				ctx, r := begin(tr, "/a.B/C")
-				rpcz.SetPhase(ctx, "p")
+				tracker.SetPhase(ctx, "p")
 				r.End(true)
 			}
 		})
@@ -368,11 +368,11 @@ func TestConcurrentTrackAndRead(t *testing.T) {
 }
 
 func BenchmarkTrackUnary(b *testing.B) {
-	tr := rpcz.New(nil)
+	tr := tracker.New(nil)
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_, r := tr.NewRecord(context.Background(), "/a.B/C", rpcz.SideServer)
+			_, r := tr.NewRecord(context.Background(), "/a.B/C", tracker.SideServer)
 			r.Begin(time.Now())
 			r.End(true)
 		}

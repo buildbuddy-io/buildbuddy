@@ -9,30 +9,30 @@ import (
 	"testing"
 	"time"
 
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/html"
 )
 
 type env struct {
-	tracker *rpcz.Tracker
-	clock   *clockwork.FakeClock
+	tr    *tracker.Tracker
+	clock *clockwork.FakeClock
 }
 
 func newEnv() *env {
 	clock := clockwork.NewFakeClock()
-	return &env{rpcz.New(clock), clock}
+	return &env{tracker.New(clock), clock}
 }
 
 // begin starts an RPC and returns its context and ID. A client RPC begun from
 // a server RPC's context is that RPC's child.
-func (e *env) begin(t *testing.T, ctx context.Context, side rpcz.Side, method string) (context.Context, uint64) {
-	ctx, r := e.tracker.NewRecord(ctx, method, side)
+func (e *env) begin(t *testing.T, ctx context.Context, side tracker.Side, method string) (context.Context, uint64) {
+	ctx, r := e.tr.NewRecord(ctx, method, side)
 	r.Begin(time.Now())
 	var id uint64
-	for _, in := range e.tracker.Snapshot() {
+	for _, in := range e.tr.Snapshot() {
 		id = max(id, in.ID)
 	}
 	return ctx, id
@@ -40,7 +40,7 @@ func (e *env) begin(t *testing.T, ctx context.Context, side rpcz.Side, method st
 
 func (e *env) get(t *testing.T, url string) string {
 	rec := httptest.NewRecorder()
-	page.Handler(e.tracker).ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
+	page.Handler(e.tr).ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
 	require.Equal(t, 200, rec.Code, rec.Body.String())
 	requireBalancedTags(t, rec.Body.String())
 	return rec.Body.String()
@@ -89,10 +89,10 @@ func row(id uint64) string { return fmt.Sprintf(`id="rpc-%d"`, id) }
 
 func TestSummaryPage(t *testing.T) {
 	e := newEnv()
-	e.begin(t, context.Background(), rpcz.SideServer, "/a.B/Server")
-	e.begin(t, context.Background(), rpcz.SideClient, "/a.B/Client")
-	idleCtx, _ := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/Idle")
-	rpcz.FromContext(idleCtx).End(true)
+	e.begin(t, context.Background(), tracker.SideServer, "/a.B/Server")
+	e.begin(t, context.Background(), tracker.SideClient, "/a.B/Client")
+	idleCtx, _ := e.begin(t, context.Background(), tracker.SideServer, "/a.B/Idle")
+	tracker.FromContext(idleCtx).End(true)
 
 	body := e.get(t, "/debug/rpcz")
 	requireInOrder(t, body,
@@ -104,12 +104,12 @@ func TestSummaryPage(t *testing.T) {
 
 func TestMethodPageListsMostStalledFirst(t *testing.T) {
 	e := newEnv()
-	_, oldest := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/C")
+	_, oldest := e.begin(t, context.Background(), tracker.SideServer, "/a.B/C")
 	e.clock.Advance(time.Minute)
-	_, newest := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/C")
+	_, newest := e.begin(t, context.Background(), tracker.SideServer, "/a.B/C")
 	e.clock.Advance(time.Second)
-	_, otherMethod := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/Other")
-	_, clientSide := e.begin(t, context.Background(), rpcz.SideClient, "/a.B/C")
+	_, otherMethod := e.begin(t, context.Background(), tracker.SideServer, "/a.B/Other")
+	_, clientSide := e.begin(t, context.Background(), tracker.SideClient, "/a.B/C")
 
 	body := e.get(t, "/debug/rpcz?method=/a.B/C")
 	requireInOrder(t, body, row(oldest), row(newest))
@@ -127,9 +127,9 @@ func TestMethodPageListsMostStalledFirst(t *testing.T) {
 
 func TestMethodPageLinksChildRPCs(t *testing.T) {
 	e := newEnv()
-	parentCtx, parent := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/Parent")
-	_, child := e.begin(t, parentCtx, rpcz.SideClient, "/a.B/Child")
-	rpcz.SetPhase(parentCtx, "calling child")
+	parentCtx, parent := e.begin(t, context.Background(), tracker.SideServer, "/a.B/Parent")
+	_, child := e.begin(t, parentCtx, tracker.SideClient, "/a.B/Child")
+	tracker.SetPhase(parentCtx, "calling child")
 
 	body := e.get(t, "/debug/rpcz?method=/a.B/Parent")
 	requireInOrder(t, body, row(parent), fmt.Sprintf(`href="?side=client&amp;method=%%2fa.B%%2fChild#rpc-%d"`, child), "</tr>")
@@ -151,14 +151,14 @@ func TestMethodPageShowsGapInHistory(t *testing.T) {
 		msgs    int
 		wantGap string
 	}{
-		{msgs: rpcz.HistoryFirst + rpcz.HistoryLast},
-		{msgs: rpcz.HistoryFirst + rpcz.HistoryLast + 5, wantGap: "  ... 5 not kept\n"},
+		{msgs: tracker.HistoryFirst + tracker.HistoryLast},
+		{msgs: tracker.HistoryFirst + tracker.HistoryLast + 5, wantGap: "  ... 5 not kept\n"},
 	} {
 		t.Run(fmt.Sprint(tc.msgs), func(t *testing.T) {
 			e := newEnv()
-			ctx, _ := e.begin(t, context.Background(), rpcz.SideServer, "/a.B/C")
+			ctx, _ := e.begin(t, context.Background(), tracker.SideServer, "/a.B/C")
 			for i := 1; i <= tc.msgs; i++ {
-				rpcz.FromContext(ctx).Received(time.Now(), i)
+				tracker.FromContext(ctx).Received(time.Now(), i)
 			}
 
 			body := e.get(t, "/debug/rpcz?method=/a.B/C")
@@ -167,8 +167,8 @@ func TestMethodPageShowsGapInHistory(t *testing.T) {
 				require.NotContains(t, body, "not kept")
 				return
 			}
-			first := fmt.Sprintf("recv %d B", rpcz.HistoryFirst)
-			last := fmt.Sprintf("recv %d B", tc.msgs-rpcz.HistoryLast+1)
+			first := fmt.Sprintf("recv %d B", tracker.HistoryFirst)
+			last := fmt.Sprintf("recv %d B", tc.msgs-tracker.HistoryLast+1)
 			requireInOrder(t, body, first, tc.wantGap, last)
 		})
 	}
@@ -176,6 +176,6 @@ func TestMethodPageShowsGapInHistory(t *testing.T) {
 
 func TestInvalidMinStalled(t *testing.T) {
 	rec := httptest.NewRecorder()
-	page.Handler(rpcz.New(nil)).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?min_stalled=bogus", nil))
+	page.Handler(tracker.New(nil)).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?min_stalled=bogus", nil))
 	require.Equal(t, 400, rec.Code)
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/grpctrack"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -26,8 +27,8 @@ import (
 )
 
 var (
-	port    = flag.Int("port", 9090, "HTTP port to serve /debug/rpcz on.")
-	tracker = rpcz.New(nil)
+	port = flag.Int("port", 9090, "HTTP port to serve /debug/rpcz on.")
+	tr   = tracker.New(nil)
 )
 
 type unaryFn func(ctx context.Context) error
@@ -61,7 +62,7 @@ func service(name string, unaries map[string]unaryFn, streams map[string]streamF
 }
 
 func serve(descs ...*grpc.ServiceDesc) string {
-	srv := grpc.NewServer(grpctrack.ServerOptions(tracker)...)
+	srv := grpc.NewServer(grpctrack.ServerOptions(tr)...)
 	for _, d := range descs {
 		srv.RegisterService(d, struct{}{})
 	}
@@ -76,7 +77,7 @@ func serve(descs ...*grpc.ServiceDesc) string {
 func dial(addr string, tracked bool) *grpc.ClientConn {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	if tracked {
-		opts = append(opts, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(tracker)))
+		opts = append(opts, grpc.WithStatsHandler(grpctrack.ClientStatsHandler(tr)))
 	}
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
@@ -110,7 +111,7 @@ var bidi = &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}
 
 func main() {
 	flag.Parse()
-	rpcz.MirrorLogs()
+	tracker.MirrorLogs()
 
 	// Cache server: mostly fast, occasionally very slow.
 	cacheAddr := serve(
@@ -215,7 +216,7 @@ func main() {
 						if err := invoke(ctx, cache, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs"); err != nil {
 							return err
 						}
-						rpcz.SetPhase(ctx, rpcz.PhaseRunning)
+						rpcz.SetPhase(ctx, tracker.PhaseRunning)
 					}
 					if err := ss.SendMsg(&pspb.PingResponse{}); err != nil {
 						return err
@@ -315,7 +316,7 @@ func main() {
 		}()
 	}
 
-	http.Handle("/debug/rpcz", page.Handler(tracker))
+	http.Handle("/debug/rpcz", page.Handler(tr))
 	fmt.Printf("serving http://localhost:%d/debug/rpcz\n", *port)
 	if err := http.ListenAndServe(fmt.Sprintf(":%d", *port), nil); err != nil {
 		panic(err)

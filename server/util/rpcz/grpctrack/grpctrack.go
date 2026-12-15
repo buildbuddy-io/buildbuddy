@@ -1,11 +1,11 @@
-// Package grpctrack tracks gRPC server and client RPCs with an rpcz.Tracker.
+// Package grpctrack tracks gRPC server and client RPCs with a tracker.Tracker.
 package grpctrack
 
 import (
 	"context"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
@@ -16,9 +16,9 @@ import (
 // ServerOptions returns the options that track a server's RPCs with t. The
 // interceptors should be installed after any that enrich the context's log
 // fields.
-func ServerOptions(t *rpcz.Tracker) []grpc.ServerOption {
+func ServerOptions(t *tracker.Tracker) []grpc.ServerOption {
 	return []grpc.ServerOption{
-		grpc.StatsHandler(handler{t, rpcz.SideServer}),
+		grpc.StatsHandler(handler{t, tracker.SideServer}),
 		grpc.ChainUnaryInterceptor(unaryInterceptor),
 		grpc.ChainStreamInterceptor(streamInterceptor),
 	}
@@ -27,18 +27,18 @@ func ServerOptions(t *rpcz.Tracker) []grpc.ServerOption {
 // ClientStatsHandler returns the stats handler that tracks a client's RPCs
 // with t. Client RPCs made with the context of a tracked server RPC are linked
 // to it. It should be registered after other stats handlers on the connection.
-func ClientStatsHandler(t *rpcz.Tracker) stats.Handler {
-	return handler{t, rpcz.SideClient}
+func ClientStatsHandler(t *tracker.Tracker) stats.Handler {
+	return handler{t, tracker.SideClient}
 }
 
 type handler struct {
-	t    *rpcz.Tracker
-	side rpcz.Side
+	t    *tracker.Tracker
+	side tracker.Side
 }
 
 func (h handler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
 	ctx, r := h.t.NewRecord(ctx, info.FullMethodName, h.side)
-	if h.side == rpcz.SideServer {
+	if h.side == tracker.SideServer {
 		if p, ok := peer.FromContext(ctx); ok {
 			r.SetPeer(p.Addr)
 		}
@@ -47,7 +47,7 @@ func (h handler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Con
 }
 
 func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
-	r := rpcz.FromContext(ctx)
+	r := tracker.FromContext(ctx)
 	if r == nil {
 		return
 	}
@@ -57,7 +57,7 @@ func (h handler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 		// never ends them.
 		r.Begin(ev.BeginTime)
 	case *stats.OutHeader:
-		if h.side == rpcz.SideClient && ev.RemoteAddr != nil {
+		if h.side == tracker.SideClient && ev.RemoteAddr != nil {
 			r.SetPeer(ev.RemoteAddr)
 		}
 	case *stats.InPayload:
@@ -78,14 +78,14 @@ func (h handler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Cont
 func (h handler) HandleConn(context.Context, stats.ConnStats) {}
 
 func unaryInterceptor(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	if r := rpcz.FromContext(ctx); r != nil {
+	if r := tracker.FromContext(ctx); r != nil {
 		r.SetFields(log.ContextFields(ctx))
 	}
 	return handler(ctx, req)
 }
 
 func streamInterceptor(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	r := rpcz.FromContext(ss.Context())
+	r := tracker.FromContext(ss.Context())
 	if r == nil {
 		return handler(srv, ss)
 	}
@@ -97,7 +97,7 @@ func streamInterceptor(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, 
 // stats handler.
 type trackedStream struct {
 	grpc.ServerStream
-	r *rpcz.Record
+	r *tracker.Record
 }
 
 func (s *trackedStream) RecvMsg(m any) error {

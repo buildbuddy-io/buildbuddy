@@ -18,6 +18,7 @@ go_library(
         "//server/util/rpcz",
         "//server/util/rpcz/grpctrack",
         "//server/util/rpcz/page",
+        "//server/util/rpcz/tracker",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_protobuf//types/known/wrapperspb",

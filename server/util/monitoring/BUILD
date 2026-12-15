@@ -14,7 +14,6 @@ go_library(
         "//server/util/grpc_server",
         "//server/util/log",
         "//server/util/rpcz",
-        "//server/util/rpcz/page",
         "//server/util/status",
         "//server/util/statusz",
         "@com_github_prometheus_client_golang//prometheus",

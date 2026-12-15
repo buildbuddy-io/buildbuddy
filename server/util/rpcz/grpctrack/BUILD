@@ -7,7 +7,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//server/util/log",
-        "//server/util/rpcz",
+        "//server/util/rpcz/tracker",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//peer",
@@ -24,8 +24,8 @@ go_test(
         "//proto:ping_service_go_proto",
         "//server/util/log",
         "//server/util/rpcutil",
-        "//server/util/rpcz",
         "//server/util/rpcz/page",
+        "//server/util/rpcz/tracker",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_stretchr_testify//require",
         "@io_opentelemetry_go_contrib_instrumentation_google_golang_org_grpc_otelgrpc//:otelgrpc",
