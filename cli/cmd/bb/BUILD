@@ -25,6 +25,7 @@ go_library(
         "//cli/help/option_definitions",
         "//cli/log",
         "//cli/log/option_definitions",
+        "//cli/login",
         "//cli/metadata",
         "//cli/parser",
         "//cli/parser/arguments",

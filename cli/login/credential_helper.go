@@ -5,8 +5,11 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/buildbuddy-io/buildbuddy/cli/arg"
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
 	"github.com/buildbuddy-io/buildbuddy/cli/terminal"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
@@ -89,4 +92,76 @@ func isBuildBuddyHost(host string) bool {
 	}
 	apiTarget := parseGRPCTarget(DefaultApiTarget)
 	return apiTarget != (grpcTarget{}) && apiTarget.host == host
+}
+
+// RemoveRedundantAPIKeyHeaders removes the API key headers that ConfigureAPIKey
+// and ConfigureBESAPIKey added if Bazel only sends them to hosts for which the
+// user configured bb as the credential helper. The headers stay if Bazel
+// connects to the sidecar, which needs them and isn't served by `bb get`.
+func RemoveRedundantAPIKeyHeaders(args *arg.BazelArgs) error {
+	if !isSupportedCommand(args.GetCommand()) {
+		return nil
+	}
+	bazelArgs := arg.GetBazelArgs(args.Resolved())
+	helpers := arg.GetMulti(bazelArgs, "credential_helper")
+	if len(helpers) == 0 {
+		return nil
+	}
+	apiKey, err := getAPIKey(false /*=interactive*/)
+	if err != nil {
+		// Without an API key, no headers were added.
+		return nil
+	}
+	remaining := args.Unresolved()
+	for flag, targets := range map[string][]string{
+		// Bazel sends --remote_header to all of these.
+		"remote_header": {
+			arg.Get(bazelArgs, "remote_cache"),
+			arg.Get(bazelArgs, "remote_executor"),
+			arg.Get(bazelArgs, "remote_downloader"),
+			arg.Get(bazelArgs, "experimental_remote_downloader"),
+		},
+		"bes_header": strings.Split(arg.Get(bazelArgs, "bes_backend"), ","),
+	} {
+		if slices.ContainsFunc(targets, func(target string) bool {
+			return target != "" && !usesBBAsCredentialHelper(target, helpers)
+		}) {
+			continue
+		}
+		header := "--" + flag + "=" + apiKeyHeaderName + "=" + apiKey
+		remaining = slices.DeleteFunc(remaining, func(a string) bool { return a == header })
+	}
+	return args.Set(remaining)
+}
+
+// usesBBAsCredentialHelper returns whether Bazel gets the API key for the given
+// gRPC target from `bb get`.
+func usesBBAsCredentialHelper(target string, helpers []string) bool {
+	t := parseGRPCTarget(target)
+	return t.scheme == "grpcs" && isBuildBuddyHost(t.host) &&
+		strings.TrimSuffix(filepath.Base(findCredentialHelper(helpers, t.host)), ".exe") == "bb"
+}
+
+// findCredentialHelper returns the path of the credential helper that Bazel uses
+// for the given host, or an empty string if there is none. Each helper is a
+// --credential_helper value of the form [scope=]path. The most specific scope
+// wins, then the last flag.
+func findCredentialHelper(helpers []string, host string) string {
+	pathByScope := make(map[string]string, len(helpers))
+	for _, helper := range helpers {
+		scope, path, ok := strings.Cut(helper, "=")
+		if !ok {
+			scope, path = "", helper
+		}
+		pathByScope[scope] = path
+	}
+	if path, ok := pathByScope[host]; ok {
+		return path
+	}
+	for domain, found := host, true; found; _, domain, found = strings.Cut(domain, ".") {
+		if path, ok := pathByScope["*."+domain]; ok {
+			return path
+		}
+	}
+	return pathByScope[""]
 }
