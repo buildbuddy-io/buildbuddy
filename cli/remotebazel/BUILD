@@ -70,6 +70,7 @@ go_test(
         "//proto/api/v1:common_go_proto",
         "//server/testutil/testgit",
         "//server/testutil/testshell",
+        "//server/util/error_util",
         "//server/util/lockingbuffer",
         "//server/util/status",
         "//server/util/terminal",
