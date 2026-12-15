@@ -1028,7 +1028,10 @@ type RemoteExecutionService interface {
 	Execute(req *repb.ExecuteRequest, stream repb.Execution_ExecuteServer) error
 	WaitExecution(req *repb.WaitExecutionRequest, stream repb.Execution_WaitExecutionServer) error
 	PublishOperation(stream repb.Execution_PublishOperationServer) error
-	MarkExecutionFailed(ctx context.Context, taskID string, reason error) error
+	// MarkExecutionFailed completes the execution with the given error.
+	// attemptCount is the number of times the scheduler leased the task to an
+	// executor.
+	MarkExecutionFailed(ctx context.Context, taskID string, reason error, attemptCount int64) error
 	Cancel(ctx context.Context, invocationID string) error
 	RedisAvailabilityMonitoringEnabled() bool
 }

@@ -2620,7 +2620,7 @@ func TestMarkFailed(t *testing.T) {
 
 	require.Equal(t, int64(repb.ExecutionStage_EXECUTING), ex.Stage)
 
-	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"))
+	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), 0 /*=attemptCount*/)
 	require.NoError(t, err)
 
 	// Should exist in DB after marking failed
@@ -2634,12 +2634,12 @@ func TestMarkFailed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "It didn't work", executeResponse.GetStatus().GetMessage())
 
-	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"))
+	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), 0 /*=attemptCount*/)
 	require.NoError(t, err)
 
 	require.Equal(t, int64(repb.ExecutionStage_COMPLETED), ex.Stage)
 
-	err = s.MarkExecutionFailed(ctx, "uploads/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1", status.InternalError("It didn't work"))
+	err = s.MarkExecutionFailed(ctx, "uploads/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1", status.InternalError("It didn't work"), 0 /*=attemptCount*/)
 	require.True(t, status.IsNotFoundError(err), "error should be NotFoundError, but was %s", err)
 }
 
@@ -2670,7 +2670,7 @@ func TestMarkFailed_RecordsSchedulingMetadata(t *testing.T) {
 	require.NoError(t, err)
 
 	// Fail the execution without an executor ever having reported on it.
-	err = s.MarkExecutionFailed(ctx, taskID, status.InternalError("It didn't work"))
+	err = s.MarkExecutionFailed(ctx, taskID, status.InternalError("It didn't work"), 3 /*=attemptCount*/)
 	require.NoError(t, err)
 
 	executions, err := env.GetExecutionCollector().GetExecutions(ctx, iid, 0, -1)
@@ -2679,6 +2679,7 @@ func TestMarkFailed_RecordsSchedulingMetadata(t *testing.T) {
 	assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), executions[0].GetStage())
 	assert.True(t, executions[0].GetSelfHosted())
 	assert.Equal(t, "test-pool", executions[0].GetEffectivePool())
+	assert.Equal(t, int64(3), executions[0].GetAttemptCount())
 }
 
 func TestDispatchFailure_MarksExecutionFailed(t *testing.T) {

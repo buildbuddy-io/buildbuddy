@@ -1336,7 +1336,7 @@ func (s *ExecutionServer) execute(req *repb.ExecuteRequest, stream streamLike) e
 
 		if err := s.Dispatch(ctx, req, action, executionID); err != nil {
 			log.CtxWarningf(ctx, "Error dispatching execution for %q: %s", downloadString, err)
-			if err := s.MarkExecutionFailed(ctx, executionID, err); err != nil {
+			if err := s.MarkExecutionFailed(ctx, executionID, err, 0 /*=attemptCount*/); err != nil {
 				log.CtxWarningf(ctx, "Error marking execution failed: %s", err)
 			}
 			return err
@@ -1558,7 +1558,7 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 	}
 }
 
-func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string, reason error) error {
+func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string, reason error, attemptCount int64) error {
 	r, err := digest.ParseUploadResourceName(taskID)
 	if err != nil {
 		log.CtxWarningf(ctx, "Could not parse taskID: %s", err)
@@ -1577,7 +1577,7 @@ func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string
 		log.CtxWarningf(ctx, "MarkExecutionFailed: error publishing task %q on stream pubsub: %s", taskID, err)
 		return status.InternalErrorf("Error publishing task %q on stream pubsub: %s", taskID, err)
 	}
-	err = s.recordFailedExecution(ctx, taskID, rsp)
+	err = s.recordFailedExecution(ctx, taskID, rsp, attemptCount)
 	if err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: %s", err)
 		return err
@@ -1588,15 +1588,15 @@ func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string
 	return nil
 }
 
-func (s *ExecutionServer) recordFailedExecution(ctx context.Context, taskID string, executeRsp *repb.ExecuteResponse) error {
+func (s *ExecutionServer) recordFailedExecution(ctx context.Context, taskID string, executeRsp *repb.ExecuteResponse, attemptCount int64) error {
 	action, cmd, properties, err := s.metadataForClickhouse(ctx, taskID)
 	// Even if we can't get the additional metadata, update the data we have.
 	if err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: get additional metadata for %q for clickhouse: %s", taskID, err)
 	}
-	// We don't have a response, so we don't have response metadata. It's
-	// not required.
-	var auxMetadata *espb.ExecutionAuxiliaryMetadata
+	// No executor reported a result, so the only auxiliary metadata we have
+	// is the attempt count from the scheduler.
+	auxMetadata := &espb.ExecutionAuxiliaryMetadata{AttemptNumber: attemptCount}
 	if err := s.updateExecution(ctx, taskID, repb.ExecutionStage_COMPLETED, executeRsp, auxMetadata, properties, action, cmd); err != nil {
 		return err
 	}
@@ -2351,7 +2351,8 @@ func (s *ExecutionServer) Cancel(ctx context.Context, invocationID string) error
 			log.CtxWarningf(ctx, "Failed to cancel task %q: %s", id, err)
 		}
 		if err == nil && cancelled {
-			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"))
+			// CancelTask deleted the task without reporting attemptCount.
+			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"), 0 /*=attemptCount*/)
 			if err != nil {
 				log.CtxWarningf(ctx, "Could not mark execution %q as cancelled: %s", id, err)
 			}

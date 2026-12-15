@@ -3504,7 +3504,7 @@ func (s *SchedulerServer) reEnqueueTaskReservation(ctx context.Context, taskID s
 		numReplicas: 1,
 	})
 	if status.IsUnavailableError(err) {
-		if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err); markErr != nil {
+		if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.attemptCount); markErr != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, markErr)
 		}
 	}
@@ -3548,7 +3548,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 		if reason != "" {
 			msg += " Last failure: " + reason
 		}
-		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(msg)); err != nil {
+		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(msg), scheduledTask.attemptCount); err != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, err)
 		}
 		return status.ResourceExhaustedError(msg)
@@ -3564,7 +3564,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 			return err
 		}
 		log.CtxInfof(ctx, "Task %q does not have retries enabled. Not re-enqueuing.", taskID)
-		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(reason)); err != nil {
+		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(reason), scheduledTask.attemptCount); err != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, err)
 		}
 		return nil
@@ -3613,7 +3613,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 	if err := s.enqueueTaskReservations(ctx, enqueueRequest, task, opts); err != nil {
 		// Unavailable indicates that it's impossible to schedule the task (no executors in pool).
 		if status.IsUnavailableError(err) {
-			if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err); markErr != nil {
+			if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.attemptCount); markErr != nil {
 				log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, markErr)
 			}
 		}
