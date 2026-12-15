@@ -82,6 +82,7 @@ pkg_tar(
 
 pkg_tar(
     name = "symlinks",
+    create_parents = False,
     mode = "0755",
     symlinks = {
         "/var/run": "/run",
