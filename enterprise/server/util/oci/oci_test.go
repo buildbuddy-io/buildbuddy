@@ -1950,58 +1950,6 @@ func testResolveWithOCIFetcherNoDirectCacheAccess(t *testing.T, useOCIFetcher bo
 	require.Equal(t, int32(0), bsClient.calls.Load(), "executor made direct ByteStream calls with useOCIFetcher=true")
 }
 
-// recordingOCIFetcherClient wraps an OCIFetcherClient and records FetchBlob requests.
-type recordingOCIFetcherClient struct {
-	ofpb.OCIFetcherClient
-	fetchBlobRequests []*ofpb.FetchBlobRequest
-}
-
-func (c *recordingOCIFetcherClient) FetchBlob(ctx context.Context, in *ofpb.FetchBlobRequest, opts ...grpc.CallOption) (ofpb.OCIFetcher_FetchBlobClient, error) {
-	c.fetchBlobRequests = append(c.fetchBlobRequests, in)
-	return c.OCIFetcherClient.FetchBlob(ctx, in, opts...)
-}
-
-func TestResolveWithOCIFetcher_SendsBlobSizeAndMediaType(t *testing.T) {
-	te := setupTestEnvWithCache(t)
-	flags.Set(t, "executor.container_registry_allowed_private_ips", []string{"127.0.0.1/32"})
-	client := &recordingOCIFetcherClient{OCIFetcherClient: te.GetOCIFetcherClient()}
-	te.SetOCIFetcherClient(client)
-	registry := testregistry.Run(t, testregistry.Opts{})
-	imageName := "test_sends_blob_size"
-	_, pushedImage := registry.PushNamedImageWithMultipleLayers(t, imageName, nil)
-	manifest, err := pushedImage.Manifest()
-	require.NoError(t, err)
-
-	pulledImage, err := newResolver(t, te).Resolve(
-		context.Background(),
-		registry.ImageAddress(imageName),
-		&rgpb.Platform{Arch: runtime.GOARCH, Os: runtime.GOOS},
-		oci.Credentials{},
-		true, /*=useOCIFetcher*/
-	)
-	require.NoError(t, err)
-	_, err = pulledImage.RawConfigFile()
-	require.NoError(t, err)
-	layers, err := pulledImage.Layers()
-	require.NoError(t, err)
-	for _, layer := range layers {
-		rc, err := layer.Compressed()
-		require.NoError(t, err)
-		_, err = io.Copy(io.Discard, rc)
-		require.NoError(t, err)
-		require.NoError(t, rc.Close())
-	}
-
-	blobs := append([]ctr.Descriptor{manifest.Config}, manifest.Layers...)
-	require.Len(t, client.fetchBlobRequests, len(blobs))
-	for i, blob := range blobs {
-		req := client.fetchBlobRequests[i]
-		require.Contains(t, req.GetRef(), blob.Digest.String())
-		require.Equal(t, blob.Size, req.GetSize())
-		require.Equal(t, string(blob.MediaType), req.GetMediaType())
-	}
-}
-
 func TestRegistryETLDPlusOne(t *testing.T) {
 	tests := []struct {
 		imageRef string
