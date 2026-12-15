@@ -212,47 +212,40 @@ func newTestEvictor(tb testing.TB, fileStorer filestore.Store, db pebble.IPebble
 }
 
 // TestEvictorDeleteFileGCSBlob asserts that evicting a record backed by a GCS
-// blob leaves the blob in place, whether or not the record is marked as
-// shared, since other records may refer to it.
+// blob leaves the blob in place, since other records may refer to it.
 func TestEvictorDeleteFileGCSBlob(t *testing.T) {
-	for _, shared := range []bool{false, true} {
-		t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
-			ctx := context.Background()
-			clock := clockwork.NewFakeClock()
-			gcs := mockgcs.New(clock)
-			fileStorer := filestore.New(filestore.WithGCSBlobstore(gcs, "app"), filestore.WithClock(clock))
-			db := newMemDB(t)
+	ctx := context.Background()
+	clock := clockwork.NewFakeClock()
+	gcs := mockgcs.New(clock)
+	fileStorer := filestore.New(filestore.WithGCSBlobstore(gcs, "app"), filestore.WithClock(clock))
+	db := newMemDB(t)
 
-			md := fileMetadata(0, true /*=eligible*/)
-			bw, err := fileStorer.BlobWriter(ctx, md.GetFileRecord())
-			require.NoError(t, err)
-			_, err = bw.Write([]byte("blob contents"))
-			require.NoError(t, err)
-			require.NoError(t, bw.Commit())
-			require.NoError(t, bw.Close())
-			md.StorageMetadata = bw.Metadata()
-			md.StorageMetadata.GcsMetadata.Shared = shared
-			blobName := md.GetStorageMetadata().GetGcsMetadata().GetBlobName()
-			key, keyBytes := writeFileMetadata(t, db, fileStorer, md)
+	md := fileMetadata(0, true /*=eligible*/)
+	bw, err := fileStorer.BlobWriter(ctx, md.GetFileRecord())
+	require.NoError(t, err)
+	_, err = bw.Write([]byte("blob contents"))
+	require.NoError(t, err)
+	require.NoError(t, bw.Commit())
+	require.NoError(t, bw.Close())
+	md.StorageMetadata = bw.Metadata()
+	blobName := md.GetStorageMetadata().GetGcsMetadata().GetBlobName()
+	key, keyBytes := writeFileMetadata(t, db, fileStorer, md)
 
-			evictor := newTestEvictor(t, fileStorer, db)
-			err = evictor.deleteFile(keyBytes, key, md.GetFileRecord().GetIsolation().GetGroupId(), md.GetLastModifyUsec(), md.GetStoredSizeBytes(), md.GetStorageMetadata())
-			require.NoError(t, err)
+	evictor := newTestEvictor(t, fileStorer, db)
+	err = evictor.deleteFile(keyBytes, key, md.GetFileRecord().GetIsolation().GetGroupId(), md.GetLastModifyUsec(), md.GetStoredSizeBytes(), md.GetStorageMetadata())
+	require.NoError(t, err)
 
-			// The record is always deleted.
-			_, closer, err := db.Get(keyBytes)
-			require.ErrorIs(t, err, cpebble.ErrNotFound)
-			if closer != nil {
-				closer.Close()
-			}
-
-			// The blob is never deleted; GCS lifecycle management cleans
-			// it up.
-			rc, err := gcs.Reader(ctx, blobName, 0, 0)
-			require.NoError(t, err)
-			require.NoError(t, rc.Close())
-		})
+	// The record is deleted.
+	_, closer, err := db.Get(keyBytes)
+	require.ErrorIs(t, err, cpebble.ErrNotFound)
+	if closer != nil {
+		closer.Close()
 	}
+
+	// The blob is never deleted; GCS lifecycle management cleans it up.
+	rc, err := gcs.Reader(ctx, blobName, 0, 0)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
 }
 
 // BenchmarkSampleGenerator runs the real sampler goroutine end to end —
