@@ -1102,7 +1102,10 @@ type SchedulerService interface {
 	RegisterAndStreamWork(stream scpb.Scheduler_RegisterAndStreamWorkServer) error
 	LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 	ScheduleTask(ctx context.Context, req *scpb.ScheduleTaskRequest) (*scpb.ScheduleTaskResponse, error)
-	CancelTask(ctx context.Context, taskID string) (bool, error)
+	// CancelTask deletes the task. It returns whether the task existed, and
+	// if it did, what the scheduler knew about it, to be recorded with
+	// MarkExecutionFailed.
+	CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error)
 	ExistsTask(ctx context.Context, taskID string) (bool, error)
 	// AuthorizeTaskWrites returns nil if the caller may write updates for the
 	// task, NotFound if the task does not exist, and PermissionDenied

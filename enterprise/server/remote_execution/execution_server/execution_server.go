@@ -541,7 +541,7 @@ func (s *ExecutionServer) updateExecution(
 			executionProto.IoPressureFullStallUsec = md.GetUsageStats().GetIoPressure().GetFull().GetTotal()
 
 			executionProto.ExecutorHostname = auxMeta.GetExecutorHostname()
-			executionProto.AttemptCount = auxMeta.GetAttemptNumber()
+			executionProto.AttemptNumber = auxMeta.GetAttemptNumber()
 			executionProto.Experiments = auxMeta.GetExperiments()
 			executionProto.ExperimentVariants = experiments.ProtoToVariantMap(auxMeta.GetExperimentFlags())
 
@@ -2349,7 +2349,7 @@ func (s *ExecutionServer) Cancel(ctx context.Context, invocationID string) error
 		}
 
 		log.CtxInfof(ctx, "Cancelling execution %q due to user request for invocation %q", id, invocationID)
-		cancelled, err := s.env.GetSchedulerService().CancelTask(ctx, id)
+		cancelled, auxMeta, err := s.env.GetSchedulerService().CancelTask(ctx, id)
 		if cancelled {
 			numCancelled++
 		}
@@ -2357,8 +2357,7 @@ func (s *ExecutionServer) Cancel(ctx context.Context, invocationID string) error
 			log.CtxWarningf(ctx, "Failed to cancel task %q: %s", id, err)
 		}
 		if err == nil && cancelled {
-			// CancelTask deleted the task without reporting its metadata.
-			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"), nil /*=auxMeta*/)
+			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"), auxMeta)
 			if err != nil {
 				log.CtxWarningf(ctx, "Could not mark execution %q as cancelled: %s", id, err)
 			}

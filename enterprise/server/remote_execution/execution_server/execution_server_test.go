@@ -133,9 +133,9 @@ func (s *schedulerServerMock) AuthorizeTaskWrites(ctx context.Context, taskID st
 	return nil
 }
 
-func (s *schedulerServerMock) CancelTask(ctx context.Context, taskID string) (bool, error) {
+func (s *schedulerServerMock) CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error) {
 	s.canceledCount++
-	return true, nil
+	return true, nil, nil
 }
 
 func (s *schedulerServerMock) WatchTaskLiveness(ctx context.Context, taskID string) <-chan struct{} {
@@ -2694,7 +2694,7 @@ func TestMarkFailed_RecordsSchedulingMetadata(t *testing.T) {
 				assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), executions[0].GetStage())
 				assert.Equal(t, selfHosted, executions[0].GetSelfHosted())
 				assert.Equal(t, "test-pool", executions[0].GetEffectivePool())
-				assert.Equal(t, auxMeta.GetAttemptNumber(), executions[0].GetAttemptCount())
+				assert.Equal(t, auxMeta.GetAttemptNumber(), executions[0].GetAttemptNumber())
 			})
 		}
 	}

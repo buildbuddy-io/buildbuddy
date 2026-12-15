@@ -1025,6 +1025,31 @@ func TestLeaseTask_AttemptNumber(t *testing.T) {
 	require.NoError(t, lease.Finalize())
 }
 
+func TestCancelTask_ReturnsTaskMetadata(t *testing.T) {
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+
+	fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	fe.Register()
+
+	taskID := scheduleTask(ctx, t, env, map[string]string{})
+	fe.WaitForTask(taskID)
+	fe.Claim(taskID)
+
+	// Cancelling reports the attempt that was running, along with the task's
+	// scheduling metadata.
+	cancelled, auxMeta, err := env.GetSchedulerService().CancelTask(ctx, taskID)
+	require.NoError(t, err)
+	require.True(t, cancelled)
+	require.EqualValues(t, 1, auxMeta.GetAttemptNumber())
+	require.Equal(t, defaultOS, auxMeta.GetSchedulingMetadata().GetOs())
+
+	// The task no longer exists.
+	cancelled, auxMeta, err = env.GetSchedulerService().CancelTask(ctx, taskID)
+	require.NoError(t, err)
+	require.False(t, cancelled)
+	require.Nil(t, auxMeta)
+}
+
 func TestExecutorReEnqueue_NonMatchingLeaseID(t *testing.T) {
 	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
 
@@ -2490,7 +2515,7 @@ func TestPublishOperation_TaskOwnership(t *testing.T) {
 				publishCtx = metadata.AppendToOutgoingContext(publishCtx, authutil.ClientIdentityHeaderName, header)
 			}
 			if tc.cancelTask {
-				_, err := env.GetSchedulerService().CancelTask(ctx, taskID)
+				_, _, err := env.GetSchedulerService().CancelTask(ctx, taskID)
 				require.NoError(t, err)
 			}
 

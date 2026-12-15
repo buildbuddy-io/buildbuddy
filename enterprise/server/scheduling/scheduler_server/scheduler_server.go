@@ -3248,8 +3248,51 @@ func (s *SchedulerServer) ScheduleTask(ctx context.Context, req *scpb.ScheduleTa
 	return &scpb.ScheduleTaskResponse{}, nil
 }
 
-func (s *SchedulerServer) CancelTask(ctx context.Context, taskID string) (bool, error) {
-	return s.deleteTask(ctx, taskID)
+func (s *SchedulerServer) CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error) {
+	// Read what to record for the task in the same round trip that deletes
+	// it.
+	key := s.redisKeyForTask(taskID)
+	pipe := s.rdb.TxPipeline()
+	fields := pipe.HMGet(ctx, key, redisTaskMetadataField, redisTaskAttempCountField)
+	deleted := pipe.Del(ctx, key)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return false, nil, err
+	}
+	if deleted.Val() != 1 {
+		return false, nil, nil
+	}
+	task, err := parseCancelledTask(taskID, fields.Val())
+	if err != nil {
+		// The task is deleted either way; there is just less to record.
+		log.CtxWarningf(ctx, "Could not read cancelled task %q: %s", taskID, err)
+		return true, nil, nil
+	}
+	return true, task.failureAuxMetadata(), nil
+}
+
+// parseCancelledTask parses the metadata and attempt count fields of a task
+// hash, which is all that CancelTask reads.
+func parseCancelledTask(taskID string, vals []any) (*persistedTask, error) {
+	if len(vals) != 2 {
+		return nil, status.InternalErrorf("unexpected number of values: %d", len(vals))
+	}
+	metadataString, ok := vals[0].(string)
+	if !ok {
+		return nil, status.InternalErrorf("unexpected type %T for metadata", vals[0])
+	}
+	metadata := &scpb.SchedulingMetadata{}
+	if err := proto.Unmarshal([]byte(metadataString), metadata); err != nil {
+		return nil, status.InternalErrorf("could not deserialize metadata proto: %s", err)
+	}
+	attemptCountStr, ok := vals[1].(string)
+	if !ok {
+		return nil, status.InternalErrorf("unexpected type %T for attempt count", vals[1])
+	}
+	attemptCount, err := strconv.ParseInt(attemptCountStr, 10, 64)
+	if err != nil {
+		return nil, status.InternalErrorf("could not parse attempt count %q: %s", attemptCountStr, err)
+	}
+	return &persistedTask{taskID: taskID, metadata: metadata, attemptCount: attemptCount}, nil
 }
 
 func (s *SchedulerServer) ExistsTask(ctx context.Context, taskID string) (bool, error) {
