@@ -2471,6 +2471,45 @@ func TestAbandonedReadDoesntWriteToLookaside(t *testing.T) {
 	assert.Equal(t, 4, len(memoryCache.ops), "Ops were %v", memoryCache.ops)
 }
 
+func TestLookasideWithMultipleShards(t *testing.T) {
+	env, _, ctx := getEnvAuthAndCtx(t)
+	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	config := Options{
+		ReplicationFactor:       1,
+		Nodes:                   []string{peer},
+		DisableLocalLookup:      true,
+		LookasideCacheSizeBytes: 1_000_000,
+		LookasideCacheShards:    4,
+		ListenAddr:              peer,
+	}
+	memoryCache := traceCache(newMemoryCache(t, 1_000_000))
+	dc := startNewDCache(t, env, config, memoryCache)
+	waitForReady(t, config.ListenAddr)
+
+	var rns []*rspb.ResourceName
+	for range 100 {
+		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+		require.NoError(t, dc.Set(ctx, rn, buf))
+		readAndCompareDigest(t, ctx, dc, rn)
+		rns = append(rns, rn)
+	}
+
+	// Repeat reads are served from the lookaside cache.
+	opsBefore := len(memoryCache.ops)
+	for _, rn := range rns {
+		readAndCompareDigest(t, ctx, dc, rn)
+	}
+	require.Equal(t, opsBefore, len(memoryCache.ops))
+
+	require.NoError(t, dc.Delete(ctx, rns[0]))
+	deleted, ok := dc.lookasideKey(ctx, rns[0])
+	require.True(t, ok)
+	require.False(t, dc.lookaside.Contains(deleted))
+	kept, ok := dc.lookasideKey(ctx, rns[1])
+	require.True(t, ok)
+	require.True(t, dc.lookaside.Contains(kept))
+}
+
 func TestGetMultiLookaside(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)
