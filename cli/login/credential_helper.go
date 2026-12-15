@@ -65,13 +65,14 @@ func getCredentials(stdin io.Reader, stdout io.Writer, apiKeyFn func() (string, 
 	}
 	var resp getCredentialsResponse
 	if u.Scheme == "https" && isBuildBuddyHost(u.Hostname()) {
-		// Without an API key, Bazel connects anonymously, just like bb does
-		// when it runs Bazel.
-		if apiKey, err := apiKeyFn(); err != nil {
-			log.Debugf("No API key for %s: %s", req.URI, err)
-		} else if apiKey != "" {
-			resp.Headers = map[string][]string{apiKeyHeaderName: {apiKey}}
+		// Fail rather than let Bazel connect anonymously. Bazel caches
+		// responses but not failures, so a later 'bb login' takes effect right
+		// away.
+		apiKey, err := apiKeyFn()
+		if err != nil {
+			return status.NotFoundErrorf("%s, run 'bb login' or set BUILDBUDDY_API_KEY", status.Message(err))
 		}
+		resp.Headers = map[string][]string{apiKeyHeaderName: {apiKey}}
 	} else {
 		log.Debugf("Not returning an API key for %s", req.URI)
 	}

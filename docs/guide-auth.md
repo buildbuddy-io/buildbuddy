@@ -44,12 +44,13 @@ common --credential_helper=*.buildbuddy.io=bb
 Bazel then gets the API key from `bb` for remote cache, remote execution and
 BES requests alike. `bb` returns the API key from the `BUILDBUDDY_API_KEY`
 environment variable or, if that is not set, the one that `bb login` saved in
-`.git/config`. If neither is set, Bazel connects without an API key. `bb` only
-returns the API key for HTTPS requests to `buildbuddy.io` and its subdomains,
-or to the host of `BUILDBUDDY_API_TARGET` if that environment variable is set.
+`.git/config`. `bb` only returns the API key for HTTPS requests to
+`buildbuddy.io` and its subdomains, or to the host of `BUILDBUDDY_API_TARGET` if
+that environment variable is set.
 
-Bazel caches credentials for up to 30 minutes, so run `bazel shutdown` after
-`bb login` to use the new API key right away.
+If no API key is set, builds that use BuildBuddy fail with a message to run
+`bb login`. Don't check in this line if people also build without an API key,
+for example in an open source project.
 
 On Windows, the helper has to be specified as `bb.exe`. If your `.bazelrc` is
 also used on Windows, add these lines instead:

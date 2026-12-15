@@ -28,14 +28,14 @@ func TestGetCredentials(t *testing.T) {
 			expected: `{"headers":{"x-buildbuddy-api-key":["test-api-key"]}}`,
 		},
 		{
-			name:     "no API key",
-			uri:      "https://remote.buildbuddy.io/build.bazel.remote.execution.v2.ContentAddressableStorage",
-			noAPIKey: true,
+			name:     "other host",
+			uri:      "https://github.com/bazelbuild/bazel/releases/download/9.0.0/bazel-9.0.0-linux-x86_64",
 			expected: `{}`,
 		},
 		{
-			name:     "other host",
+			name:     "other host without API key",
 			uri:      "https://github.com/bazelbuild/bazel/releases/download/9.0.0/bazel-9.0.0-linux-x86_64",
+			noAPIKey: true,
 			expected: `{}`,
 		},
 		{
@@ -95,6 +95,16 @@ func TestGetCredentials(t *testing.T) {
 			require.JSONEq(t, tc.expected, stdout.String())
 		})
 	}
+}
+
+func TestGetCredentials_NoAPIKey(t *testing.T) {
+	var stdout bytes.Buffer
+	err := getCredentials(strings.NewReader(`{"uri":"https://remote.buildbuddy.io/foo"}`), &stdout, func() (string, error) {
+		return "", status.NotFoundError("API key not set")
+	})
+
+	require.ErrorContains(t, err, "API key not set, run 'bb login'")
+	require.Empty(t, stdout.String())
 }
 
 func TestGetCredentials_InvalidRequest(t *testing.T) {
