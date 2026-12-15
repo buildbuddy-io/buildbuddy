@@ -77,9 +77,9 @@ func init() {
 const (
 	// NOTE: These must match the values in enterprise/server/cmd/goinit/main.go
 
-	// workspaceMountPath is the path where the hot-swappable workspace block
-	// device is mounted.
-	workspaceMountPath = "/workspace"
+	// defaultWorkspaceMountPath is the default path where the hot-swappable
+	// workspace block device is mounted.
+	defaultWorkspaceMountPath = "/workspace"
 
 	// RootfsDevice is the merged rootfs block device when rootfs is enabled.
 	RootfsDevice = "/dev/vda"
@@ -107,11 +107,22 @@ var (
 type execServer struct {
 	rootMu             sync.Mutex
 	rootMountAttempted bool
+	workspaceMu        sync.Mutex
+	workspaceMountPath string
 	// workspaceDevice is the path to the hot-swappable workspace block device.
 	workspaceDevice string
 
 	// metrics holds metrics about this VM, and is returned from every Exec.
 	metrics *vmxpb.Metrics
+}
+
+func (x *execServer) getWorkspaceMountPath() string {
+	x.workspaceMu.Lock()
+	defer x.workspaceMu.Unlock()
+	if x.workspaceMountPath != "" {
+		return x.workspaceMountPath
+	}
+	return defaultWorkspaceMountPath
 }
 
 func NewServer(workspaceDevice string) (*execServer, error) {
@@ -395,7 +406,7 @@ func (x *execServer) Initialize(ctx context.Context, req *vmxpb.InitializeReques
 			return nil, status.FailedPreconditionError("container root initialization already attempted")
 		}
 		// The new root would hide a workspace mounted on the old one.
-		if mounted, err := isMounted(workspaceMountPath); err != nil {
+		if mounted, err := isMounted(x.getWorkspaceMountPath()); err != nil {
 			return nil, err
 		} else if mounted {
 			return nil, status.FailedPreconditionError("workspace must be mounted after the container root")
@@ -464,7 +475,13 @@ func (x *execServer) Sync(ctx context.Context, req *vmxpb.SyncRequest) (*vmxpb.S
 
 func (x *execServer) UnmountWorkspace(ctx context.Context, req *vmxpb.UnmountWorkspaceRequest) (*vmxpb.UnmountWorkspaceResponse, error) {
 	defer quietConsole()()
-	if err := syscall.Unmount(workspaceMountPath, 0); err != nil {
+	x.workspaceMu.Lock()
+	defer x.workspaceMu.Unlock()
+	mountPath := x.workspaceMountPath
+	if mountPath == "" {
+		mountPath = defaultWorkspaceMountPath
+	}
+	if err := syscall.Unmount(mountPath, 0); err != nil {
 		log.Errorf("Failed to unmount workspace: %s", err)
 		return nil, status.InternalErrorf("unmount failed: %s", err)
 	}
@@ -490,15 +507,41 @@ func (x *execServer) UnmountWorkspace(ctx context.Context, req *vmxpb.UnmountWor
 
 func (x *execServer) MountWorkspace(ctx context.Context, req *vmxpb.MountWorkspaceRequest) (*vmxpb.MountWorkspaceResponse, error) {
 	defer quietConsole()()
+	x.workspaceMu.Lock()
+	defer x.workspaceMu.Unlock()
+	mountPath := defaultWorkspaceMountPath
+	if req.GetMountPath() != "" {
+		if !filepath.IsAbs(req.GetMountPath()) {
+			return nil, status.InvalidArgumentErrorf("mount_path must be an absolute path, got %q", req.GetMountPath())
+		}
+		mountPath = filepath.Clean(req.GetMountPath())
+		if mountPath == "/" {
+			return nil, status.InvalidArgumentError("mount_path cannot be \"/\"")
+		}
+	}
+	currentMountPath := x.workspaceMountPath
+	if currentMountPath == "" {
+		currentMountPath = defaultWorkspaceMountPath
+	}
 	// Make sure the workspace drive is not already mounted.
-	mounted, err := isMounted(workspaceMountPath)
+	mounted, err := isMounted(currentMountPath)
 	if err != nil {
 		log.Errorf("Failed to check if workspace is mounted: %s", err)
 		return nil, status.InternalErrorf("failed to check whether workspace is mounted: %s", err)
 	}
 	if mounted {
 		log.Errorf("Workspace is already mounted")
-		return nil, status.InternalErrorf("workspace is already mounted at %s", workspaceMountPath)
+		return nil, status.InternalErrorf("workspace is already mounted at %s", currentMountPath)
+	}
+	if mountPath != currentMountPath {
+		mounted, err := isMounted(mountPath)
+		if err != nil {
+			log.Errorf("Failed to check if mount path is mounted: %s", err)
+			return nil, status.InternalErrorf("failed to check whether %s is mounted: %s", mountPath, err)
+		}
+		if mounted {
+			return nil, status.InvalidArgumentErrorf("mount path %s is already mounted", mountPath)
+		}
 	}
 
 	// Firecracker applies a drive update by sending the guest a config change
@@ -513,12 +556,17 @@ func (x *execServer) MountWorkspace(ctx context.Context, req *vmxpb.MountWorkspa
 			return nil, err
 		}
 	}
-	if err := syscall.Mount(x.workspaceDevice, workspaceMountPath, "ext4", syscall.MS_NOATIME, ""); err != nil {
+	if err := os.MkdirAll(mountPath, 0755); err != nil {
+		log.Errorf("Failed to create workspace mount dir %s: %s", mountPath, err)
+		return nil, status.InternalErrorf("failed to create workspace mount dir %s: %s", mountPath, err)
+	}
+	if err := syscall.Mount(x.workspaceDevice, mountPath, "ext4", syscall.MS_NOATIME, ""); err != nil {
 		log.Errorf("Failed to mount workspace: %s", err)
 		return nil, err
 	}
-	log.Infof("Mounted workspace %s to %s", x.workspaceDevice, workspaceMountPath)
-	return &vmxpb.MountWorkspaceResponse{}, nil
+	x.workspaceMountPath = mountPath
+	log.Infof("Mounted workspace %s to %s", x.workspaceDevice, mountPath)
+	return &vmxpb.MountWorkspaceResponse{MountPath: mountPath}, nil
 }
 
 // waitForBlockDeviceSize polls until the block device reports the given size.
@@ -655,7 +703,7 @@ func (x *execServer) ExecStreamed(stream vmxpb.Exec_ExecStreamedServer) error {
 				cmdFinished = make(chan struct{})
 				go func() {
 					defer close(cmdFinished)
-					res, err := cmd.Run(ctx, msgs)
+					res, err := cmd.Run(ctx, msgs, x.getWorkspaceMountPath())
 					if err != nil {
 						msgs <- &message{Err: err}
 						return
@@ -807,7 +855,7 @@ func (c *command) logErrorDiagnostics(err error) {
 	}
 }
 
-func (c *command) Run(ctx context.Context, msgs chan *message) (*vmxpb.ExecStreamedResponse, error) {
+func (c *command) Run(ctx context.Context, msgs chan *message, workspaceMountPath string) (*vmxpb.ExecStreamedResponse, error) {
 	defer syncFS(c.cmd.Dir)
 
 	log.Infof("Running command in VM: %q", c.cmd.String())
@@ -852,7 +900,7 @@ func (c *command) Run(ctx context.Context, msgs chan *message) (*vmxpb.ExecStrea
 
 			// Collect disk usage.
 			stats := &repb.UsageStats{}
-			if fsu := getFileSystemUsage(); fsu != nil {
+			if fsu := getFileSystemUsage(workspaceMountPath); fsu != nil {
 				peakFSU = updatePeakFileSystemUsage(peakFSU, fsu)
 			}
 			stats.PeakFileSystemUsage = peakFSU
@@ -924,7 +972,7 @@ func (w *stderrWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func getFileSystemUsage() []*repb.UsageStats_FileSystemUsage {
+func getFileSystemUsage(workspaceMountPath string) []*repb.UsageStats_FileSystemUsage {
 	fsl := &gosigar.FileSystemList{}
 	if err := fsl.Get(); err != nil {
 		log.Errorf("Failed to get filesystem usage: %s", err)
@@ -935,7 +983,7 @@ func getFileSystemUsage() []*repb.UsageStats_FileSystemUsage {
 		// Only consider the root FS and the workspace FS.
 		// Otherwise the list is really messy, containing things like
 		// tmpfs, udev, cgroup, etc. which aren't very interesting.
-		if !(fs.DirName == "/" || fs.DirName == "/workspace") {
+		if !(fs.DirName == "/" || fs.DirName == workspaceMountPath) {
 			continue
 		}
 
@@ -1351,7 +1399,7 @@ func mountContainerRoot(overlay, initDockerd bool) error {
 	if err := os.Chdir("/"); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(workspaceMountPath, 0755); err != nil {
+	if err := os.MkdirAll(defaultWorkspaceMountPath, 0755); err != nil {
 		return err
 	}
 	if err := os.MkdirAll("/root", syscall.S_IRWXU); err != nil {

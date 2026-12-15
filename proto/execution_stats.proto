@@ -166,6 +166,10 @@ message ExecutionAuxiliaryMetadata {
   // Experiment flags that the executor received with the task, so that the
   // app can record which variants were applied to this execution.
   repeated experiments.EvaluatedFlag experiment_flags = 13;
+
+  // Which attempt at running the task this was, starting from 1, as the
+  // scheduler numbered it in the task. 0 if the scheduler did not number it.
+  int64 attempt_number = 14;
 }
 
 // Metrics associated with the guest VM which executed an action. Mostly

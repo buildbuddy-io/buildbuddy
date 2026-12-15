@@ -2912,6 +2912,11 @@ message ExecutionTask {
   // The digest of the TreeMask representing input paths used by a previous
   // execution of this action.
   Digest used_inputs_digest = 13;
+
+  // Which attempt at running this task this is, starting from 1. The
+  // scheduler sets it when an executor leases the task; an attempt after the
+  // first means that the scheduler retried the task.
+  int64 attempt_number = 14;
 }
 
 // ScheduledTask encapsulates a task based on a client's ExecuteRequest as well
@@ -3329,6 +3334,14 @@ message StoredExecution {
   bool do_not_cache = 39;
   bool skip_cache_lookup = 50;
   bool recycle_runner = 80;
+
+  // The attempt that ended this execution, counting from 1 each time the
+  // scheduler leases the task to an executor for a new attempt: the attempt
+  // whose executor reported the result, or the latest attempt if the
+  // scheduler failed or cancelled the execution. More than 1 means that the
+  // scheduler retried the execution. 0 if the task was never leased, or if
+  // the executor that reported the result predates this field.
+  int64 attempt_number = 99;
 
   int32 execution_priority = 51;
   string requested_isolation_type = 52;

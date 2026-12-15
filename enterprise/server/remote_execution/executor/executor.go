@@ -13,6 +13,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/commandutil"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
@@ -68,6 +69,9 @@ const (
 	// The deadline of the original request may be extended by up to this amount
 	// in order to give enough time to upload action outputs.
 	uploadDeadlineExtension = time.Minute * 1
+
+	// Timeout for uploading accessed input paths.
+	usedInputsUploadTimeout = 15 * time.Second
 )
 
 type Executor struct {
@@ -225,6 +229,7 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		ExecutorHostname:      s.hostname,
 		Experiments:           task.GetExperiments(),
 		ExperimentFlags:       task.GetExperimentFlags(),
+		AttemptNumber:         task.GetAttemptNumber(),
 	}
 	actionMetrics.AuxMetadata = auxMetadata
 	opStateChangeFn := operation.GetStateChangeFunc(stream, taskID, adInstanceDigest.GetDigest())
@@ -329,6 +334,7 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		// "remote_execution.publish_post_completion_stats" in experiments.
 		if slices.Contains(task.GetExperiments(), "remote_execution.publish_post_completion_stats") {
 			if stats := r.PostCompletionStats(); stats != nil && firstCompletedPublished {
+				stats.UsedInputsDigest = s.uploadUsedInputs(ctx, task, cmdResult)
 				statsAny, err := anypb.New(stats)
 				if err != nil {
 					log.CtxWarningf(ctx, "Failed to marshal PostCompletionStats: %s", err)
@@ -465,7 +471,7 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		}
 	}
 
-	// Include VFS stats, if VFS is enabled.
+	// Add on-demand downloads to the inputs fetched by the workspace.
 	if vs := cmdResult.VfsStats; vs != nil {
 		md.IoStats.FileDownloadCount += vs.FileDownloadCount
 		md.IoStats.FileDownloadSizeBytes += vs.FileDownloadSizeBytes
@@ -475,9 +481,11 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		metrics.VFSCASFilesAccessedCount.Add(float64(vs.CasFilesAccessedCount))
 		metrics.VFSCASFilesSizeBytes.Add(float64(vs.CasFilesSizeBytes))
 		metrics.VFSCASFilesAccessedBytes.Add(float64(vs.CasFilesAccessedBytes))
-		log.CtxInfof(ctx, "VFS CAS inputs used count %d/%d (%.2f) used size %s/%s (%.2f)",
-			vs.CasFilesAccessedCount, vs.CasFilesCount, float64(vs.CasFilesAccessedCount)/float64(vs.CasFilesCount),
-			units.HumanSize(float64(vs.CasFilesAccessedBytes)), units.HumanSize(float64(vs.CasFilesSizeBytes)), float64(vs.CasFilesAccessedBytes)/float64(vs.CasFilesSizeBytes))
+		if vs.CasFilesCount > 0 && vs.CasFilesSizeBytes > 0 {
+			log.CtxInfof(ctx, "VFS CAS inputs used count %d/%d (%.2f) used size %s/%s (%.2f)",
+				vs.CasFilesAccessedCount, vs.CasFilesCount, float64(vs.CasFilesAccessedCount)/float64(vs.CasFilesCount),
+				units.HumanSize(float64(vs.CasFilesAccessedBytes)), units.HumanSize(float64(vs.CasFilesSizeBytes)), float64(vs.CasFilesAccessedBytes)/float64(vs.CasFilesSizeBytes))
+		}
 	}
 
 	if cmdResult.ExitCode != 0 {
@@ -563,6 +571,41 @@ func (s *Executor) ExecuteTaskAndStreamResults(ctx context.Context, st *repb.Sch
 		reuseRunner = true
 	}
 	return false, nil
+}
+
+// uploadUsedInputs uploads a TreeMask listing the accessed paths, so that the
+// next run of this action can fetch only those inputs. It returns the digest
+// of the TreeMask, or nil if it didn't upload one.
+func (s *Executor) uploadUsedInputs(ctx context.Context, task *repb.ExecutionTask, cmdResult *interfaces.CommandResult) *repb.Digest {
+	if !execution_experiments.RecordUsedInputs.Get(ctx) {
+		return nil
+	}
+
+	// AccessedPaths is nil here if the container didn't record accessed paths.
+	// Skip failed commands too, since they may have exited before reading all
+	// the inputs they need.
+	if cmdResult.AccessedPaths == nil || cmdResult.Error != nil || cmdResult.ExitCode != 0 {
+		return nil
+	}
+
+	// Sort the paths so that the same set of paths always has the same digest.
+	// Sorting also improves compression, since paths in the same directory end
+	// up next to each other.
+	paths := slices.Clone(cmdResult.AccessedPaths)
+	slices.Sort(paths)
+	mask := &repb.TreeMask{IncludedPaths: slices.Compact(paths)}
+
+	// The task ctx is already canceled at this point, so extend it for the
+	// upload.
+	ctx, cancel := background.ExtendContextForFinalization(ctx, usedInputsUploadTimeout)
+	defer cancel()
+	req := task.GetExecuteRequest()
+	d, err := cachetools.UploadProto(ctx, s.env.GetByteStreamClient(), req.GetInstanceName(), req.GetDigestFunction(), mask)
+	if err != nil {
+		log.CtxWarningf(ctx, "Failed to upload accessed input paths: %s", err)
+		return nil
+	}
+	return d
 }
 
 func appendAuxiliaryMetadata(md *repb.ExecutedActionMetadata, message proto.Message) error {

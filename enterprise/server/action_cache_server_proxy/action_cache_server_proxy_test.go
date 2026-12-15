@@ -13,6 +13,8 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/proxy_util"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/action_cache_server"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/byte_stream_server"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/rpc/interceptors"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
@@ -29,23 +31,34 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	bspb "github.com/buildbuddy-io/buildbuddy/proto/bytestream"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 )
 
 func runACServer(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticator) repb.ActionCacheClient {
+	acClient, _ := runACAndByteStreamServer(ctx, t, ta)
+	return acClient
+}
+
+// runACAndByteStreamServer starts an ActionCache server and a ByteStream server
+// backed by the same cache.
+func runACAndByteStreamServer(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticator, opts ...grpc.DialOption) (repb.ActionCacheClient, bspb.ByteStreamClient) {
 	env := testenv.GetTestEnv(t)
 	env.SetAuthenticator(ta)
 
 	acServer, err := action_cache_server.NewActionCacheServer(env)
 	require.NoError(t, err)
+	bsServer, err := byte_stream_server.NewByteStreamServer(env)
+	require.NoError(t, err)
 	grpcServer, runFunc, lis := testenv.RegisterLocalGRPCServer(t, env)
 	repb.RegisterActionCacheServer(grpcServer, acServer)
+	bspb.RegisterByteStreamServer(grpcServer, bsServer)
 	go runFunc()
-	conn, err := testenv.LocalGRPCConn(t, ctx, lis)
+	conn, err := testenv.LocalGRPCConn(t, ctx, lis, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
-	return repb.NewActionCacheClient(conn)
+	return repb.NewActionCacheClient(conn), bspb.NewByteStreamClient(conn)
 }
 
 func runACProxy(ctx context.Context, t *testing.T, ta *testauth.TestAuthenticator, client repb.ActionCacheClient, opts ...grpc.DialOption) repb.ActionCacheClient {
@@ -698,6 +711,116 @@ func TestActionCacheProxy_UpdateActionResultDoesNotLeaveFreshRequestVariantStale
 	require.Equal(t, int32(2), rsp.GetExitCode())
 	require.Equal(t, 1, countingClient.getCount)
 	require.Equal(t, 1, countingClient.updateCount)
+}
+
+func TestActionCacheProxy_CachingEnabledWithInlineStdoutAndStderr(t *testing.T) {
+	flags.Set(t, "cache_proxy.cache_action_results", true)
+	flags.Set(t, "cache.check_client_action_result_digests", true)
+
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("user", "GR123"))
+	ctx, err := ta.WithAuthenticatedUser(context.Background(), "user")
+	require.NoError(t, err)
+
+	// Record the encoding of responses from the app to the proxy and from the
+	// proxy to the client.
+	fromApp := &testgrpc.EncodingRecorder{}
+	ac, bs := runACAndByteStreamServer(ctx, t, ta, grpc.WithStatsHandler(fromApp))
+	countingClient := &countingActionCacheClient{
+		realAC: ac,
+	}
+	fromProxy := &testgrpc.EncodingRecorder{}
+	proxy := runACProxy(ctx, t, ta, countingClient, grpc.WithStatsHandler(fromProxy))
+
+	// Large enough to be compressed.
+	stdout := bytes.Repeat([]byte("o"), 100)
+	stderr := bytes.Repeat([]byte("e"), 100)
+	stdoutDigest, err := cachetools.UploadBlobToCAS(ctx, bs, "", repb.DigestFunction_SHA256, stdout)
+	require.NoError(t, err)
+	stderrDigest, err := cachetools.UploadBlobToCAS(ctx, bs, "", repb.DigestFunction_SHA256, stderr)
+	require.NoError(t, err)
+
+	actionDigest := &repb.Digest{
+		Hash:      strings.Repeat("a", 64),
+		SizeBytes: 1024,
+	}
+	_, err = proxy.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{
+		ActionDigest:   actionDigest,
+		DigestFunction: repb.DigestFunction_SHA256,
+		ActionResult: &repb.ActionResult{
+			StdoutDigest: stdoutDigest,
+			StderrDigest: stderrDigest,
+		},
+	})
+	require.NoError(t, err)
+
+	getFromProxy := func(inlineStdout, inlineStderr bool) *repb.ActionResult {
+		rsp, err := proxy.GetActionResult(ctx, &repb.GetActionResultRequest{
+			ActionDigest:   actionDigest,
+			DigestFunction: repb.DigestFunction_SHA256,
+			InlineStdout:   inlineStdout,
+			InlineStderr:   inlineStderr,
+		})
+		require.NoError(t, err)
+		require.Equal(t, stdoutDigest.GetHash(), rsp.GetStdoutDigest().GetHash())
+		require.Equal(t, stderrDigest.GetHash(), rsp.GetStderrDigest().GetHash())
+		return rsp
+	}
+
+	// The first read with inlining isn't cached locally yet, so the full
+	// result, including the inlined stdout, comes from the app.
+	rsp := getFromProxy(true, false)
+	require.Equal(t, stdout, rsp.GetStdoutRaw())
+	require.Empty(t, rsp.GetStderrRaw())
+	require.Equal(t, 0, countingClient.cacheHitCount)
+	require.Equal(t, "zstd", fromApp.Encoding)
+	require.Equal(t, "zstd", fromProxy.Encoding)
+
+	// The second read is served from the local cache after validating the
+	// digest of the result, including the inlined stdout, with the app. The
+	// app only sends the digest, but the proxy still compresses the inlined
+	// stdout it sends to the client.
+	rsp = getFromProxy(true, false)
+	require.Equal(t, stdout, rsp.GetStdoutRaw())
+	require.Empty(t, rsp.GetStderrRaw())
+	require.Equal(t, 1, countingClient.cacheHitCount)
+	require.Equal(t, "", fromApp.Encoding)
+	require.Equal(t, "zstd", fromProxy.Encoding)
+
+	// Locally cached results with and without inlining are kept separate.
+	rsp = getFromProxy(false, false)
+	require.Empty(t, rsp.GetStdoutRaw())
+	require.Empty(t, rsp.GetStderrRaw())
+	require.Equal(t, "", fromProxy.Encoding)
+	rsp = getFromProxy(false, true)
+	require.Empty(t, rsp.GetStdoutRaw())
+	require.Equal(t, stderr, rsp.GetStderrRaw())
+	require.Equal(t, "zstd", fromProxy.Encoding)
+	rsp = getFromProxy(true, true)
+	require.Equal(t, stdout, rsp.GetStdoutRaw())
+	require.Equal(t, stderr, rsp.GetStderrRaw())
+	require.Equal(t, "zstd", fromProxy.Encoding)
+
+	// Change stdout in the app and verify that the proxy doesn't serve the
+	// stale inlined stdout.
+	newStdout := bytes.Repeat([]byte("p"), 100)
+	stdoutDigest, err = cachetools.UploadBlobToCAS(ctx, bs, "", repb.DigestFunction_SHA256, newStdout)
+	require.NoError(t, err)
+	_, err = ac.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{
+		ActionDigest:   actionDigest,
+		DigestFunction: repb.DigestFunction_SHA256,
+		ActionResult: &repb.ActionResult{
+			StdoutDigest: stdoutDigest,
+			StderrDigest: stderrDigest,
+		},
+	})
+	require.NoError(t, err)
+	countingClient.cacheHitCount = 0
+	rsp = getFromProxy(true, false)
+	require.Equal(t, newStdout, rsp.GetStdoutRaw())
+	require.Equal(t, 0, countingClient.cacheHitCount)
+	rsp = getFromProxy(true, false)
+	require.Equal(t, newStdout, rsp.GetStdoutRaw())
+	require.Equal(t, 1, countingClient.cacheHitCount)
 }
 
 func TestSkipRemote(t *testing.T) {

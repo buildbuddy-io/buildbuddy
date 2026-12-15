@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import json
+from dataclasses import dataclass
+from typing import NoReturn
 
 """
 release.py - A simple script to create a release.
@@ -23,7 +26,17 @@ This script will do the following:
      Also updates the ":latest" tag for each image.
 """
 
-def die(message):
+@dataclass
+class ImageConfig:
+    registry: str
+    repository: str
+    tags: list[str]
+
+@dataclass
+class ManifestTagsConfig:
+    manifest_tags: list[str]
+
+def die(message) -> NoReturn:
     print(message)
     sys.exit(1)
 
@@ -149,6 +162,7 @@ def create_and_push_tag(old_version, new_version, release_notes=''):
     push_tag_cmd = 'git push origin %s' % new_version
     run_or_die(push_tag_cmd)
 
+# push a docker image
 def push_image_for_project(project, version_tag, bazel_target, skip_update_latest_tag, platform_target=None):
     version_image = get_image(project, version_tag)
     if version_image is None:
@@ -158,6 +172,76 @@ def push_image_for_project(project, version_tag, bazel_target, skip_update_lates
         print(f'Image gcr.io/{project}:{version_tag} already exists, skipping bazel build.')
 
     update_latest_tag(project, version_tag, version_image, skip_update_latest_tag)
+
+# push a rules_img index
+def push_index_for_target(version_tag, bazel_target, skip_update_latest_tag):
+    index_release_args = [
+        '-c',
+        'opt',
+        '--stamp',
+        '--define=release=true',
+        bazel_target,
+    ]
+    if version_tag != "":
+        index_release_args.append(f'--//:version={version_tag}')
+    if not skip_update_latest_tag:
+        index_release_args.append(f'--//images:enable_update_latest_tag')
+    run_or_die(
+        ' '.join(
+            [
+                'bazel',
+                'build',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
+                '--output_groups=load_config',
+                '--output_groups=manifest_tags',
+            ] + index_release_args,
+        )
+    )
+    config_path = run_or_die(
+        ' '.join(
+            [
+                'bazel',
+                'cquery',
+                '--output=files',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
+                '--output_groups=load_config',
+            ] + index_release_args,
+        ),
+        capture_stdout=True,
+    ).stdout.strip()
+    with open(config_path) as f:
+        config = ImageConfig(**json.load(f))
+    project = config.repository
+    tags = [tag for tag in config.tags if tag != 'latest']
+
+    manifest_tags_paths = run_or_die(
+        ' '.join(
+            [
+                'bazel',
+                'cquery',
+                '--output=files',
+                '--aspects=//images:common.bzl%deploy_config_aspect',
+                '--output_groups=manifest_tags',
+            ] + index_release_args,
+        ),
+        capture_stdout=True,
+    ).stdout.strip().splitlines()
+    for manifest_tags_path in manifest_tags_paths:
+        with open(manifest_tags_path) as f:
+            tags.extend(ManifestTagsConfig(**json.load(f)).manifest_tags)
+
+    if any(get_image(project, tag) == None for tag in tags):
+        run_or_die(
+            ' '.join(
+                [
+                    'bazel',
+                    'run',
+                ] + index_release_args,
+            ),
+        )
+    else:
+        print(f'Image gcr.io/{project}:{tags[0]} already exists, skipping bazel build.')
+    update_latest_tag(project, tags[0], None, skip_update_latest_tag)
 
 def push_multi_platform_image_for_project(project, version_tag, bazel_target, skip_update_latest_tag):
     version_image = get_image(project, version_tag)
@@ -226,7 +310,7 @@ def create_and_push_multi_platform_manifest(project, version_tag, architecture_i
     run_or_die(f'docker manifest create --amend {remote_image_ref} {" ".join(architecture_images)}')
     run_or_die(f'docker manifest push --purge {remote_image_ref}')
 
-def update_docker_images(images, version_tag, skip_update_latest_tag, arch_specific_executor_tag, arch_specific_proxy_tag):
+def update_docker_images(images, version_tag, skip_update_latest_tag, arch_specific_proxy_tag):
     clean_cmd = 'bazel clean --expunge'
     run_or_die(clean_cmd)
 
@@ -235,16 +319,10 @@ def update_docker_images(images, version_tag, skip_update_latest_tag, arch_speci
         push_multi_platform_image_for_project("flame-public/buildbuddy-app-onprem", version_tag, '//server/cmd/buildbuddy:buildbuddy_image', skip_update_latest_tag)
     # Enterprise app
     if 'buildbuddy-app-enterprise' in images:
-        push_image_for_project("flame-public/buildbuddy-app-enterprise", 'enterprise-' + version_tag, '//enterprise/server/cmd/server:buildbuddy_image', skip_update_latest_tag)
+        push_index_for_target(version_tag, '//enterprise/server/cmd/server:release_image', skip_update_latest_tag)
     # Enterprise executor
     if 'buildbuddy-executor-enterprise' in images:
-        executor_tag = 'enterprise-' + version_tag
-        if arch_specific_executor_tag:
-            executor_tag += '-' + get_cpu_architecture()
-        # Skip "latest" tag for arch-specific images, since the latest tag
-        # should only apply to the multiarch one.
-        skip_latest_tag = skip_update_latest_tag or arch_specific_executor_tag
-        push_image_for_project("flame-public/buildbuddy-executor-enterprise", executor_tag, '//enterprise/server/cmd/executor:executor_image', skip_latest_tag)
+        push_index_for_target(version_tag, '//enterprise/server/cmd/executor:release_image', skip_update_latest_tag)
     # Enterprise cache proxy
     if 'buildbuddy-proxy-enterprise' in images:
         proxy_tag = 'enterprise-' + version_tag
@@ -314,8 +392,8 @@ def bump_and_tag_version(args):
 
     if not is_old_version_published and not args.force:
         die(f"The tag {old_version} does not correspond to a published github release." +
-        " It may be a draft release or it may have never been created." +
-        " If you still want to upgrade the version, rerun the script with --force.")
+            " It may be a draft release or it may have never been created." +
+            " If you still want to upgrade the version, rerun the script with --force.")
 
     if args.bump_version_type == 'none':
         return old_version
@@ -352,7 +430,7 @@ def main():
     parser.add_argument('--update_enterprise_app_image', default=False, action='store_true')
     parser.add_argument('--update_executor_image', default=False, action='store_true')
     parser.add_argument('--update_proxy_image', default=False, action='store_true')
-    parser.add_argument('--arch_specific_executor_tag', default=False, action='store_true', help='Suffix the executor image tag with the CPU architecture (amd64 or arm64)')
+    parser.add_argument('--arch_specific_executor_tag', default=None, action='store_const', const=None, help='DEPRECATED: The executor now always builds and pushes a multi-platform image index.')
     parser.add_argument('--arch_specific_proxy_tag', default=False, action='store_true', help='Suffix the cache proxy image tag with the CPU architecture (amd64 or arm64)')
     parser.add_argument('--version', default='', help='Existing version tag to build docker images with, like v2.12.8. Skips looking up, bumping and tagging a version.')
     parser.add_argument('--skip_latest_tag', default=False, action='store_true')
@@ -406,7 +484,7 @@ def main():
     if images:
         print('Building and pushing docker images', images)
         update_docker_images(
-            images, new_version, args.skip_latest_tag, args.arch_specific_executor_tag, args.arch_specific_proxy_tag
+            images, new_version, args.skip_latest_tag, args.arch_specific_proxy_tag
         )
     print("Done -- proceed with the release guide!")
 

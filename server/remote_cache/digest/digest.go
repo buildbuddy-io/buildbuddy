@@ -761,7 +761,7 @@ func MissingDigestErrorf(d *repb.Digest, format string, args ...any) error {
 	pf := &errdetails.PreconditionFailure{}
 	pf.Violations = append(pf.Violations, &errdetails.PreconditionFailure_Violation{
 		Type:    "MISSING",
-		Subject: fmt.Sprintf("blobs/%s/%d", d.GetHash(), d.GetSizeBytes()),
+		Subject: missingSubject(d),
 	})
 	st := gstatus.Newf(gcodes.FailedPrecondition, format, args...)
 	if st, err := st.WithDetails(pf); err != nil {
@@ -769,6 +769,28 @@ func MissingDigestErrorf(d *repb.Digest, format string, args ...any) error {
 	} else {
 		return st.Err()
 	}
+}
+
+func IsMissingDigestError(err error, d *repb.Digest) bool {
+	st, ok := gstatus.FromError(err)
+	if !ok {
+		return false
+	}
+	subject := missingSubject(d)
+	for _, detail := range st.Details() {
+		if pf, ok := detail.(*errdetails.PreconditionFailure); ok {
+			for _, v := range pf.GetViolations() {
+				if v.GetType() == "MISSING" && v.GetSubject() == subject {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func missingSubject(d *repb.Digest) string {
+	return fmt.Sprintf("blobs/%s/%d", d.GetHash(), d.GetSizeBytes())
 }
 
 // String returns the digest formatted as "HASH/SIZE" or the string "<nil>"

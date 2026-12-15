@@ -264,6 +264,9 @@ const (
 	// once -- it would cause an error.
 	maxVMSPerHost = 1000
 
+	// The default path in the guest where the workspace is mounted.
+	defaultWorkspaceMountDir = "/workspace"
+
 	// The path in the guest where VFS is mounted.
 	guestVFSMountDir = "/vfs"
 
@@ -924,6 +927,7 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		ContainerImage:         args.Props.ContainerImage,
 		User:                   containerUser(args.Props),
 		ActionWorkingDirectory: args.WorkDir,
+		ExecrootPath:           args.Props.ExecrootPath,
 		CgroupParent:           args.CgroupParent,
 		CgroupSettings:         cgroupSettings,
 		BlockDevice:            args.BlockDevice,
@@ -1000,6 +1004,7 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 		ContainerImage:         props.ContainerImage,
 		User:                   containerUser(props),
 		ActionWorkingDirectory: args.WorkDir,
+		ExecrootPath:           props.ExecrootPath,
 		CgroupParent:           args.CgroupParent,
 		CgroupSettings:         cgroupSettings,
 		BlockDevice:            args.BlockDevice,
@@ -1052,6 +1057,7 @@ type FirecrackerContainer struct {
 	vmConfig         *fcpb.VMConfiguration
 	containerImage   string // the OCI container image. ex "alpine:latest"
 	actionWorkingDir string // the action directory with inputs / outputs
+	execrootPath     string // custom guest workspace mount path, or "" for /workspace
 	pulled           bool   // whether the container ext4 image has been pulled
 	user             string // user to execute all commands as
 
@@ -1194,6 +1200,22 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 	if opts.VMConfiguration.InitDockerd && !networkingEnabled(opts.VMConfiguration.NetworkMode) {
 		return nil, status.FailedPreconditionError("InitDockerd set to true but NetworkMode set to OFF. Networking must be enabled to pass dockerd configuration over MMDS.")
 	}
+	var execrootPath string
+	if opts.ExecrootPath != "" {
+		if !filepath.IsAbs(opts.ExecrootPath) {
+			return nil, status.InvalidArgumentErrorf("execroot-path platform property must be an absolute path, got %q", opts.ExecrootPath)
+		}
+		execrootPath = filepath.Clean(opts.ExecrootPath)
+		if execrootPath == "/" {
+			return nil, status.InvalidArgumentError("execroot-path platform property cannot be \"/\"")
+		}
+		if opts.VMConfiguration.GetEnableVfs() {
+			return nil, status.InvalidArgumentError("execroot-path platform property is not supported when enable-vfs is true")
+		}
+		if execrootPath == defaultWorkspaceMountDir {
+			execrootPath = ""
+		}
+	}
 
 	vmLog, err := NewVMLog(vmLogTailBufSize)
 	if err != nil {
@@ -1232,6 +1254,7 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 		containerImage:         opts.ContainerImage,
 		user:                   opts.User,
 		actionWorkingDir:       opts.ActionWorkingDirectory,
+		execrootPath:           execrootPath,
 		cgroupParent:           opts.CgroupParent,
 		externalNetworkPool:    opts.ExternalNetworkPool,
 		localNetworkPool:       opts.LocalNetworkPool,
@@ -1281,6 +1304,12 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 		c.snapshotKeySet = &fcpb.SnapshotKeySet{BranchKey: key, WriteKey: key}
 		c.supportsRemoteSnapshots = false
 		return c, nil
+	}
+
+	if c.execrootPath != "" {
+		// Key custom execroot-path snapshots separately so we don't resume
+		// pre-existing snapshots whose vmexec ignores MountWorkspaceRequest.mount_path.
+		c.vmConfig.GuestApiVersion = c.executorConfig.GuestAPIVersion + "-execroot"
 	}
 
 	if opts.OverrideSnapshotKey == nil {
@@ -4039,10 +4068,17 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 			}
 		}
 		if c.lazyInputOpener != nil {
+			result.VfsStats = &repb.VfsStats{}
+			c.lazyInputOpener.UpdateIOStats(result.VfsStats)
 			if err := c.lazyInputOpener.TaskError(); err != nil {
 				result.Error = err
 				result.ExitCode = commandutil.NoExitCode
 			}
+
+			// Report which inputs the guest read. The host reads ahead in the
+			// image when the guest reads a file sequentially, so this can also
+			// include files right after that one in the image.
+			result.AccessedPaths = c.lazyInputOpener.AccessedPaths()
 		}
 
 		// Attach VM metadata to the result
@@ -4091,10 +4127,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		}
 	}
 
-	guestWorkspaceMountDir := "/workspace/"
-	if c.vfsLayout != nil {
-		guestWorkspaceMountDir = guestVFSMountDir
-	}
+	guestWorkspaceMountDir := c.workspaceMountDir()
 
 	defer func() {
 		// Once the execution is complete, look for certain interesting errors
@@ -5072,11 +5105,30 @@ func (c *FirecrackerContainer) unpause(ctx context.Context) error {
 	return c.LoadSnapshot(ctx)
 }
 
+func (c *FirecrackerContainer) workspaceMountDir() string {
+	if c.vfsLayout != nil {
+		return guestVFSMountDir
+	}
+	if c.execrootPath != "" {
+		return c.execrootPath
+	}
+	return defaultWorkspaceMountDir
+}
+
 func (c *FirecrackerContainer) mountWorkspace(ctx context.Context, client vmxpb.ExecClient, sizeBytes int64) error {
 	ctx, cancel := context.WithTimeout(ctx, mountTimeout)
 	defer cancel()
-	_, err := client.MountWorkspace(ctx, &vmxpb.MountWorkspaceRequest{SizeBytes: sizeBytes})
-	return err
+	rsp, err := client.MountWorkspace(ctx, &vmxpb.MountWorkspaceRequest{
+		SizeBytes: sizeBytes,
+		MountPath: c.execrootPath,
+	})
+	if err != nil {
+		return err
+	}
+	if c.execrootPath != "" && rsp.GetMountPath() != c.execrootPath {
+		return status.FailedPreconditionErrorf("guest mounted workspace at %q, expected %q", rsp.GetMountPath(), c.execrootPath)
+	}
+	return nil
 }
 
 func (c *FirecrackerContainer) unmountWorkspace(ctx context.Context, client vmxpb.ExecClient) (*vmxpb.UnmountWorkspaceResponse, error) {

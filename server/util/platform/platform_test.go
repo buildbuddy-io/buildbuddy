@@ -90,8 +90,8 @@ func TestParse_InputPrefetchMode(t *testing.T) {
 		wantError     bool
 	}{
 		{
-			name:          "default",
-			expectedValue: InputPrefetchModeAll,
+			name:          "unset",
+			expectedValue: "",
 		},
 		{
 			name:      "prefetch",

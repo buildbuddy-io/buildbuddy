@@ -172,8 +172,6 @@ class CacheProxiesList extends React.Component<CacheProxiesListProps> {
                 <CacheProxyCardComponent
                   key={`${p.region}-${p.summary.proxyId}`}
                   proxy={p.summary}
-                  lastCheckInTime={p.proxy.lastCheckInTime}
-                  statistics={p.proxy.statistics}
                   href={
                     `${Path.cacheProxyPath}${encodeURIComponent(p.summary.proxyId)}` +
                     (p.region ? `?region=${encodeURIComponent(p.region)}` : "")
@@ -210,13 +208,12 @@ interface Props {
 
 type RegionalCacheProxy = {
   region: string;
-  proxy: cache_proxy.GetCacheProxiesResponse.ICacheProxy;
   summary: cache_proxy.CacheProxySummary;
 };
 
 type RegionalCacheProxyResponse = {
   name: string;
-  response: cache_proxy.GetCacheProxiesResponse;
+  response: cache_proxy.ListCacheProxiesResponse;
 };
 
 interface State {
@@ -282,7 +279,7 @@ export default class CacheProxiesComponent extends React.Component<Props, State>
       if (rpcService.regionalServices.size) {
         const results = await Promise.allSettled(
           Array.from(rpcService.regionalServices).map(([name, service]) =>
-            service.getCacheProxies(cache_proxy.GetCacheProxiesRequest.create({})).then((resp) => {
+            service.listCacheProxies(cache_proxy.ListCacheProxiesRequest.create({})).then((resp) => {
               return { name: name, response: resp };
             })
           )
@@ -294,7 +291,7 @@ export default class CacheProxiesComponent extends React.Component<Props, State>
         }
       } else {
         regions = [
-          await rpcService.service.getCacheProxies(cache_proxy.GetCacheProxiesRequest.create({})).then((resp) => {
+          await rpcService.service.listCacheProxies(cache_proxy.ListCacheProxiesRequest.create({})).then((resp) => {
             return { name: "", response: resp };
           }),
         ];
@@ -343,9 +340,7 @@ export default class CacheProxiesComponent extends React.Component<Props, State>
 
   render() {
     const allProxies: RegionalCacheProxy[] = this.state.regions.flatMap((r) =>
-      r.response.cacheProxy
-        .filter((proxy) => proxy.summary)
-        .map((proxy) => ({ region: r.name, proxy, summary: proxy.summary as cache_proxy.CacheProxySummary }))
+      r.response.summary.map((summary) => ({ region: r.name, summary }))
     );
     const terms = parseFilter(this.state.filter);
     const proxies = allProxies.filter((p) => matchesFilter(p.region, p.summary, terms));

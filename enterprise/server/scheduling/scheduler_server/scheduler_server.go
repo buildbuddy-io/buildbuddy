@@ -52,6 +52,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
+	espb "github.com/buildbuddy-io/buildbuddy/proto/execution_stats"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
 	tpb "github.com/buildbuddy-io/buildbuddy/proto/trace"
@@ -188,16 +189,24 @@ var (
 	})
 	// Claim field is set only if task exists & claim field is not present, or
 	// if the current lease holder is reconnecting.
-	// Return values:
+	// Returns {code, attemptCount}. The attempt count includes this claim and
+	// is only set when the claim was successful.
+	// Codes:
 	//  - 0 claim failed for unknown reason (shouldn't happen)
 	//  - 1 claim successful
 	//  - 10 task doesn't exist
 	//  - 11 task already claimed
 	//  - 12 task is unclaimed but is waiting for another executor to reconnect
 	redisAcquireClaim = redis.NewScript(`
+		local function attemptCount()
+			-- Redis hget returns false if the field is missing, and
+			-- tonumber(false) returns nil.
+			return tonumber(redis.call("hget", KEYS[1], "attemptCount")) or 0
+		end
+
 		-- Task not found
 		if redis.call("exists", KEYS[1]) == 0 then
-			return 10
+			return {10, 0}
 		end
 	
 		-- Task already claimed.
@@ -207,9 +216,9 @@ var (
 			-- a new attempt.
 			if ARGV[1] == "true" and ARGV[2] ~= "" and redis.call("hget", KEYS[1], "leaseId") == ARGV[2] then
 				redis.call("hset", KEYS[1], "leaseId", ARGV[4])
-				return 1
+				return {1, attemptCount()}
 			end
-			return 11
+			return {11, 0}
 		end
 
 		-- If the client supports reconnect, validate reconnectToken if
@@ -237,7 +246,7 @@ var (
 				end
 
 				if not validToken then
-					return 12
+					return {12, 0}
 				end
 				isNewAttempt = false
 
@@ -258,7 +267,7 @@ var (
 		end
 		redis.call("hset", KEYS[1], "leaseId", ARGV[4])
 
-		return redis.call("hset", KEYS[1], "claimed", "1")
+		return {redis.call("hset", KEYS[1], "claimed", "1"), attemptCount()}
 		`)
 	// Releases a claim if currently claimed, placing the lease into
 	// "reconnecting" state if the reconnect token arg is set.
@@ -1400,6 +1409,15 @@ type persistedTask struct {
 	jwt string
 }
 
+// failureAuxMetadata returns the metadata to record when the scheduler fails
+// the task, in place of what an executor would have reported.
+func (t *persistedTask) failureAuxMetadata() *espb.ExecutionAuxiliaryMetadata {
+	return &espb.ExecutionAuxiliaryMetadata{
+		AttemptNumber:      t.attemptCount,
+		SchedulingMetadata: t.metadata,
+	}
+}
+
 type schedulerClient struct {
 	// either localServer or rpcClient will be populated depending on whether the destination is local or remote.
 
@@ -2192,27 +2210,28 @@ func (s *SchedulerServer) unclaimTask(ctx context.Context, taskID, expectedLease
 	return nil
 }
 
-func (s *SchedulerServer) claimTask(ctx context.Context, taskID, reconnectToken string, clientSupportsReconnect bool) (string, error) {
+// claimTask claims the task and returns the new lease ID and the task's attempt
+// count, which includes this claim.
+func (s *SchedulerServer) claimTask(ctx context.Context, taskID, reconnectToken string, clientSupportsReconnect bool) (string, int64, error) {
 	leaseId, err := random.RandomString(20)
 	if err != nil {
-		return "", status.InternalErrorf("could not generate lease ID: %s", err)
+		return "", 0, status.InternalErrorf("could not generate lease ID: %s", err)
 	}
 	checkTaskReconnectToken := *leaseReconnectGracePeriod > 0 && clientSupportsReconnect
 	r, err := redisAcquireClaim.Run(
 		ctx, s.rdb,
 		[]string{s.redisKeyForTask(taskID)},
 		strconv.FormatBool(checkTaskReconnectToken), reconnectToken, time.Now().UnixNano(), leaseId,
-	).Result()
+	).Int64Slice()
 	if err != nil {
 		log.CtxErrorf(ctx, "claimTask error: redis script failed: %s", err)
-		return "", err
+		return "", 0, err
 	}
-
-	c, ok := r.(int64)
-	if !ok {
-		log.CtxErrorf(ctx, "unexpected result from claim attempt: %v (type %T)", r, r)
-		return "", status.FailedPreconditionErrorf("unexpected result from claim attempt: %v", r)
+	if len(r) != 2 {
+		log.CtxErrorf(ctx, "unexpected result from claim attempt: %v", r)
+		return "", 0, status.FailedPreconditionErrorf("unexpected result from claim attempt: %v", r)
 	}
+	c, attemptCount := r[0], r[1]
 
 	switch c {
 	case 1:
@@ -2220,19 +2239,19 @@ func (s *SchedulerServer) claimTask(ctx context.Context, taskID, reconnectToken 
 		break
 	case 10:
 		log.CtxInfof(ctx, "claimTask %q error: task does not exist", taskID)
-		return "", status.NotFoundError("task does not exist")
+		return "", 0, status.NotFoundError("task does not exist")
 	case 11:
 		// Don't log this; it's extremely common.
-		return "", status.NotFoundError("task already claimed")
+		return "", 0, status.NotFoundError("task already claimed")
 	case 12:
 		// Don't log this either; it is common during rollouts.
-		return "", status.NotFoundError("task is waiting for another executor to reconnect")
+		return "", 0, status.NotFoundError("task is waiting for another executor to reconnect")
 	default:
 		log.CtxErrorf(ctx, "claimTask %q error: unknown error code: %d", taskID, c)
-		return "", status.UnknownErrorf("unknown error %d", c)
+		return "", 0, status.UnknownErrorf("unknown error %d", c)
 	}
 
-	return leaseId, nil
+	return leaseId, attemptCount, nil
 }
 
 func (s *SchedulerServer) readTasks(ctx context.Context, taskIDs []string) ([]*persistedTask, error) {
@@ -2590,7 +2609,8 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 			if err := s.checkTaskAccess(ctx, task, executorID); err != nil {
 				return err
 			}
-			leaseID, err = s.claimTask(ctx, taskID, req.GetReconnectToken(), req.GetSupportsReconnect())
+			var attemptNumber int64
+			leaseID, attemptNumber, err = s.claimTask(ctx, taskID, req.GetReconnectToken(), req.GetSupportsReconnect())
 			if err != nil {
 				log.CtxDebugf(ctx, "LeaseTask claim attempt (reconnect=%t) failed: %s", req.GetReconnectToken() != "", err)
 				return err
@@ -2619,7 +2639,7 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 			// task in the response), so an error here would needlessly fail the
 			// lease.
 			if req.GetReconnectToken() == "" {
-				task.serializedTask, err = s.modifyTaskForLease(ctx, req.GetExecutorHostname(), req.GetSupportsExperimentFlags(), key, task.serializedTask, task.metadata.GetTaskGroupId())
+				task.serializedTask, err = s.modifyTaskForLease(ctx, req.GetExecutorHostname(), req.GetSupportsExperimentFlags(), key, task.serializedTask, task.metadata.GetTaskGroupId(), attemptNumber)
 				if err != nil {
 					return status.WrapError(err, "modify task for lease")
 				}
@@ -2808,13 +2828,14 @@ func (s *SchedulerServer) checkTaskAccess(ctx context.Context, task *persistedTa
 // for things like experiments and token refreshes.
 // This is important for tasks that are queued for a long time or are retried
 // after some time, as values computed at initial enqueue can be stale.
-func (s *SchedulerServer) modifyTaskForLease(ctx context.Context, executorHostname string, supportsExperimentFlags bool, poolKey nodePoolKey, task []byte, taskGroupID string) ([]byte, error) {
+func (s *SchedulerServer) modifyTaskForLease(ctx context.Context, executorHostname string, supportsExperimentFlags bool, poolKey nodePoolKey, task []byte, taskGroupID string, attemptNumber int64) ([]byte, error) {
 	taskProto := &repb.ExecutionTask{}
 	if err := proto.Unmarshal(task, taskProto); err != nil {
 		// This should never happen. Alert and return a retryable error.
 		alert.CtxUnexpectedEvent(ctx, "task_proto_unmarshal_error", "Failed to unmarshal execution task: %s", err)
 		return nil, status.UnavailableErrorf("unmarshal ExecutionTask: %s", err)
 	}
+	taskProto.AttemptNumber = attemptNumber
 
 	taskProto = s.modifyTaskForExperiments(ctx, executorHostname, supportsExperimentFlags, poolKey, taskProto)
 
@@ -3232,8 +3253,51 @@ func (s *SchedulerServer) ScheduleTask(ctx context.Context, req *scpb.ScheduleTa
 	return &scpb.ScheduleTaskResponse{}, nil
 }
 
-func (s *SchedulerServer) CancelTask(ctx context.Context, taskID string) (bool, error) {
-	return s.deleteTask(ctx, taskID)
+func (s *SchedulerServer) CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error) {
+	// Read what to record for the task in the same round trip that deletes
+	// it.
+	key := s.redisKeyForTask(taskID)
+	pipe := s.rdb.TxPipeline()
+	fields := pipe.HMGet(ctx, key, redisTaskMetadataField, redisTaskAttempCountField)
+	deleted := pipe.Del(ctx, key)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return false, nil, err
+	}
+	if deleted.Val() != 1 {
+		return false, nil, nil
+	}
+	task, err := parseCancelledTask(taskID, fields.Val())
+	if err != nil {
+		// The task is deleted either way; there is just less to record.
+		log.CtxWarningf(ctx, "Could not read cancelled task %q: %s", taskID, err)
+		return true, nil, nil
+	}
+	return true, task.failureAuxMetadata(), nil
+}
+
+// parseCancelledTask parses the metadata and attempt count fields of a task
+// hash, which is all that CancelTask reads.
+func parseCancelledTask(taskID string, vals []any) (*persistedTask, error) {
+	if len(vals) != 2 {
+		return nil, status.InternalErrorf("unexpected number of values: %d", len(vals))
+	}
+	metadataString, ok := vals[0].(string)
+	if !ok {
+		return nil, status.InternalErrorf("unexpected type %T for metadata", vals[0])
+	}
+	metadata := &scpb.SchedulingMetadata{}
+	if err := proto.Unmarshal([]byte(metadataString), metadata); err != nil {
+		return nil, status.InternalErrorf("could not deserialize metadata proto: %s", err)
+	}
+	attemptCountStr, ok := vals[1].(string)
+	if !ok {
+		return nil, status.InternalErrorf("unexpected type %T for attempt count", vals[1])
+	}
+	attemptCount, err := strconv.ParseInt(attemptCountStr, 10, 64)
+	if err != nil {
+		return nil, status.InternalErrorf("could not parse attempt count %q: %s", attemptCountStr, err)
+	}
+	return &persistedTask{taskID: taskID, metadata: metadata, attemptCount: attemptCount}, nil
 }
 
 func (s *SchedulerServer) ExistsTask(ctx context.Context, taskID string) (bool, error) {
@@ -3498,7 +3562,7 @@ func (s *SchedulerServer) reEnqueueTaskReservation(ctx context.Context, taskID s
 		numReplicas: 1,
 	})
 	if status.IsUnavailableError(err) {
-		if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err); markErr != nil {
+		if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.failureAuxMetadata()); markErr != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, markErr)
 		}
 	}
@@ -3542,7 +3606,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 		if reason != "" {
 			msg += " Last failure: " + reason
 		}
-		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(msg)); err != nil {
+		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(msg), scheduledTask.failureAuxMetadata()); err != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, err)
 		}
 		return status.ResourceExhaustedError(msg)
@@ -3558,7 +3622,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 			return err
 		}
 		log.CtxInfof(ctx, "Task %q does not have retries enabled. Not re-enqueuing.", taskID)
-		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(reason)); err != nil {
+		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(reason), scheduledTask.failureAuxMetadata()); err != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, err)
 		}
 		return nil
@@ -3607,7 +3671,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 	if err := s.enqueueTaskReservations(ctx, enqueueRequest, task, opts); err != nil {
 		// Unavailable indicates that it's impossible to schedule the task (no executors in pool).
 		if status.IsUnavailableError(err) {
-			if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err); markErr != nil {
+			if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.failureAuxMetadata()); markErr != nil {
 				log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, markErr)
 			}
 		}

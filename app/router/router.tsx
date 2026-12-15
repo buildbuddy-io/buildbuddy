@@ -459,7 +459,7 @@ class Router {
   }
 
   canAccessCacheProxiesPage(user?: User) {
-    return Boolean(user?.canCall("getCacheProxies"));
+    return Boolean(user?.canCall("listCacheProxies"));
   }
 
   canAccessCacheProxyPage(user?: User) {

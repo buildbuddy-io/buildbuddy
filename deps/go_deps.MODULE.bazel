@@ -298,6 +298,7 @@ use_repo(
     "com_github_go_enry_go_enry_v2",
     "com_github_go_faker_faker_v4",
     "com_github_go_git_go_git_v5",
+    "com_github_go_jose_go_jose_v4",
     "com_github_go_redis_redis_extra_redisotel_v8",
     "com_github_go_redis_redis_v8",
     "com_github_go_sql_driver_mysql",

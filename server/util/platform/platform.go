@@ -486,9 +486,11 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 	isolationType := stringProp(m, WorkloadIsolationPropertyName, "")
 
 	vfsEnabled := boolProp(m, enableVFSPropertyName, false)
-	inputPrefetchMode := stringProp(m, InputPrefetchModePropertyName, InputPrefetchModeAll)
+	// Leave the mode unset so the executor can distinguish an explicit
+	// "all" from a task that should use the experiment's default.
+	inputPrefetchMode := stringProp(m, InputPrefetchModePropertyName, "")
 	switch inputPrefetchMode {
-	case InputPrefetchModeAll, InputPrefetchModeNone:
+	case "", InputPrefetchModeAll, InputPrefetchModeNone:
 	default:
 		return nil, status.InvalidArgumentErrorf("%s is not a valid value for the %q platform property", inputPrefetchMode, InputPrefetchModePropertyName)
 	}
