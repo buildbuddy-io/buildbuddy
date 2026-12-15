@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -12,7 +11,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/grpctrack"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
@@ -319,8 +317,8 @@ func TestBlockedSendCountsAsStalled(t *testing.T) {
 	require.Equal(t, 10*time.Minute, maxStalled(t, e.tr, sendBlockedMethod))
 }
 
-// End to end: a server RPC stuck in a client call is found on the page with
-// its phase, its log lines and the call it's waiting on.
+// A server RPC stuck in a client call is found with its phase, its log lines
+// and the call it's waiting on.
 func TestStuckRPCIsFoundWithItsLocation(t *testing.T) {
 	e := start(t, clockwork.NewFakeClock())
 	done := e.invokeAsync(t, parentMethod)
@@ -332,14 +330,8 @@ func TestStuckRPCIsFoundWithItsLocation(t *testing.T) {
 	require.Equal(t, e.addr, child.Peer)
 	// The handler's ctx is still the server RPC's after its client calls.
 	require.Equal(t, "test: after quick call", parent.Phase)
-
-	rec := httptest.NewRecorder()
-	page.Handler(e.tr).ServeHTTP(rec, httptest.NewRequest("GET", "/debug/rpcz?method="+parentMethod, nil))
-	require.Equal(t, 200, rec.Code)
-	body := rec.Body.String()
-	require.Contains(t, body, "test: after quick call")
-	require.Contains(t, body, "about to call")
-	require.Contains(t, body, blockMethod+"</a> -&gt; "+e.addr)
+	require.Len(t, parent.Logs, 1)
+	require.Equal(t, "about to call", parent.Logs[0].Msg)
 
 	e.release()
 	require.NoError(t, <-done)

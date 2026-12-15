@@ -125,7 +125,6 @@ func TestMethodPageLinksChildRPCs(t *testing.T) {
 	e := newEnv()
 	parentCtx, parent := e.begin(t, context.Background(), tracker.SideServer, "/a.B/Parent")
 	_, child := e.begin(t, parentCtx, tracker.SideClient, "/a.B/Child")
-	tracker.SetPhase(parentCtx, "calling child")
 
 	body := e.get(t, "/debug/rpcz?method=/a.B/Parent")
 	requireInOrder(t, body, row(parent), fmt.Sprintf(`href="?side=client&amp;method=%%2fa.B%%2fChild#rpc-%d"`, child), "</tr>")

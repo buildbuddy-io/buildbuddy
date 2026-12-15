@@ -22,7 +22,6 @@ go_test(
         "//proto:ping_service_go_proto",
         "//server/util/log",
         "//server/util/rpcutil",
-        "//server/util/rpcz/page",
         "//server/util/rpcz/tracker",
         "@com_github_jonboulle_clockwork//:clockwork",
         "@com_github_stretchr_testify//require",

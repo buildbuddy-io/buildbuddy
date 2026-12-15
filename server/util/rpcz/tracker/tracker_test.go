@@ -2,9 +2,10 @@ package tracker_test
 
 import (
 	"context"
-	"fmt"
+	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,7 +14,10 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+
+	zlog "github.com/rs/zerolog/log"
 )
 
 func TestMain(m *testing.M) {
@@ -253,25 +257,26 @@ func TestKeepsFirstAndLastMessages(t *testing.T) {
 	require.EqualValues(t, 23, in.TotalMessages)
 }
 
-func TestKeepsFirstAndLastPhaseChanges(t *testing.T) {
-	clock := clockwork.NewFakeClock()
-	tr := tracker.New(clock)
+func TestMirroredLogs(t *testing.T) {
+	prev := zlog.Logger
+	zlog.Logger = zerolog.New(io.Discard).Level(zerolog.InfoLevel)
+	t.Cleanup(func() { zlog.Logger = prev })
+	tr := tracker.New(clockwork.NewFakeClock())
 	ctx, _ := begin(tr, "/a.B/C")
-	t0 := clock.Now().Round(0)
-	var want []tracker.PhaseChange
-	for i := range 20 {
-		clock.Advance(time.Second)
-		phase := fmt.Sprintf("phase %d", i)
-		tracker.SetPhase(ctx, phase)
-		if i < 2 || i >= 4 {
-			want = append(want, tracker.PhaseChange{Time: t0.Add(time.Duration(i+1) * time.Second), Phase: phase})
-		}
-	}
 
-	in := onlyInfo(t, tr)
-	require.Equal(t, want, in.PhaseChanges)
-	require.EqualValues(t, 20, in.TotalPhaseChanges)
-	require.Equal(t, "phase 19", in.HandlerPhase)
+	// Below the logger's level, so never formatted or mirrored.
+	log.CtxDebugf(ctx, "filtered")
+	log.CtxInfof(ctx, "kept %d", 1)
+	long := strings.Repeat("x", 5000)
+	log.CtxInfo(ctx, long)
+	// No tracked RPC: nothing to mirror to.
+	log.CtxInfof(context.Background(), "no record")
+
+	logs := onlyInfo(t, tr).Logs
+	require.Len(t, logs, 2)
+	require.Equal(t, "kept 1", logs[0].Msg)
+	require.Less(t, len(logs[1].Msg), len(long))
+	require.True(t, strings.HasSuffix(logs[1].Msg, "..."))
 }
 
 // A stream's sender and receiver record messages concurrently with the page
@@ -361,4 +366,49 @@ func BenchmarkTrackUnary(b *testing.B) {
 			r.End()
 		}
 	})
+}
+
+func BenchmarkCtxInfof(b *testing.B) {
+	prev := zlog.Logger
+	b.Cleanup(func() { zlog.Logger = prev; tracker.MirrorLogs() })
+	withRecord, _ := tracker.New(nil).NewRecord(context.Background(), "/a.B/C", tracker.SideServer)
+	for _, tc := range []struct {
+		name  string
+		hook  bool
+		ctx   context.Context
+		level zerolog.Level
+	}{
+		{"NoHook", false, withRecord, zerolog.InfoLevel},
+		{"HookNoRecord", true, context.Background(), zerolog.InfoLevel},
+		{"HookWithRecord", true, withRecord, zerolog.InfoLevel},
+		{"FilteredNoHook", false, withRecord, zerolog.WarnLevel},
+		{"FilteredHookWithRecord", true, withRecord, zerolog.WarnLevel},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			zlog.Logger = zerolog.New(io.Discard).Level(tc.level)
+			log.SetCtxLogHook(nil)
+			if tc.hook {
+				tracker.MirrorLogs()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				log.CtxInfof(tc.ctx, "step %d", 1)
+			}
+		})
+	}
+}
+
+func BenchmarkSummaries(b *testing.B) {
+	// 4000 in-flight RPCs, 1% with logs.
+	tr := tracker.New(nil)
+	for i := range 4000 {
+		ctx, _ := begin(tr, "/a.B/C")
+		if i%100 == 0 {
+			log.CtxInfo(ctx, "line")
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		tr.Summaries()
+	}
 }
