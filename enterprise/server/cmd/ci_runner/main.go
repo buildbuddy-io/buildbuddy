@@ -88,9 +88,6 @@ const (
 	// disk space.
 	highDiskUsageThreshold = 0.9
 
-	// Match the executor's cutoff for recycling a Firecracker VM.
-	diskFullRetryThreshold = 0.99
-
 	// Name of the dir where artifacts can be written.
 	// The CI runner provisions subdirectories under this directory, one per
 	// bazel command, e.g. artifacts/command-0/, artifacts/command-1/, etc.
@@ -195,6 +192,7 @@ var (
 	besResultsURL = flag.String("bes_results_url", "", "URL prefix for BuildBuddy invocation URLs.")
 
 	remoteInstanceName = flag.String("remote_instance_name", "", "Remote instance name used to retrieve patches (for hosted bazel) or the remote instance name running the workflow action.")
+	diskFullPolicy     = flag.String("disk_full_policy", "", "How to handle workflow disk exhaustion (retry or fail).")
 	workflowID         = flag.String("workflow_id", "", "ID of the workflow associated with this CI run.")
 	actionName         = flag.String("action_name", "", "If set, run the specified action and *only* that action, ignoring trigger conditions.")
 	serializedAction   = flag.String("serialized_action", "", "If set, run this b64+yaml encoded action, ignoring trigger conditions.")
@@ -280,6 +278,7 @@ type workspace struct {
 	// specified in the action config, but the CI runner itself will stay in
 	// "repo-root".
 	rootDir string
+
 	// The executor's workspace before applying WORKDIR_OVERRIDE.
 	taskWorkspaceDir string
 
@@ -1245,7 +1244,7 @@ func (ar *actionRunner) Run(ctx context.Context, ws *workspace) error {
 			return err
 		}
 
-		runErr := runBashCommand(ctx, step.Run, nil, action.BazelWorkspaceDir, ar.reporter)
+		diskFull, runErr := runBashCommand(ctx, step.Run, nil, action.BazelWorkspaceDir, ar.reporter)
 		exitCode := getExitCode(runErr)
 
 		artifactsDir := artifactsPathForCommand(ws, i)
@@ -1277,16 +1276,7 @@ func (ar *actionRunner) Run(ctx context.Context, ws *workspace) error {
 		// retried. Note that we do this immediately after the command is
 		// completed so that the outer workflow invocation gets disconnected
 		// rather than finishing with an error.
-		retry := ar.isWorkflow && exitCode == bazelLocalEnvironmentalErrorExitCode
-		if ar.isWorkflow && runErr != nil && ctx.Err() == nil {
-			usage, err := diskUsage()
-			if err != nil {
-				ar.reporter.Printf("WARNING: failed to check disk usage: %s", err)
-			} else if ws.markSnapshotIfDiskFull(usage) {
-				retry = true
-			}
-		}
-		if retry {
+		if ar.isWorkflow && runErr != nil && ctx.Err() == nil && ws.shouldRetryStep(exitCode, diskFull) {
 			ar.reporter.Printf("Retryable error detected; killing ci_runner and retrying run...")
 			// Send logs and wait a little bit to give enough time for the
 			// server to receive them (best-effort). If the invocation is
@@ -1404,19 +1394,22 @@ func (ar *actionRunner) Run(ctx context.Context, ws *workspace) error {
 	return nil
 }
 
-// markSnapshotIfDiskFull reports whether we requested a clean retry.
-// Hosted VM workflows build on the scratch disk, but the executor reads
-// markers from the original task workspace, before WORKDIR_OVERRIDE.
-func (ws *workspace) markSnapshotIfDiskFull(usage *diskUsageStats) bool {
-	if usage.usageFraction < diskFullRetryThreshold {
+func (ws *workspace) shouldRetryStep(exitCode int, diskFull bool) bool {
+	if !diskFull || *diskFullPolicy == "" {
+		return exitCode == bazelLocalEnvironmentalErrorExitCode
+	}
+	// Report a disk failure on a clean VM even if Bazel returned
+	// LOCAL_ENVIRONMENTAL_ERROR. Another clean retry won't help.
+	if *diskFullPolicy != "retry" {
 		return false
 	}
+	// Hosted VM workflows build on the scratch disk, but the executor reads
+	// markers from the original task workspace, before WORKDIR_OVERRIDE.
 	marker := filepath.Join(ws.taskWorkspaceDir, platform.InvalidateSnapshotMarkerFile)
 	if err := os.WriteFile(marker, nil, 0644); err != nil {
 		ws.log.Printf("WARNING: failed to mark runner for snapshot invalidation: %s", err)
 		return false
 	}
-	ws.log.Printf("Disk usage is %.2f%%, requesting snapshot invalidation", usage.usageFraction*100)
 	return true
 }
 
@@ -2897,12 +2890,34 @@ func gitRemoteName(repoURL string) string {
 	return forkGitRemoteName
 }
 
-func runBashCommand(ctx context.Context, cmd string, env map[string]string, dir string, outputSink io.Writer) error {
+// Inspect only this step's output, excluding the echoed command line.
+type diskFullDetector struct {
+	matched bool
+	tail    []byte
+}
+
+func (d *diskFullDetector) Write(p []byte) (int, error) {
+	const message = "no space left on device"
+	if !d.matched {
+		// Keep enough of the previous write to catch a split diagnostic.
+		buf := append(d.tail, p...)
+		d.matched = bytes.Contains(bytes.ToLower(buf), []byte(message))
+		d.tail = append(buf[:0], buf[max(0, len(buf)-len(message)+1):]...)
+	}
+	return len(p), nil
+}
+
+func runBashCommand(ctx context.Context, cmd string, env map[string]string, dir string, outputSink io.Writer) (diskFull bool, err error) {
 	if err := printCommandLine(outputSink, cmd); err != nil {
-		return err
+		return false, err
 	}
 
-	return runCommand(ctx, "bash", []string{"-eo", "pipefail", "-c", cmd}, env, dir, outputSink)
+	var detector diskFullDetector
+	if *workflowID != "" && *diskFullPolicy != "" {
+		outputSink = io.MultiWriter(outputSink, &detector)
+	}
+	err = runCommand(ctx, "bash", []string{"-eo", "pipefail", "-c", cmd}, env, dir, outputSink)
+	return detector.matched, err
 }
 
 func runCommandWithOutput(ctx context.Context, executable string, args []string, env map[string]string, dir string, outputSink io.Writer) (string, *commandError) {

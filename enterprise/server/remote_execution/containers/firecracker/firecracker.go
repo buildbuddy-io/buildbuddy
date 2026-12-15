@@ -4096,6 +4096,16 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		c.emitCOWAndUFFDMetrics(stage)
 	}
 
+	if isWorkflowTask(c.task) && !c.genericSnapshot {
+		// Only a restored first attempt can benefit from a clean retry.
+		// Leave the task's original command intact for snapshot keying.
+		cmd = cmd.CloneVT()
+		policy := "fail"
+		if c.createFromSnapshot && c.task.GetAttemptNumber() == 1 && platform.Retryable(c.task) {
+			policy = "retry"
+		}
+		cmd.Arguments = append(cmd.Arguments, "--disk_full_policy="+policy)
+	}
 	stage = "exec"
 	result, vmHealthy := c.sendExecRequestToGuest(ctx, conn, cmd, filepath.Join(guestWorkspaceMountDir, cmd.GetWorkingDirectory()), stdio)
 	// Recycling is not supported for firecracker + fuse or generic snapshots yet.
@@ -5381,6 +5391,10 @@ func (c *FirecrackerContainer) defaultGuestKernelVersion() string {
 
 func (c *FirecrackerContainer) shouldUpgradeGuestKernel() bool {
 	return c.executorConfig.GuestKernelImagePath6_18 != "" && slices.Contains(c.task.Experiments, "upgrade-fc-guest-kernel")
+}
+
+func isWorkflowTask(task *repb.ExecutionTask) bool {
+	return platform.IsCIRunnerCommand(task.GetCommand()) && platform.FindEffectiveValue(task, platform.WorkflowIDPropertyName) != ""
 }
 
 func snapshotReadPolicy(task *repb.ExecutionTask) (string, error) {
