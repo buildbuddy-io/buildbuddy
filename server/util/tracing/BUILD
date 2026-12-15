@@ -44,6 +44,7 @@ go_test(
         "@com_github_stretchr_testify//require",
         "@io_opentelemetry_go_otel//:otel",
         "@io_opentelemetry_go_otel//propagation",
+        "@io_opentelemetry_go_otel_sdk//trace",
         "@io_opentelemetry_go_otel_trace//:trace",
     ],
 )

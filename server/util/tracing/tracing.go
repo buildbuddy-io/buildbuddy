@@ -170,6 +170,42 @@ func (p *identityGatedPropagator) Extract(ctx context.Context, carrier propagati
 	return ctx
 }
 
+// shortCircuitProvider skips the SDK's span start work for children of local
+// unsampled spans. The SDK's ParentBased sampler always drops those, so they
+// can never record.
+type shortCircuitProvider struct {
+	*sdktrace.TracerProvider
+}
+
+func (p *shortCircuitProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
+	return &shortCircuitTracer{Tracer: p.TracerProvider.Tracer(name, opts...)}
+}
+
+type shortCircuitTracer struct {
+	trace.Tracer
+}
+
+func (t *shortCircuitTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	parent := trace.SpanFromContext(ctx)
+	if !parent.IsRecording() {
+		// Children of a local unsampled parent are always dropped by the
+		// sampler, so we can skip Start(). If the parent is remote, we must
+		// still call Start(): our sampler makes its own decision for those
+		// (name overrides, force-trace header) and may sample even though the
+		// remote didn't.
+		sc := parent.SpanContext()
+		if sc.IsValid() && !sc.IsSampled() && !sc.IsRemote() && !startsNewRoot(opts) {
+			return ctx, parent
+		}
+	}
+	return t.Tracer.Start(ctx, name, opts...)
+}
+
+func startsNewRoot(opts []trace.SpanStartOption) bool {
+	cfg := trace.NewSpanStartConfig(opts...)
+	return cfg.NewRoot()
+}
+
 // noopExporter is a span exporter that does nothing, used for testing/benchmarking.
 type noopExporter struct{}
 
@@ -323,7 +359,7 @@ func setupTracingWithExporter(env environment.Env, traceExporter sdktrace.SpanEx
 		sdktrace.WithSpanProcessor(bsp),
 		sdktrace.WithSampler(sdktrace.ParentBased(sampler, sdktrace.WithRemoteParentNotSampled(sampler))),
 		sdktrace.WithResource(res))
-	otel.SetTracerProvider(tp)
+	otel.SetTracerProvider(&shortCircuitProvider{tp})
 	// Re-enable this if GCS tracing is fixed to not include blob names in span names
 	// Necessary imports: "go.opentelemetry.io/otel/bridge/opencensus"
 	//                    octrace "go.opencensus.io/trace"
