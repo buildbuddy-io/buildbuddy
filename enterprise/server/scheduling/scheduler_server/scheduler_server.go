@@ -52,6 +52,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
+	espb "github.com/buildbuddy-io/buildbuddy/proto/execution_stats"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
 	tpb "github.com/buildbuddy-io/buildbuddy/proto/trace"
@@ -1401,6 +1402,15 @@ type persistedTask struct {
 	reconnectPeriodEnd time.Time
 	// jwt is the task owner's JWT. Empty for anonymous tasks.
 	jwt string
+}
+
+// failureAuxMetadata returns the metadata to record when the scheduler fails
+// the task, in place of what an executor would have reported.
+func (t *persistedTask) failureAuxMetadata() *espb.ExecutionAuxiliaryMetadata {
+	return &espb.ExecutionAuxiliaryMetadata{
+		AttemptNumber:      t.attemptCount,
+		SchedulingMetadata: t.metadata,
+	}
 }
 
 type schedulerClient struct {
@@ -3504,7 +3514,7 @@ func (s *SchedulerServer) reEnqueueTaskReservation(ctx context.Context, taskID s
 		numReplicas: 1,
 	})
 	if status.IsUnavailableError(err) {
-		if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.attemptCount); markErr != nil {
+		if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.failureAuxMetadata()); markErr != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, markErr)
 		}
 	}
@@ -3548,7 +3558,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 		if reason != "" {
 			msg += " Last failure: " + reason
 		}
-		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(msg), scheduledTask.attemptCount); err != nil {
+		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(msg), scheduledTask.failureAuxMetadata()); err != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, err)
 		}
 		return status.ResourceExhaustedError(msg)
@@ -3564,7 +3574,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 			return err
 		}
 		log.CtxInfof(ctx, "Task %q does not have retries enabled. Not re-enqueuing.", taskID)
-		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(reason), scheduledTask.attemptCount); err != nil {
+		if err := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, status.InternalError(reason), scheduledTask.failureAuxMetadata()); err != nil {
 			log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, err)
 		}
 		return nil
@@ -3613,7 +3623,7 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 	if err := s.enqueueTaskReservations(ctx, enqueueRequest, task, opts); err != nil {
 		// Unavailable indicates that it's impossible to schedule the task (no executors in pool).
 		if status.IsUnavailableError(err) {
-			if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.attemptCount); markErr != nil {
+			if markErr := s.env.GetRemoteExecutionService().MarkExecutionFailed(ctx, taskID, err, scheduledTask.failureAuxMetadata()); markErr != nil {
 				log.CtxWarningf(ctx, "Could not mark execution failed for task %q: %s", taskID, markErr)
 			}
 		}

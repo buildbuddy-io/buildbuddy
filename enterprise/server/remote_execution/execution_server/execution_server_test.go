@@ -2620,7 +2620,7 @@ func TestMarkFailed(t *testing.T) {
 
 	require.Equal(t, int64(repb.ExecutionStage_EXECUTING), ex.Stage)
 
-	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), 0 /*=attemptCount*/)
+	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), nil /*=auxMeta*/)
 	require.NoError(t, err)
 
 	// Should exist in DB after marking failed
@@ -2634,52 +2634,70 @@ func TestMarkFailed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "It didn't work", executeResponse.GetStatus().GetMessage())
 
-	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), 0 /*=attemptCount*/)
+	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), nil /*=auxMeta*/)
 	require.NoError(t, err)
 
 	require.Equal(t, int64(repb.ExecutionStage_COMPLETED), ex.Stage)
 
-	err = s.MarkExecutionFailed(ctx, "uploads/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1", status.InternalError("It didn't work"), 0 /*=attemptCount*/)
+	err = s.MarkExecutionFailed(ctx, "uploads/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1", status.InternalError("It didn't work"), nil /*=auxMeta*/)
 	require.True(t, status.IsNotFoundError(err), "error should be NotFoundError, but was %s", err)
 }
 
 func TestMarkFailed_RecordsSchedulingMetadata(t *testing.T) {
-	flags.Set(t, "app.enable_write_executions_to_olap_db", true)
-	flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
-	env, _, _ := setupEnv(t)
-	ctx := context.Background()
-	s := env.GetRemoteExecutionService()
+	for _, selfHosted := range []bool{true, false} {
+		// When the scheduler fails an execution, it passes along what it
+		// knows about the task. Other callers pass nothing.
+		for _, failedByScheduler := range []bool{true, false} {
+			t.Run(fmt.Sprintf("selfHosted=%t/failedByScheduler=%t", selfHosted, failedByScheduler), func(t *testing.T) {
+				flags.Set(t, "app.enable_write_executions_to_olap_db", true)
+				flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
+				env, _, _ := setupEnv(t)
+				ctx := context.Background()
+				s := env.GetRemoteExecutionService()
 
-	const iid = "10243d8a-a329-4f46-abfb-bfbceed12baa"
-	ctx = withIncomingMetadata(t, ctx, &repb.RequestMetadata{ToolInvocationId: iid})
-	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
-	require.NoError(t, err)
+				const iid = "10243d8a-a329-4f46-abfb-bfbceed12baa"
+				ctx = withIncomingMetadata(t, ctx, &repb.RequestMetadata{ToolInvocationId: iid})
+				ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
+				require.NoError(t, err)
 
-	action := &repb.Action{
-		Platform: &repb.Platform{Properties: []*repb.Platform_Property{
-			{Name: "pool", Value: "test-pool"},
-			{Name: "use-self-hosted-executors", Value: "true"},
-		}},
+				action := &repb.Action{
+					Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+						{Name: "pool", Value: "test-pool"},
+						{Name: "use-self-hosted-executors", Value: fmt.Sprint(selfHosted)},
+					}},
+				}
+				arn := uploadAction(ctx, t, env, "" /*=instanceName*/, repb.DigestFunction_SHA256, action)
+
+				ctx, err = prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+				require.NoError(t, err)
+				taskID := arn.NewUploadString()
+				err = s.Dispatch(ctx, &repb.ExecuteRequest{ActionDigest: arn.GetDigest()}, action, taskID)
+				require.NoError(t, err)
+
+				var auxMeta *espb.ExecutionAuxiliaryMetadata
+				if failedByScheduler {
+					scheduleReqs := env.GetSchedulerService().(*schedulerServerMock).getScheduleReqs()
+					require.Len(t, scheduleReqs, 1)
+					auxMeta = &espb.ExecutionAuxiliaryMetadata{
+						AttemptNumber:      3,
+						SchedulingMetadata: scheduleReqs[0].GetMetadata(),
+					}
+				}
+
+				// Fail the execution without an executor ever having reported on it.
+				err = s.MarkExecutionFailed(ctx, taskID, status.InternalError("It didn't work"), auxMeta)
+				require.NoError(t, err)
+
+				executions, err := env.GetExecutionCollector().GetExecutions(ctx, iid, 0, -1)
+				require.NoError(t, err)
+				require.Len(t, executions, 1)
+				assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), executions[0].GetStage())
+				assert.Equal(t, selfHosted, executions[0].GetSelfHosted())
+				assert.Equal(t, "test-pool", executions[0].GetEffectivePool())
+				assert.Equal(t, auxMeta.GetAttemptNumber(), executions[0].GetAttemptCount())
+			})
+		}
 	}
-	arn := uploadAction(ctx, t, env, "" /*=instanceName*/, repb.DigestFunction_SHA256, action)
-
-	ctx, err = prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
-	require.NoError(t, err)
-	taskID := arn.NewUploadString()
-	err = s.Dispatch(ctx, &repb.ExecuteRequest{ActionDigest: arn.GetDigest()}, action, taskID)
-	require.NoError(t, err)
-
-	// Fail the execution without an executor ever having reported on it.
-	err = s.MarkExecutionFailed(ctx, taskID, status.InternalError("It didn't work"), 3 /*=attemptCount*/)
-	require.NoError(t, err)
-
-	executions, err := env.GetExecutionCollector().GetExecutions(ctx, iid, 0, -1)
-	require.NoError(t, err)
-	require.Len(t, executions, 1)
-	assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), executions[0].GetStage())
-	assert.True(t, executions[0].GetSelfHosted())
-	assert.Equal(t, "test-pool", executions[0].GetEffectivePool())
-	assert.Equal(t, int64(3), executions[0].GetAttemptCount())
 }
 
 func TestDispatchFailure_MarksExecutionFailed(t *testing.T) {

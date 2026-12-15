@@ -456,7 +456,16 @@ func (s *ExecutionServer) updateExecutionPostCompletion(ctx context.Context, exe
 	return s.executionCollector.UpdateInProgressExecution(ctx, execution)
 }
 
-func (s *ExecutionServer) updateExecution(ctx context.Context, executionID string, stage repb.ExecutionStage_Value, executeResponse *repb.ExecuteResponse, auxMeta *espb.ExecutionAuxiliaryMetadata, properties *platform.Properties, action *repb.Action, cmd *repb.Command) error {
+func (s *ExecutionServer) updateExecution(
+	ctx context.Context,
+	executionID string,
+	stage repb.ExecutionStage_Value,
+	executeResponse *repb.ExecuteResponse,
+	auxMeta *espb.ExecutionAuxiliaryMetadata,
+	properties *platform.Properties,
+	action *repb.Action,
+	cmd *repb.Command,
+) error {
 	ctx, cancel := background.ExtendContextForFinalization(ctx, updateExecutionTimeout)
 	defer cancel()
 	execution := &tables.Execution{
@@ -1336,7 +1345,7 @@ func (s *ExecutionServer) execute(req *repb.ExecuteRequest, stream streamLike) e
 
 		if err := s.Dispatch(ctx, req, action, executionID); err != nil {
 			log.CtxWarningf(ctx, "Error dispatching execution for %q: %s", downloadString, err)
-			if err := s.MarkExecutionFailed(ctx, executionID, err, 0 /*=attemptCount*/); err != nil {
+			if err := s.MarkExecutionFailed(ctx, executionID, err, nil /*=auxMeta*/); err != nil {
 				log.CtxWarningf(ctx, "Error marking execution failed: %s", err)
 			}
 			return err
@@ -1558,7 +1567,7 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 	}
 }
 
-func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string, reason error, attemptCount int64) error {
+func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string, reason error, auxMeta *espb.ExecutionAuxiliaryMetadata) error {
 	r, err := digest.ParseUploadResourceName(taskID)
 	if err != nil {
 		log.CtxWarningf(ctx, "Could not parse taskID: %s", err)
@@ -1577,7 +1586,7 @@ func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string
 		log.CtxWarningf(ctx, "MarkExecutionFailed: error publishing task %q on stream pubsub: %s", taskID, err)
 		return status.InternalErrorf("Error publishing task %q on stream pubsub: %s", taskID, err)
 	}
-	err = s.recordFailedExecution(ctx, taskID, rsp, attemptCount)
+	err = s.recordFailedExecution(ctx, taskID, rsp, auxMeta)
 	if err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: %s", err)
 		return err
@@ -1588,16 +1597,15 @@ func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string
 	return nil
 }
 
-func (s *ExecutionServer) recordFailedExecution(ctx context.Context, taskID string, executeRsp *repb.ExecuteResponse, attemptCount int64) error {
+func (s *ExecutionServer) recordFailedExecution(ctx context.Context, taskID string, executeRsp *repb.ExecuteResponse, auxMeta *espb.ExecutionAuxiliaryMetadata) error {
 	action, cmd, properties, err := s.metadataForClickhouse(ctx, taskID)
 	// Even if we can't get the additional metadata, update the data we have.
 	if err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: get additional metadata for %q for clickhouse: %s", taskID, err)
 	}
 	// No executor reported a result, so the only auxiliary metadata we have
-	// is the attempt count from the scheduler.
-	auxMetadata := &espb.ExecutionAuxiliaryMetadata{AttemptNumber: attemptCount}
-	if err := s.updateExecution(ctx, taskID, repb.ExecutionStage_COMPLETED, executeRsp, auxMetadata, properties, action, cmd); err != nil {
+	// is what the scheduler passed in, if anything.
+	if err := s.updateExecution(ctx, taskID, repb.ExecutionStage_COMPLETED, executeRsp, auxMeta, properties, action, cmd); err != nil {
 		return err
 	}
 	if _, err := s.flushExecutionToOLAP(ctx, taskID); err != nil {
@@ -2351,8 +2359,8 @@ func (s *ExecutionServer) Cancel(ctx context.Context, invocationID string) error
 			log.CtxWarningf(ctx, "Failed to cancel task %q: %s", id, err)
 		}
 		if err == nil && cancelled {
-			// CancelTask deleted the task without reporting attemptCount.
-			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"), 0 /*=attemptCount*/)
+			// CancelTask deleted the task without reporting its metadata.
+			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"), nil /*=auxMeta*/)
 			if err != nil {
 				log.CtxWarningf(ctx, "Could not mark execution %q as cancelled: %s", id, err)
 			}
