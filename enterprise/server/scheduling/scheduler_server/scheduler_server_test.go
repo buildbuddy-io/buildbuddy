@@ -3350,6 +3350,60 @@ func TestGetExecutionNodes_UpgradePrompt(t *testing.T) {
 	require.Equal(t, uppb.Prompt_LOW, rsp.GetUpgradePrompt().GetUrgency())
 }
 
+func TestGetExecutor(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	env, ctx := getEnv(t, &schedulerOpts{options: Options{Clock: clock, UpgradeDetector: testUpgradeDetector(semver.MustParse("v2.153.0"))}}, "user1")
+	enterprise_testauth.Configure(t, env)
+
+	for id, version := range map[string]string{"a": "v2.153.0", "b": "v2.140.0"} {
+		executor := newFakeExecutorWithId(ctx, t, id, env.GetSchedulerClient())
+		executor.node.Version = version
+		executor.Register()
+	}
+
+	u := enterprise_testauth.CreateRandomUser(t, env, "org1.invalid")
+	auther := env.GetAuthenticator().(*testauth.TestAuthenticator)
+	authCtx, err := auther.WithAuthenticatedUser(ctx, u.UserID)
+	require.NoError(t, err)
+	reqCtx := &ctxpb.RequestContext{GroupId: u.Groups[0].Group.GroupID}
+
+	rsp, err := env.GetSchedulerService().GetExecutor(authCtx, &scpb.GetExecutorRequest{
+		RequestContext: reqCtx,
+		Selector:       &scpb.ExecutorSelector{ExecutorId: "a"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "a", rsp.GetExecutor().GetNode().GetExecutorId())
+	require.Equal(t, "v2.153.0", rsp.GetExecutor().GetNode().GetVersion())
+	require.True(t, rsp.GetExecutor().GetIsDefault())
+	require.NotNil(t, rsp.GetExecutor().GetLastCheckInTime())
+	require.Nil(t, rsp.GetUpgradePrompt())
+
+	rsp, err = env.GetSchedulerService().GetExecutor(authCtx, &scpb.GetExecutorRequest{
+		RequestContext: reqCtx,
+		Selector:       &scpb.ExecutorSelector{ExecutorId: "b"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "b", rsp.GetExecutor().GetNode().GetExecutorId())
+	require.Equal(t, uppb.Prompt_LOW, rsp.GetUpgradePrompt().GetUrgency())
+	require.Contains(t, rsp.GetUpgradePrompt().GetMessage(), "This executor")
+
+	_, err = env.GetSchedulerService().GetExecutor(authCtx, &scpb.GetExecutorRequest{
+		RequestContext: reqCtx,
+		Selector:       &scpb.ExecutorSelector{ExecutorId: "c"},
+	})
+	require.True(t, status.IsNotFoundError(err), "expected NotFound, got %v", err)
+
+	_, err = env.GetSchedulerService().GetExecutor(authCtx, &scpb.GetExecutorRequest{
+		RequestContext: reqCtx,
+	})
+	require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
+
+	_, err = env.GetSchedulerService().GetExecutor(authCtx, &scpb.GetExecutorRequest{
+		Selector: &scpb.ExecutorSelector{ExecutorId: "a"},
+	})
+	require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
+}
+
 func TestGetExecutionNodes_UpgradePrompt_WithinAllowance(t *testing.T) {
 	clock := clockwork.NewFakeClock()
 	env, ctx := getEnv(t, &schedulerOpts{options: Options{Clock: clock, UpgradeDetector: testUpgradeDetector(semver.MustParse("v2.153.0"))}}, "user1")
