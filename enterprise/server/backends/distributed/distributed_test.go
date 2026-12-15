@@ -2628,17 +2628,100 @@ func TestLookasideLimits(t *testing.T) {
 		peer3: len(memoryCache3.ops),
 	}
 
+	lookasideLookups := func(status string) float64 {
+		return testmetrics.CounterValueForLabels(t, metrics.LookasideCacheLookupCount, prometheus.Labels{metrics.LookasideCacheLookupStatus: status})
+	}
+	hitsBefore := lookasideLookups(metrics.HitStatusLabel)
+	missesBefore := lookasideLookups(metrics.MissStatusLabel)
+	tooLargeBefore := lookasideLookups(metrics.TooLargeStatusLabel)
+
 	// Now read all of the digests again -- none should be served
 	// from the lookaside cache because they were all large files.
 	for _, rn := range allResources {
 		for _, distributedCache := range distributedCaches {
 			readAndCompareDigest(t, ctx, distributedCache, rn)
+			_, err := distributedCache.Get(ctx, rn)
+			require.NoError(t, err)
+			exists, err := distributedCache.Contains(ctx, rn)
+			require.NoError(t, err)
+			require.True(t, exists)
 		}
 	}
+	for _, distributedCache := range distributedCaches {
+		got, err := distributedCache.GetMulti(ctx, allResources)
+		require.NoError(t, err)
+		require.Len(t, got, len(allResources))
+		missing, err := distributedCache.FindMissing(ctx, allResources)
+		require.NoError(t, err)
+		require.Empty(t, missing)
+	}
+	assert.Equal(t, hitsBefore, lookasideLookups(metrics.HitStatusLabel))
+	assert.Equal(t, missesBefore, lookasideLookups(metrics.MissStatusLabel))
+	// Reader, Get, Contains, GetMulti and FindMissing each look up every
+	// resource once per cache.
+	assert.Equal(t, tooLargeBefore+float64(5*len(allResources)*len(distributedCaches)), lookasideLookups(metrics.TooLargeStatusLabel))
 
 	assert.NotEqual(t, opCountBefore[peer1], len(memoryCache1.ops))
 	assert.NotEqual(t, opCountBefore[peer2], len(memoryCache2.ops))
 	assert.NotEqual(t, opCountBefore[peer3], len(memoryCache3.ops))
+}
+
+func startSingleNodeLookasideDCache(t *testing.T) (context.Context, *Cache, *tracedCache) {
+	env, _, ctx := getEnvAuthAndCtx(t)
+	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	config := Options{
+		ReplicationFactor:       1,
+		Nodes:                   []string{peer},
+		DisableLocalLookup:      true,
+		LookasideCacheSizeBytes: 100_000,
+		ListenAddr:              peer,
+	}
+	memoryCache := traceCache(newMemoryCache(t, 1_000_000))
+	dc := startNewDCache(t, env, config, memoryCache)
+	waitForReady(t, config.ListenAddr)
+	return ctx, dc, memoryCache
+}
+
+func TestLookasideMaxEntrySize(t *testing.T) {
+	flags.Set(t, "cache.distributed_cache.max_lookaside_entry_bytes", 1000)
+	ctx, dc, memoryCache := startSingleNodeLookasideDCache(t)
+
+	atLimitRN, atLimitBuf := testdigest.RandomCASResourceBuf(t, 1000)
+	overLimitRN, overLimitBuf := testdigest.RandomCASResourceBuf(t, 1001)
+	for _, rb := range []struct {
+		rn  *rspb.ResourceName
+		buf []byte
+	}{{atLimitRN, atLimitBuf}, {overLimitRN, overLimitBuf}} {
+		require.NoError(t, dc.Set(ctx, rb.rn, rb.buf))
+		// Populates the lookaside cache if the blob fits.
+		_, err := dc.Get(ctx, rb.rn)
+		require.NoError(t, err)
+	}
+
+	opsBefore := len(memoryCache.ops)
+	got, err := dc.Get(ctx, atLimitRN)
+	require.NoError(t, err)
+	require.Equal(t, atLimitBuf, got)
+	require.Equal(t, opsBefore, len(memoryCache.ops), "blob at the size limit should be served from the lookaside cache")
+
+	got, err = dc.Get(ctx, overLimitRN)
+	require.NoError(t, err)
+	require.Equal(t, overLimitBuf, got)
+	require.Greater(t, len(memoryCache.ops), opsBefore, "blob over the size limit should not be served from the lookaside cache")
+}
+
+func TestDeleteRemovesFromLookaside(t *testing.T) {
+	ctx, dc, _ := startSingleNodeLookasideDCache(t)
+
+	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+	require.NoError(t, dc.Set(ctx, rn, buf))
+	// Populates the lookaside cache.
+	_, err := dc.Get(ctx, rn)
+	require.NoError(t, err)
+
+	require.NoError(t, dc.Delete(ctx, rn))
+	_, err = dc.Get(ctx, rn)
+	require.True(t, status.IsNotFoundError(err), "Get after Delete should be NotFound, got %v", err)
 }
 
 func TestTreeCacheLookaside(t *testing.T) {

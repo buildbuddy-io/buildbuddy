@@ -321,7 +321,8 @@ const (
 	// local filecache) or `remote` (remote cache).
 	CacheLocationLabel = "location"
 
-	// The Lookaside cache status: hit/miss.
+	// The Lookaside cache status: hit, miss, or too_large (bigger than the
+	// max lookaside entry size, so never looked up).
 	LookasideCacheLookupStatus = "status"
 
 	// The reason an item was evicted from the lookaside cache.
@@ -510,6 +511,7 @@ const (
 const (
 	HitStatusLabel         = "hit"
 	MissStatusLabel        = "miss"
+	TooLargeStatusLabel    = "too_large"
 	PartialStatusLabel     = "partial"
 	UncacheableStatusLabel = "uncacheable"
 
