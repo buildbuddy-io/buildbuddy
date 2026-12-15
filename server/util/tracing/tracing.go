@@ -32,7 +32,6 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/embedded"
 	"google.golang.org/grpc/metadata"
 
 	tpb "github.com/buildbuddy-io/buildbuddy/proto/trace"
@@ -175,25 +174,15 @@ func (p *identityGatedPropagator) Extract(ctx context.Context, carrier propagati
 // unsampled spans. The SDK's ParentBased sampler always drops those, so they
 // can never record.
 type shortCircuitProvider struct {
-	embedded.TracerProvider
-	inner *sdktrace.TracerProvider
-}
-
-func (p *shortCircuitProvider) Shutdown(ctx context.Context) error {
-	return p.inner.Shutdown(ctx)
-}
-
-func (p *shortCircuitProvider) ForceFlush(ctx context.Context) error {
-	return p.inner.ForceFlush(ctx)
+	*sdktrace.TracerProvider
 }
 
 func (p *shortCircuitProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
-	return &shortCircuitTracer{inner: p.inner.Tracer(name, opts...)}
+	return &shortCircuitTracer{Tracer: p.TracerProvider.Tracer(name, opts...)}
 }
 
 type shortCircuitTracer struct {
-	embedded.Tracer
-	inner trace.Tracer
+	trace.Tracer
 }
 
 func (t *shortCircuitTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
@@ -209,13 +198,10 @@ func (t *shortCircuitTracer) Start(ctx context.Context, name string, opts ...tra
 			return ctx, parent
 		}
 	}
-	return t.inner.Start(ctx, name, opts...)
+	return t.Tracer.Start(ctx, name, opts...)
 }
 
 func startsNewRoot(opts []trace.SpanStartOption) bool {
-	if len(opts) == 0 {
-		return false
-	}
 	cfg := trace.NewSpanStartConfig(opts...)
 	return cfg.NewRoot()
 }
@@ -373,7 +359,7 @@ func setupTracingWithExporter(env environment.Env, traceExporter sdktrace.SpanEx
 		sdktrace.WithSpanProcessor(bsp),
 		sdktrace.WithSampler(sdktrace.ParentBased(sampler, sdktrace.WithRemoteParentNotSampled(sampler))),
 		sdktrace.WithResource(res))
-	otel.SetTracerProvider(&shortCircuitProvider{inner: tp})
+	otel.SetTracerProvider(&shortCircuitProvider{tp})
 	// Re-enable this if GCS tracing is fixed to not include blob names in span names
 	// Necessary imports: "go.opentelemetry.io/otel/bridge/opencensus"
 	//                    octrace "go.opencensus.io/trace"

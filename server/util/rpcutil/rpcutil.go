@@ -51,8 +51,10 @@ type messageTrace struct {
 
 func (h *tracingMessageHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
 	ctx = h.Handler.TagRPC(ctx, info)
-	if span := trace.SpanFromContext(ctx); span.IsRecording() && tracing.IsForcedTrace(ctx) {
-		ctx = context.WithValue(ctx, messageTraceKey{}, &messageTrace{span: span})
+	if tracing.IsForcedTrace(ctx) {
+		if span := trace.SpanFromContext(ctx); span.IsRecording() {
+			ctx = context.WithValue(ctx, messageTraceKey{}, &messageTrace{span: span})
+		}
 	}
 	return ctx
 }
