@@ -4,6 +4,7 @@ go_library(
     name = "mac_rack_thermal_lib",
     srcs = ["mac_rack_thermal.go"],
     importpath = "github.com/buildbuddy-io/buildbuddy/tools/metrics/grafana/generated/mac_rack_thermal",
+    visibility = ["//visibility:private"],
     deps = [
         "//tools/metrics/grafana/generated/dash",
         "@com_github_grafana_grafana_foundation_sdk_go//dashboard",
@@ -14,6 +15,7 @@ go_library(
 go_binary(
     name = "mac_rack_thermal",
     embed = [":mac_rack_thermal_lib"],
+    visibility = ["//visibility:public"],
 )
 
 genrule(
