@@ -1,11 +1,12 @@
 package task_router
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
 	"math/rand"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -115,87 +116,46 @@ func (n rankedExecutionNode) IsPreferred() bool {
 }
 
 // nodesAsRanked converts a slice of ExecutionNodes to a slice of
-// RankedExecutionNodes, preserving their order, and then removes any dupes.
+// RankedExecutionNodes, preserving their order.
 func nodesAsRanked(nodes []interfaces.ExecutionNode) []interfaces.RankedExecutionNode {
 	rankedNodes := make([]interfaces.RankedExecutionNode, len(nodes))
 	for i, node := range nodes {
 		rankedNodes[i] = rankedExecutionNode{node: node}
 	}
-	return dedupe(rankedNodes)
+	return rankedNodes
 }
 
-func dedupe(nodes []interfaces.RankedExecutionNode) []interfaces.RankedExecutionNode {
-	seen := make(map[string]struct{}, len(nodes))
-	deduped := make([]interfaces.RankedExecutionNode, 0, len(nodes)/2)
-	for _, node := range nodes {
-		if _, ok := seen[node.GetExecutionNode().GetExecutorId()]; ok {
-			continue
-		}
-		seen[node.GetExecutionNode().GetExecutorId()] = struct{}{}
-		deduped = append(deduped, node)
-	}
-	return deduped
-}
-
-// weightedResample resamples the slice `nodes` by weighting each node by its
-// assignable CPU. This means that larger nodes have an opportunity to appear
-// more often than smaller nodes, increasing their chance of being hit.
-//
-// To ensure fairness and diversity (mostly for tests with small number of
-// nodes):
-//   - the returned number of nodes is (maxSize / minSize) times greater than
-//     the original number of nodes
-//   - all original nodes will be returned at least once
-func weightedResample(nodes []interfaces.ExecutionNode) []interfaces.ExecutionNode {
+// weightedShuffle shuffles nodes in place so that nodes with more assignable
+// CPU tend to come earlier and receive a share of tasks in proportion to
+// their size.
+func weightedShuffle(nodes []interfaces.ExecutionNode) {
 	if len(nodes) <= 1 {
-		return nodes
+		return
 	}
-	largest := float64(0)
-	smallest := float64(1e6)
-
-	unsampledOriginalNodes := make(map[interfaces.ExecutionNode]struct{}, len(nodes))
-	cumulativeSum := make([]float64, len(nodes))
-	for i := range nodes {
-		cpu := float64(nodes[i].GetAssignableMilliCpu())
-		cumulativeSum[i] = cpu
-		if i > 0 {
-			cumulativeSum[i] += cumulativeSum[i-1]
-		}
-		if cpu > largest {
-			largest = cpu
-		}
-		if cpu < smallest {
-			smallest = cpu
-		}
-		unsampledOriginalNodes[nodes[i]] = struct{}{}
+	type keyedNode struct {
+		key  float64
+		node interfaces.ExecutionNode
 	}
-
-	samples := make([]interfaces.ExecutionNode, len(nodes)*int(largest/smallest))
-	for i := 0; i < len(samples); i++ {
-		val := rand.Float64() * cumulativeSum[len(cumulativeSum)-1]
-		n := sort.Search(len(cumulativeSum), func(i int) bool { return cumulativeSum[i] > val })
-		sampledNode := nodes[n]
-		samples[i] = sampledNode
-		delete(unsampledOriginalNodes, sampledNode)
+	keyed := make([]keyedNode, len(nodes))
+	for i, node := range nodes {
+		// A node that reports no CPU gets the smallest possible weight, so
+		// that it is still ranked (in practice, last).
+		weight := float64(max(node.GetAssignableMilliCpu(), 1))
+		keyed[i] = keyedNode{key: rand.ExpFloat64() / weight, node: node}
 	}
-
-	// Ensure that any of the original nodeset that was not sampled gets
-	// added. This ensures that all nodes are represented, so that node
-	// specific task routing ("route to this one node") still works.
-	for unsampledNode := range unsampledOriginalNodes {
-		samples = append(samples, unsampledNode)
+	// The smallest key sorts first, so nodes with more CPU tend toward the
+	// front.
+	slices.SortFunc(keyed, func(a, b keyedNode) int { return cmp.Compare(a.key, b.key) })
+	for i := range keyed {
+		nodes[i] = keyed[i].node
 	}
-	return samples
 }
 
 // RankNodes returns the input nodes ordered by their affinity to the given
 // routing properties.
 func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) []interfaces.RankedExecutionNode {
-	nodes = copyNodes(nodes)
-
-	// Resample nodes by CPU weight so that nodes with more resources
-	// are more likely to get more tasks.
-	nodes = weightedResample(nodes)
+	nodes = slices.Clone(nodes)
+	weightedShuffle(nodes)
 
 	params := getRoutingParams(ctx, tr.env, action, cmd, remoteInstanceName)
 	strategy := tr.selectRouter(ctx, params)
@@ -383,12 +343,6 @@ func (tr taskRouter) selectRouter(ctx context.Context, params routingParams) Rou
 		}
 	}
 	return nil
-}
-
-func copyNodes(nodes []interfaces.ExecutionNode) []interfaces.ExecutionNode {
-	out := make([]interfaces.ExecutionNode, len(nodes))
-	copy(out, nodes)
-	return out
 }
 
 // A Router encapsulates a strategy for performing task routing based on a set
