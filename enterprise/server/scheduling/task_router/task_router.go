@@ -118,9 +118,13 @@ func (n rankedExecutionNode) IsPreferred() bool {
 // nodesAsRanked converts a slice of ExecutionNodes to a slice of
 // RankedExecutionNodes, preserving their order.
 func nodesAsRanked(nodes []interfaces.ExecutionNode) []interfaces.RankedExecutionNode {
+	// The returned interface values point into one backing array, which
+	// takes a single allocation instead of one per node.
+	backing := make([]rankedExecutionNode, len(nodes))
 	rankedNodes := make([]interfaces.RankedExecutionNode, len(nodes))
 	for i, node := range nodes {
-		rankedNodes[i] = rankedExecutionNode{node: node}
+		backing[i].node = node
+		rankedNodes[i] = &backing[i]
 	}
 	return rankedNodes
 }
