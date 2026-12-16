@@ -693,10 +693,10 @@ func (s *logStream) Recv() (string, *elpb.GetEventLogChunkResponse, error) {
 		if err == nil {
 			return l, nil
 		}
-		if err == io.EOF || !status.IsUnavailableError(err) {
+		if !isRetryableLogStreamError(ctx, err) {
 			return nil, retry.NonRetryableError(err)
 		}
-		log.Debugf("Log stream interrupted, reconnecting: %s", err)
+		log.Warnf("Log stream interrupted, reconnecting: %s", err)
 		// Reconnect so the next attempt reads from the new stream. If
 		// reconnecting fails, stay on the broken stream: its next Recv
 		// returns the same error, consuming another retry attempt.
@@ -713,6 +713,27 @@ func (s *logStream) Recv() (string, *elpb.GetEventLogChunkResponse, error) {
 		s.chunkID = l.GetNextChunkId()
 	}
 	return chunkID, l, nil
+}
+
+// isRetryableLogStreamError reports whether the log stream should be
+// reconnected after err instead of failing the run. Reconnecting is safe:
+// the stream is read-only and resumes from the current chunk.
+func isRetryableLogStreamError(ctx context.Context, err error) bool {
+	if err == io.EOF || ctx.Err() != nil {
+		return false
+	}
+	return !(status.IsNotFoundError(err) ||
+		status.IsPermissionDeniedError(err) ||
+		status.IsUnauthenticatedError(err) ||
+		status.IsInvalidArgumentError(err) ||
+		status.IsFailedPreconditionError(err) ||
+		status.IsUnimplementedError(err) ||
+		status.IsAlreadyExistsError(err) ||
+		status.IsOutOfRangeError(err) ||
+		status.IsDataLossError(err) ||
+		// GetEventLog returns ResourceExhausted once a log hits its chunk
+		// limit, which retrying cannot fix.
+		status.IsResourceExhaustedError(err))
 }
 
 // streamLogs streams the logs with real-time progress updates. It uses ANSI

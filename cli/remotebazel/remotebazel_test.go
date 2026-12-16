@@ -607,6 +607,55 @@ func TestPrintLogs_ReturnsStreamError(t *testing.T) {
 	require.Equal(t, "Analyzing: 1\n", out)
 }
 
+func TestPrintLogs_ReconnectsAfterRetryableStreamError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{
+			// grpc-go's error when a proxy or load balancer resets the
+			// HTTP/2 stream with INTERNAL_ERROR.
+			name: "RST_STREAM INTERNAL_ERROR",
+			err:  status.InternalError("stream terminated by RST_STREAM with error code: INTERNAL_ERROR"),
+		},
+		{
+			name: "RST_STREAM CANCEL",
+			err:  status.CanceledError("stream terminated by RST_STREAM with error code: CANCEL"),
+		},
+		{
+			name: "no trailers",
+			err:  status.InternalError("server closed the stream without sending trailers"),
+		},
+		{
+			name: "unavailable",
+			err:  status.UnavailableError("connection reset by peer"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &scriptedBuildBuddyClient{
+				script: []scriptedRecv{
+					{rsp: &elpb.GetEventLogChunkResponse{
+						Buffer:      []byte("Analyzing: 1\n"),
+						NextChunkId: "0001",
+					}},
+					{err: tc.err},
+					{rsp: &elpb.GetEventLogChunkResponse{
+						Buffer: []byte("Done.\n"),
+					}},
+				},
+			}
+
+			out, err := runPrintLogsWithCapturedStdout(t, client)
+
+			require.NoError(t, err)
+			require.Equal(t, "Analyzing: 1\nDone.\n", out)
+			// The reconnect should resume from the chunk after the last one
+			// received.
+			require.Equal(t, []string{"", "0001"}, client.requestedChunkIDs)
+		})
+	}
+}
+
 func TestGitConfig_BranchAndSha(t *testing.T) {
 	// Setup the "remote" repo
 	remoteRepoPath, originalMasterHeadCommit := testgit.MakeTempRepo(t, map[string]string{"hello.txt": "exit 0"})
