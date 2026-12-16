@@ -2787,6 +2787,81 @@ func TestDispatchFailure_MarksExecutionFailed(t *testing.T) {
 	require.Contains(t, executeResponse.GetStatus().GetMessage(), "Secrets requested but secret service not available")
 }
 
+func TestExecute_MergeQueuedTask(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		monitored bool
+		lost      bool
+		recreated bool
+	}{
+		{name: "Unmonitored"},
+		{name: "Intact", monitored: true},
+		{name: "Missing", monitored: true, lost: true},
+		{name: "MissingMarker", monitored: true, lost: true, recreated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "remote_execution.enable_redis_availability_monitoring", tc.monitored)
+			flags.Set(t, "remote_execution.pubsub_monitored_stream_check_interval", 10*time.Millisecond)
+			env, conn, r := setupEnv(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
+			require.NoError(t, err)
+			arn := uploadAction(ctx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{})
+			client := repb.NewExecutionClient(conn)
+			req := &repb.ExecuteRequest{ActionDigest: arn.GetDigest()}
+			stream, err := client.Execute(ctx, req)
+			require.NoError(t, err)
+			queued, err := stream.Recv()
+			require.NoError(t, err)
+			require.Equal(t, repb.ExecutionStage_QUEUED, operation.ExtractStage(queued))
+
+			if tc.lost {
+				// Lose just the stream while the scheduler still has the task.
+				rdb := r.Client()
+				key := "monitoredPubSub/taskStatusStream/{" + queued.GetName() + "}"
+				deleted, err := rdb.Del(ctx, key).Result()
+				require.NoError(t, err)
+				require.Equal(t, int64(1), deleted)
+				op, err := stream.Recv()
+				require.NoError(t, err)
+				require.True(t, op.GetDone())
+				st := operation.ExtractExecuteResponse(op).GetStatus()
+				require.Equal(t, int32(codes.Unavailable), st.GetCode(), "status: %v", st)
+				require.Contains(t, st.GetMessage(), "disappeared")
+
+				wait, err := client.WaitExecution(ctx, &repb.WaitExecutionRequest{Name: queued.GetName()})
+				require.NoError(t, err)
+				op, err = wait.Recv()
+				require.NoError(t, err)
+				require.True(t, op.GetDone())
+				require.Equal(t, int32(codes.NotFound), operation.ExtractExecuteResponse(op).GetStatus().GetCode())
+
+				if tc.recreated {
+					// A late publish recreates the stream without its start marker.
+					require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{
+						Stream: key, Values: map[string]any{"data": "late update"},
+					}).Err())
+				}
+			}
+
+			retry, err := client.Execute(ctx, req)
+			require.NoError(t, err)
+			next, err := retry.Recv()
+			require.NoError(t, err)
+			require.Equal(t, repb.ExecutionStage_QUEUED, operation.ExtractStage(next))
+			scheduled := env.GetSchedulerService().(*schedulerServerMock).getScheduleReqs()
+			if tc.lost {
+				require.NotEqual(t, queued.GetName(), next.GetName())
+				require.Len(t, scheduled, 2)
+			} else {
+				require.Equal(t, queued.GetName(), next.GetName())
+				require.Len(t, scheduled, 1)
+			}
+		})
+	}
+}
+
 func TestExecute_LostTaskEndsWait(t *testing.T) {
 	env, conn, _ := setupEnv(t)
 	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))

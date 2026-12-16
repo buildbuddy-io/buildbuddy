@@ -1340,6 +1340,19 @@ func (s *ExecutionServer) execute(req *repb.ExecuteRequest, stream streamLike) e
 
 	// Check if there's already an identical action pending execution that this request can be merged into.
 	executionID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s.env.GetSchedulerService(), adInstanceDigest, action.DoNotCache)
+	if op != action_merger.New && s.enableRedisAvailabilityMonitoring {
+		// The scheduler can still have the task after Redis loses its status
+		// stream. Merging a retry into that task sends the client back to the
+		// same broken stream. We can check for the marker even while the task
+		// is queued because dispatch writes it before calling ScheduleTask.
+		if err := s.streamPubSub.CheckMonitoredChannel(ctx, s.pubSubChannelForExecutionID(executionID)); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.CtxWarningf(ctx, "Skipping merge into execution %q: %s", executionID, err)
+			executionID, op = adInstanceDigest.NewUploadString(), action_merger.New
+		}
+	}
 	if op == action_merger.New {
 		log.CtxDebugf(ctx, "Scheduling new execution %s for %q for invocation %q", executionID, downloadString, invocationID)
 
@@ -1505,9 +1518,6 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 	for {
 		var msg *pubsub.Message
 		ok := true
-		// Set waitErr when the subscription fails (for example because a Redis
-		// node went away) or the scheduler reports the task lost. Either way,
-		// send Bazel a NOT_FOUND error so that it retries the execution.
 		var waitErr error
 		select {
 		case msg, ok = <-streamPubSubChan:
@@ -1522,7 +1532,13 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 			}
 		}
 		if ok && msg != nil && msg.Err != nil {
-			waitErr = status.NotFoundErrorf("receive execution update: %s", msg.Err)
+			// A subscription failure can be temporary. Keep returning NOT_FOUND
+			// on WaitExecution so clients know to call Execute again.
+			if opts.isExecuteRequest {
+				waitErr = status.UnavailableErrorf("receive execution update: %s", status.Message(msg.Err))
+			} else {
+				waitErr = status.NotFoundErrorf("receive execution update: %s", status.Message(msg.Err))
+			}
 		}
 		if !ok {
 			if ctx.Err() != nil {
@@ -1557,7 +1573,9 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 		done, err := e.processOpUpdate(ctx, op)
 		if done {
 			log.CtxDebugf(ctx, "WaitExecution %q: progress loop exited: err: %v, done: %t", req.GetName(), err, done)
-			if operation.ExtractStage(op) == repb.ExecutionStage_COMPLETED {
+			// If only the subscription failed, the task may still be queued.
+			// Expiring its stream early could lose updates for other clients.
+			if waitErr == nil && operation.ExtractStage(op) == repb.ExecutionStage_COMPLETED {
 				if err := s.streamPubSub.Expire(ctx, subChan, completedPubSubChanExpiration); err != nil {
 					log.CtxWarningf(ctx, "could not expire channel for %q: %s", req.GetName(), err)
 				}
