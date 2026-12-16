@@ -1956,91 +1956,8 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 	rangeID := req.GetRangeId()
 	replicaID := req.GetReplicaId()
 
-	cleanupCopy := func(db pebble.IPebbleDB, wroteAtime bool) {
-		lower, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
-		if delErr := replica.DeleteRangeDataAndAtimeIndexEntries(db, lower, upper, pebble.Sync); delErr != nil {
-			s.log.Errorf("failed to clean up ingested data for c%dn%d: %s", rangeID, replicaID, delErr)
-		}
-		if wroteAtime && len(atimeKeys) > 0 && len(sstPaths) == 0 {
-			if delErr := deleteAtimeIndexKeys(db, atimeKeys); delErr != nil {
-				s.log.Errorf("failed to clean up split atime keys for c%dn%d: %s", rangeID, replicaID, delErr)
-			}
-		}
-	}
-
 	var startShardErr error
-	func() {
-		unlock := s.lockRangeOp(rangeID)
-		defer unlock()
-
-		wroteAtime := false
-		if len(sstPaths) > 0 || len(atimeKeys) > 0 {
-			if ctx.Err() != nil {
-				startShardErr = status.FromContextError(ctx)
-				return
-			}
-			alreadyStarted := s.nodeHost.HasNodeInfo(rangeID, replicaID)
-			if !alreadyStarted {
-				_, err := s.nodeHost.GetNodeUser(rangeID)
-				switch {
-				case err == nil:
-					alreadyStarted = true
-				case errors.Is(err, dragonboat.ErrShardNotFound):
-					// Not started yet; proceed with split copy ingest.
-				default:
-					// NodeHost may be closing (e.g. ErrClosed); never ingest or
-					// run cleanupCopy against a replica whose state we cannot
-					// verify.
-					startShardErr = status.WrapErrorf(err, "failed to check node user for c%dn%d before ingest", rangeID, replicaID)
-					return
-				}
-			}
-			if !alreadyStarted {
-				db, err := s.leaser.DB()
-				if err != nil {
-					startShardErr = status.WrapErrorf(err, "failed to lease DB for SST ingest of c%dn%d", rangeID, replicaID)
-					return
-				}
-				var ingestDur, atimeDur time.Duration
-				if len(sstPaths) > 0 {
-					ingestStart := time.Now()
-					if err := db.Ingest(ctx, sstPaths); err != nil {
-						db.Close()
-						startShardErr = status.WrapErrorf(err, "failed to ingest split SSTs for c%dn%d", rangeID, replicaID)
-						return
-					}
-					ingestDur = time.Since(ingestStart)
-					ingested = true
-				}
-				if len(atimeKeys) > 0 {
-					atimeStart := time.Now()
-					if err := writeAtimeIndexKeys(db, atimeKeys); err != nil {
-						cleanupCopy(db, true)
-						db.Close()
-						startShardErr = status.WrapErrorf(err, "failed to write split atime index entries for c%dn%d", rangeID, replicaID)
-						return
-					}
-					atimeDur = time.Since(atimeStart)
-					wroteAtime = true
-				}
-				db.Close()
-				s.log.Infof("Copied split data for c%dn%d: ingested %d SST(s) in %s, wrote %d atime index entries in %s", rangeID, replicaID, len(sstPaths), ingestDur, len(atimeKeys), atimeDur)
-			}
-		}
-
-		s.log.Infof("Starting new raft node c%dn%d", rangeID, replicaID)
-		rc := raftConfig.GetRaftConfig(rangeID, replicaID)
-		rc.IsNonVoting = req.GetIsNonVoting()
-		startShardErr = s.nodeHost.StartOnDiskReplica(req.GetInitialMember(), req.GetJoin(), s.ReplicaFactoryFn, rc)
-		if startShardErr != nil && (ingested || wroteAtime) {
-			// StartOnDiskReplica failed (e.g. ErrReplicaRemoved); clean up the
-			// copied keys before releasing the lock so no orphans remain.
-			if db, err := s.leaser.DB(); err == nil {
-				cleanupCopy(db, wroteAtime)
-				db.Close()
-			}
-		}
-	}()
+	ingested, startShardErr = s.startShardLocked(ctx, req, sstPaths, atimeKeys)
 	if startShardErr != nil {
 		if !errors.Is(startShardErr, dragonboat.ErrShardAlreadyExist) {
 			return nil, status.WrapErrorf(startShardErr, "failed to start node c%dn%d on dragonboat", rangeID, replicaID)
@@ -2066,6 +1983,104 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 
 	rsp := &rfpb.StartShardResponse{}
 	return rsp, startShardErr
+}
+
+func (s *Store) startShardLocked(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (ingested bool, err error) {
+	rangeID := req.GetRangeId()
+	replicaID := req.GetReplicaId()
+
+	unlock := s.lockRangeOp(rangeID)
+	defer unlock()
+
+	var wroteAtime bool
+	if len(sstPaths) > 0 || len(atimeKeys) > 0 {
+		ingested, wroteAtime, err = s.ingestSplitData(ctx, rangeID, replicaID, sstPaths, atimeKeys)
+		if err != nil {
+			return ingested, err
+		}
+	}
+
+	s.log.Infof("Starting new raft node c%dn%d", rangeID, replicaID)
+	rc := raftConfig.GetRaftConfig(rangeID, replicaID)
+	rc.IsNonVoting = req.GetIsNonVoting()
+	err = s.nodeHost.StartOnDiskReplica(req.GetInitialMember(), req.GetJoin(), s.ReplicaFactoryFn, rc)
+	if err != nil && (ingested || wroteAtime) {
+		// StartOnDiskReplica failed (e.g. ErrReplicaRemoved); clean up the
+		// copied keys before releasing the lock so no orphans remain.
+		if db, dbErr := s.leaser.DB(); dbErr == nil {
+			s.cleanupSplitCopy(db, rangeID, replicaID, sstPaths, atimeKeys, wroteAtime)
+			db.Close()
+		}
+	}
+	return ingested, err
+}
+
+func (s *Store) isReplicaStarted(rangeID, replicaID uint64) (bool, error) {
+	if s.nodeHost.HasNodeInfo(rangeID, replicaID) {
+		return true, nil
+	}
+	_, err := s.nodeHost.GetNodeUser(rangeID)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, dragonboat.ErrShardNotFound) {
+		return false, nil
+	}
+	// NodeHost may be closing (e.g. ErrClosed); never ingest or run cleanup
+	// against a replica whose state we cannot verify.
+	return false, err
+}
+
+func (s *Store) ingestSplitData(ctx context.Context, rangeID, replicaID uint64, sstPaths []string, atimeKeys [][]byte) (ingested, wroteAtime bool, err error) {
+	if ctx.Err() != nil {
+		return false, false, status.FromContextError(ctx)
+	}
+	started, err := s.isReplicaStarted(rangeID, replicaID)
+	if err != nil {
+		return false, false, status.WrapErrorf(err, "failed to check node user for c%dn%d before ingest", rangeID, replicaID)
+	}
+	if started {
+		return false, false, nil
+	}
+
+	db, err := s.leaser.DB()
+	if err != nil {
+		return false, false, status.WrapErrorf(err, "failed to lease DB for SST ingest of c%dn%d", rangeID, replicaID)
+	}
+	defer db.Close()
+
+	var ingestDur, atimeDur time.Duration
+	if len(sstPaths) > 0 {
+		ingestStart := time.Now()
+		if err := db.Ingest(ctx, sstPaths); err != nil {
+			return false, false, status.WrapErrorf(err, "failed to ingest split SSTs for c%dn%d", rangeID, replicaID)
+		}
+		ingestDur = time.Since(ingestStart)
+		ingested = true
+	}
+	if len(atimeKeys) > 0 {
+		atimeStart := time.Now()
+		if err := writeAtimeIndexKeys(db, atimeKeys); err != nil {
+			s.cleanupSplitCopy(db, rangeID, replicaID, sstPaths, atimeKeys, true)
+			return ingested, false, status.WrapErrorf(err, "failed to write split atime index entries for c%dn%d", rangeID, replicaID)
+		}
+		atimeDur = time.Since(atimeStart)
+		wroteAtime = true
+	}
+	s.log.Infof("Copied split data for c%dn%d: ingested %d SST(s) in %s, wrote %d atime index entries in %s", rangeID, replicaID, len(sstPaths), ingestDur, len(atimeKeys), atimeDur)
+	return ingested, wroteAtime, nil
+}
+
+func (s *Store) cleanupSplitCopy(db pebble.IPebbleDB, rangeID, replicaID uint64, sstPaths []string, atimeKeys [][]byte, wroteAtime bool) {
+	lower, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
+	if delErr := replica.DeleteRangeDataAndAtimeIndexEntries(db, lower, upper, pebble.Sync); delErr != nil {
+		s.log.Errorf("failed to clean up ingested data for c%dn%d: %s", rangeID, replicaID, delErr)
+	}
+	if wroteAtime && len(atimeKeys) > 0 && len(sstPaths) == 0 {
+		if delErr := deleteAtimeIndexKeys(db, atimeKeys); delErr != nil {
+			s.log.Errorf("failed to clean up split atime keys for c%dn%d: %s", rangeID, replicaID, delErr)
+		}
+	}
 }
 
 func (s *Store) syncRequestDeleteReplica(ctx context.Context, rangeID, replicaID uint64) error {
@@ -2154,10 +2169,14 @@ func (s *Store) syncRemoveData(ctx context.Context, rangeID, replicaID uint64) e
 // when the split rolled back). It jumps prefix-to-prefix via SeekGE(upper), so
 // normal restarts with no orphans do O(#replicas) seeks.
 func (s *Store) sweepOrphanedReplicas() error {
+	start := time.Now()
 	db, err := s.leaser.DB()
 	if err != nil {
 		return err
 	}
+	// Every replica's data keys are prefixed with "c<rangeID>n<replicaID>-"
+	// (keys.ReplicaDataPrefix), so ["c", "d") covers all replica data keys
+	// while skipping \x01-prefixed local and atime-index keys.
 	iter, err := db.NewIter(&pebble.IterOptions{
 		LowerBound: []byte("c"),
 		UpperBound: []byte("d"),
@@ -2166,6 +2185,7 @@ func (s *Store) sweepOrphanedReplicas() error {
 		db.Close()
 		return err
 	}
+	checked := 0
 	var orphans []usagetracker.LocalReplica
 	for valid := iter.First(); valid; {
 		rangeID, replicaID, _, ok := keys.ParseReplicaDataKey(iter.Key())
@@ -2173,6 +2193,7 @@ func (s *Store) sweepOrphanedReplicas() error {
 			valid = iter.Next()
 			continue
 		}
+		checked++
 		if !s.nodeHost.HasNodeInfo(rangeID, replicaID) {
 			orphans = append(orphans, usagetracker.LocalReplica{
 				RangeID:   rangeID,
@@ -2189,13 +2210,12 @@ func (s *Store) sweepOrphanedReplicas() error {
 		return iterErr
 	}
 	for _, orphan := range orphans {
-		start := time.Now()
 		s.log.Warningf("Cleaning up orphaned Pebble data for c%dn%d (no Dragonboat node info)", orphan.RangeID, orphan.ReplicaID)
 		if err := s.deleteReplicaPebbleData(orphan.RangeID, orphan.ReplicaID); err != nil {
 			return err
 		}
-		s.log.Infof("Cleaned up orphaned Pebble data for c%dn%d in %s", orphan.RangeID, orphan.ReplicaID, time.Since(start))
 	}
+	s.log.Infof("Startup orphan replica sweep checked %d replica prefix(es) and cleaned up %d orphan(s) in %s", checked, len(orphans), time.Since(start))
 	return nil
 }
 

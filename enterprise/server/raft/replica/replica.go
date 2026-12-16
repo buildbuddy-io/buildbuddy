@@ -1238,8 +1238,30 @@ func recordAtimeUsec(buf []byte) (int64, error) {
 }
 
 // atimeIndexCleanupCommitSizeBytes bounds the batches of
-// DeleteRangeDataAndAtimeIndexEntries. Var so tests can force several chunks.
+// DeleteRangeDataAndAtimeIndexEntries and deleteAtimeIndexEntriesFromSnapshot.
+// Var so tests can force several chunks.
 var atimeIndexCleanupCommitSizeBytes = 4 * 1024 * 1024
+
+// stageAtimeIndexDeleteForRecord stages a delete for the atime-index entry of
+// the record at storageKey ("c<rangeID>n<replicaID>-<logicalKey>"). Keys
+// outside a partition or with non-FileMetadata values are skipped.
+func stageAtimeIndexDeleteForRecord(wb pebble.Batch, storageKey, value []byte) error {
+	// Keys outside a partition (e.g. the meta range) have no index entry.
+	_, _, logicalKey, ok := keys.ParseReplicaDataKey(storageKey)
+	if !ok {
+		return nil
+	}
+	partID := keys.PartitionIDFromRangeStart(logicalKey)
+	if partID == "" {
+		return nil
+	}
+	atimeUsec, err := recordAtimeUsec(value)
+	if err != nil {
+		log.Warningf("skipping atime index cleanup for non-FileMetadata key %q: %s", storageKey, err)
+		return nil
+	}
+	return wb.Delete(keys.AtimeIndexKey(partID, atimeUsec, storageKey), nil /*ignored write options*/)
+}
 
 // DeleteRangeDataAndAtimeIndexEntries deletes the records in [start, end) and
 // their atime-index entries. Nothing may write to the span while it runs.
@@ -1266,21 +1288,7 @@ func DeleteRangeDataAndAtimeIndexEntries(db pebble.IPebbleDB, start, end []byte,
 	}
 
 	for iter.First(); iter.Valid(); iter.Next() {
-		// Keys outside a partition (e.g. the meta range) have no index entry.
-		_, _, logicalKey, ok := keys.ParseReplicaDataKey(iter.Key())
-		if !ok {
-			continue
-		}
-		partID := keys.PartitionIDFromRangeStart(logicalKey)
-		if partID == "" {
-			continue
-		}
-		atimeUsec, err := recordAtimeUsec(iter.Value())
-		if err != nil {
-			log.Warningf("skipping atime index cleanup for non-FileMetadata key %q: %s", iter.Key(), err)
-			continue
-		}
-		if err := wb.Delete(keys.AtimeIndexKey(partID, atimeUsec, iter.Key()), nil /*ignored write options*/); err != nil {
+		if err := stageAtimeIndexDeleteForRecord(wb, iter.Key(), iter.Value()); err != nil {
 			return err
 		}
 		if wb.Len() >= atimeIndexCleanupCommitSizeBytes {
@@ -2054,20 +2062,7 @@ func (sm *Replica) deleteAtimeIndexEntriesFromSnapshot(db pebble.IPebbleDB, snap
 				iter.Close()
 				return
 			}
-			_, _, logicalKey, ok := keys.ParseReplicaDataKey(iter.Key())
-			if !ok {
-				continue
-			}
-			partID := keys.PartitionIDFromRangeStart(logicalKey)
-			if partID == "" {
-				continue
-			}
-			atimeUsec, err := recordAtimeUsec(iter.Value())
-			if err != nil {
-				log.Warningf("skipping atime index cleanup for non-FileMetadata key %q: %s", iter.Key(), err)
-				continue
-			}
-			if err := wb.Delete(keys.AtimeIndexKey(partID, atimeUsec, iter.Key()), nil /*ignored write options*/); err != nil {
+			if err := stageAtimeIndexDeleteForRecord(wb, iter.Key(), iter.Value()); err != nil {
 				iter.Close()
 				sm.log.Warningf("[%s] failed to stage atime index delete during shrunk-range cleanup: %s", sm.replicaName, err)
 				return
