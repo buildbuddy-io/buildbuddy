@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -3975,7 +3976,9 @@ func TestDeleteShrunkRangeDataReplayAfterCrash(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, preShrinkIndex, lastApplied)
 
-	// Replay shrinking the right bound to recordKeys[2].
+	// Replay shrinking the right bound to recordKeys[2]. Data keys are deleted
+	// atomically with LocalRangeKey; atime index entries are cleaned up
+	// asynchronously.
 	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
 		Start:      keys.Key{constants.UnsplittableMaxByte},
 		End:        recordKeys[2],
@@ -3984,10 +3987,12 @@ func TestDeleteShrunkRangeDataReplayAfterCrash(t *testing.T) {
 	})
 	require.Equal(t, 2, countPresentKeys(t, repl, recordKeys[:2]))
 	require.Equal(t, 0, countPresentKeys(t, repl, recordKeys[2:]))
-	require.Equal(t, map[int64]string{
-		atime(0): string(recordKeys[0]),
-		atime(1): string(recordKeys[1]),
-	}, readAtimeIndex(t, repl))
+	require.Eventually(t, func() bool {
+		return maps.Equal(map[int64]string{
+			atime(0): string(recordKeys[0]),
+			atime(1): string(recordKeys[1]),
+		}, readAtimeIndex(t, repl))
+	}, 5*time.Second, 10*time.Millisecond)
 
 	// Also verify shrinking the left bound drops keys below the new start.
 	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
@@ -3998,7 +4003,40 @@ func TestDeleteShrunkRangeDataReplayAfterCrash(t *testing.T) {
 	})
 	require.Equal(t, 0, countPresentKeys(t, repl, [][]byte{recordKeys[0]}))
 	require.Equal(t, 1, countPresentKeys(t, repl, [][]byte{recordKeys[1]}))
-	require.Equal(t, map[int64]string{
-		atime(1): string(recordKeys[1]),
-	}, readAtimeIndex(t, repl))
+	require.Eventually(t, func() bool {
+		return maps.Equal(map[int64]string{
+			atime(1): string(recordKeys[1]),
+		}, readAtimeIndex(t, repl))
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestUsageDropsImmediatelyAfterShrinkWithoutCompaction(t *testing.T) {
+	repl, em := openTestReplica(t)
+	const n = 200
+	records, recordKeys := testRecords(t, n)
+	for i := range records {
+		applyRequests(t, em, repl, setRequest(records[i], recordKeys[i], int64(1_000_000+i)))
+	}
+	// Flush to SST so EstimateDiskUsage reads SST metadata rather than only
+	// memtable bytes, and do not compact after shrinking.
+	require.NoError(t, repl.DB().Flush())
+
+	before, err := repl.Usage()
+	require.NoError(t, err)
+	require.Greater(t, before.GetEstimatedDiskBytesUsed(), int64(0))
+
+	// Shrink the range to its first half, matching a split commit.
+	writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+		Start:      keys.Key{constants.UnsplittableMaxByte},
+		End:        recordKeys[n/2],
+		RangeId:    1,
+		Generation: 2,
+	})
+
+	after, err := repl.Usage()
+	require.NoError(t, err)
+	require.Greater(t, after.GetEstimatedDiskBytesUsed(), int64(0))
+	require.Less(t, after.GetEstimatedDiskBytesUsed(), before.GetEstimatedDiskBytesUsed()*3/4,
+		"expected Usage() to drop immediately after shrink without compaction (before=%d, after=%d)",
+		before.GetEstimatedDiskBytesUsed(), after.GetEstimatedDiskBytesUsed())
 }

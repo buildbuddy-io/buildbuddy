@@ -5825,3 +5825,68 @@ func TestSplitShrinkReplayAfterCrash(t *testing.T) {
 	c.waitForCatchUp(t, n, sp.right.GetRangeId())
 	c.checkInvariants(t)
 }
+
+// TestStartupSweepsOrphanedReplicaData verifies that restarting a store cleans
+// up orphaned replica-prefixed data, atime index entries, and local state left
+// behind when no Dragonboat node info exists for that replica (e.g. crash
+// between syncRemoveData and deleteReplicaPebbleData, or between split ingest
+// and StartOnDiskReplica when the split rolled back), without touching live
+// replicas.
+func TestStartupSweepsOrphanedReplicaData(t *testing.T) {
+	c := newSplitCluster(t)
+	liveKeys := c.newKeys(t, true, 2)
+	c.mustWriteAll(t, liveKeys, "live")
+
+	n := c.follower(t, leftRangeID)
+	c.waitForCatchUp(t, n, leftRangeID)
+
+	const (
+		orphanRangeID   = uint64(999)
+		orphanReplicaID = uint64(7)
+		orphanAtime     = int64(123456)
+	)
+	orphanLogicalKey := c.newKeys(t, false, 1)[0]
+	orphanDataKey := keys.ReplicaDataKey(orphanRangeID, orphanReplicaID, orphanLogicalKey)
+	orphanPartID := keys.PartitionIDFromRangeStart(orphanLogicalKey)
+	orphanAtimeKey := keys.AtimeIndexKey(orphanPartID, orphanAtime, orphanDataKey)
+	orphanLocalKey := append(replica.LocalKeyPrefix(orphanRangeID, orphanReplicaID), constants.LocalRangeKey...)
+
+	md := &sgpb.FileMetadata{
+		StorageMetadata: &sgpb.StorageMetadata{
+			InlineMetadata: &sgpb.StorageMetadata_InlineMetadata{Data: []byte("orphan")},
+		},
+		LastAccessUsec: orphanAtime,
+	}
+	mdBuf, err := proto.Marshal(md)
+	require.NoError(t, err)
+
+	db, err := n.LeaserForTest().DB()
+	require.NoError(t, err)
+	require.NoError(t, db.Set(orphanDataKey, mdBuf, pebble.Sync))
+	require.NoError(t, db.Set(orphanAtimeKey, nil, pebble.Sync))
+	require.NoError(t, db.Set(orphanLocalKey, []byte("orphan-local"), pebble.Sync))
+	db.Close()
+
+	// Restarting N must sweep the orphaned replica's data, atime entry, and
+	// local state while keeping live replicas intact.
+	c.stopStore(t, n)
+	c.restartStore(t, n)
+	c.waitForCatchUp(t, n, leftRangeID)
+
+	hasKey := func(k []byte) bool {
+		db, err := n.LeaserForTest().DB()
+		require.NoError(t, err)
+		defer db.Close()
+		_, closer, err := db.Get(k)
+		if err == pebble.ErrNotFound {
+			return false
+		}
+		require.NoError(t, err)
+		closer.Close()
+		return true
+	}
+	require.False(t, hasKey(orphanDataKey), "orphaned data key survived restart")
+	require.False(t, hasKey(orphanAtimeKey), "orphaned atime key survived restart")
+	require.False(t, hasKey(orphanLocalKey), "orphaned local key survived restart")
+	c.checkInvariants(t)
+}

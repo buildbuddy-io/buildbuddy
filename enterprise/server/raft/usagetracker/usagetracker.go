@@ -71,7 +71,7 @@ const (
 
 	// atimeIndexVersion is stored in a partition's marker once its atime index
 	// is built. Bump it to make every node build the index again.
-	atimeIndexVersion = byte(2)
+	atimeIndexVersion = byte(1)
 
 	// A pass over a partition's records uses a new snapshot this often. An
 	// open snapshot keeps old data from being compacted away.
@@ -115,6 +115,23 @@ type LocalReplica struct {
 	ReplicaID uint64
 }
 
+// LocalReplicaStatus describes whether this store currently hosts an open
+// replica whose descriptor owns a logical key.
+type LocalReplicaStatus int
+
+const (
+	// LocalReplicaPresent indicates the replica is open and its descriptor
+	// contains the logical key.
+	LocalReplicaPresent LocalReplicaStatus = iota
+	// LocalReplicaNotOpen indicates the replica is not open on this store or
+	// has no committed range descriptor yet (for example, transiently during a
+	// split before commit, or for an unopened orphan).
+	LocalReplicaNotOpen
+	// LocalReplicaKeyOutOfRange indicates the replica is open with a range
+	// descriptor, but the logical key lies outside [start, end).
+	LocalReplicaKeyOutOfRange
+)
+
 type nodePartitionUsage struct {
 	sizeBytes  int64
 	lastUpdate time.Time
@@ -139,12 +156,14 @@ type metricSet struct {
 
 	evictionGCSChanSize prometheus.Gauge
 
-	atimeIndexBuilt               prometheus.Gauge
-	atimeIndexRepairs             prometheus.Counter
-	atimeIndexSizeBytes           prometheus.Gauge
-	atimeIndexSeekUsec            prometheus.Observer
-	atimeIndexOrphansDeleted      prometheus.Counter
-	atimeIndexEntriesWithoutRange prometheus.Counter
+	atimeIndexBuilt                  prometheus.Gauge
+	atimeIndexRepairs                prometheus.Counter
+	atimeIndexSizeBytes              prometheus.Gauge
+	atimeIndexSeekUsec               prometheus.Observer
+	atimeIndexOrphansDeleted         prometheus.Counter
+	atimeIndexEntriesReplicaNotOpen  prometheus.Counter
+	atimeIndexEntriesKeyOutsideRange prometheus.Counter
+	atimeIndexEntriesInvalidKey      prometheus.Counter
 }
 
 type partitionUsage struct {
@@ -157,8 +176,8 @@ type partitionUsage struct {
 	// localReplicas returns the open local replicas belonging to a partition.
 	localReplicas func(partitionID string) []LocalReplica
 	// hasLocalReplica reports whether this node hosts open replica (rangeID,
-	// replicaID) and its current descriptor contains logicalKey.
-	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) bool
+	// replicaID) and whether its current descriptor contains logicalKey.
+	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) LocalReplicaStatus
 	// replicasReady, if non-nil, is closed once all replicas present at startup
 	// have finished opening so an atime index build pass won't miss them.
 	replicasReady <-chan struct{}
@@ -206,6 +225,10 @@ func (pu *partitionUsage) LocalSizeBytes() int64 {
 		return 0
 	}
 	defer db.Close()
+	// Each replica's data lives under its own c<rangeID>n<replicaID>- prefix
+	// rather than a single contiguous partition prefix, so Pebble also holds
+	// other partitions, local/meta state, and potentially unopened or orphaned
+	// replicas. Sum only the open local replicas belonging to this partition.
 	var sizeBytes uint64
 	for _, lr := range pu.localReplicas(pu.part.ID) {
 		start, end := keys.ReplicaDataPrefixBounds(lr.RangeID, lr.ReplicaID)
@@ -522,11 +545,27 @@ func (pu *partitionUsage) scanAtimeIndex(ctx context.Context, db pebble.IPebbleD
 		}
 		// Checked after the record: an orphan entry can outlive its range.
 		rangeID, replicaID, logicalKey, ok := keys.ParseReplicaDataKey(objectKey)
-		if !ok || !pu.hasLocalReplica(rangeID, replicaID, logicalKey) {
-			// A delete would not reach this node's copy of the record.
-			pu.metrics.atimeIndexEntriesWithoutRange.Inc()
+		if !ok {
+			pu.metrics.atimeIndexEntriesInvalidKey.Inc()
 			pu.noRangeLog.Do(func() {
-				log.Warningf("partition %q: not evicting record %q: no local range", pu.part.ID, objectKey)
+				log.Warningf("partition %q: not evicting record %q: invalid replica data key", pu.part.ID, objectKey)
+			})
+			continue
+		}
+		switch pu.hasLocalReplica(rangeID, replicaID, logicalKey) {
+		case LocalReplicaPresent:
+		case LocalReplicaNotOpen:
+			// A delete would not reach this node's copy of the record (e.g.
+			// pre-commit split target or unopened orphan replica).
+			pu.metrics.atimeIndexEntriesReplicaNotOpen.Inc()
+			pu.noRangeLog.Do(func() {
+				log.Warningf("partition %q: not evicting record %q: replica not open", pu.part.ID, objectKey)
+			})
+			continue
+		case LocalReplicaKeyOutOfRange:
+			pu.metrics.atimeIndexEntriesKeyOutsideRange.Inc()
+			pu.noRangeLog.Do(func() {
+				log.Warningf("partition %q: not evicting record %q: key outside range descriptor", pu.part.ID, objectKey)
 			})
 			continue
 		}
@@ -656,27 +695,17 @@ func (pu *partitionUsage) isAtimeIndexBuilt(markerKey []byte) (bool, error) {
 	return false, err
 }
 
-func (pu *partitionUsage) waitForStartupReplicas(ctx context.Context) error {
-	if pu.replicasReady == nil {
-		return nil
-	}
+func (pu *partitionUsage) waitForStartupReplicas(ctx context.Context) (timedOut bool, err error) {
+	timer := pu.clock.NewTimer(pu.atimeIndexReplicasReadyWait)
+	defer timer.Stop()
 	select {
 	case <-pu.replicasReady:
-		return nil
-	default:
-	}
-	wait := pu.atimeIndexReplicasReadyWait
-	if wait <= 0 {
-		return nil
-	}
-	select {
-	case <-pu.replicasReady:
-		return nil
-	case <-pu.clock.After(wait):
-		log.Warningf("partition %q: timed out waiting for startup replicas after %s; proceeding with atime index build", pu.part.ID, wait)
-		return nil
+		return false, nil
+	case <-timer.Chan():
+		log.Warningf("partition %q: timed out waiting for startup replicas after %s; proceeding with atime index build", pu.part.ID, pu.atimeIndexReplicasReadyWait)
+		return true, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 }
 
@@ -686,11 +715,13 @@ func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	replicasReadyTimedOut := false
 	if !built {
 		// Wait briefly for startup replicas to open before releasing the DB
 		// lease so an initial build pass covers all local replicas, without
 		// ever blocking forever if a replica stays stuck.
-		if err := pu.waitForStartupReplicas(ctx); err != nil {
+		replicasReadyTimedOut, err = pu.waitForStartupReplicas(ctx)
+		if err != nil {
 			return err
 		}
 	}
@@ -715,6 +746,12 @@ func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
 	limiter := rate.NewLimiter(rate.Limit(rateLimit), max(rateLimit/10, 1))
 	start := pu.clock.Now()
 	scanned, added := 0, 0
+	// Snapshot the open local replicas at the start of the pass. Startup
+	// replicas are already open (after waitForStartupReplicas); replicas added
+	// mid-pass maintain their own atime index via writes, snapshot recovery,
+	// and split ingest (and will be verified on the next pass); replicas
+	// removed mid-pass simply scan empty or have stale entries dropped by
+	// deleteOrphanEntry.
 	for _, lr := range pu.localReplicas(pu.part.ID) {
 		lower, upper := keys.ReplicaDataPrefixBounds(lr.RangeID, lr.ReplicaID)
 		for lower != nil {
@@ -727,7 +764,7 @@ func (pu *partitionUsage) atimeIndexPass(ctx context.Context) error {
 			}
 		}
 	}
-	if !built {
+	if !built && !replicasReadyTimedOut {
 		if err := db.Set(markerKey, []byte{atimeIndexVersion}, pebble.Sync); err != nil {
 			return err
 		}
@@ -848,7 +885,7 @@ func New(
 	clock clockwork.Clock,
 	fileStorer filestore.Store,
 	localReplicas func(partitionID string) []LocalReplica,
-	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) bool,
+	hasLocalReplica func(rangeID, replicaID uint64, logicalKey []byte) LocalReplicaStatus,
 	replicasReady <-chan struct{},
 ) (*Tracker, error) {
 	if *atimeIndexBuildRateLimit <= 0 {
@@ -882,12 +919,14 @@ func New(
 			cacheBytesEvicted:           metrics.DiskCacheBytesEvicted.With(lbls),
 			evictionGCSChanSize:         metrics.RaftEvictionGCSChanSize.With(partitionLabel),
 
-			atimeIndexBuilt:               metrics.RaftAtimeIndexBuilt.With(partitionLabel),
-			atimeIndexRepairs:             metrics.RaftAtimeIndexMissingEntriesRepaired.With(partitionLabel),
-			atimeIndexSizeBytes:           metrics.RaftAtimeIndexSizeBytes.With(partitionLabel),
-			atimeIndexSeekUsec:            metrics.RaftAtimeIndexSeekDurationUsec.With(partitionLabel),
-			atimeIndexOrphansDeleted:      metrics.RaftAtimeIndexOrphansDeleted.With(partitionLabel),
-			atimeIndexEntriesWithoutRange: metrics.RaftAtimeIndexEntriesWithoutRange.With(partitionLabel),
+			atimeIndexBuilt:                  metrics.RaftAtimeIndexBuilt.With(partitionLabel),
+			atimeIndexRepairs:                metrics.RaftAtimeIndexMissingEntriesRepaired.With(partitionLabel),
+			atimeIndexSizeBytes:              metrics.RaftAtimeIndexSizeBytes.With(partitionLabel),
+			atimeIndexSeekUsec:               metrics.RaftAtimeIndexSeekDurationUsec.With(partitionLabel),
+			atimeIndexOrphansDeleted:         metrics.RaftAtimeIndexOrphansDeleted.With(partitionLabel),
+			atimeIndexEntriesReplicaNotOpen:  metrics.RaftAtimeIndexEntriesWithoutRange.With(prometheus.Labels{metrics.PartitionID: p.ID, metrics.RaftAtimeIndexSkipReasonLabel: "replica_not_open"}),
+			atimeIndexEntriesKeyOutsideRange: metrics.RaftAtimeIndexEntriesWithoutRange.With(prometheus.Labels{metrics.PartitionID: p.ID, metrics.RaftAtimeIndexSkipReasonLabel: "key_outside_range"}),
+			atimeIndexEntriesInvalidKey:      metrics.RaftAtimeIndexEntriesWithoutRange.With(prometheus.Labels{metrics.PartitionID: p.ID, metrics.RaftAtimeIndexSkipReasonLabel: "invalid_key"}),
 		}
 		u := &partitionUsage{
 			part:                  p,

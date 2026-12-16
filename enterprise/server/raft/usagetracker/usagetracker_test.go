@@ -164,13 +164,14 @@ func testMetricSet() metricSet {
 		cacheLastEvictionAgeUsec: prometheus.NewGauge(prometheus.GaugeOpts{Name: "last_age"}),
 		cacheNumEvictions:        prometheus.NewCounter(prometheus.CounterOpts{Name: "num"}),
 		cacheBytesEvicted:        prometheus.NewCounter(prometheus.CounterOpts{Name: "bytes"}),
-		atimeIndexBuilt:          prometheus.NewGauge(prometheus.GaugeOpts{Name: "built"}),
-		atimeIndexRepairs:        prometheus.NewCounter(prometheus.CounterOpts{Name: "repairs"}),
-		atimeIndexSizeBytes:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "index_size"}),
-		atimeIndexSeekUsec:       prometheus.NewHistogram(prometheus.HistogramOpts{Name: "seek"}),
-		atimeIndexOrphansDeleted: prometheus.NewCounter(prometheus.CounterOpts{Name: "orphans"}),
-
-		atimeIndexEntriesWithoutRange: prometheus.NewCounter(prometheus.CounterOpts{Name: "without_range"}),
+		atimeIndexBuilt:                  prometheus.NewGauge(prometheus.GaugeOpts{Name: "built"}),
+		atimeIndexRepairs:                prometheus.NewCounter(prometheus.CounterOpts{Name: "repairs"}),
+		atimeIndexSizeBytes:              prometheus.NewGauge(prometheus.GaugeOpts{Name: "index_size"}),
+		atimeIndexSeekUsec:               prometheus.NewHistogram(prometheus.HistogramOpts{Name: "seek"}),
+		atimeIndexOrphansDeleted:         prometheus.NewCounter(prometheus.CounterOpts{Name: "orphans"}),
+		atimeIndexEntriesReplicaNotOpen:  prometheus.NewCounter(prometheus.CounterOpts{Name: "without_range_not_open"}),
+		atimeIndexEntriesKeyOutsideRange: prometheus.NewCounter(prometheus.CounterOpts{Name: "without_range_outside"}),
+		atimeIndexEntriesInvalidKey:      prometheus.NewCounter(prometheus.CounterOpts{Name: "without_range_invalid"}),
 	}
 }
 
@@ -214,15 +215,19 @@ func newAtimeIndexTestPU(t *testing.T) (*partitionUsage, pebble.IPebbleDB) {
 		leaser.Close()
 		db.Close()
 	})
+	readyCh := make(chan struct{})
+	close(readyCh)
 	return &partitionUsage{
-		part:                      disk.Partition{ID: testPartition},
-		dbGetter:                  leaser,
-		clock:                     clockwork.NewRealClock(),
-		localReplicas:             func(string) []LocalReplica { return []LocalReplica{{RangeID: testRangeID, ReplicaID: testReplicaID}} },
-		hasLocalReplica:           func(uint64, uint64, []byte) bool { return true },
-		atimeIndexBuildRateLimit:  1_000_000,
-		atimeIndexVerifyRateLimit: 1_000_000,
-		metrics:                   testMetricSet(),
+		part:                        disk.Partition{ID: testPartition},
+		dbGetter:                    leaser,
+		clock:                       clockwork.NewRealClock(),
+		localReplicas:               func(string) []LocalReplica { return []LocalReplica{{RangeID: testRangeID, ReplicaID: testReplicaID}} },
+		hasLocalReplica:             func(uint64, uint64, []byte) LocalReplicaStatus { return LocalReplicaPresent },
+		replicasReady:               readyCh,
+		atimeIndexReplicasReadyWait: time.Minute,
+		atimeIndexBuildRateLimit:    1_000_000,
+		atimeIndexVerifyRateLimit:   1_000_000,
+		metrics:                     testMetricSet(),
 	}, db
 }
 
@@ -403,13 +408,20 @@ func TestScanAtimeIndex(t *testing.T) {
 	second := writeRecord(t, db, old+5, true /*=withEntry*/)
 	oldAtime := keys.AtimeIndexKey(testPartition, old+2, storageKey(second))
 	require.NoError(t, db.Set(oldAtime, nil, pebble.NoSync))
-	noRange := writeRecord(t, db, old+6, true /*=withEntry*/)
-	noRangeOldAtime := keys.AtimeIndexKey(testPartition, old+2, storageKey(noRange))
-	require.NoError(t, db.Set(noRangeOldAtime, nil, pebble.NoSync))
-	third := writeRecord(t, db, old+7, true /*=withEntry*/)
+	notOpen := writeRecord(t, db, old+6, true /*=withEntry*/)
+	notOpenOldAtime := keys.AtimeIndexKey(testPartition, old+2, storageKey(notOpen))
+	require.NoError(t, db.Set(notOpenOldAtime, nil, pebble.NoSync))
+	outOfRange := writeRecord(t, db, old+7, true /*=withEntry*/)
+	third := writeRecord(t, db, old+8, true /*=withEntry*/)
 	tooNew := writeRecord(t, db, time.Now().UnixMicro(), true /*=withEntry*/)
-	pu.hasLocalReplica = func(rangeID, replicaID uint64, lk []byte) bool {
-		return rangeID == testRangeID && replicaID == testReplicaID && !bytes.Equal(lk, logicalKey(noRange))
+	pu.hasLocalReplica = func(rangeID, replicaID uint64, lk []byte) LocalReplicaStatus {
+		if rangeID != testRangeID || replicaID != testReplicaID || bytes.Equal(lk, logicalKey(notOpen)) {
+			return LocalReplicaNotOpen
+		}
+		if bytes.Equal(lk, logicalKey(outOfRange)) {
+			return LocalReplicaKeyOutOfRange
+		}
+		return LocalReplicaPresent
 	}
 
 	var got [][]byte
@@ -424,10 +436,12 @@ func TestScanAtimeIndex(t *testing.T) {
 		return true
 	}))
 	require.Equal(t, [][]byte{negativeAtime, first, second, third}, got)
-	require.ElementsMatch(t, [][]byte{negativeAtime, first, second, noRange, third, tooNew}, atimeIndexEntries(t, db))
-	// noRecord, oldAtime and noRangeOldAtime, but not evictedDuringScan.
+	require.ElementsMatch(t, [][]byte{negativeAtime, first, second, notOpen, outOfRange, third, tooNew}, atimeIndexEntries(t, db))
+	// noRecord, oldAtime and notOpenOldAtime, but not evictedDuringScan.
 	require.Equal(t, 3.0, testutil.ToFloat64(pu.metrics.atimeIndexOrphansDeleted))
-	require.Equal(t, 1.0, testutil.ToFloat64(pu.metrics.atimeIndexEntriesWithoutRange))
+	require.Equal(t, 1.0, testutil.ToFloat64(pu.metrics.atimeIndexEntriesReplicaNotOpen))
+	require.Equal(t, 1.0, testutil.ToFloat64(pu.metrics.atimeIndexEntriesKeyOutsideRange))
+	require.Equal(t, 0.0, testutil.ToFloat64(pu.metrics.atimeIndexEntriesInvalidKey))
 
 	// The scan stops when fn returns false.
 	calls := 0
@@ -489,8 +503,9 @@ func TestAtimeIndexPassProceedsAfterReplicasReadyTimeout(t *testing.T) {
 
 	require.NoError(t, <-done)
 	require.Equal(t, [][]byte{want}, atimeIndexEntries(t, db))
-	val, closer, err := db.Get(keys.AtimeIndexBuiltKey(testPartition))
-	require.NoError(t, err)
-	defer closer.Close()
-	require.Equal(t, []byte{atimeIndexVersion}, val)
+	// Must not mark built after a timeout so late startup replicas are still
+	// indexed on a subsequent pass.
+	_, _, err := db.Get(keys.AtimeIndexBuiltKey(testPartition))
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+	require.Equal(t, 0.0, testutil.ToFloat64(pu.metrics.atimeIndexBuilt))
 }

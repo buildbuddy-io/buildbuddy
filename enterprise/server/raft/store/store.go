@@ -466,6 +466,10 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	}
 	s.usages = usages
 
+	if err := s.sweepOrphanedReplicas(); err != nil {
+		return nil, err
+	}
+
 	grpcOptions := grpc_server.CommonGRPCServerOptionsWithConfig(s.env, o.grpcServerConfig)
 	s.grpcServer = grpc.NewServer(grpcOptions...)
 	if grpc_server.ReflectionEnabled() {
@@ -1399,25 +1403,27 @@ func (s *Store) localPartitionReplicas(partitionID string) []usagetracker.LocalR
 }
 
 // hasLocalReplica reports whether this store hosts open replica (rangeID,
-// replicaID) and its current descriptor contains logicalKey.
-func (s *Store) hasLocalReplica(rangeID, replicaID uint64, logicalKey []byte) bool {
+// replicaID) and whether its current descriptor contains logicalKey.
+func (s *Store) hasLocalReplica(rangeID, replicaID uint64, logicalKey []byte) usagetracker.LocalReplicaStatus {
 	v, ok := s.replicas.Load(rangeID)
 	if !ok || v.(*replica.Replica).ReplicaID() != replicaID {
-		return false
+		return usagetracker.LocalReplicaNotOpen
 	}
 	s.rangeMu.RLock()
-	defer s.rangeMu.RUnlock()
 	rd := s.openRanges[rangeID]
+	s.rangeMu.RUnlock()
 	if rd == nil || rd.GetStart() == nil || rd.GetEnd() == nil {
-		return false
+		return usagetracker.LocalReplicaNotOpen
 	}
-	return bytes.Compare(logicalKey, rd.GetStart()) >= 0 && bytes.Compare(logicalKey, rd.GetEnd()) < 0
+	if bytes.Compare(logicalKey, rd.GetStart()) >= 0 && bytes.Compare(logicalKey, rd.GetEnd()) < 0 {
+		return usagetracker.LocalReplicaPresent
+	}
+	return usagetracker.LocalReplicaKeyOutOfRange
 }
 
 func (s *Store) UpdateRange(rd *rfpb.RangeDescriptor, r *replica.Replica) {
 	s.log.Debugf("Update range %d: [%q, %q) gen %d", rd.GetRangeId(), rd.GetStart(), rd.GetEnd(), rd.GetGeneration())
 	_, loaded := s.replicas.LoadOrStore(rd.GetRangeId(), r)
-	s.replicaInitStatusWaiter.MarkCompleted(rd.GetRangeId(), r.ReplicaID())
 
 	var err error
 	added := false
@@ -1434,6 +1440,10 @@ func (s *Store) UpdateRange(rd *rfpb.RangeDescriptor, r *replica.Replica) {
 		}
 	}
 	s.rangeMu.Unlock()
+
+	// MarkCompleted after publishing to openRanges so listeners woken by
+	// ReadyCh (such as usagetracker's atimeIndexPass) always see this replica.
+	s.replicaInitStatusWaiter.MarkCompleted(rd.GetRangeId(), r.ReplicaID())
 
 	if err != nil {
 		s.log.Warningf("failed to add range %d: [%q, %q) gen %d failed: %s", rd.GetRangeId(), rd.GetStart(), rd.GetEnd(), rd.GetGeneration(), err)
@@ -1919,9 +1929,11 @@ func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*r
 }
 
 // StartShardWithIngest atomically guards SST ingestion and split atime-index
-// writes against concurrent or prior starts/removals of the target range. It
-// takes ownership of sstPaths and removes any files that are skipped or fail
-// to ingest.
+// writes against concurrent or prior starts/removals of the target range.
+// atimeKeys are full Pebble atime-index keys (from keys.AtimeIndexKey)
+// referencing the destination replica's storage keys
+// (c<rangeID>n<replicaID>-<logicalKey>). StartShardWithIngest takes ownership
+// of sstPaths and removes any files that are skipped or fail to ingest.
 func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (*rfpb.StartShardResponse, error) {
 	ingested := false
 	defer func() {
@@ -1977,24 +1989,30 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 					startShardErr = status.WrapErrorf(err, "failed to lease DB for SST ingest of c%dn%d", rangeID, replicaID)
 					return
 				}
+				var ingestDur, atimeDur time.Duration
 				if len(sstPaths) > 0 {
+					ingestStart := time.Now()
 					if err := db.Ingest(ctx, sstPaths); err != nil {
 						db.Close()
 						startShardErr = status.WrapErrorf(err, "failed to ingest split SSTs for c%dn%d", rangeID, replicaID)
 						return
 					}
+					ingestDur = time.Since(ingestStart)
 					ingested = true
 				}
 				if len(atimeKeys) > 0 {
+					atimeStart := time.Now()
 					if err := writeAtimeIndexKeys(db, atimeKeys); err != nil {
 						cleanupCopy(db, true)
 						db.Close()
 						startShardErr = status.WrapErrorf(err, "failed to write split atime index entries for c%dn%d", rangeID, replicaID)
 						return
 					}
+					atimeDur = time.Since(atimeStart)
 					wroteAtime = true
 				}
 				db.Close()
+				s.log.Infof("Copied split data for c%dn%d: ingested %d SST(s) in %s, wrote %d atime index entries in %s", rangeID, replicaID, len(sstPaths), ingestDur, len(atimeKeys), atimeDur)
 			}
 		}
 
@@ -2117,14 +2135,58 @@ func (s *Store) syncRemoveData(ctx context.Context, rangeID, replicaID uint64) e
 	return nil
 }
 
-// RemoveData tries to remove all data associated with the specified node (shard,
-// replica). It waits for the node (shard, replica) to be fully offloaded or the
-// context is cancelled. This method should only be used after the node is
-// deleted from its Raft cluster; or if it is the last node of this cluster then
-// the method can be used once the node is stopped.
-//
-// Note: after RemoveData is successfully executed, the node info won't be shown
-// up in the result of dragonboat.GetNodeHostInfo even when skipLogInfo is false.
+// sweepOrphanedReplicas deletes Pebble data, atime index entries, and local
+// keys for any c<rangeID>n<replicaID>- data prefix that has no Dragonboat node
+// info on disk (for example, after a crash between syncRemoveData and
+// deleteReplicaPebbleData, or between split SST ingest and StartOnDiskReplica
+// when the split rolled back). It jumps prefix-to-prefix via SeekGE(upper), so
+// normal restarts with no orphans do O(#replicas) seeks.
+func (s *Store) sweepOrphanedReplicas() error {
+	db, err := s.leaser.DB()
+	if err != nil {
+		return err
+	}
+	iter, err := db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte("c"),
+		UpperBound: []byte("d"),
+	})
+	if err != nil {
+		db.Close()
+		return err
+	}
+	var orphans []usagetracker.LocalReplica
+	for valid := iter.First(); valid; {
+		rangeID, replicaID, _, ok := keys.ParseReplicaDataKey(iter.Key())
+		if !ok {
+			valid = iter.Next()
+			continue
+		}
+		if !s.nodeHost.HasNodeInfo(rangeID, replicaID) {
+			orphans = append(orphans, usagetracker.LocalReplica{
+				RangeID:   rangeID,
+				ReplicaID: replicaID,
+			})
+		}
+		_, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
+		valid = iter.SeekGE(upper)
+	}
+	iterErr := iter.Error()
+	iter.Close()
+	db.Close()
+	if iterErr != nil {
+		return iterErr
+	}
+	for _, orphan := range orphans {
+		start := time.Now()
+		s.log.Warningf("Cleaning up orphaned Pebble data for c%dn%d (no Dragonboat node info)", orphan.RangeID, orphan.ReplicaID)
+		if err := s.deleteReplicaPebbleData(orphan.RangeID, orphan.ReplicaID); err != nil {
+			return err
+		}
+		s.log.Infof("Cleaned up orphaned Pebble data for c%dn%d in %s", orphan.RangeID, orphan.ReplicaID, time.Since(start))
+	}
+	return nil
+}
+
 func (s *Store) deleteReplicaPebbleData(rangeID, replicaID uint64) error {
 	db, err := s.leaser.DB()
 	if err != nil {
@@ -2146,6 +2208,14 @@ func (s *Store) deleteReplicaPebbleData(rangeID, replicaID uint64) error {
 	return nil
 }
 
+// RemoveData tries to remove all data associated with the specified node (shard,
+// replica). It waits for the node (shard, replica) to be fully offloaded or the
+// context is cancelled. This method should only be used after the node is
+// deleted from its Raft cluster; or if it is the last node of this cluster then
+// the method can be used once the node is stopped.
+//
+// Note: after RemoveData is successfully executed, the node info won't be shown
+// up in the result of dragonboat.GetNodeHostInfo even when skipLogInfo is false.
 func (s *Store) RemoveData(ctx context.Context, req *rfpb.RemoveDataRequest) (*rfpb.RemoveDataResponse, error) {
 	if req.GetReplicaId() == 0 {
 		return nil, status.InvalidArgumentError("replica_id is not specified")
@@ -2994,10 +3064,8 @@ func replicaKey(rangeID, replicaID uint64) string {
 }
 
 type replicaStatusWaiter struct {
-	initStates sync.Map     // map of replicaKey(rangeID-replicaID) -> replica init status
-	mu         sync.RWMutex // protects allReady and scheduled
-	allReady   bool
-	scheduled  bool
+	initStates sync.Map // map of replicaKey(rangeID-replicaID) -> replica init status
+	scheduled  atomic.Bool
 	readyOnce  sync.Once
 	readyCh    chan struct{}
 
@@ -3027,9 +3095,7 @@ func (w *replicaStatusWaiter) ReadyCh() <-chan struct{} {
 // MarkAllScheduled marks that every replica present at startup has been
 // registered via MarkStarted.
 func (w *replicaStatusWaiter) MarkAllScheduled() {
-	w.mu.Lock()
-	w.scheduled = true
-	w.mu.Unlock()
+	w.scheduled.Store(true)
 	w.checkAllReady(false /*verbose*/)
 }
 
@@ -3105,19 +3171,16 @@ func (w *replicaStatusWaiter) Done() bool {
 }
 
 func (w *replicaStatusWaiter) checkAllReady(verbose bool) bool {
-	w.mu.RLock()
-	allReady := w.allReady
-	scheduled := w.scheduled
-	w.mu.RUnlock()
-
-	if allReady {
+	select {
+	case <-w.readyCh:
 		return true
+	default:
 	}
-	if !scheduled {
+	if !w.scheduled.Load() {
 		return false
 	}
 
-	allReady = true
+	allReady := true
 	w.initStates.Range(func(key, value any) bool {
 		if status, ok := value.(replicaInitStatus); ok {
 			if status == replicaInitStatusCompleted {
@@ -3134,9 +3197,6 @@ func (w *replicaStatusWaiter) checkAllReady(verbose bool) bool {
 	})
 
 	if allReady {
-		w.mu.Lock()
-		w.allReady = true
-		w.mu.Unlock()
 		w.readyOnce.Do(func() { close(w.readyCh) })
 		return true
 	}
