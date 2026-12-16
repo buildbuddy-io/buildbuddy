@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oidcissuers"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
@@ -21,7 +22,9 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/capabilities"
 	"github.com/buildbuddy-io/buildbuddy/server/util/db"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
+	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/buildbuddy-io/buildbuddy/third_party/singleflight"
 	"github.com/go-jose/go-jose/v4"
 	"google.golang.org/protobuf/encoding/protojson"
 
@@ -35,13 +38,40 @@ const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
 
 var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables OIDC trust, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
 
+const (
+	// How long each app instance caches a group's trust rules for token
+	// exchanges. If a group updates their trust rules, the cached rules are removed
+	// from the instance that handled the request, but cached rules on other instances
+	// can be used until this TTL expires.
+	ruleCacheTTL = 5 * time.Minute
+
+	// The max number of groups whose trust rules are cached by each app instance.
+	maxCachedRuleGroups = 10_000
+)
+
 type Service struct {
 	env     environment.Env
 	issuers *oidcissuers.Cache
+
+	// rules caches each group's trust rules, keyed by group ID. Cached rules
+	// are shared, so callers must not modify them.
+	rules     lru.LRU[[]*opb.TrustRule]
+	ruleLoads singleflight.Group[string, []*opb.TrustRule]
 }
 
-func New(env environment.Env, issuers *oidcissuers.Cache) *Service {
-	return &Service{env: env, issuers: issuers}
+func New(env environment.Env, issuers *oidcissuers.Cache) (*Service, error) {
+	rules, err := lru.New(&lru.Config[[]*opb.TrustRule]{
+		Name:       "oidc_trust_rules",
+		MaxSize:    maxCachedRuleGroups,
+		SizeFn:     func([]*opb.TrustRule) int64 { return 1 },
+		TTL:        ruleCacheTTL,
+		Clock:      env.GetClock(),
+		ThreadSafe: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Service{env: env, issuers: issuers, rules: rules}, nil
 }
 
 func Register(env *real_environment.RealEnv) error {
@@ -52,7 +82,11 @@ func Register(env *real_environment.RealEnv) error {
 	if err != nil {
 		return err
 	}
-	env.SetOIDCTrustService(New(env, issuers))
+	s, err := New(env, issuers)
+	if err != nil {
+		return err
+	}
+	env.SetOIDCTrustService(s)
 	return nil
 }
 
@@ -161,6 +195,7 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 	if err := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_create").Create(row); err != nil {
 		return nil, err
 	}
+	s.invalidateRules(row.GroupID)
 	created, err := toProto(row)
 	if err != nil {
 		return nil, err
@@ -342,6 +377,7 @@ func (s *Service) UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleR
 	if res.Error != nil {
 		return nil, res.Error
 	}
+	s.invalidateRules(row.GroupID)
 	if res.RowsAffected == 0 {
 		return nil, status.NotFoundErrorf("trust rule %q not found", rule.GetTrustRuleId())
 	}
@@ -364,6 +400,7 @@ func (s *Service) DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleR
 	if res.Error != nil {
 		return nil, res.Error
 	}
+	s.invalidateRules(u.GetGroupID())
 	if res.RowsAffected == 0 {
 		return nil, status.NotFoundErrorf("trust rule %q not found", req.GetTrustRuleId())
 	}
@@ -436,21 +473,61 @@ var joseSigningAlgorithms = func() []jose.SignatureAlgorithm {
 
 // findMatchingRules returns the group's trust rules for issuerURL.
 func (s *Service) findMatchingRules(ctx context.Context, groupID, issuerURL string, claims map[string]any) ([]*opb.TrustRule, error) {
-	rq := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_find_for_issuer").Raw(
-		`SELECT * FROM "OIDCTrustRules" WHERE group_id = ? AND issuer_url = ? ORDER BY trust_rule_id`,
-		groupID, issuerURL)
-	rows, err := db.ScanAll(rq, &tables.OIDCTrustRule{})
+	rules, err := s.groupRules(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
 	var matches []*opb.TrustRule
-	for _, r := range rows {
-		rule, err := toProto(r)
-		if err != nil {
-			return nil, err
+	for _, rule := range rules {
+		if rule.GetIssuerUrl() != issuerURL {
+			continue
 		}
 		// TODO: Only keep rules whose conditions the claims satisfy.
 		matches = append(matches, rule)
 	}
 	return matches, nil
+}
+
+// groupRules returns all of a group's trust rules. They are cached for
+// ruleCacheTTL, including when the group has none.
+func (s *Service) groupRules(ctx context.Context, groupID string) ([]*opb.TrustRule, error) {
+	if rules, ok := s.rules.Get(groupID); ok {
+		return rules, nil
+	}
+	rules, _, err := s.ruleLoads.Do(ctx, groupID, func(ctx context.Context) ([]*opb.TrustRule, error) {
+		rules, err := s.loadGroupRules(ctx, groupID)
+		if err != nil {
+			return nil, err
+		}
+		// If the rules change during the load, this can cache the old ones,
+		// which then expire with ruleCacheTTL like any other stale rules.
+		s.rules.Add(groupID, rules)
+		return rules, nil
+	})
+	return rules, err
+}
+
+func (s *Service) loadGroupRules(ctx context.Context, groupID string) ([]*opb.TrustRule, error) {
+	rq := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_list_for_exchange").Raw(
+		`SELECT * FROM "OIDCTrustRules" WHERE group_id = ? ORDER BY trust_rule_id`, groupID)
+	rows, err := db.ScanAll(rq, &tables.OIDCTrustRule{})
+	if err != nil {
+		return nil, err
+	}
+	rules := make([]*opb.TrustRule, 0, len(rows))
+	for _, r := range rows {
+		rule, err := toProto(r)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
+}
+
+// invalidateRules removes a group's cached rules after they change, so this
+// app instance uses the new rules right away. Other app instances use the old
+// rules until their cache expires.
+func (s *Service) invalidateRules(groupID string) {
+	s.rules.Remove(groupID)
 }

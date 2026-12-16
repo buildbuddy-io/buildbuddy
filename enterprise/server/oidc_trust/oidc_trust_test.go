@@ -23,6 +23,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -94,10 +95,19 @@ func TestCreateListUpdateDelete(t *testing.T) {
 
 func setup(t *testing.T) (*Service, environment.Env) {
 	env := enterprise_testenv.New(t)
+	env.SetClock(clockwork.NewFakeClock())
 	enterprise_testauth.Configure(t, env)
+	return newService(t, env), env
+}
+
+// newService returns a service using env, as if on its own app instance: it
+// has its own caches.
+func newService(t *testing.T, env environment.Env) *Service {
 	issuers, err := oidcissuers.New(env.GetClock(), oidcissuers.Options{Name: "oidc_trust", HTTPClient: newFakeIssuerClient(t)})
 	require.NoError(t, err)
-	return New(env, issuers), env
+	svc, err := New(env, issuers)
+	require.NoError(t, err)
+	return svc
 }
 
 // missingIssuerHost is a host that the fake issuer serves no documents for.
@@ -562,4 +572,65 @@ func TestParseToken(t *testing.T) {
 
 	_, _, err = parseToken("not a token")
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+}
+
+func TestFindMatchingRules_CachesRules(t *testing.T) {
+	svc, env := setup(t)
+	clock := env.GetClock().(*clockwork.FakeClock)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	// other is another app instance, so its writes don't reach svc's cache.
+	other := newService(t, env)
+
+	// A group without rules is cached too.
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	rsp, err := other.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	id := rsp.GetTrustRule().GetTrustRuleId()
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	clock.Advance(ruleCacheTTL)
+	require.Equal(t, []string{id}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, "https://other-issuer.example.com"))
+
+	_, err = other.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: id})
+	require.NoError(t, err)
+	require.Equal(t, []string{id}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	clock.Advance(ruleCacheTTL)
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+}
+
+// matchingRuleIDs returns the IDs of the group's rules that match a token
+// from issuerURL.
+func matchingRuleIDs(t *testing.T, svc *Service, groupID, issuerURL string) []string {
+	rules, err := svc.findMatchingRules(context.Background(), groupID, issuerURL, nil /*=claims*/)
+	require.NoError(t, err)
+	var ids []string
+	for _, r := range rules {
+		ids = append(ids, r.GetTrustRuleId())
+	}
+	return ids
+}
+
+func TestFindMatchingRules_WritesInvalidateCache(t *testing.T) {
+	svc, env := setup(t)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	rule := rsp.GetTrustRule()
+	require.Equal(t, []string{rule.GetTrustRuleId()}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	rule.Label = "Renamed"
+	_, err = svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+	require.NoError(t, err)
+	rules, err := svc.findMatchingRules(ctx, groupID, GitHubActionsIssuer, nil /*=claims*/)
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	require.Equal(t, "Renamed", rules[0].GetLabel())
+
+	_, err = svc.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: rule.GetTrustRuleId()})
+	require.NoError(t, err)
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
 }
