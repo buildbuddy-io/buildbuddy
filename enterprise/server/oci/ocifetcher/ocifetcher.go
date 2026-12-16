@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -627,7 +628,11 @@ func (s *ociFetcherServer) fetchManifestMetadataFromRemote(ctx context.Context, 
 }
 
 func (s *ociFetcherServer) getRemoteOpts(ctx context.Context, creds *rgpb.Credentials) []remote.Option {
-	opts := []remote.Option{remote.WithContext(ctx)}
+	opts := []remote.Option{
+		remote.WithContext(ctx),
+		// Do not limit the number of concurrent blob downloads from a single puller.
+		remote.WithJobs(math.MaxInt32),
+	}
 
 	if creds != nil && creds.GetUsername() != "" && creds.GetPassword() != "" {
 		opts = append(opts, remote.WithAuth(&authn.Basic{
