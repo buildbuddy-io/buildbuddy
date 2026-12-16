@@ -91,6 +91,7 @@ type DistributedCacheConfig struct {
 	ReplicationFactor       int      `yaml:"replication_factor"`
 	ClusterSize             int      `yaml:"cluster_size"`
 	LookasideCacheSizeBytes int64    `yaml:"lookaside_cache_size_bytes"`
+	LookasideCacheShards    int      `yaml:"lookaside_cache_shards"`
 	EnableLocalWrites       bool     `yaml:"enable_local_writes"`
 	ReadThroughLocalCache   bool     `yaml:"read_through_local_cache"`
 }
