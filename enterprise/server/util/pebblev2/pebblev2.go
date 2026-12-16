@@ -222,8 +222,10 @@ type IPebbleDB interface {
 	// DB directory before committing the manifest edit and unlinks the
 	// original paths only after it succeeds; on error, internal links are
 	// cleaned up and the original input files remain on disk for the caller to
-	// remove or retry. On success, all input files (including empty SSTs) are
-	// removed. External SSTs must store values inline (no external blob
+	// remove or retry. On success, Pebble unlinks ingested files and any
+	// remaining empty SSTs are removed best-effort (removal errors are logged
+	// rather than returned because the manifest edit has already committed).
+	// External SSTs must store values inline (no external blob
 	// references), which works whether or not value separation is enabled on
 	// the DB.
 	Ingest(ctx context.Context, paths []string) error
@@ -536,11 +538,12 @@ func (idb *instrumentedDB) Ingest(ctx context.Context, paths []string) error {
 	if err := idb.db.Ingest(ctx, paths); err != nil {
 		return err
 	}
-	// Pebble elides empty SSTs without removing them; remove any remaining
-	// input files so callers can rely on all paths being cleaned up on success.
+	// Pebble elides empty SSTs without removing them; clean up any remaining
+	// input files best-effort. Do not return a removal error here because
+	// Pebble has already committed the ingest to the manifest.
 	for _, p := range paths {
 		if err := idb.opts.FS.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+			log.Warningf("pebblev2: failed to remove leftover ingested SST %q: %s", p, err)
 		}
 	}
 	return nil

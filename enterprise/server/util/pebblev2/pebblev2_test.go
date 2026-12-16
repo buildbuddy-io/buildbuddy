@@ -2,6 +2,7 @@ package pebblev2_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -431,5 +432,43 @@ func TestIngestEmptySSTRemovesFile(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 	_, err = os.Stat(nonEmpty)
 	require.ErrorIs(t, err, os.ErrNotExist)
+	requireValue(t, db, "k1", "v1")
+}
+
+type failingRemoveFS struct {
+	pebblev2.FS
+	failPath string
+}
+
+func (f *failingRemoveFS) Remove(name string) error {
+	if name == f.failPath {
+		return errors.New("injected remove error")
+	}
+	return f.FS.Remove(name)
+}
+
+func TestIngestReturnsNilWhenLeftoverRemoveFails(t *testing.T) {
+	ctx := context.Background()
+	rootDir := testfs.MakeTempDir(t)
+	emptyPath := filepath.Join(rootDir, "empty.sst")
+	nonEmptyPath := filepath.Join(rootDir, "non-empty.sst")
+
+	fs := &failingRemoveFS{FS: pebblev2.DefaultFS, failPath: emptyPath}
+	db, err := pebblev2.Open(filepath.Join(rootDir, "db"), "test", &pebblev2.Options{FS: fs})
+	require.NoError(t, err)
+	defer db.Close()
+
+	ew, err := db.NewSSTWriter(emptyPath)
+	require.NoError(t, err)
+	require.NoError(t, ew.Commit())
+
+	nw, err := db.NewSSTWriter(nonEmptyPath)
+	require.NoError(t, err)
+	require.NoError(t, nw.Set([]byte("k1"), []byte("v1")))
+	require.NoError(t, nw.Commit())
+
+	// Even when removing the elided empty SST fails, Ingest must return nil
+	// because Pebble already committed the non-empty SST to the manifest.
+	require.NoError(t, db.Ingest(ctx, []string{emptyPath, nonEmptyPath}))
 	requireValue(t, db, "k1", "v1")
 }
