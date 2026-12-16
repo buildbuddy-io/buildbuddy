@@ -200,7 +200,7 @@ func TestHappyPath(t *testing.T) {
 }
 
 func TestFetchBlob_ForwardsRequestUnchanged(t *testing.T) {
-	const ref = "example.com/repo@sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+	ref := runBlobHeadRegistry(t) + "/repo@sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 	blobData := []byte("hello")
 
 	for _, tc := range []struct {
@@ -274,6 +274,42 @@ func TestFetchBlob_LocalCacheWriteThrough(t *testing.T) {
 	require.NoError(t, err)
 	data2 := collectBlobData(t, stream2)
 	require.Equal(t, expectedData, data2)
+}
+
+func TestFetchBlob_RepeatSendsOneRegistryHead(t *testing.T) {
+	ctx := context.Background()
+	requests := testhttp.NewRequestCounter()
+	reg := testregistry.Run(t, testregistry.Opts{
+		HttpInterceptor: func(w http.ResponseWriter, r *http.Request) bool {
+			requests.Inc(r)
+			return true
+		},
+	})
+	imageName, img := reg.PushNamedImage(t, "test-image", nil)
+	layers, err := img.Layers()
+	require.NoError(t, err)
+	digest, err := layers[0].Digest()
+	require.NoError(t, err)
+	expectedData := layerData(t, layers[0])
+	req := &ofpb.FetchBlobRequest{Ref: imageName + "@" + digest.String()}
+
+	_, bsClient, acClient := setupCacheEnv(t)
+	app := &countingOCIFetcherClient{inner: runOCIFetcherServer(ctx, t, bsClient, acClient)}
+	proxyClient := runOCIFetcherProxy(ctx, t, app)
+
+	// Cache the blob in the app so that only the proxy needs the registry.
+	stream, err := app.FetchBlob(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, expectedData, collectBlobData(t, stream))
+	requests.Reset()
+
+	for range 2 {
+		stream, err := proxyClient.FetchBlob(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, expectedData, collectBlobData(t, stream))
+	}
+	require.Equal(t, int32(0), app.fetchBlobMetadataCount.Load())
+	require.Equal(t, 1, requests.Snapshot()[http.MethodHead+" /v2/test-image/blobs/"+digest.String()])
 }
 
 // TestBypassRegistry tests the bypass_registry flag crossed with server admin claims
@@ -776,6 +812,21 @@ func setupTestRegistry(t *testing.T, creds *testregistry.BasicAuthCreds) *testre
 	})
 }
 
+// runBlobHeadRegistry runs a registry that reports a size of 5 for every blob
+// and returns its address.
+func runBlobHeadRegistry(t *testing.T) string {
+	flags.Set(t, "executor.container_registry_allowed_private_ips", []string{"127.0.0.0/8", "::1/128"})
+	return testregistry.Run(t, testregistry.Opts{
+		HttpInterceptor: func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", "5")
+				return false
+			}
+			return true
+		},
+	}).Address()
+}
+
 // imageMetadata extracts digest, size, and media type from an image.
 func imageMetadata(t *testing.T, img ctr.Image) (digest string, size int64, mediaType string) {
 	d, err := img.Digest()
@@ -869,10 +920,11 @@ func layerData(t *testing.T, layer ctr.Layer) []byte {
 	return data
 }
 
-// countingOCIFetcherClient wraps an OCIFetcherClient and counts FetchBlob calls.
+// countingOCIFetcherClient wraps an OCIFetcherClient and counts blob calls.
 type countingOCIFetcherClient struct {
-	inner          ofpb.OCIFetcherClient
-	fetchBlobCount atomic.Int32
+	inner                  ofpb.OCIFetcherClient
+	fetchBlobCount         atomic.Int32
+	fetchBlobMetadataCount atomic.Int32
 }
 
 func (c *countingOCIFetcherClient) FetchManifest(ctx context.Context, req *ofpb.FetchManifestRequest, opts ...grpc.CallOption) (*ofpb.FetchManifestResponse, error) {
@@ -889,6 +941,7 @@ func (c *countingOCIFetcherClient) FetchBlob(ctx context.Context, req *ofpb.Fetc
 }
 
 func (c *countingOCIFetcherClient) FetchBlobMetadata(ctx context.Context, req *ofpb.FetchBlobMetadataRequest, opts ...grpc.CallOption) (*ofpb.FetchBlobMetadataResponse, error) {
+	c.fetchBlobMetadataCount.Add(1)
 	return c.inner.FetchBlobMetadata(ctx, req, opts...)
 }
 
@@ -1159,6 +1212,7 @@ func (s *collectingBlobServer) Send(resp *ofpb.FetchBlobResponse) error {
 }
 
 func TestFetchBlob_PartialLocalRead(t *testing.T) {
+	ref := runBlobHeadRegistry(t) + "/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := testenv.GetTestEnv(t)
 	remote := &countingOCIFetcherClient{inner: &recordingOCIFetcherClient{}}
 	prefix := bytes.Repeat([]byte("partial"), 10000)
@@ -1168,7 +1222,7 @@ func TestFetchBlob_PartialLocalRead(t *testing.T) {
 	proxy, err := New(env)
 	require.NoError(t, err)
 	stream := &collectingBlobServer{ctx: context.Background()}
-	err = proxy.FetchBlob(&ofpb.FetchBlobRequest{Ref: "example.com/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, stream)
+	err = proxy.FetchBlob(&ofpb.FetchBlobRequest{Ref: ref}, stream)
 	require.Error(t, err)
 	require.Equal(t, prefix, stream.data)
 	require.Equal(t, int32(1), remote.fetchBlobCount.Load())
