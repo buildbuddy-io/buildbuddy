@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ocicache"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ocifetcher"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/registryclient"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ocimanifest"
 	bspb "github.com/buildbuddy-io/buildbuddy/proto/bytestream"
 	ofpb "github.com/buildbuddy-io/buildbuddy/proto/oci_fetcher"
@@ -203,7 +203,7 @@ type Resolver struct {
 }
 
 func NewResolver(env environment.Env) (*Resolver, error) {
-	allowedPrivateIPNets, err := ocifetcher.ParseAllowedPrivateIPs()
+	allowedPrivateIPNets, err := registryclient.ParseAllowedPrivateIPs()
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +244,7 @@ func (r *Resolver) AuthenticateWithRegistry(ctx context.Context, imageName strin
 	remoteOpts := r.getRemoteOpts(ctx, platform, credentials)
 	_, err = remote.Head(imageRef, remoteOpts...)
 	if err != nil {
-		return ocifetcher.RemoteRegistryError(err, "could not fetch manifest metadata from remote registry")
+		return registryclient.RemoteRegistryError(err, "could not fetch manifest metadata from remote registry")
 	}
 
 	return nil
@@ -272,7 +272,7 @@ func (r *Resolver) ResolveImageDigest(ctx context.Context, imageName string, pla
 	remoteOpts := r.getRemoteOpts(ctx, platform, credentials)
 	desc, err := remote.Head(tagRef, remoteOpts...)
 	if err != nil {
-		return "", ocifetcher.RemoteRegistryError(err, "could not fetch manifest metadata from remote registry")
+		return "", registryclient.RemoteRegistryError(err, "could not fetch manifest metadata from remote registry")
 	}
 	imageNameWithDigest := tagRef.Context().Digest(desc.Digest.String()).String()
 	r.imageTagToDigestLRU.Add(tagRef.String(), imageNameWithDigest)
@@ -444,7 +444,7 @@ func fetchImageFromCacheOrRemote(ctx context.Context, digestOrTagRef ctrname.Ref
 func fetchManifestMetadata(ctx context.Context, digestOrTagRef ctrname.Reference, puller *remote.Puller) (*ctr.Descriptor, error) {
 	desc, err := puller.Head(ctx, digestOrTagRef)
 	if err != nil {
-		return nil, ocifetcher.RemoteRegistryError(err, "cannot retrieve manifest metadata from remote")
+		return nil, registryclient.RemoteRegistryError(err, "cannot retrieve manifest metadata from remote")
 	}
 	return desc, nil
 }
@@ -477,7 +477,7 @@ func fetchManifest(ctx context.Context, digestOrTagRef ctrname.Reference, puller
 
 	remoteDesc, err := puller.Get(ctx, digestOrTagRef)
 	if err != nil {
-		return nil, nil, ocifetcher.RemoteRegistryError(err, "could not retrieve manifest from remote")
+		return nil, nil, registryclient.RemoteRegistryError(err, "could not retrieve manifest from remote")
 	}
 	return &remoteDesc.Descriptor, remoteDesc.Manifest, nil
 }
@@ -553,9 +553,9 @@ func (r *Resolver) getRemoteOpts(ctx context.Context, platform *rgpb.Platform, c
 	}
 
 	tr := httpclient.New(r.allowedPrivateIPs, "oci").Transport
-	mirrors := ocifetcher.Mirrors()
+	mirrors := registryclient.Mirrors()
 	if len(mirrors) > 0 {
-		remoteOpts = append(remoteOpts, remote.WithTransport(ocifetcher.NewMirrorTransport(tr, mirrors)))
+		remoteOpts = append(remoteOpts, remote.WithTransport(registryclient.NewMirrorTransport(tr, mirrors)))
 	} else {
 		remoteOpts = append(remoteOpts, remote.WithTransport(tr))
 	}
@@ -754,7 +754,7 @@ func newLayerFromDigest(repo ctrname.Repository, digest ctr.Hash, image *imageFr
 			ref := repo.Digest(digest.String())
 			layer, err := puller.Layer(image.ctx, ref)
 			if err != nil {
-				return nil, ocifetcher.RemoteRegistryError(err, "could not retrieve layer from remote")
+				return nil, registryclient.RemoteRegistryError(err, "could not retrieve layer from remote")
 			}
 			return layer, nil
 		}),

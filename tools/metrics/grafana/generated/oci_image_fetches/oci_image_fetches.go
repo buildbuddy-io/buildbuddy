@@ -29,7 +29,7 @@ const (
 	// ociClientFilter selects the two HTTP clients on the image pull path:
 	// "oci" (the app-side resolver, enterprise/server/util/oci/oci.go) and
 	// "oci_fetcher" (the executor-side layer fetcher,
-	// enterprise/server/oci/ocifetcher/ocifetcher.go).
+	// enterprise/server/oci/registryclient/registryclient.go).
 	//
 	// It deliberately excludes "ociregistry"
 	// (enterprise/server/oci/ociregistry/ociregistry.go), which is the registry
