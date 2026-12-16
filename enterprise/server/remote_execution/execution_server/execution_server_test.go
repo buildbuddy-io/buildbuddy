@@ -2811,7 +2811,7 @@ func TestExecute_SameActionInFlight(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(1), deleted)
 	}
-	recreateStream := func(t *testing.T, rdb redis.UniversalClient, id string) {
+	publishNewUpdate := func(t *testing.T, rdb redis.UniversalClient, id string) {
 		require.NoError(t, rdb.XAdd(t.Context(), &redis.XAddArgs{
 			Stream: fmt.Sprintf(streamKey, id),
 			Values: map[string]any{"data": "late update"},
@@ -2845,7 +2845,7 @@ func TestExecute_SameActionInFlight(t *testing.T) {
 		execute, rdb := setup(t)
 		id := execute()
 		loseStream(t, rdb, id)
-		recreateStream(t, rdb, id)
+		publishNewUpdate(t, rdb, id)
 		require.NotEqual(t, id, execute())
 	})
 }
