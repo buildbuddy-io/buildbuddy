@@ -114,7 +114,12 @@ type Replica struct {
 	lastAppliedIndex    uint64
 	lastUsageCheckIndex uint64
 
-	log             log.Logger
+	log log.Logger
+	// shrinkMu serializes BatchLookup (RLock) against shrinking commits (Lock)
+	// so a read cannot validate against the pre-shrink rangeDescriptor and then
+	// miss keys deleted by wb.DeleteRange before setRange updates the
+	// descriptor. Lock order: shrinkMu -> rangeMu -> store.rangeMu.
+	shrinkMu        sync.RWMutex
 	rangeMu         sync.RWMutex
 	rangeDescriptor *rfpb.RangeDescriptor
 	mappedRange     *rangemap.Range
@@ -1944,11 +1949,24 @@ type shrunkSpan struct {
 
 // stageShrunkRangeDataDelete checks whether wb shrinks this replica's range
 // descriptor (which happens on split commit, when the left range narrows its
-// End to the split key). If so, it stages O(1) DeleteRange tombstones for the
-// dropped span(s) directly in wb so data removal commits atomically with
-// LocalRangeKey and LastAppliedIndexKey, and returns a leased DB snapshot taken
-// before commit so the caller can delete the dropped span's atime index entries
-// asynchronously after commit.
+// End to the split key).
+//
+// If so, it stages O(1) wb.DeleteRange tombstones for the dropped span(s) so
+// data deletion commits atomically with LocalRangeKey and LastAppliedIndexKey.
+// Deleting the corresponding atime index entries requires reading each record's
+// LastAccessUsec from its value, which wb.DeleteRange hides as soon as wb
+// commits. To avoid scanning the range on the apply thread, we lease a separate
+// DB handle (so shutdown waits for the snapshot) and take a Pebble snapshot
+// before commit. The caller owns the returned (cleanupDB, snap): if wb.Commit
+// succeeds, it hands them to deleteAtimeIndexEntriesFromSnapshot; otherwise it
+// must close snap then cleanupDB.
+//
+// If leasing the DB fails, or the async cleanup goroutine errors, is cancelled
+// on Close, or is interrupted by a crash, data deletion is unaffected because
+// wb.DeleteRange already committed atomically. Any leftover atime index entries
+// point to deleted records under this replica's prefix (never touching the
+// right range's prefix), so usagetracker's eviction scan sees no backing record
+// and deletes them via deleteOrphanEntry.
 func (sm *Replica) stageShrunkRangeDataDelete(wb pebble.Batch) ([]shrunkSpan, pebble.IPebbleDB, *pebble.Snapshot, error) {
 	buf, ok := sm.batchContainsKey(wb, constants.LocalRangeKey)
 	if !ok {
@@ -2098,6 +2116,10 @@ func (sm *Replica) commitIndexBatch(db pebble.IPebbleDB, wb pebble.Batch, entryI
 	appliedIndex := uint64ToBytes(entryIndex)
 	if err := wb.Set(sm.replicaLocalKey(constants.LastAppliedIndexKey), appliedIndex, nil); err != nil {
 		return status.InternalErrorf("[%s] failed to set last applied index: %w", sm.replicaName, err)
+	}
+	if len(shrunkSpans) > 0 {
+		sm.shrinkMu.Lock()
+		defer sm.shrinkMu.Unlock()
 	}
 	if err := wb.Commit(pebble.NoSync); err != nil {
 		return status.InternalErrorf("[%s] failed to commit batch: %w", sm.replicaName, err)
@@ -2411,6 +2433,9 @@ func (sm *Replica) BatchLookup(batchReq *rfpb.BatchCmdRequest) (*rfpb.BatchCmdRe
 		return nil, err
 	}
 	defer db.Close()
+
+	sm.shrinkMu.RLock()
+	defer sm.shrinkMu.RUnlock()
 
 	batchRsp := &rfpb.BatchCmdResponse{}
 

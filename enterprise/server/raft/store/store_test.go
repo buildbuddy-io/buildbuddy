@@ -5777,6 +5777,107 @@ func TestStartShardWithIngestGuard(t *testing.T) {
 	c.checkInvariants(t)
 }
 
+// TestStartShardWithIngestClosedNodeHostKeepsLiveData verifies that if
+// NodeHost is already closed when StartShardWithIngest runs (e.g. racing with
+// shutdown), it returns early without ingesting or wiping the live replica's
+// data in Pebble.
+func TestStartShardWithIngestClosedNodeHostKeepsLiveData(t *testing.T) {
+	c := newSplitCluster(t)
+	rightKeys := c.newKeys(t, false, 2)
+	c.mustWriteAll(t, rightKeys, "before")
+
+	sp := c.prepareSplit(t, leftRangeID)
+	sp.finish(t, c.ctx, rfpb.FinalizeOperation_COMMIT)
+	rightRangeID := sp.right.GetRangeId()
+
+	n := c.follower(t, rightRangeID)
+	c.mustWriteAll(t, rightKeys, "live")
+	c.waitForCatchUp(t, n, rightRangeID)
+	nRepl, err := n.GetReplica(rightRangeID)
+	require.NoError(t, err)
+	nReplicaID := nRepl.ReplicaID()
+
+	// Build a stale SST + atime key for the live replica.
+	db, err := n.LeaserForTest().DB()
+	require.NoError(t, err)
+	sstPath := filepath.Join(n.SSTTempDir(), "closed-nh-stale.sst")
+	w, err := db.NewSSTWriter(sstPath)
+	require.NoError(t, err)
+	const staleAtime = int64(1234)
+	md := &sgpb.FileMetadata{
+		StorageMetadata: &sgpb.StorageMetadata{
+			InlineMetadata: &sgpb.StorageMetadata_InlineMetadata{Data: []byte("stale")},
+		},
+		LastAccessUsec: staleAtime,
+	}
+	buf, err := proto.Marshal(md)
+	require.NoError(t, err)
+	dstKey := keys.ReplicaDataKey(rightRangeID, nReplicaID, rightKeys[0])
+	require.NoError(t, w.Set(dstKey, buf))
+	require.NoError(t, w.Commit())
+	db.Close()
+	staleAtimeKey := keys.AtimeIndexKey(keys.PartitionIDFromRangeStart(rightKeys[0]), staleAtime, dstKey)
+
+	initialMembers := make(map[uint64]string, len(sp.right.GetReplicas()))
+	for _, r := range sp.right.GetReplicas() {
+		initialMembers[r.GetReplicaId()] = r.GetNhid()
+	}
+
+	// Hold a DB lease so Store.Stop closes NodeHost first and pauses in
+	// leaser.Close() while Pebble is still open, matching the exact shutdown
+	// window where StartShardWithIngest can race a closed NodeHost.
+	heldDB, err := n.LeaserForTest().DB()
+	require.NoError(t, err)
+	heldClosed := false
+	t.Cleanup(func() {
+		if !heldClosed {
+			heldDB.Close()
+		}
+	})
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		c.stopStore(t, n)
+	}()
+	require.Eventually(t, func() bool {
+		_, err := n.NodeHost().GetNodeUser(rightRangeID)
+		return errors.Is(err, dragonboat.ErrClosed)
+	}, settleTimeout, 20*time.Millisecond)
+
+	_, err = n.StartShardWithIngest(c.ctx, &rfpb.StartShardRequest{
+		RangeId:       rightRangeID,
+		ReplicaId:     nReplicaID,
+		InitialMember: initialMembers,
+	}, []string{sstPath}, [][]byte{staleAtimeKey})
+	require.ErrorIs(t, err, dragonboat.ErrClosed)
+
+	// Temp SST must be removed, stale atime must not be written, and the live
+	// replica's data in Pebble must remain intact.
+	_, statErr := os.Stat(sstPath)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+	_, closer, getErr := heldDB.Get(staleAtimeKey)
+	if getErr == nil {
+		closer.Close()
+	}
+	require.ErrorIs(t, getErr, pebble.ErrNotFound)
+
+	gotBuf, gotCloser, getErr := heldDB.Get(dstKey)
+	require.NoError(t, getErr, "live replica data was wiped on closed NodeHost")
+	gotVal := inlineData(t, gotBuf)
+	gotCloser.Close()
+	require.Equal(t, "live", gotVal)
+
+	heldDB.Close()
+	heldClosed = true
+	<-stopDone
+
+	// Restarting N must still serve the intact live data and pass invariants.
+	c.restartStore(t, n)
+	c.waitForCatchUp(t, n, rightRangeID)
+	c.checkInvariants(t)
+}
+
 // TestSplitShrinkReplayAfterCrash verifies that if a node crashes and loses
 // unsynced Pebble writes from a split commit, replaying the Raft log on restart
 // re-runs deleteShrunkRangeData and leaves no orphaned data or atime entries.

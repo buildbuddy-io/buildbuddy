@@ -1397,6 +1397,8 @@ func (s *Store) localPartitionReplicas(partitionID string) []usagetracker.LocalR
 		res = append(res, usagetracker.LocalReplica{
 			RangeID:   rangeID,
 			ReplicaID: v.(*replica.Replica).ReplicaID(),
+			Start:     rd.GetStart(),
+			End:       rd.GetEnd(),
 		})
 	}
 	return res
@@ -1979,8 +1981,18 @@ func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRe
 			}
 			alreadyStarted := s.nodeHost.HasNodeInfo(rangeID, replicaID)
 			if !alreadyStarted {
-				if _, err := s.nodeHost.GetNodeUser(rangeID); err == nil {
+				_, err := s.nodeHost.GetNodeUser(rangeID)
+				switch {
+				case err == nil:
 					alreadyStarted = true
+				case errors.Is(err, dragonboat.ErrShardNotFound):
+					// Not started yet; proceed with split copy ingest.
+				default:
+					// NodeHost may be closing (e.g. ErrClosed); never ingest or
+					// run cleanupCopy against a replica whose state we cannot
+					// verify.
+					startShardErr = status.WrapErrorf(err, "failed to check node user for c%dn%d before ingest", rangeID, replicaID)
+					return
 				}
 			}
 			if !alreadyStarted {

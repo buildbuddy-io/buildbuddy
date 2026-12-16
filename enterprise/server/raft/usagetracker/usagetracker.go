@@ -109,10 +109,13 @@ type Tracker struct {
 	partitionUsageDeltaGossipThreshold int
 }
 
-// LocalReplica identifies an open local replica hosted on this store.
+// LocalReplica identifies an open local replica hosted on this store and its
+// current logical key span [Start, End).
 type LocalReplica struct {
 	RangeID   uint64
 	ReplicaID uint64
+	Start     []byte
+	End       []byte
 }
 
 // LocalReplicaStatus describes whether this store currently hosts an open
@@ -228,10 +231,13 @@ func (pu *partitionUsage) LocalSizeBytes() int64 {
 	// Each replica's data lives under its own c<rangeID>n<replicaID>- prefix
 	// rather than a single contiguous partition prefix, so Pebble also holds
 	// other partitions, local/meta state, and potentially unopened or orphaned
-	// replicas. Sum only the open local replicas belonging to this partition.
+	// replicas. Sum only the open local replicas belonging to this partition,
+	// scoped to each replica's current [Start, End) bounds so uncompacted
+	// DeleteRange tombstones from a recent split don't double-count the moved
+	// half.
 	var sizeBytes uint64
 	for _, lr := range pu.localReplicas(pu.part.ID) {
-		start, end := keys.ReplicaDataPrefixBounds(lr.RangeID, lr.ReplicaID)
+		start, end := keys.ReplicaDataBounds(lr.RangeID, lr.ReplicaID, lr.Start, lr.End)
 		n, err := db.EstimateDiskUsage(start, end)
 		if err != nil {
 			log.Warningf("unable to get local size bytes for partition %q replica c%dn%d: %s", pu.part.ID, lr.RangeID, lr.ReplicaID, err)

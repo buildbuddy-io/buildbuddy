@@ -4040,3 +4040,75 @@ func TestUsageDropsImmediatelyAfterShrinkWithoutCompaction(t *testing.T) {
 		"expected Usage() to drop immediately after shrink without compaction (before=%d, after=%d)",
 		before.GetEstimatedDiskBytesUsed(), after.GetEstimatedDiskBytesUsed())
 }
+
+// TestBatchLookupConcurrentWithRangeShrink verifies that concurrent reads
+// racing a range shrink (split commit) either see the record under the
+// pre-shrink descriptor or get a retryable OutOfRange error — never a false
+// missing/NotFound response.
+func TestBatchLookupConcurrentWithRangeShrink(t *testing.T) {
+	const numKeys = 20
+	records, recordKeys := testRecords(t, numKeys)
+	targetKey := recordKeys[numKeys-1]
+
+	for iter := range 10 {
+		repl, em := openTestReplica(t)
+		for i := range records {
+			applyRequests(t, em, repl, setRequest(records[i], recordKeys[i], int64(1_000_000+i)))
+		}
+
+		header := &rfpb.Header{RangeId: 1, Generation: 1}
+		lookupReq, err := rbuilder.NewBatchBuilder().
+			SetHeader(header).
+			Add(&rfpb.FindRequest{Key: targetKey}).
+			Add(&rfpb.GetRequest{Key: targetKey}).
+			ToProto()
+		require.NoError(t, err)
+
+		stop := make(chan struct{})
+		errCh := make(chan error, 8)
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					rsp, err := repl.BatchLookup(lookupReq)
+					if err != nil {
+						if status.IsOutOfRangeError(err) {
+							continue
+						}
+						errCh <- fmt.Errorf("iter %d: unexpected lookup error: %w", iter, err)
+						return
+					}
+					batchRsp := rbuilder.NewBatchResponseFromProto(rsp)
+					findRsp, err := batchRsp.FindResponse(0)
+					if err != nil || !findRsp.GetPresent() {
+						errCh <- fmt.Errorf("iter %d: Find returned present=%v err=%v for live key", iter, findRsp.GetPresent(), err)
+						return
+					}
+					if _, err := batchRsp.GetResponse(1); err != nil {
+						errCh <- fmt.Errorf("iter %d: Get failed for live key: %w", iter, err)
+						return
+					}
+				}
+			})
+		}
+
+		// Shrink the range to drop the second half (including targetKey).
+		writeLocalRangeDescriptor(t, em, repl.Replica, &rfpb.RangeDescriptor{
+			Start:      keys.Key{constants.UnsplittableMaxByte},
+			End:        recordKeys[numKeys/2],
+			RangeId:    1,
+			Generation: 2,
+		})
+		close(stop)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+	}
+}

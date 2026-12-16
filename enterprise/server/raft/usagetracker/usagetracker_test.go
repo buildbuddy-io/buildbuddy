@@ -3,6 +3,7 @@ package usagetracker
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -508,4 +509,48 @@ func TestAtimeIndexPassProceedsAfterReplicasReadyTimeout(t *testing.T) {
 	_, _, err := db.Get(keys.AtimeIndexBuiltKey(testPartition))
 	require.ErrorIs(t, err, pebble.ErrNotFound)
 	require.Equal(t, 0.0, testutil.ToFloat64(pu.metrics.atimeIndexBuilt))
+}
+
+func TestLocalSizeBytesRespectsReplicaBoundsAfterShrink(t *testing.T) {
+	pu, db := newAtimeIndexTestPU(t)
+	const n = 200
+	payload := bytes.Repeat([]byte("x"), 4096)
+	logicalKeys := make([][]byte, 0, n)
+	for i := range n {
+		fileKey := []byte(fmt.Sprintf("PT%s/GR123/%064x", testPartition, i+1))
+		val, err := (&sgpb.FileMetadata{
+			StorageMetadata: &sgpb.StorageMetadata{
+				InlineMetadata: &sgpb.StorageMetadata_InlineMetadata{Data: payload},
+			},
+			LastAccessUsec: int64(1_000_000 + i),
+		}).MarshalVT()
+		require.NoError(t, err)
+		storageKey := keys.ReplicaDataKey(testRangeID, testReplicaID, fileKey)
+		require.NoError(t, db.Set(storageKey, val, pebble.NoSync))
+		logicalKeys = append(logicalKeys, fileKey)
+	}
+	require.NoError(t, db.Flush())
+
+	fullStart := logicalKeys[0]
+	fullEnd := keys.Key(logicalKeys[n-1]).Next()
+	pu.localReplicas = func(string) []LocalReplica {
+		return []LocalReplica{{RangeID: testRangeID, ReplicaID: testReplicaID, Start: fullStart, End: fullEnd}}
+	}
+	before := pu.LocalSizeBytes()
+	require.Greater(t, before, int64(0))
+
+	// Simulate a split shrink via DeleteRange without compacting, and update
+	// the replica's descriptor bounds to the first half.
+	mid := logicalKeys[n/2]
+	delLower, delUpper := keys.ReplicaDataBounds(testRangeID, testReplicaID, mid, fullEnd)
+	require.NoError(t, db.DeleteRange(delLower, delUpper, pebble.Sync))
+	pu.localReplicas = func(string) []LocalReplica {
+		return []LocalReplica{{RangeID: testRangeID, ReplicaID: testReplicaID, Start: fullStart, End: mid}}
+	}
+
+	after := pu.LocalSizeBytes()
+	require.Greater(t, after, int64(0))
+	require.Less(t, after, before*3/4,
+		"expected LocalSizeBytes to drop immediately after shrink without compaction (before=%d, after=%d)",
+		before, after)
 }
