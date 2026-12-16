@@ -55,6 +55,7 @@ go_test(
         "//server/testutil/testdigest",
         "//server/testutil/testenv",
         "//server/testutil/testfs",
+        "//server/testutil/testport",
         "//server/util/prefix",
         "//server/util/status",
         "//server/util/testing/flags",
