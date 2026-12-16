@@ -632,12 +632,23 @@ func (s *ExecutionServer) updateExecution(
 
 // flushExecutionToOLAP flushes execution data to Clickhouse. Returns the
 // merged StoredExecution if and only if the execution was successfully flushed.
+// It does nothing, and returns a nil StoredExecution, if the execution has not
+// completed yet.
 // Because operation updates can be retried, this function may be called twice
 // for the same execution. The Redis invocation-link cleanup at the end of the
 // first successful call ensures the second call short-circuits and returns a
 // nil StoredExecution.
 func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID string) (*repb.StoredExecution, error) {
 	if !olapdbconfig.WriteExecutionsToOLAPDBEnabled() {
+		return nil, nil
+	}
+
+	executionProto, err := s.executionCollector.GetInProgressExecution(ctx, executionID)
+	if err == nil && executionProto.GetStage() != int64(repb.ExecutionStage_COMPLETED) {
+		// The execution isn't over. An executor's stream can end before the
+		// execution completes, for example when the executor hands the task
+		// back to the scheduler to be retried. Keep the execution's data for
+		// the update that completes it.
 		return nil, nil
 	}
 
@@ -664,7 +675,6 @@ func (s *ExecutionServer) flushExecutionToOLAP(ctx context.Context, executionID 
 		}
 	}()
 
-	executionProto, err := s.executionCollector.GetInProgressExecution(ctx, executionID)
 	if err != nil {
 		return nil, status.InternalErrorf("failed to get execution %q from redis: %s", executionID, err)
 	}

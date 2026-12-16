@@ -1824,6 +1824,117 @@ func TestPublishOperation_RetriedStream(t *testing.T) {
 	assert.Equal(t, durationUsec, foundExecutorUsage.Counts.LinuxExecutionDurationUsec, "usage should be recorded exactly once")
 }
 
+// TestPublishOperation_AttemptEndsWithoutCompleting simulates an executor
+// that hands a task back to the scheduler to be retried: it closes its
+// PublishOperation stream cleanly without ever publishing COMPLETED, and a
+// later attempt completes the execution on a new stream. The first stream
+// must leave the execution's data alone, so that the row that reaches OLAP is
+// the completed one.
+func TestPublishOperation_AttemptEndsWithoutCompleting(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "app.enable_write_executions_to_olap_db", true)
+	flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
+	env, conn, _ := setupEnv(t)
+	configureExperiments(t, env, map[string]bool{"remote_execution.flush_executions_after_cleanup": true})
+	client := repb.NewExecutionClient(conn)
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("user1", "group1"))
+	env.SetAuthenticator(ta)
+	ctx, err := ta.WithAuthenticatedUser(ctx, "user1")
+	require.NoError(t, err)
+
+	const invocationID = "93383cc1-5d6c-4ad1-a321-8ee87c2f6816"
+	clientCtx, err := bazel_request.WithRequestMetadata(ctx, &repb.RequestMetadata{ToolInvocationId: invocationID})
+	require.NoError(t, err)
+	arn := uploadAction(clientCtx, t, env, "test-instance", repb.DigestFunction_SHA256, &repb.Action{
+		Platform: &repb.Platform{Properties: []*repb.Platform_Property{{Name: "pool", Value: "test-pool"}}},
+	})
+	executionClient, err := client.Execute(clientCtx, &repb.ExecuteRequest{
+		InstanceName:   arn.GetInstanceName(),
+		ActionDigest:   arn.GetDigest(),
+		DigestFunction: arn.GetDigestFunction(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, executionClient.CloseSend())
+	op, err := executionClient.Recv()
+	require.NoError(t, err)
+	taskID := op.GetName()
+
+	executorCtx := metadata.AppendToOutgoingContext(clientCtx, usageutil.ClientHeaderName, "executor")
+
+	// First attempt: publish progress, then close the stream cleanly.
+	executingOp, err := operation.Assemble(taskID, operation.Metadata(repb.ExecutionStage_EXECUTING, arn.GetDigest()), nil /*=response*/)
+	require.NoError(t, err)
+	stream1, err := client.PublishOperation(executorCtx)
+	require.NoError(t, err)
+	require.NoError(t, stream1.Send(executingOp))
+	_, err = stream1.CloseAndRecv()
+	require.NoError(t, err)
+
+	collectedExecutions, err := env.GetExecutionCollector().GetExecutions(ctx, invocationID, 0, -1)
+	require.NoError(t, err)
+	require.Empty(t, collectedExecutions, "an execution that has not completed should not be flushed to OLAP")
+	inProgressExecutions, err := env.GetExecutionCollector().GetInProgressExecutions(ctx, invocationID)
+	require.NoError(t, err)
+	require.Len(t, inProgressExecutions, 1, "the execution should still be listed as in progress for its invocation")
+
+	// Second attempt: complete the execution.
+	queuedTime := time.Unix(100, 0)
+	workerStartTime := queuedTime.Add(1 * time.Second)
+	workerEndTime := workerStartTime.Add(5 * time.Second)
+	aux := &espb.ExecutionAuxiliaryMetadata{
+		AttemptNumber:      2,
+		SchedulingMetadata: &scpb.SchedulingMetadata{ExecutorGroupId: sharedPoolGroupID, Pool: "test-pool"},
+	}
+	auxAny, err := anypb.New(aux)
+	require.NoError(t, err)
+	completedOp, err := operation.Assemble(
+		taskID,
+		operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()),
+		&repb.ExecuteResponse{
+			Result: &repb.ActionResult{
+				ExecutionMetadata: &repb.ExecutedActionMetadata{
+					QueuedTimestamp:          tspb.New(queuedTime),
+					WorkerStartTimestamp:     tspb.New(workerStartTime),
+					WorkerCompletedTimestamp: tspb.New(workerEndTime),
+					AuxiliaryMetadata:        []*anypb.Any{auxAny},
+				},
+			},
+		},
+	)
+	require.NoError(t, err)
+	stream2, err := client.PublishOperation(executorCtx)
+	require.NoError(t, err)
+	require.NoError(t, stream2.Send(completedOp))
+	_, err = stream2.CloseAndRecv()
+	require.NoError(t, err)
+
+	// Drain the /Execute stream so the test doesn't leak goroutines.
+	for {
+		_, err := executionClient.Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+	}
+
+	collectedExecutions, err = env.GetExecutionCollector().GetExecutions(ctx, invocationID, 0, -1)
+	require.NoError(t, err)
+	require.Len(t, collectedExecutions, 1)
+	assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), collectedExecutions[0].GetStage())
+	assert.Equal(t, workerEndTime.UnixMicro(), collectedExecutions[0].GetWorkerCompletedTimestampUsec())
+	assert.Equal(t, int64(2), collectedExecutions[0].GetAttemptNumber())
+
+	ut := env.GetUsageTracker().(*testusage.Tracker)
+	var executorUsage []testusage.Total
+	for _, u := range ut.Totals() {
+		if u.Labels.Client == "executor" {
+			executorUsage = append(executorUsage, u)
+		}
+	}
+	require.Len(t, executorUsage, 1, "usage should be recorded exactly once")
+	assert.Equal(t, (5 * time.Second).Microseconds(), executorUsage[0].Counts.LinuxExecutionDurationUsec)
+}
+
 func TestPublishOperation_RejectsOperationNameChange(t *testing.T) {
 	for _, statsFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("statsFirst=%t", statsFirst), func(t *testing.T) {
