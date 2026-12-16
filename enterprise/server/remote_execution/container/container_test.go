@@ -67,8 +67,8 @@ func (c *FakeContainer) Signal(context.Context, syscall.Signal) error {
 func (c *FakeContainer) Remove(ctx context.Context) error  { return nil }
 func (c *FakeContainer) Pause(ctx context.Context) error   { return nil }
 func (c *FakeContainer) Unpause(ctx context.Context) error { return nil }
-func (c *FakeContainer) Stats(context.Context) (*repb.UsageStats, error) {
-	return &repb.UsageStats{}, nil
+func (c *FakeContainer) UnreclaimableHostMemoryBytes(context.Context) (*int64, error) {
+	return new(int64(0)), nil
 }
 
 func userCtx(t *testing.T, ta *testauth.TestAuthenticator, userID string) context.Context {

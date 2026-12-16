@@ -1,6 +1,7 @@
 package firecracker_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"flag"
@@ -3525,7 +3526,7 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 	}
 }
 
-func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
+func TestUnreclaimableHostMemoryBytesDuringExec(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})
 	workDir := testfs.MakeTempDir(t)
@@ -3551,8 +3552,8 @@ func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
 		require.NoError(t, err)
 	}()
 
-	// Start a command blocked on stdin so the host can read stats while the
-	// guest vmexec server is still streaming live usage samples.
+	// Start a command blocked on stdin so the host can read unreclaimable
+	// memory while the VM is actively running.
 	execCtx, cancel := context.WithCancel(ctx)
 	stdinReader, stdinWriter := io.Pipe()
 	done := make(chan struct{})
@@ -3571,22 +3572,22 @@ func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
 		}
 	}()
 
-	// Wait until the guest has reported a nonzero memory sample.
+	// Wait until the VM reports nonzero unreclaimable host memory.
 	require.Eventually(t, func() bool {
-		stats, err := c.Stats(ctx)
+		mem, err := c.UnreclaimableHostMemoryBytes(ctx)
 		if err != nil {
 			return false
 		}
-		return stats.GetMemoryBytes() > 0
+		return mem != nil && *mem > 0
 	}, 10*time.Second, 50*time.Millisecond)
 	select {
 	case <-done:
-		require.Failf(t, "exec completed before live stats were observed", "result: %v", res)
+		require.Failf(t, "exec completed before live memory was observed", "result: %v", res)
 	default:
 	}
 
-	// Finish the command and call `Stats` again to make sure it still reports
-	// nonzero memory, since we haven't yet torn down the VM.
+	// Finish the command and check again to make sure it still reports nonzero
+	// memory, since we haven't yet torn down the VM.
 	err = stdinWriter.Close()
 	require.NoError(t, err)
 	<-done
@@ -3594,17 +3595,126 @@ func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
 	require.NoError(t, res.Error)
 	require.Equal(t, 0, res.ExitCode)
 
-	stats, err := c.Stats(ctx)
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
 	require.NoError(t, err)
-	require.Greater(t, stats.GetMemoryBytes(), int64(0))
+	require.NotNil(t, mem)
+	require.Greater(t, *mem, int64(0))
 
 	// After Pause tears down the VM, the container is no longer consuming live
-	// resources, so Stats should go back to an empty proto.
+	// resources, so UnreclaimableHostMemoryBytes should go back to 0.
 	err = c.Pause(ctx)
 	require.NoError(t, err)
-	stats, err = c.Stats(ctx)
+	mem, err = c.UnreclaimableHostMemoryBytes(ctx)
 	require.NoError(t, err)
-	require.Empty(t, cmp.Diff(&repb.UsageStats{}, stats, protocmp.Transform()))
+	require.NotNil(t, mem)
+	require.Zero(t, *mem)
+}
+
+func TestUnreclaimableHostMemoryBytesIncludesGuestPageCache(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	workDir := testfs.MakeTempDir(t)
+
+	// Stage a 96 MiB non-zero file in the workspace so reading it inside the
+	// guest populates clean guest page cache without using guest anon memory.
+	const fileSizeBytes = 96 << 20
+	bigFile, err := os.Create(filepath.Join(workDir, "bigfile"))
+	require.NoError(t, err)
+	chunk := bytes.Repeat([]byte("a"), 1<<20)
+	for range fileSizeBytes / len(chunk) {
+		_, err := bigFile.Write(chunk)
+		require.NoError(t, err)
+	}
+	require.NoError(t, bigFile.Close())
+
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         512,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 256,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
+	require.NoError(t, err)
+	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+	require.NoError(t, err)
+	err = c.Create(ctx, workDir)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, c.Remove(ctx))
+	}()
+
+	execCtx, cancel := context.WithCancel(ctx)
+	stdinReader, stdinWriter := io.Pipe()
+	stdoutReader, stdoutWriter := io.Pipe()
+	done := make(chan struct{})
+	var res *interfaces.CommandResult
+	go func() {
+		defer close(done)
+		defer stdoutWriter.Close()
+		cmd := &repb.Command{Arguments: []string{"sh", "-ec", "cat /workspace/bigfile > /dev/null && echo ready && exec cat"}}
+		res = c.Exec(execCtx, cmd, &interfaces.Stdio{Stdin: stdinReader, Stdout: stdoutWriter})
+	}()
+	defer func() {
+		cancel()
+		_ = stdinWriter.Close()
+		_ = stdoutReader.Close()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("timed out waiting for firecracker exec to stop")
+		}
+	}()
+
+	br := bufio.NewReader(stdoutReader)
+	readyCh := make(chan error, 1)
+	go func() {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			readyCh <- err
+			return
+		}
+		if line != "ready\n" {
+			readyCh <- fmt.Errorf("unexpected readiness line: %q", line)
+			return
+		}
+		readyCh <- nil
+		// Keep draining stdout so vmexec_client's io.Pipe writes (including empty
+		// writes on stats-only stream messages) never block shutdown.
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	select {
+	case err := <-readyCh:
+		require.NoError(t, err)
+	case <-done:
+		require.Failf(t, "exec exited before reporting ready", "result: %v", res)
+	case <-time.After(30 * time.Second):
+		require.Fail(t, "timed out waiting for guest command to report ready")
+	}
+
+	// Guest page cache is unreclaimable anonymous memory on the host, so
+	// UnreclaimableHostMemoryBytes must include it for executor OOM killer
+	// accounting.
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, mem)
+	require.GreaterOrEqual(t, *mem, int64(80<<20),
+		"UnreclaimableHostMemoryBytes should include the ~96 MiB guest page cache resident on the host")
+
+	require.NoError(t, stdinWriter.Close())
+	<-done
+	require.NotNil(t, res)
+	require.NoError(t, res.Error)
+	require.Equal(t, 0, res.ExitCode)
+	// Confirm that host UnreclaimableHostMemoryBytes captured the ~96 MiB guest
+	// page cache that guest ActualUsed (reported as task PeakMemoryBytes) excludes.
+	require.GreaterOrEqual(t, *mem-res.UsageStats.GetPeakMemoryBytes(), int64(64<<20),
+		"UnreclaimableHostMemoryBytes (%d) should exceed guest ActualUsed (%d) by at least 64 MiB for the 96 MiB guest page cache",
+		*mem, res.UsageStats.GetPeakMemoryBytes())
 }
 
 func TestFirecrackerRunWithNetwork(t *testing.T) {

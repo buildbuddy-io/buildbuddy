@@ -207,6 +207,6 @@ func (c *bareCommandContainer) Remove(ctx context.Context) error {
 func (c *bareCommandContainer) Pause(ctx context.Context) error   { return nil }
 func (c *bareCommandContainer) Unpause(ctx context.Context) error { return nil }
 
-func (c *bareCommandContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
+func (c *bareCommandContainer) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
 	return nil, nil
 }

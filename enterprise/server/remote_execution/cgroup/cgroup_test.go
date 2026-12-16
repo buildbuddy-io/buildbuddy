@@ -191,6 +191,66 @@ func TestReadMemoryStatField(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestComputeUnreclaimableMemoryBytes(t *testing.T) {
+	for _, testCase := range []struct {
+		name         string
+		memoryCurr   string
+		memoryStat   string
+		wantBytes    int64
+		wantErrMatch string
+	}{
+		{
+			name:       "subtracts active and inactive file cache",
+			memoryCurr: "750\n",
+			memoryStat: "anon 500\ninactive_file 120\nactive_file 80\n",
+			wantBytes:  550,
+		},
+		{
+			name:       "clamps negative skew to zero",
+			memoryCurr: "100\n",
+			memoryStat: "inactive_file 90\nactive_file 60\n",
+			wantBytes:  0,
+		},
+		{
+			name:         "errors on negative memory.current",
+			memoryCurr:   "-5\n",
+			memoryStat:   "inactive_file 0\nactive_file 0\n",
+			wantErrMatch: "negative",
+		},
+		{
+			name:         "errors when inactive_file is missing",
+			memoryCurr:   "750\n",
+			memoryStat:   "anon 500\nactive_file 80\n",
+			wantErrMatch: "inactive_file",
+		},
+		{
+			name:         "errors when active_file is missing",
+			memoryCurr:   "750\n",
+			memoryStat:   "anon 500\ninactive_file 120\n",
+			wantErrMatch: "active_file",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "memory.current"), []byte(testCase.memoryCurr), 0644))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "memory.stat"), []byte(testCase.memoryStat), 0644))
+
+			got, err := ComputeUnreclaimableMemoryBytes(dir)
+			if testCase.wantErrMatch != "" {
+				require.ErrorContains(t, err, testCase.wantErrMatch)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, testCase.wantBytes, got)
+		})
+	}
+}
+
+func TestComputeUnreclaimableMemoryBytes_MissingDir(t *testing.T) {
+	_, err := ComputeUnreclaimableMemoryBytes(filepath.Join(t.TempDir(), "removed"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestParsePSI(t *testing.T) {
 	r := strings.NewReader(`some avg10=0.00 avg60=1.00 avg300=4.11 total=123456
 full avg10=0.01 avg60=0.50 avg300=1.23 total=23456

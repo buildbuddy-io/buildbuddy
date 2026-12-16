@@ -700,8 +700,8 @@ func (c *podmanCommandContainer) Unpause(ctx context.Context) error {
 	return nil
 }
 
-func (c *podmanCommandContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
-	return c.stats.BasicTaskStats(), nil
+func (c *podmanCommandContainer) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
+	return new(c.stats.BasicTaskStats().GetMemoryBytes()), nil
 }
 
 func (c *podmanCommandContainer) runPodman(ctx context.Context, subCommand string, stdio *interfaces.Stdio, args ...string) *interfaces.CommandResult {

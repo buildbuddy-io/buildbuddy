@@ -2,6 +2,7 @@ package ociruntime_test
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -877,14 +878,14 @@ func TestExecUsageStats(t *testing.T) {
 	assert.Greater(t, res.UsageStats.GetMemoryBytes(), int64(0), "memory")
 	assert.Greater(t, res.UsageStats.GetCpuNanos(), int64(0), "CPU")
 
-	// Stats
-	s, err := c.Stats(ctx)
+	// UnreclaimableHostMemoryBytes
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
 	require.NoError(t, err)
-	assert.Greater(t, s.GetMemoryBytes(), int64(0), "memory")
-	assert.Greater(t, s.GetCpuNanos(), int64(0), "CPU")
+	require.NotNil(t, mem)
+	assert.Greater(t, *mem, int64(0), "memory")
 }
 
-func TestStatsPostExec(t *testing.T) {
+func TestUnreclaimableHostMemoryBytesPostExec(t *testing.T) {
 	setupNetworking(t)
 
 	image := busyboxImage(t)
@@ -936,11 +937,109 @@ func TestStatsPostExec(t *testing.T) {
 	assert.Empty(t, string(res.Stderr))
 	require.Equal(t, 0, res.ExitCode)
 
-	// Stats() should report ~0 memory usage since the task has completed,
-	// even though it used 32MB of memory.
-	stats, err := c.Stats(ctx)
+	// UnreclaimableHostMemoryBytes should report ~0 memory usage since the
+	// task has completed, even though it used 32MB of memory.
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
 	require.NoError(t, err)
-	require.Less(t, stats.GetMemoryBytes(), int64(2e6), "final memory usage should be much less than 32MB")
+	require.NotNil(t, mem)
+	require.Less(t, *mem, int64(2e6), "final memory usage should be much less than 32MB")
+}
+
+func TestUnreclaimableHostMemoryBytesExcludesCleanFilePageCache(t *testing.T) {
+	setupNetworking(t)
+
+	image := busyboxImage(t)
+
+	ctx := context.Background()
+	env := testenv.GetTestEnv(t)
+	installLeaserInEnv(t, env)
+	installFileCacheInEnv(t, env)
+
+	runtimeRoot := testfs.MakeTempDir(t)
+	flags.Set(t, "executor.oci.runtime_root", runtimeRoot)
+
+	buildRoot := testfs.MakeTempDir(t)
+	cacheRoot := testfs.MakeTempDir(t)
+
+	provider, err := ociruntime.NewProvider(env, buildRoot, cacheRoot)
+	require.NoError(t, err)
+	wd := testfs.MakeDirAll(t, buildRoot, "work")
+
+	c, err := provider.New(ctx, &container.Init{Props: &platform.Properties{
+		ContainerImage: image,
+	}})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, c.Remove(ctx))
+	})
+	require.NoError(t, c.PullImage(ctx, oci.Credentials{}))
+	require.NoError(t, c.Create(ctx, wd))
+
+	execCtx, cancel := context.WithCancel(ctx)
+	stdinReader, stdinWriter := io.Pipe()
+	stdoutReader, stdoutWriter := io.Pipe()
+	done := make(chan struct{})
+	var res *interfaces.CommandResult
+	go func() {
+		defer close(done)
+		defer stdoutWriter.Close()
+		// Write and sync 64 MiB from inside the container so its cgroup is
+		// charged for the clean file page cache, then pause while the test
+		// samples UnreclaimableHostMemoryBytes.
+		cmd := &repb.Command{Arguments: []string{
+			"sh", "-ec",
+			"dd if=/dev/zero bs=1M count=64 2>/dev/null | tr '\\0' 'a' > bigfile && sync && echo ready && exec cat",
+		}}
+		res = c.Exec(execCtx, cmd, &interfaces.Stdio{Stdin: stdinReader, Stdout: stdoutWriter})
+	}()
+	defer func() {
+		cancel()
+		_ = stdinWriter.Close()
+		_ = stdoutReader.Close()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("timed out waiting for oci exec to stop")
+		}
+	}()
+
+	br := bufio.NewReader(stdoutReader)
+	readyCh := make(chan error, 1)
+	go func() {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			readyCh <- err
+			return
+		}
+		if line != "ready\n" {
+			readyCh <- fmt.Errorf("unexpected readiness line: %q", line)
+			return
+		}
+		readyCh <- nil
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	select {
+	case err := <-readyCh:
+		require.NoError(t, err)
+	case <-done:
+		require.Failf(t, "exec exited before reporting ready", "result: %v", res)
+	case <-time.After(30 * time.Second):
+		require.Fail(t, "timed out waiting for container command to report ready")
+	}
+
+	// Clean host file page cache is reclaimable by the host kernel, so
+	// UnreclaimableHostMemoryBytes should exclude it.
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, mem)
+	require.Less(t, *mem, int64(32<<20),
+		"UnreclaimableHostMemoryBytes should exclude the 64 MiB clean file page cache")
+
+	require.NoError(t, stdinWriter.Close())
+	<-done
+	require.NotNil(t, res)
+	require.NoError(t, res.Error)
+	require.Equal(t, 0, res.ExitCode)
 }
 
 func TestPullCreateExecRemove(t *testing.T) {
