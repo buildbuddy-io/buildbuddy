@@ -104,6 +104,9 @@ pkg_tar(
         ],
         tars = [
             "@debian13//base-files/%s" % arch,
+            ":run_dir",
+            ":run_lock_dir",
+            ":symlinks",
             "@debian13//netbase/%s" % arch,
             "@debian13//tzdata/%s" % arch,
             "@debian13//tzdata-legacy/%s" % arch,
@@ -112,9 +115,6 @@ pkg_tar(
             ":passwd",
             ":nsswitch_conf",
             ":ca_certificates",
-            ":run_dir",
-            ":run_lock_dir",
-            ":symlinks",
         ],
     )
     for arch in [

@@ -10,6 +10,7 @@ archive_override(
         "//buildpatches/bazel_dep:rules_distroless_subresource_integrity.patch",
         "//buildpatches/bazel_dep:rules_distroless_flat_repos.patch",
         "//buildpatches/bazel_dep:rules_distroless_infer_architecture.patch",
+        "//buildpatches/bazel_dep:rules_distroless_preserve_symlinks.patch",
     ],
     strip_prefix = "rules_distroless-15f9fc8d39ba3178c313e61d94feb3f6eb88f95f",
     urls = ["https://github.com/bazel-contrib/rules_distroless/archive/15f9fc8d39ba3178c313e61d94feb3f6eb88f95f.tar.gz"],
