@@ -2,21 +2,26 @@
 // implementation that passes through requests to an upstream
 // OCIFetcher service (in this case, the apps).
 //
-// For FetchBlob, the proxy checks the local byte stream cache before
-// forwarding to the upstream. On upstream fetch, the blob is written
-// to the local byte stream cache for future requests.
+// For FetchBlob, the proxy sends the registry a HEAD request to check the
+// caller's credentials and get the blob's size, then checks the local byte
+// stream cache before forwarding to the upstream. On upstream fetch, the blob
+// is written to the local byte stream cache for future requests.
 package ocifetcher_server_proxy
 
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ocicache"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/registryclient"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
+	"github.com/buildbuddy-io/buildbuddy/server/util/hash"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
+	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/third_party/singleflight"
 
@@ -27,11 +32,21 @@ import (
 	ctr "github.com/google/go-containerregistry/pkg/v1"
 )
 
-const cacheDigestFunction = repb.DigestFunction_SHA256
+const (
+	cacheDigestFunction = repb.DigestFunction_SHA256
+
+	blobSizeCacheTTL        = 15 * time.Minute
+	blobSizeCacheMaxEntries = 10_000
+)
 
 type OCIFetcherServerProxy struct {
-	remote        ofpb.OCIFetcherClient
-	localBSClient bspb.ByteStreamClient
+	remote         ofpb.OCIFetcherClient
+	localBSClient  bspb.ByteStreamClient
+	registryClient *registryclient.Client
+	// blobSizes holds the sizes returned by recent successful registry HEADs.
+	// The key includes the caller's credentials, so an entry also proves that
+	// those credentials can read the blob.
+	blobSizes lru.LRU[int64]
 	// fetchGroup deduplicates concurrent FetchBlob requests for the same
 	// blob and credentials. The leader fetches from the upstream (apps)
 	// and writes to local BSS; waiters block until the leader finishes,
@@ -55,9 +70,24 @@ func New(env environment.Env) (*OCIFetcherServerProxy, error) {
 	if env.GetLocalByteStreamClient() == nil {
 		return nil, status.FailedPreconditionError("A LocalByteStreamClient is required to enable the OCIFetcherServerProxy")
 	}
+	registryClient, err := registryclient.New()
+	if err != nil {
+		return nil, err
+	}
+	blobSizes, err := lru.New[int64](&lru.Config[int64]{
+		SizeFn:     func(_ int64) int64 { return 1 },
+		MaxSize:    blobSizeCacheMaxEntries,
+		TTL:        blobSizeCacheTTL,
+		ThreadSafe: true,
+	})
+	if err != nil {
+		return nil, status.InternalErrorf("error initializing blob size cache: %s", err)
+	}
 	return &OCIFetcherServerProxy{
-		remote:        env.GetOCIFetcherClient(),
-		localBSClient: env.GetLocalByteStreamClient(),
+		remote:         env.GetOCIFetcherClient(),
+		localBSClient:  env.GetLocalByteStreamClient(),
+		registryClient: registryClient,
+		blobSizes:      blobSizes,
 	}, nil
 }
 
@@ -81,7 +111,7 @@ func (s *OCIFetcherServerProxy) FetchBlob(req *ofpb.FetchBlobRequest, stream ofp
 		return err
 	}
 
-	size, err := s.fetchBlobMetadataSize(ctx, req)
+	size, err := s.fetchBlobMetadataSize(ctx, digestRef, req)
 	if err != nil {
 		return err
 	}
@@ -114,16 +144,31 @@ func parseBlobDigestRef(ref string) (ctrname.Digest, ctr.Hash, error) {
 	return digestRef, hash, nil
 }
 
-func (s *OCIFetcherServerProxy) fetchBlobMetadataSize(ctx context.Context, req *ofpb.FetchBlobRequest) (int64, error) {
-	metaResp, err := s.remote.FetchBlobMetadata(ctx, &ofpb.FetchBlobMetadataRequest{
-		Ref:            req.GetRef(),
-		Credentials:    req.GetCredentials(),
-		BypassRegistry: req.GetBypassRegistry(),
-	})
+// fetchBlobMetadataSize returns the blob's size after checking that the caller may read it.
+func (s *OCIFetcherServerProxy) fetchBlobMetadataSize(ctx context.Context, digestRef ctrname.Digest, req *ofpb.FetchBlobRequest) (int64, error) {
+	creds := req.GetCredentials()
+	if req.GetBypassRegistry() {
+		// The app checks that the caller is allowed to bypass the registry.
+		metaResp, err := s.remote.FetchBlobMetadata(ctx, &ofpb.FetchBlobMetadataRequest{
+			Ref:            req.GetRef(),
+			Credentials:    creds,
+			BypassRegistry: true,
+		})
+		return metaResp.GetSize(), err
+	}
+	key := hash.Strings(digestRef.Context().Name(), creds.GetUsername(), creds.GetPassword(), digestRef.DigestStr())
+	if size, ok := s.blobSizes.Get(key); ok {
+		return size, nil
+	}
+	metadata, err := s.registryClient.FetchBlobMetadataFromRemote(ctx, digestRef, creds)
 	if err != nil {
 		return 0, err
 	}
-	return metaResp.GetSize(), nil
+	// The size is -1 if the registry's response had no Content-Length.
+	if metadata.GetSize() >= 0 {
+		s.blobSizes.Add(key, metadata.GetSize())
+	}
+	return metadata.GetSize(), nil
 }
 
 func (s *OCIFetcherServerProxy) dedupedFetchBlob(ctx context.Context, stream ofpb.OCIFetcher_FetchBlobServer, digestRef ctrname.Digest, hash ctr.Hash, size int64, req *ofpb.FetchBlobRequest) error {

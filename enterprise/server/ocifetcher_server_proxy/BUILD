@@ -9,6 +9,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//enterprise/server/oci/ocicache",
+        "//enterprise/server/oci/registryclient",
         "//proto:bytestream_go_proto",
         "//proto:oci_fetcher_go_proto",
         "//proto:remote_execution_go_proto",
@@ -16,7 +17,9 @@ go_library(
         "//server/real_environment",
         "//server/remote_cache/cachetools",
         "//server/remote_cache/digest",
+        "//server/util/hash",
         "//server/util/log",
+        "//server/util/lru",
         "//server/util/status",
         "//third_party/singleflight",
         "@com_github_google_go_containerregistry//pkg/name",
