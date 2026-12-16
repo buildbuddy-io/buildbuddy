@@ -2,9 +2,10 @@
 // implementation that passes through requests to an upstream
 // OCIFetcher service (in this case, the apps).
 //
-// For FetchBlob, the proxy checks the local byte stream cache before
-// forwarding to the upstream. On upstream fetch, the blob is written
-// to the local byte stream cache for future requests.
+// For FetchBlob requests that include the blob's size, the proxy checks the
+// local byte stream cache before forwarding to the upstream. On upstream
+// fetch, the blob is written to the local byte stream cache for future
+// requests.
 package ocifetcher_server_proxy
 
 import (
@@ -81,9 +82,9 @@ func (s *OCIFetcherServerProxy) FetchBlob(req *ofpb.FetchBlobRequest, stream ofp
 		return err
 	}
 
-	size, err := s.fetchBlobMetadataSize(ctx, req)
-	if err != nil {
-		return err
+	size := req.GetSize()
+	if size <= 0 {
+		return s.streamBlobFromUpstream(ctx, req, stream)
 	}
 
 	w := &grpcStreamWriter{stream: stream}
@@ -95,6 +96,11 @@ func (s *OCIFetcherServerProxy) FetchBlob(req *ofpb.FetchBlobRequest, stream ofp
 		return err
 	}
 
+	// The upstream may reject a bypass request, which must not fail other
+	// callers, and the singleflight key doesn't include bypass_registry.
+	if req.GetBypassRegistry() {
+		return s.streamBlobFromUpstream(ctx, req, stream)
+	}
 	return s.dedupedFetchBlob(ctx, stream, digestRef, hash, size, req)
 }
 
@@ -112,18 +118,6 @@ func parseBlobDigestRef(ref string) (ctrname.Digest, ctr.Hash, error) {
 		return ctrname.Digest{}, ctr.Hash{}, status.InvalidArgumentErrorf("invalid blob digest in reference %q: %s", ref, err)
 	}
 	return digestRef, hash, nil
-}
-
-func (s *OCIFetcherServerProxy) fetchBlobMetadataSize(ctx context.Context, req *ofpb.FetchBlobRequest) (int64, error) {
-	metaResp, err := s.remote.FetchBlobMetadata(ctx, &ofpb.FetchBlobMetadataRequest{
-		Ref:            req.GetRef(),
-		Credentials:    req.GetCredentials(),
-		BypassRegistry: req.GetBypassRegistry(),
-	})
-	if err != nil {
-		return 0, err
-	}
-	return metaResp.GetSize(), nil
 }
 
 func (s *OCIFetcherServerProxy) dedupedFetchBlob(ctx context.Context, stream ofpb.OCIFetcher_FetchBlobServer, digestRef ctrname.Digest, hash ctr.Hash, size int64, req *ofpb.FetchBlobRequest) error {
@@ -152,6 +146,10 @@ func (s *OCIFetcherServerProxy) dedupedFetchBlob(ctx context.Context, stream ofp
 	} else if w.bytesSent > 0 || ctx.Err() != nil {
 		return err
 	}
+	return s.streamBlobFromUpstream(ctx, req, stream)
+}
+
+func (s *OCIFetcherServerProxy) streamBlobFromUpstream(ctx context.Context, req *ofpb.FetchBlobRequest, stream ofpb.OCIFetcher_FetchBlobServer) error {
 	remoteStream, err := s.remote.FetchBlob(ctx, req)
 	if err != nil {
 		return err
@@ -172,7 +170,8 @@ func (s *OCIFetcherServerProxy) dedupedFetchBlob(ctx context.Context, stream ofp
 
 // fetchBlobFromUpstreamToLocalBS fetches a blob from the upstream OCIFetcher
 // and writes it to the local byte stream cache. It does not stream to any
-// caller; callers read from local BSS after this completes.
+// caller; callers read from local BSS after this completes. Local write errors
+// (e.g. from a wrong size) are only logged: callers fall back to the upstream.
 func (s *OCIFetcherServerProxy) fetchBlobFromUpstreamToLocalBS(ctx context.Context, req *ofpb.FetchBlobRequest, hash ctr.Hash, size int64) error {
 	remoteStream, err := s.remote.FetchBlob(ctx, req)
 	if err != nil {
@@ -181,7 +180,8 @@ func (s *OCIFetcherServerProxy) fetchBlobFromUpstreamToLocalBS(ctx context.Conte
 
 	cacheWriter, err := newLocalBSWriter(ctx, s.localBSClient, hash, size)
 	if err != nil {
-		return err
+		log.CtxWarningf(ctx, "Error opening local BS writer for blob %s: %s", hash.Hex, err)
+		return nil
 	}
 	defer cacheWriter.Close()
 
@@ -189,7 +189,8 @@ func (s *OCIFetcherServerProxy) fetchBlobFromUpstreamToLocalBS(ctx context.Conte
 		resp, err := remoteStream.Recv()
 		if err == io.EOF {
 			if err := cacheWriter.Commit(); err != nil {
-				return err
+				log.CtxWarningf(ctx, "Error committing blob %s to local BS: %s", hash.Hex, err)
+				return nil
 			}
 			if cacheWriter.GetCommittedSize() == -1 {
 				log.CtxInfof(ctx, "Local BS upload reported AlreadyExists while committing blob %s", hash.Hex)
@@ -206,7 +207,8 @@ func (s *OCIFetcherServerProxy) fetchBlobFromUpstreamToLocalBS(ctx context.Conte
 				log.CtxInfof(ctx, "Local BS Write returned AlreadyExists for blob %s", hash.Hex)
 				return nil
 			}
-			return writeErr
+			log.CtxWarningf(ctx, "Error writing blob %s to local BS: %s", hash.Hex, writeErr)
+			return nil
 		}
 	}
 }

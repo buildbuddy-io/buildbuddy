@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ocifetcher"
@@ -259,7 +260,7 @@ func TestFetchBlob_LocalCacheWriteThrough(t *testing.T) {
 	ref := imageName + "@" + digest.String()
 
 	// First fetch: should go to upstream and write to local cache.
-	stream, err := proxyClient.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: ref})
+	stream, err := proxyClient.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: ref, Size: new(int64(len(expectedData)))})
 	require.NoError(t, err)
 	data := collectBlobData(t, stream)
 	require.Equal(t, expectedData, data)
@@ -270,7 +271,7 @@ func TestFetchBlob_LocalCacheWriteThrough(t *testing.T) {
 
 	// Second fetch: access was proven on the first fetch, so this is served
 	// from the local BS cache without contacting the (now-stopped) registry.
-	stream2, err := proxyClient.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: ref})
+	stream2, err := proxyClient.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: ref, Size: new(int64(len(expectedData)))})
 	require.NoError(t, err)
 	data2 := collectBlobData(t, stream2)
 	require.Equal(t, expectedData, data2)
@@ -628,9 +629,8 @@ func TestPrivateRegistryCacheHitsRequireValidCredentials(t *testing.T) {
 	ociFetcherClient := runOCIFetcherServer(ctx, t, bsClient, acClient)
 	proxyClient := runOCIFetcherProxy(ctx, t, ociFetcherClient)
 
-	// Populate the upstream OCIFetcher manifest/blob/blob-metadata caches and
-	// the proxy's local blob cache using credentials that are valid for the
-	// private registry.
+	// Populate the upstream OCIFetcher manifest/blob/blob-metadata caches
+	// using credentials that are valid for the private registry.
 	manifestResp, err := proxyClient.FetchManifest(ctx, &ofpb.FetchManifestRequest{
 		Ref:         imageName + "@" + manifestDigest,
 		Credentials: validRequestCreds,
@@ -734,7 +734,7 @@ func TestFetchBlob_Singleflight(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			stream, err := proxyClient.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: ref})
+			stream, err := proxyClient.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: ref, Size: new(int64(len(expectedData)))})
 			if err != nil {
 				errs[idx] = err
 				return
@@ -763,6 +763,38 @@ func TestFetchBlob_Singleflight(t *testing.T) {
 
 	require.Equal(t, int32(1), counter.fetchBlobCount.Load(),
 		"expected exactly 1 upstream FetchBlob call due to singleflight deduplication")
+}
+
+func TestFetchBlob_DoesNotFetchMetadata(t *testing.T) {
+	ctx := context.Background()
+	reg := setupTestRegistry(t, nil)
+	imageName, img := reg.PushNamedImage(t, "test-image", nil)
+	layers, err := img.Layers()
+	require.NoError(t, err)
+	digest, err := layers[0].Digest()
+	require.NoError(t, err)
+	expectedData := layerData(t, layers[0])
+
+	for _, tc := range []struct {
+		name string
+		size *int64
+	}{
+		{name: "RightSize", size: new(int64(len(expectedData)))},
+		{name: "WrongSize", size: new(int64(len(expectedData) + 1))},
+		{name: "NoSize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, bsClient, acClient := setupCacheEnv(t)
+			counter := &countingOCIFetcherClient{inner: runOCIFetcherServer(ctx, t, bsClient, acClient)}
+			proxyClient := runOCIFetcherProxy(ctx, t, counter)
+			for range 2 {
+				stream, err := proxyClient.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: imageName + "@" + digest.String(), Size: tc.size})
+				require.NoError(t, err)
+				require.Equal(t, expectedData, collectBlobData(t, stream))
+			}
+			require.Zero(t, counter.metadataCount.Load())
+		})
+	}
 }
 
 // These tests exercise the full chain:
@@ -869,10 +901,12 @@ func layerData(t *testing.T, layer ctr.Layer) []byte {
 	return data
 }
 
-// countingOCIFetcherClient wraps an OCIFetcherClient and counts FetchBlob calls.
+// countingOCIFetcherClient wraps an OCIFetcherClient and counts FetchBlob
+// and FetchBlobMetadata calls.
 type countingOCIFetcherClient struct {
 	inner          ofpb.OCIFetcherClient
 	fetchBlobCount atomic.Int32
+	metadataCount  atomic.Int32
 }
 
 func (c *countingOCIFetcherClient) FetchManifest(ctx context.Context, req *ofpb.FetchManifestRequest, opts ...grpc.CallOption) (*ofpb.FetchManifestResponse, error) {
@@ -889,10 +923,12 @@ func (c *countingOCIFetcherClient) FetchBlob(ctx context.Context, req *ofpb.Fetc
 }
 
 func (c *countingOCIFetcherClient) FetchBlobMetadata(ctx context.Context, req *ofpb.FetchBlobMetadataRequest, opts ...grpc.CallOption) (*ofpb.FetchBlobMetadataResponse, error) {
+	c.metadataCount.Add(1)
 	return c.inner.FetchBlobMetadata(ctx, req, opts...)
 }
 
 type recordingOCIFetcherClient struct {
+	mu               sync.Mutex
 	fetchBlobRequest *ofpb.FetchBlobRequest
 }
 
@@ -905,6 +941,8 @@ func (c *recordingOCIFetcherClient) FetchManifestMetadata(ctx context.Context, r
 }
 
 func (c *recordingOCIFetcherClient) FetchBlob(ctx context.Context, req *ofpb.FetchBlobRequest, opts ...grpc.CallOption) (ofpb.OCIFetcher_FetchBlobClient, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.fetchBlobRequest = gproto.Clone(req).(*ofpb.FetchBlobRequest)
 	return &fakeFetchBlobClient{data: []byte("hello")}, nil
 }
@@ -1069,7 +1107,7 @@ func testFetchBlobUnreadableLocalCache(t *testing.T, numClients int) {
 	for i := range numClients {
 		wg.Go(func() {
 			<-start
-			stream, err := client.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: imageName + "@" + hash.String()})
+			stream, err := client.FetchBlob(ctx, &ofpb.FetchBlobRequest{Ref: imageName + "@" + hash.String(), Size: new(int64(len(expectedData)))})
 			if err != nil {
 				errs[i] = err
 				return
@@ -1168,8 +1206,40 @@ func TestFetchBlob_PartialLocalRead(t *testing.T) {
 	proxy, err := New(env)
 	require.NoError(t, err)
 	stream := &collectingBlobServer{ctx: context.Background()}
-	err = proxy.FetchBlob(&ofpb.FetchBlobRequest{Ref: "example.com/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, stream)
+	err = proxy.FetchBlob(&ofpb.FetchBlobRequest{Ref: "example.com/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Size: new(int64(5))}, stream)
 	require.Error(t, err)
 	require.Equal(t, prefix, stream.data)
 	require.Equal(t, int32(1), remote.fetchBlobCount.Load())
+}
+
+type rejectingBSClient struct{ unreadableBSClient }
+
+func (c *rejectingBSClient) Write(ctx context.Context, opts ...grpc.CallOption) (bspb.ByteStream_WriteClient, error) {
+	return nil, status.InvalidArgumentError("wrong size")
+}
+
+func TestFetchBlob_WrongSizeDoesNotFailSharedFetch(t *testing.T) {
+	env := testenv.GetTestEnv(t)
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		upstream := &gatedOCIFetcherClient{OCIFetcherClient: &recordingOCIFetcherClient{}, entered: gate, callers: 1}
+		env.SetOCIFetcherClient(upstream)
+		env.SetLocalByteStreamClient(&rejectingBSClient{})
+		proxy, err := New(env)
+		require.NoError(t, err)
+		fetch := func(size int64) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				req := &ofpb.FetchBlobRequest{Ref: "example.com/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Size: &size}
+				done <- proxy.FetchBlob(req, &collectingBlobServer{ctx: t.Context()})
+			}()
+			synctest.Wait() // until the fetch is blocked on the gate or the singleflight
+			return done
+		}
+		wrongSize, rightSize := fetch(6), fetch(5)
+		require.Equal(t, int32(1), upstream.calls.Load())
+		close(gate)
+		require.NoError(t, <-wrongSize)
+		require.NoError(t, <-rightSize)
+	})
 }
