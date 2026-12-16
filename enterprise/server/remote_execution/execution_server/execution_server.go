@@ -1341,10 +1341,8 @@ func (s *ExecutionServer) execute(req *repb.ExecuteRequest, stream streamLike) e
 	// Check if there's already an identical action pending execution that this request can be merged into.
 	executionID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s.env.GetSchedulerService(), adInstanceDigest, action.DoNotCache)
 	if op != action_merger.New && s.enableRedisAvailabilityMonitoring {
-		// The scheduler can still have the task after Redis loses its status
-		// stream. Merging a retry into that task sends the client back to the
-		// same broken stream. We can check for the marker even while the task
-		// is queued because dispatch writes it before calling ScheduleTask.
+		// Check the status stream before merging. Without the start marker,
+		// the merged request can return NOT_FOUND even if the task succeeds.
 		if err := s.streamPubSub.CheckMonitoredChannel(ctx, s.pubSubChannelForExecutionID(executionID)); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
