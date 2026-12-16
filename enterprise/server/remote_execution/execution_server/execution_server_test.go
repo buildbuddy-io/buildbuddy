@@ -2787,17 +2787,17 @@ func TestDispatchFailure_MarksExecutionFailed(t *testing.T) {
 	require.Contains(t, executeResponse.GetStatus().GetMessage(), "Secrets requested but secret service not available")
 }
 
-func TestExecute_MergeQueuedTask(t *testing.T) {
+func TestExecute_SameActionInFlight(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		monitored bool
 		lost      bool
 		recreated bool
 	}{
-		{name: "Unmonitored"},
-		{name: "Intact", monitored: true},
-		{name: "Missing", monitored: true, lost: true},
-		{name: "MissingMarker", monitored: true, lost: true, recreated: true},
+		{name: "MonitoringDisabled_ReusesExecution"},
+		{name: "IntactStatusStream_ReusesExecution", monitored: true},
+		{name: "MissingStatusStream_CreatesNewExecution", monitored: true, lost: true},
+		{name: "StatusStreamRecreatedWithoutMarker_CreatesNewExecution", monitored: true, lost: true, recreated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			flags.Set(t, "remote_execution.enable_redis_availability_monitoring", tc.monitored)
