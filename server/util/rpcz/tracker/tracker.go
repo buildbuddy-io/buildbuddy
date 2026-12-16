@@ -1,12 +1,24 @@
 // Package tracker has the core of rpcz: a Record tracks a single RPC, and a
 // Tracker tracks all in-flight RPCs and exports per-method in-flight and
 // max-stalled gauges.
+//
+// An RPC is stalled for the time since it last made progress: began, sent or
+// received a message, or changed phase. A stream waiting for the peer's next
+// message (between StartRecv and EndRecv) isn't stalled, since that's up to
+// the peer, unless one of its sends is also blocked. For example:
+//   - A unary handler stuck on a lock for 30s is stalled for 30s.
+//   - A stream handler that has waited 10m for the client's next message,
+//     such as an idle bidi stream, is not stalled.
+//   - A stream handler blocked for 10s in Send because the client isn't
+//     reading (flow control) is stalled for at least 10s, even if it is also
+//     waiting in Recv.
 package tracker
 
 import (
+	"cmp"
 	"context"
 	"net"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,10 +60,11 @@ type shard struct {
 // It is optimized for low overhead and low contention, even at high
 // request rates.
 type Tracker struct {
-	// Set by tests to control time. Nil in production; system time is used instead.
-	clock  clockwork.Clock
-	nextID atomic.Uint64
 	shards [numShards]shard
+	// Incremented on every RPC; kept off the first shard's cache line.
+	nextID atomic.Uint64
+	// Set by tests to control time. Nil in production; system time is used instead.
+	clock clockwork.Clock
 }
 
 // New returns a new Tracker, with a clock dependency-injected for testing.
@@ -108,6 +121,9 @@ func (t *Tracker) now() time.Time {
 	return t.clock.Now()
 }
 
+// at returns when an event gRPC reported at the given time happened, in unix
+// nanos. gRPC's times are real, so with a test clock, they're replaced with
+// the test clock's time to stay comparable with now().
 func (t *Tracker) at(event time.Time) int64 {
 	if t.clock == nil {
 		return event.UnixNano()
@@ -136,6 +152,7 @@ func (t *Tracker) remove(r *Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	l := &r.links
+	// Ended without Begin: unlinking would clobber the shard's head.
 	if !l.inserted {
 		return
 	}
@@ -193,6 +210,11 @@ func FromContext(ctx context.Context) *Record {
 	return r
 }
 
+// SetPhase records what the RPC in ctx is currently doing, such as "waiting
+// for task to be scheduled", and counts as progress. Use a constant: recent
+// phases are kept for the page, so building one per call costs an allocation
+// and memory; put dynamic detail in a log line. Does nothing if ctx has no
+// tracked RPC.
 func SetPhase(ctx context.Context, phase string) {
 	FromContext(ctx).SetPhase(phase)
 }
@@ -229,10 +251,12 @@ func (r *Record) SetFields(f *log.Fields) {
 	r.fields.Store(f)
 }
 
+// Received records a message of size bytes received at the given time.
 func (r *Record) Received(at time.Time, size int) {
 	r.message(at, false, size)
 }
 
+// Sent records a message of size bytes sent at the given time.
 func (r *Record) Sent(at time.Time, size int) {
 	r.message(at, true, size)
 }
@@ -258,8 +282,8 @@ func (r *Record) message(at time.Time, sent bool, size int) {
 	r.msgs.push(Message{time.Unix(0, now), sent, size})
 }
 
-// Length of time since the RPC made progress, or 0 if it is waiting on the
-// client and not blocked sending.
+// stalled returns how long the RPC has been stalled, as described in the
+// package doc.
 func (r *Record) stalled(now int64) time.Duration {
 	if r.recvWaitingCount.Load() > 0 && r.sendBlockedCount.Load() == 0 {
 		return 0
@@ -352,6 +376,7 @@ func (r *Record) info(now time.Time) Info {
 	}
 	in.Messages, in.TotalMessages = r.msgs.snapshot()
 	in.Logs, in.TotalLogs = r.logs.Load().snapshot()
+	// A blocked send wins over a wait in Recv: the peer isn't reading.
 	if r.sendBlockedCount.Load() > 0 {
 		in.Phase = PhaseSending
 	} else if r.recvWaitingCount.Load() > 0 {
@@ -399,11 +424,8 @@ func (m summaries) sorted() []*MethodSummary {
 	for _, s := range m {
 		out = append(out, s)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
-		}
-		return out[i].Side < out[j].Side
+	slices.SortFunc(out, func(a, b *MethodSummary) int {
+		return cmp.Or(cmp.Compare(a.Method, b.Method), cmp.Compare(a.Side, b.Side))
 	})
 	return out
 }
@@ -440,7 +462,7 @@ var (
 func (t *Tracker) Describe(chan<- *prometheus.Desc) {}
 
 func (t *Tracker) Collect(ch chan<- prometheus.Metric) {
-	for _, s := range t.summarize().sorted() {
+	for _, s := range t.summarize() {
 		// Method names come from clients and can be invalid UTF-8, which
 		// MustNewConstMetric would panic on.
 		if !utf8.ValidString(s.Method) {

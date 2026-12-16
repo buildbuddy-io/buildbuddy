@@ -5105,7 +5105,9 @@ var (
 	// ## RPC tracker metrics
 	//
 	// Exported by the `/debug/rpcz` in-flight RPC tracker (`--rpcz.enabled`).
-	// These are defined in `server/util/rpcz` rather than in this file.
+	// These are defined in `server/util/rpcz/tracker` rather than in this
+	// file: they're computed from the in-flight RPCs on each scrape, by a
+	// custom collector.
 	// A method has series only while it has RPCs in flight.
 	//
 	// ### `buildbuddy_rpc_inflight`

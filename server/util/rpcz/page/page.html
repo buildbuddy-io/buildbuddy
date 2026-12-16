@@ -79,12 +79,12 @@
 </head>
 <body>
   <h2><a href="?">rpcz</a>{{if .Method}}: {{.Side}} {{.Method}}{{end}}</h2>
-  <p><a href="/debug/pprof/goroutine?debug=2">goroutine dump</a>{{if .HandlerName}}; search it for {{.HandlerName}}{{end}}</p>
+  <p><a href="pprof/goroutine?debug=2">goroutine dump</a>{{if .HandlerName}}; search it for {{.HandlerName}}{{end}}</p>
 {{if .Method}}
   <table>
     <thead onclick="sortBy(event)">
       <tr>
-        <th class="nosort">{{template "help" "Click an arrow to show the RPC's history: messages received and sent, phases set with rpcz.SetPhase, and lines logged with the RPC's context (each cut to 1 KiB). Each keeps its first 2 and last 16 entries."}}</th>
+        <th class="nosort">{{template "help" "Click an arrow to show the RPC's history: messages received and sent, phases set with tracker.SetPhase, and lines logged with the RPC's context (each cut to 1 KiB). Each keeps its first 2 and last 16 entries."}}</th>
         <th>started</th>
         <th class="n">age{{template "help" "Time since the RPC started."}}</th>
       {{- if eq .Side "client"}}
@@ -92,7 +92,7 @@
         <th>phase{{template "help" "Always running for client RPCs: the call is in flight."}}</th>
       {{- else}}
         <th class="n">stalled{{template "help" "Time since the RPC last made progress: started, received or sent a message, or changed phase.\nAlways 0 while a stream is only waiting for the client's next message."}}</th>
-        <th>phase{{template "help" "running: in the handler.\nwaiting on client: a stream handler is blocked waiting for the client's next message.\nsending (flow control): a stream handler is blocked until the client reads what was already sent.\n\nAnything else was set by the handler with rpcz.SetPhase. While a stream call overrides it, the handler's phase is shown in parentheses."}}</th>
+        <th>phase{{template "help" "running: in the handler.\nwaiting on client: a stream handler is blocked waiting for the client's next message.\nsending (flow control): a stream handler is blocked until the client reads what was already sent.\n\nAnything else was set by the handler with tracker.SetPhase. While a stream call overrides it, the handler's phase is shown in parentheses."}}</th>
       {{- end}}
         <th class="n">phase age{{template "help" "Time since the handler last set its phase, or since the RPC started if it never did."}}</th>
         <th>peer{{template "help" "Remote address of the client (server RPCs) or server (client RPCs)."}}</th>

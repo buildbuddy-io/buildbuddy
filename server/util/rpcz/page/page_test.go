@@ -137,7 +137,7 @@ func TestMethodPageShowsHandlerNameForServerRPCs(t *testing.T) {
 
 	body := e.get(t, "/debug/rpcz?method="+method)
 	require.Contains(t, body, handler)
-	require.Contains(t, body, "/debug/pprof/goroutine?debug=2")
+	require.Contains(t, body, `href="pprof/goroutine?debug=2"`)
 	require.NotContains(t, e.get(t, "/debug/rpcz?side=client&method="+method), handler)
 }
 

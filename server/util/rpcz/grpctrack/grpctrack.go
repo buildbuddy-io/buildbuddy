@@ -22,7 +22,9 @@ func ServerOptions(t *tracker.Tracker) []grpc.ServerOption {
 	}
 }
 
-// This should be registered after other stats handlers on the connection.
+// This should be registered after other stats handlers on the connection, so
+// its record is the outermost context value and FromContext, called on every
+// payload event, finds it without walking the others.
 func ClientStatsHandler(t *tracker.Tracker) stats.Handler {
 	return handler{t, tracker.SideClient}
 }

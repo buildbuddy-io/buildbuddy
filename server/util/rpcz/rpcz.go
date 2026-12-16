@@ -7,7 +7,6 @@
 package rpcz
 
 import (
-	"context"
 	"net/http"
 	"sync"
 
@@ -53,13 +52,4 @@ func DialOptions() []grpc.DialOption {
 // Handler serves the /debug/rpcz page.
 func Handler() http.Handler {
 	return page.Handler(defaultTracker())
-}
-
-// SetPhase records what the RPC in ctx is currently doing, such as "waiting
-// for task to be scheduled", and counts as progress. Use a constant: recent
-// phases are kept for the page, so building one per call costs an allocation
-// and memory; put dynamic detail in a log line. Does nothing if ctx has no
-// tracked RPC.
-func SetPhase(ctx context.Context, phase string) {
-	tracker.SetPhase(ctx, phase)
 }

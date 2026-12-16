@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
-	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/grpctrack"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/page"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcz/tracker"
@@ -118,7 +117,7 @@ func main() {
 		service("build.bazel.remote.execution.v2.ContentAddressableStorage", map[string]unaryFn{
 			"FindMissingBlobs": func(ctx context.Context) error {
 				if rand.IntN(40) == 0 {
-					rpcz.SetPhase(ctx, "pebble: waiting for read lock")
+					tracker.SetPhase(ctx, "pebble: waiting for read lock")
 					log.CtxWarningf(ctx, "FindMissingBlobs: 2481 digests, partition PART_DEFAULT, slow lookup")
 					return sleep(ctx, jitter(30*time.Second, 3*time.Minute))
 				}
@@ -130,7 +129,7 @@ func main() {
 		}, nil),
 		service("distributed_cache.DistributedCache", map[string]unaryFn{
 			"FindMissing": func(ctx context.Context) error {
-				rpcz.SetPhase(ctx, "waiting on peer cache-7")
+				tracker.SetPhase(ctx, "waiting on peer cache-7")
 				return sleep(ctx, jitter(time.Second, 90*time.Second))
 			},
 		}, nil),
@@ -163,17 +162,17 @@ func main() {
 				if err := ss.RecvMsg(&pspb.PingRequest{}); err != nil {
 					return err
 				}
-				rpcz.SetPhase(ctx, "checking action cache")
+				tracker.SetPhase(ctx, "checking action cache")
 				log.CtxInfof(ctx, "Execute: action %x/142, skip_cache_lookup=false", rand.Uint64())
 				if err := invoke(ctx, cache, "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs"); err != nil {
 					return err
 				}
-				rpcz.SetPhase(ctx, "waiting for task to be scheduled")
+				tracker.SetPhase(ctx, "waiting for task to be scheduled")
 				log.CtxInfof(ctx, "Scheduling task on pool %q, os=linux arch=amd64", "default")
 				if err := sleep(ctx, jitter(100*time.Millisecond, 5*time.Second)); err != nil {
 					return err
 				}
-				rpcz.SetPhase(ctx, "streaming operation updates")
+				tracker.SetPhase(ctx, "streaming operation updates")
 				log.CtxInfof(ctx, "Task leased by executor %s", "executor-"+id()[:8])
 				for range rand.IntN(30) {
 					if err := sleep(ctx, jitter(500*time.Millisecond, 3*time.Second)); err != nil {
@@ -211,12 +210,12 @@ func main() {
 						return nil
 					}
 					if n%25 == 0 {
-						rpcz.SetPhase(ctx, "flushing event log chunk")
+						tracker.SetPhase(ctx, "flushing event log chunk")
 						log.CtxInfof(ctx, "Flushed event log chunk %d", n/25)
 						if err := invoke(ctx, cache, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs"); err != nil {
 							return err
 						}
-						rpcz.SetPhase(ctx, tracker.PhaseRunning)
+						tracker.SetPhase(ctx, tracker.PhaseRunning)
 					}
 					if err := ss.SendMsg(&pspb.PingResponse{}); err != nil {
 						return err
@@ -228,12 +227,12 @@ func main() {
 			"GetInvocation": func(ctx context.Context) error {
 				ctx = log.EnrichContext(ctx, "invocation_id", id())
 				ctx = log.EnrichContext(ctx, "group_id", "GR"+fmt.Sprint(rand.Int64N(1e12)))
-				rpcz.SetPhase(ctx, "querying invocation DB")
+				tracker.SetPhase(ctx, "querying invocation DB")
 				if err := sleep(ctx, jitter(10*time.Millisecond, 800*time.Millisecond)); err != nil {
 					return err
 				}
 				if rand.IntN(4) == 0 {
-					rpcz.SetPhase(ctx, "checking cache for artifacts")
+					tracker.SetPhase(ctx, "checking cache for artifacts")
 					return invoke(ctx, cache, "/distributed_cache.DistributedCache/FindMissing")
 				}
 				return nil

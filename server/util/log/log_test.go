@@ -204,3 +204,18 @@ func TestContextFields(t *testing.T) {
 	log.ContextFields(ctx).Range(record)
 	assert.Equal(t, []string{"b=2", "a=1"}, got)
 }
+
+func TestNilContext(t *testing.T) {
+	prev := zllog.Logger
+	zllog.Logger = zl.New(io.Discard)
+	t.Cleanup(func() { zllog.Logger = prev })
+	calls := 0
+	log.SetCtxLogHook(func(context.Context, zl.Level, string) { calls++ })
+	t.Cleanup(func() { log.SetCtxLogHook(nil) })
+
+	var ctx context.Context
+	log.CtxInfof(ctx, "x %d", 1)
+	log.CtxWarning(ctx, "x")
+	assert.Zero(t, calls)
+	assert.Nil(t, log.ContextFields(ctx))
+}

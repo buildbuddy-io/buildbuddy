@@ -15,7 +15,6 @@ go_library(
     deps = [
         "//proto:ping_service_go_proto",
         "//server/util/log",
-        "//server/util/rpcz",
         "//server/util/rpcz/grpctrack",
         "//server/util/rpcz/page",
         "//server/util/rpcz/tracker",

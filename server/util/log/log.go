@@ -397,7 +397,7 @@ func NamedSubLogger(name string) Logger {
 }
 
 // CtxLogHook receives every emitted Ctx* log line (not those filtered by
-// level), with the message after formatting.
+// level, or logged with a nil context), with the message after formatting.
 type CtxLogHook func(ctx context.Context, level zerolog.Level, msg string)
 
 var ctxLogHook atomic.Pointer[CtxLogHook]
@@ -407,7 +407,7 @@ var ctxLogHook atomic.Pointer[CtxLogHook]
 // e.Msg. The *f variants format with fmt.Sprintf and e.Msg, which is what
 // e.Msgf does, so the hook gets the same message at no extra cost.
 func runCtxLogHook(ctx context.Context, level zerolog.Level, msg string) {
-	if h := ctxLogHook.Load(); h != nil {
+	if h := ctxLogHook.Load(); h != nil && ctx != nil {
 		(*h)(ctx, level, msg)
 	}
 }
@@ -423,45 +423,38 @@ func SetCtxLogHook(h CtxLogHook) {
 }
 
 func enrichEventFromContext(ctx context.Context, e *zerolog.Event) {
-	// Not supposed to happen, but let's not panic if it does.
-	if ctx == nil {
-		return
-	}
-
-	if m, ok := ctx.Value(logMetaKey).(*logMeta); ok {
-		for m != nil {
-			e.Str(m.key, m.value)
-			m = m.prev
-		}
+	for f := ContextFields(ctx); f != nil; f = f.prev {
+		e.Str(f.key, f.value)
 	}
 }
 
-type logMeta struct {
-	prev       *logMeta
+// Fields is the immutable set of fields added to a context by EnrichContext.
+// A nil *Fields is empty.
+type Fields struct {
+	prev       *Fields
 	key, value string
 }
 
 const logMetaKey = "log-meta"
 
-// Fields is the immutable set of fields added to a context by EnrichContext.
-// A nil *Fields is empty.
-type Fields logMeta
-
 func ContextFields(ctx context.Context) *Fields {
-	m, _ := ctx.Value(logMetaKey).(*logMeta)
-	return (*Fields)(m)
+	// Not supposed to happen, but let's not panic if it does.
+	if ctx == nil {
+		return nil
+	}
+	f, _ := ctx.Value(logMetaKey).(*Fields)
+	return f
 }
 
 // Range calls fn for each field, newest first.
 func (f *Fields) Range(fn func(key, value string)) {
-	for m := (*logMeta)(f); m != nil; m = m.prev {
-		fn(m.key, m.value)
+	for ; f != nil; f = f.prev {
+		fn(f.key, f.value)
 	}
 }
 
 func EnrichContext(ctx context.Context, key, value string) context.Context {
-	prev, _ := ctx.Value(logMetaKey).(*logMeta)
-	return context.WithValue(ctx, logMetaKey, &logMeta{prev, key, value})
+	return context.WithValue(ctx, logMetaKey, &Fields{ContextFields(ctx), key, value})
 }
 
 // Zerolog convenience wrapper below here:
