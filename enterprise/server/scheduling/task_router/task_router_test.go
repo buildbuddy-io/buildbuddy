@@ -496,15 +496,19 @@ func TestTaskRouter_RankNodes_HighCPURatioAndZeroCPUNodes(t *testing.T) {
 	ctx := withAuthUser(t, context.Background(), env, "US1")
 
 	// Unbounded resampling would allocate ~650 * 1e9 entries here.
-	var nodes []interfaces.ExecutionNode
+	var highRatio []interfaces.ExecutionNode
 	for i := range 650 {
-		nodes = append(nodes, &testNode{i, fmt.Sprintf("%d", i), fmt.Sprintf("h-%d", i), 1})
+		highRatio = append(highRatio, &testNode{i, fmt.Sprintf("%d", i), fmt.Sprintf("h-%d", i), 1})
 	}
-	nodes = append(nodes, &testNode{650, "650", "h-650", 1_000_000_000})
-	nodes = append(nodes, &testNode{651, "651", "h-651", 0})
+	highRatio = append(highRatio, &testNode{650, "650", "h-650", 1_000_000_000})
 
 	for name, nodes := range map[string][]interfaces.ExecutionNode{
-		"high ratio and zero cpu node": nodes,
+		"high cpu ratio": highRatio,
+		"one zero cpu node": {
+			&testNode{0, "0", "h-0", 4000},
+			&testNode{1, "1", "h-1", 8000},
+			&testNode{2, "2", "h-2", 0},
+		},
 		"all zero cpu": {
 			&testNode{0, "0", "h-0", 0},
 			&testNode{1, "1", "h-1", 0},
