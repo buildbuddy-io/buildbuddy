@@ -102,30 +102,29 @@ func New(env environment.Env) (interfaces.TaskRouter, error) {
 	}, nil
 }
 
-// weightedShuffle shuffles nodes in place so that nodes with more assignable
-// CPU tend to come earlier and receive a share of tasks in proportion to
-// their size.
-func weightedShuffle(nodes []interfaces.ExecutionNode) {
-	if len(nodes) <= 1 {
-		return
-	}
+// weightedShuffle returns the nodes in a random order in which nodes with
+// more assignable CPU tend to come earlier and receive a share of tasks in
+// proportion to their size. It does not modify the nodes slice.
+func weightedShuffle(nodes []interfaces.ExecutionNode) []interfaces.ExecutionNode {
 	type keyedNode struct {
-		key  float64
-		node interfaces.ExecutionNode
+		key   float64
+		index int
 	}
 	keyed := make([]keyedNode, len(nodes))
 	for i, node := range nodes {
 		// A node that reports no CPU gets the smallest possible weight, so
 		// that it is still ranked (in practice, last).
 		weight := float64(max(node.GetAssignableMilliCpu(), 1))
-		keyed[i] = keyedNode{key: rand.ExpFloat64() / weight, node: node}
+		keyed[i] = keyedNode{key: rand.ExpFloat64() / weight, index: i}
 	}
 	// The smallest key sorts first, so nodes with more CPU tend toward the
 	// front.
 	slices.SortFunc(keyed, func(a, b keyedNode) int { return cmp.Compare(a.key, b.key) })
+	shuffled := make([]interfaces.ExecutionNode, len(nodes))
 	for i := range keyed {
-		nodes[i] = keyed[i].node
+		shuffled[i] = nodes[keyed[i].index]
 	}
+	return shuffled
 }
 
 // movePreferredToFront reorders nodes in place so that the nodes on the given
@@ -182,8 +181,7 @@ func movePreferredToFront(nodes []interfaces.ExecutionNode, hostIDs []string) in
 // routing properties, along with the number of nodes at the front of the
 // returned slice that are preferred.
 func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) ([]interfaces.ExecutionNode, int) {
-	nodes = slices.Clone(nodes)
-	weightedShuffle(nodes)
+	nodes = weightedShuffle(nodes)
 
 	params := getRoutingParams(ctx, tr.env, action, cmd, remoteInstanceName)
 	strategy := tr.selectRouter(ctx, params)
