@@ -1126,14 +1126,17 @@ func TestCreateExecPauseUnpause(t *testing.T) {
 				sleep ` + fmt.Sprintf("%f", updateInterval.Seconds()) + `
 			done
 		) &
+		# The child keeps both pipes open after the shell exits.
+		echo started
+		echo diagnostic >&2
 	`}}
 	res := c.Exec(ctx, cmd, &interfaces.Stdio{})
 	require.NoError(t, res.Error)
 
 	t.Logf("Started update process in container")
 
-	assert.Empty(t, string(res.Stderr))
-	assert.Empty(t, string(res.Stdout))
+	assert.Equal(t, "diagnostic\n", string(res.Stderr))
+	assert.Equal(t, "started\n", string(res.Stdout))
 	require.Equal(t, 0, res.ExitCode)
 
 	readCounterFile := func() int {
