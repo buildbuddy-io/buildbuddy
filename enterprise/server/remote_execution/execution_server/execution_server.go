@@ -1518,6 +1518,9 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 	for {
 		var msg *pubsub.Message
 		ok := true
+		// Set waitErr when the subscription fails (for example because a Redis
+		// node went away) or the scheduler reports the task lost. Either way,
+		// send Bazel a NOT_FOUND error so that it retries the execution.
 		var waitErr error
 		select {
 		case msg, ok = <-streamPubSubChan:
@@ -1532,13 +1535,7 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 			}
 		}
 		if ok && msg != nil && msg.Err != nil {
-			// A subscription failure can be temporary. Keep returning NOT_FOUND
-			// on WaitExecution so clients know to call Execute again.
-			if opts.isExecuteRequest {
-				waitErr = status.UnavailableErrorf("receive execution update: %s", status.Message(msg.Err))
-			} else {
-				waitErr = status.NotFoundErrorf("receive execution update: %s", status.Message(msg.Err))
-			}
+			waitErr = status.NotFoundErrorf("receive execution update: %s", msg.Err)
 		}
 		if !ok {
 			if ctx.Err() != nil {

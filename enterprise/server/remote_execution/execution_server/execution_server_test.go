@@ -2827,7 +2827,7 @@ func TestExecute_MergeQueuedTask(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, op.GetDone())
 				st := operation.ExtractExecuteResponse(op).GetStatus()
-				require.Equal(t, int32(codes.Unavailable), st.GetCode(), "status: %v", st)
+				require.Equal(t, int32(codes.NotFound), st.GetCode(), "status: %v", st)
 				require.Contains(t, st.GetMessage(), "disappeared")
 
 				wait, err := client.WaitExecution(ctx, &repb.WaitExecutionRequest{Name: queued.GetName()})
@@ -2863,7 +2863,8 @@ func TestExecute_MergeQueuedTask(t *testing.T) {
 }
 
 func TestExecute_LostTaskEndsWait(t *testing.T) {
-	env, conn, _ := setupEnv(t)
+	flags.Set(t, "remote_execution.enable_redis_availability_monitoring", true)
+	env, conn, r := setupEnv(t)
 	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
 	env.SetAuthenticator(ta)
 	ctx, err := ta.WithAuthenticatedUser(t.Context(), "US1")
@@ -2895,6 +2896,14 @@ func TestExecute_LostTaskEndsWait(t *testing.T) {
 	require.True(t, op.GetDone())
 	rsp := operation.ExtractExecuteResponse(op)
 	require.Equal(t, int32(codes.NotFound), rsp.GetStatus().GetCode(), "status: %v", rsp.GetStatus())
+
+	// Wait for the handler to finish before checking that it left the
+	// stream's original expiration in place.
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	ttl, err := r.Client().TTL(ctx, "monitoredPubSub/taskStatusStream/{"+op.GetName()+"}").Result()
+	require.NoError(t, err)
+	require.Greater(t, ttl, 15*time.Minute)
 }
 
 func TestExecute_APIKeyCapabilities(t *testing.T) {
