@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -56,6 +55,8 @@ const (
 	blobHeadFallbackRange = "bytes=0-0"
 	// How much of a fallback response body to drain for connection reuse before closing.
 	blobHeadFallbackDrainLimit = 1024
+
+	maxPullerJobs = 64
 )
 
 var (
@@ -631,7 +632,7 @@ func (s *ociFetcherServer) getRemoteOpts(ctx context.Context, creds *rgpb.Creden
 	opts := []remote.Option{
 		remote.WithContext(ctx),
 		// Do not limit the number of concurrent blob downloads from a single puller.
-		remote.WithJobs(math.MaxInt32),
+		remote.WithJobs(maxPullerJobs),
 	}
 
 	if creds != nil && creds.GetUsername() != "" && creds.GetPassword() != "" {
