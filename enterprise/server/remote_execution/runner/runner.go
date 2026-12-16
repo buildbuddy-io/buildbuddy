@@ -58,6 +58,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	espb "github.com/buildbuddy-io/buildbuddy/proto/execution_stats"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rnpb "github.com/buildbuddy-io/buildbuddy/proto/runner"
@@ -218,6 +219,13 @@ type taskRunner struct {
 	// lazyInputs is whether the container fetches each input file when the
 	// task first reads it. The workspace directory has no input files then.
 	lazyInputs bool
+	// inputsWritableInPlace is whether tasks can write to the input files in
+	// the workspace directory in place. This is false for overlayfs
+	// workspaces, which give the task a copy of any input that it writes to,
+	// for host VFS, which serves inputs without linking them into the
+	// workspace, and for containers such as VMs that run commands against a
+	// separate copy of the workspace.
+	inputsWritableInPlace bool
 
 	// task is the current task assigned to the runner.
 	task *repb.ExecutionTask
@@ -314,6 +322,17 @@ func fillStatsFromTransferInfo(ioStats *repb.IOStats, rxInfo *dirtools.TransferI
 }
 
 func (r *taskRunner) DownloadInputs(ctx context.Context) error {
+	// The executor writes action cache entries for tasks from RBE-only API
+	// keys, so these tasks must not be able to change the inputs of later
+	// tasks. If an input in the workspace is a hard link to the file cache's
+	// copy, writing to it in place changes the file that later tasks in the
+	// group get for the same digest, so link inputs with reflinks instead.
+	if r.inputsWritableInPlace && rbeOnlyKey(ctx) {
+		if fc := r.env.GetFileCache(); fc != nil && !fc.SupportsReflink() {
+			return status.FailedPreconditionError("this executor can't run tasks from RBE-only API keys with inputs that they can write to in place, because its filecache directory doesn't support reflinks. Use Firecracker isolation, VFS or an overlayfs workspace instead")
+		}
+		ctx = filecache.WithReflinks(ctx)
+	}
 	rootInstanceDigest := digest.NewCASResourceName(
 		r.task.GetAction().GetInputRootDigest(),
 		r.task.GetExecuteRequest().GetInstanceName(),
@@ -1437,9 +1456,12 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	//  - The task isn't anonymous, unless the executor isn't shared. This is
 	//    the same rule as for runner recycling, since on a shared executor,
 	//    unrelated users can send anonymous tasks under one group.
+	//  - The task isn't from an RBE-only API key. A pooled workspace keeps
+	//    inputs from earlier tasks as hard links to the file cache, which
+	//    these tasks may not be allowed to have (see DownloadInputs).
 	if p.workspacePool != nil && execution_experiments.WorkspacePoolEnabled.Get(ctx) &&
 		!props.RecycleRunner && !props.PreserveWorkspace && !useOverlayfs && !props.EnableVFS && !lazyInputs &&
-		!filecache.ClonesInputs(ctx) && p.env.GetFileCache() != nil &&
+		!filecache.ClonesInputs(ctx) && !rbeOnlyKey(ctx) && p.env.GetFileCache() != nil &&
 		slices.Contains(workspacePoolIsolationTypes, platform.ContainerType(props.WorkloadIsolationType)) &&
 		(key.GetGroupId() != "" || container.AnonymousRecyclingEnabled()) {
 		wsOpts.Pool = p.workspacePool
@@ -1470,6 +1492,8 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 		Container:          ctr,
 		Workspace:          ws,
 		lazyInputs:         lazyInputs,
+
+		inputsWritableInPlace: ctr.ExecutionWritesHostWorkspace() && !useOverlayfs && !useHostVFS,
 	}
 
 	p.mu.Lock()
@@ -1540,6 +1564,13 @@ func lazyInputsEnabledForAction(ctx context.Context, props *platform.Properties,
 		return false
 	}
 	return true
+}
+
+// rbeOnlyKey returns whether the task in ctx is from an RBE-only API key,
+// which can't write to the action cache directly.
+func rbeOnlyKey(ctx context.Context) bool {
+	u, err := auth.UserFromTrustedJWT(ctx)
+	return err == nil && !u.HasCapability(cappb.Capability_CACHE_WRITE) && u.HasCapability(cappb.Capability_RBE_CACHE_WRITE)
 }
 
 func isOverlayfsEnabledForAction(ctx context.Context, props *platform.Properties) (bool, error) {

@@ -29,6 +29,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testcache"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
@@ -45,6 +46,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	expb "github.com/buildbuddy-io/buildbuddy/proto/experiments"
 	fcpb "github.com/buildbuddy-io/buildbuddy/proto/firecracker"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
@@ -890,6 +892,112 @@ func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) 
 	require.True(t, cached)
 	_, err = os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// fakeNoReflinkFileCache is a file cache on a filesystem that doesn't support
+// reflinks.
+type fakeNoReflinkFileCache struct {
+	interfaces.FileCache
+}
+
+func (*fakeNoReflinkFileCache) SupportsReflink() bool {
+	return false
+}
+
+// newRBEOnlyKeyTestEnv returns a test env in which user US1 in group GR1 is
+// authenticated with an RBE-only API key.
+func newRBEOnlyKeyTestEnv(t *testing.T) *real_environment.RealEnv {
+	env := testenv.GetTestEnv(t)
+	user := testauth.User("US1", "GR1")
+	user.Capabilities = []cappb.Capability{cappb.Capability_CAS_WRITE, cappb.Capability_RBE_CACHE_WRITE}
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, map[string]interfaces.UserInfo{"US1": user}))
+	return env
+}
+
+func TestRunner_RBEOnlyKeyWithInputsWritableInPlace_NoReflinkSupport_FailsPrecondition(t *testing.T) {
+	env := newRBEOnlyKeyTestEnv(t)
+	env.SetFileCache(&fakeNoReflinkFileCache{})
+	ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+	p := &pool{
+		env:       env,
+		buildRoot: testfs.MakeTempDir(t),
+		overrideProvider: providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+			c := NewFakeContainer()
+			c.WritesHostWorkspace = true
+			return c, nil
+		}),
+	}
+	r, err := p.newRunner(ctx, &rnpb.RunnerKey{Platform: &repb.Platform{}}, &platform.Properties{}, newTask())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := r.Remove(context.Background())
+		require.NoError(t, err)
+	})
+
+	err = r.DownloadInputs(ctx)
+
+	require.True(t, status.IsFailedPreconditionError(err), "want FailedPrecondition, got %v", err)
+}
+
+func TestRunner_RBEOnlyKey_HardLinksInputsOnlyIfNotWritableInPlace(t *testing.T) {
+	for _, testCase := range []struct {
+		name                string
+		writesHostWorkspace bool
+		wantHardLink        bool
+	}{
+		{name: "container writes host workspace", writesHostWorkspace: true, wantHardLink: false},
+		{name: "container writes separate copy of workspace", writesHostWorkspace: false, wantHardLink: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			env := newRBEOnlyKeyTestEnv(t)
+			_, runServer, lis := testenv.RegisterLocalGRPCServer(t, env)
+			testcache.Setup(t, env, lis)
+			go runServer()
+			fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1e9, false)
+			require.NoError(t, err)
+			fc.WaitForDirectoryScanToComplete()
+			if !testCase.wantHardLink && !fc.SupportsReflink() {
+				t.Skip("the test's filesystem doesn't support reflinks")
+			}
+			env.SetFileCache(fc)
+			ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+			p := &pool{
+				env:       env,
+				buildRoot: testfs.MakeTempDir(t),
+				overrideProvider: providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+					c := NewFakeContainer()
+					c.WritesHostWorkspace = testCase.writesHostWorkspace
+					return c, nil
+				}),
+			}
+			inputDir := testfs.MakeTempDir(t)
+			testfs.WriteFile(t, inputDir, "input.txt", "input")
+			inputRootDigest, _, err := cachetools.UploadDirectoryToCAS(ctx, env, "", repb.DigestFunction_SHA256, inputDir)
+			require.NoError(t, err)
+			inputDigest, err := digest.Compute(strings.NewReader("input"), repb.DigestFunction_SHA256)
+			require.NoError(t, err)
+			task := newTask()
+			task.ExecutionTask.Action = &repb.Action{InputRootDigest: inputRootDigest}
+			r, err := p.newRunner(ctx, &rnpb.RunnerKey{Platform: &repb.Platform{}}, &platform.Properties{}, task)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				err := r.Remove(context.Background())
+				require.NoError(t, err)
+			})
+			err = r.PrepareForTask(ctx)
+			require.NoError(t, err)
+
+			err = r.DownloadInputs(ctx)
+
+			require.NoError(t, err)
+			cachedInfo, err := fc.Stat(ctx, &repb.FileNode{Digest: inputDigest})
+			require.NoError(t, err)
+			inputInfo, err := os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
+			require.NoError(t, err)
+			hardLinked := os.SameFile(cachedInfo, inputInfo)
+			require.Equal(t, testCase.wantHardLink, hardLinked)
+		})
+	}
 }
 
 // Returns containers that only consume disk resources when paused (like firecracker).

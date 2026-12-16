@@ -36,7 +36,7 @@ var (
 // automatically based on the underlying file system and Windows version.
 func Clone(source, destination string) error {
 	if *enableFastcopyReflinking {
-		return reflink(source, destination)
+		return Reflink(source, destination)
 	}
 	return FastCopy(source, destination)
 }
@@ -85,13 +85,18 @@ func FastCopyHardLinks() bool {
 	return false
 }
 
+// Reflink makes destination a block clone of source, so that writing to either
+// file doesn't change the other. Unlike FastCopy, it never falls back to a
+// full copy, and returns an error if the filesystem doesn't support block
+// cloning.
+//
 // Implementation is heavily inspired by Git LFS
 // References:
 //
 //   - https://github.com/microsoft/CopyOnWrite/
 //   - https://github.com/git-lfs/git-lfs/blob/main/tools/util_windows.go
 //   - https://github.com/nicokoch/reflink/blob/e8d93b465f5d9ad340cd052b64bbc77b8ee107e2/src/sys/windows.rs#L199
-func reflink(source, destination string) error {
+func Reflink(source, destination string) error {
 	src, err := os.Open(source)
 	if err != nil {
 		return err

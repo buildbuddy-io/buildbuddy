@@ -573,6 +573,10 @@ func (fc *fakeFilecache) WaitForDirectoryScanToComplete() {
 	panic("unimplemented")
 }
 
+func (fc *fakeFilecache) SupportsReflink() bool {
+	panic("unimplemented")
+}
+
 func (fc *fakeFilecache) Read(ctx context.Context, node *repb.FileNode) ([]byte, error) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()

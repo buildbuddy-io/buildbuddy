@@ -18,6 +18,13 @@ func Clone(source, destination string) error {
 	return nil
 }
 
+// Reflink makes destination a copy-on-write clone of source, so that writing
+// to either file doesn't change the other. On macOS it's the same as Clone,
+// which returns an error if the filesystem doesn't support clones.
+func Reflink(source, destination string) error {
+	return Clone(source, destination)
+}
+
 func FastCopy(source, destination string) error {
 	if *localCacheUseHardlinks {
 		if err := unix.Linkat(unix.AT_FDCWD, source, unix.AT_FDCWD, destination, 0); err != nil && !errors.Is(err, unix.EEXIST) {

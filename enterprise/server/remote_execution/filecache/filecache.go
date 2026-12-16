@@ -70,6 +70,9 @@ const (
 // of the group-specific namespace.
 type sharedDirectoryContextKey struct{}
 
+// Context key that is set if files must be reflinked (see WithReflinks).
+type reflinksContextKey struct{}
+
 var (
 	enableAlwaysClone                = flag.Bool("executor.local_cache_always_clone", false, "If true, files from the filecache will always be cloned instead of hardlinked")
 	includeSubdirPrefix              = flag.Bool("executor.include_subdir_prefix", true, "If true, store files under subdirs named by a short prefix of the file digest. This can help improve throughput on systems with high core counts. The prefix length is controlled by subdir_prefix_length.")
@@ -121,6 +124,9 @@ type fileCache struct {
 	closed           chan struct{}
 	isClosed         atomic.Bool
 	wg               sync.WaitGroup
+	// Whether the filesystem holding the cache supports reflinks (see
+	// WithReflinks).
+	supportsReflink bool
 
 	linkFromFileCacheLatency prometheus.Observer
 	linkIntoFileCacheLatency prometheus.Observer
@@ -265,6 +271,11 @@ func NewFileCache(rootDir string, maxSizeBytes int64, deleteContent bool) (*file
 	}
 	if err := os.MkdirAll(c.TempDir(), 0755); err != nil {
 		return nil, fmt.Errorf("create filecache temp dir: %w", err)
+	}
+	if err := checkReflink(c.TempDir()); err != nil {
+		log.Infof("Filecache directory %q does not support reflinks: %s", rootDir, err)
+	} else {
+		c.supportsReflink = true
 	}
 	if !testOnlyDisableInitialDirectoryScan {
 		go c.scanDir()
@@ -510,7 +521,7 @@ func (c *fileCache) scanDir() {
 		if !isValidScannedCachePath(c.rootDir, path, keyPrefix, node) {
 			return nil
 		}
-		if err := c.addFileWithKeyPrefix(keyPrefix, node, path); err != nil {
+		if err := c.addFileWithKeyPrefix(context.Background(), keyPrefix, node, path); err != nil {
 			if status.IsInvalidArgumentError(err) {
 				return nil
 			}
@@ -705,7 +716,7 @@ func (c *fileCache) FastLinkFile(ctx context.Context, node *repb.FileNode, outpu
 		return false
 	}
 	start := time.Now()
-	if err := cloneOrLink(keyPrefix, filecachePath(c.rootDir, key), outputPath); err != nil {
+	if err := cloneOrLink(ctx, keyPrefix, filecachePath(c.rootDir, key), outputPath); err != nil {
 		log.Warningf("Failed to link file from cache: %s", err)
 		return false
 	}
@@ -731,7 +742,7 @@ func (c *fileCache) Open(ctx context.Context, node *repb.FileNode) (f *os.File, 
 	return os.Open(filecachePath(c.rootDir, key))
 }
 
-func (c *fileCache) addFileWithKeyPrefix(keyPrefix string, node *repb.FileNode, existingFilePath string) error {
+func (c *fileCache) addFileWithKeyPrefix(ctx context.Context, keyPrefix string, node *repb.FileNode, existingFilePath string) error {
 	// Remove any existing entry. We can't update in-place because if we
 	// overwrite an existing link with different contents, all pointers
 	// to the old link would suddenly change to point to the new content,
@@ -784,7 +795,7 @@ func (c *fileCache) addFileWithKeyPrefix(keyPrefix string, node *repb.FileNode, 
 		c.l.Remove(k)
 
 		start := time.Now()
-		if err := cloneOrLink(keyPrefix, existingFilePath, fp); err != nil {
+		if err := cloneOrLink(ctx, keyPrefix, existingFilePath, fp); err != nil {
 			return err
 		}
 		c.linkIntoFileCacheLatency.Observe(float64(time.Since(start).Microseconds()))
@@ -823,7 +834,7 @@ func (c *fileCache) AddFile(ctx context.Context, node *repb.FileNode, existingFi
 	start := time.Now()
 	keyPrefix := keyPrefixFromContext(ctx)
 	// Locking happens in addFileWithKeyPrefix().
-	err := c.addFileWithKeyPrefix(keyPrefix, node, existingFilePath)
+	err := c.addFileWithKeyPrefix(ctx, keyPrefix, node, existingFilePath)
 	if err != nil {
 		return err
 	}
@@ -1151,8 +1162,11 @@ func (c *fileCache) tempPath(name string) (string, error) {
 // ClonesInputs returns whether files linked from the file cache for the given
 // context are copies, rather than hard links to the file cache's own copy, so
 // that actions can modify them without affecting the file cache. It uses the
-// same rule as cloneOrLink, from shouldClone.
+// same rule as cloneOrLink.
 func ClonesInputs(ctx context.Context) bool {
+	if reflinksFromContext(ctx) {
+		return true
+	}
 	if shouldClone(keyPrefixFromContext(ctx)) {
 		return !fastcopy.CloneHardLinks()
 	}
@@ -1165,7 +1179,43 @@ func shouldClone(keyPrefix string) bool {
 	return keyPrefix == interfaces.AuthAnonymousUser || *enableAlwaysClone
 }
 
-func cloneOrLink(keyPrefix, source, destination string) error {
+// WithReflinks returns a context in which the file cache links files to and
+// from other paths only with reflinks (copy-on-write clones), never with hard
+// links. With a hard link, writing to the linked file in place also changes the
+// file cache's copy. Linking fails if the filesystem doesn't support reflinks
+// (see SupportsReflink).
+func WithReflinks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reflinksContextKey{}, true)
+}
+
+func reflinksFromContext(ctx context.Context) bool {
+	return ctx.Value(reflinksContextKey{}) != nil
+}
+
+func (c *fileCache) SupportsReflink() bool {
+	return c.supportsReflink
+}
+
+// checkReflink returns an error if the filesystem holding dir can't reflink
+// files.
+func checkReflink(dir string) error {
+	source := filepath.Join(dir, "reflink-check")
+	destination := source + ".clone"
+	if err := os.WriteFile(source, []byte("reflink-check"), 0644); err != nil {
+		return err
+	}
+	defer os.Remove(source)
+	defer os.Remove(destination)
+	return fastcopy.Reflink(source, destination)
+}
+
+func cloneOrLink(ctx context.Context, keyPrefix, source, destination string) error {
+	if reflinksFromContext(ctx) {
+		if err := fastcopy.Reflink(source, destination); err != nil {
+			return wrapOSError(err, "reflink")
+		}
+		return nil
+	}
 	if shouldClone(keyPrefix) {
 		if err := fastcopy.Clone(source, destination); err != nil {
 			return wrapOSError(err, "clone")
