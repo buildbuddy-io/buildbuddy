@@ -226,9 +226,8 @@ func (p *StreamPubSub) checkMonitoredChannelExists(ctx context.Context, channel 
 	return p.CheckMonitoredChannel(ctx, channel)
 }
 
-// CheckMonitoredChannel checks the first entry without waiting for the next
-// batch of subscription checks. If Redis lost the stream, a worker's next
-// update can recreate the key without the original start marker.
+// CheckMonitoredChannel checks that the stream exists and that the first
+// entry is the start marker.
 func (p *StreamPubSub) CheckMonitoredChannel(ctx context.Context, channel *Channel) error {
 	result, err := p.rdb.XRead(ctx, &redis.XReadArgs{
 		Streams: []string{channel.name, "0"},
