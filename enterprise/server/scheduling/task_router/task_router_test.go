@@ -16,6 +16,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
+	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/open-feature/go-sdk/openfeature/memprovider"
@@ -490,6 +491,57 @@ func TestTaskRouter_RankNodes_WeightedByCPU(t *testing.T) {
 	}
 }
 
+func TestTaskRouter_RankNodes_MultipleExecutorsOnPreferredHost(t *testing.T) {
+	env := newTestEnv(t)
+	router := newTaskRouter(t, env)
+	ctx := withAuthUser(t, context.Background(), env, "US1")
+	cmd := &repb.Command{
+		Platform: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: "recycle-runner", Value: "true"},
+			},
+		},
+		OutputPaths: []string{"foo.out"},
+	}
+	instanceName := "test-instance"
+	router.MarkSucceeded(ctx, nil, cmd, instanceName, executorHostID1)
+
+	// A second executor lives on the host that ran the task.
+	nodes := sequentiallyNumberedNodes(100)
+	nodes[0].(*testNode).executorHostID = executorHostID1
+
+	ranked, numPreferred := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+
+	// Only one of the two executors is preferred; the other is ranked like
+	// any other node.
+	requireSameExecutionNodes(t, nodes, ranked)
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
+	require.Equal(t, 1, numPreferred)
+}
+
+func TestTaskRouter_RankNodes_PreferredHostWithoutExecutor(t *testing.T) {
+	env := newTestEnv(t)
+	router := newTaskRouter(t, env)
+	ctx := withAuthUser(t, context.Background(), env, "US1")
+	cmd := &repb.Command{
+		Platform: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: "recycle-runner", Value: "true"},
+			},
+		},
+		OutputPaths: []string{"foo.out"},
+	}
+	instanceName := "test-instance"
+	// The host that ran the task has no executor in the pool any more.
+	router.MarkSucceeded(ctx, nil, cmd, instanceName, "host-that-left")
+	nodes := sequentiallyNumberedNodes(100)
+
+	ranked, numPreferred := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+
+	requireSameExecutionNodes(t, nodes, ranked)
+	require.Equal(t, 0, numPreferred)
+}
+
 func TestTaskRouter_RankNodes_OutlierCPUSizes(t *testing.T) {
 	env := newTestEnv(t)
 	router := newTaskRouter(t, env)
@@ -800,6 +852,9 @@ func TestTaskRouter_PersistentWorkerRouterEnabled(t *testing.T) {
 }
 
 func BenchmarkRankNodes(b *testing.B) {
+	*log.LogLevel = "error"
+	log.Configure()
+
 	env := testenv.GetTestEnv(b)
 	env.SetRemoteExecutionRedisClient(testredis.Start(b).Client())
 	env.SetAuthenticator(testauth.NewTestAuthenticator(b, testauth.TestUsers("US1", "GR1")))

@@ -128,6 +128,56 @@ func weightedShuffle(nodes []interfaces.ExecutionNode) {
 	}
 }
 
+// movePreferredToFront reorders nodes in place so that the nodes on the given
+// hosts come first, ordered like hostIDs, followed by all other nodes in
+// their original order. It returns the number of nodes moved to the front.
+// Hosts that none of the nodes are on are skipped.
+//
+// Note: if multiple executors live on the same host, the last one in the
+// list wins. For now, this is fine because we don't recommend running
+// multiple executors on the same host. If this use case arises then we
+// could instead route to the last executor to run the task (by exeucutor
+// ID), or if that executor doesn't exist then fall back to an arbitrary
+// executor on the same host.
+func movePreferredToFront(nodes []interfaces.ExecutionNode, hostIDs []string) int {
+	if len(hostIDs) == 0 {
+		return 0
+	}
+	// The position of each host among the preferred nodes. A host that is
+	// listed more than once keeps its first position.
+	positions := make(map[string]int, len(hostIDs))
+	for _, hostID := range hostIDs {
+		if _, ok := positions[hostID]; !ok {
+			positions[hostID] = len(positions)
+		}
+	}
+
+	// Walk the nodes from the back, taking out the first node found on each
+	// preferred host and packing all other nodes toward the end. Every node
+	// taken out frees one slot at the front.
+	preferred := make([]interfaces.ExecutionNode, len(positions))
+	end := len(nodes)
+	for _, node := range slices.Backward(nodes) {
+		if pos, ok := positions[node.GetExecutorHostId()]; ok && preferred[pos] == nil {
+			preferred[pos] = node
+			continue
+		}
+		end--
+		nodes[end] = node
+	}
+
+	// nodes[end:] now holds the other nodes, and the nodes taken out fill
+	// nodes[:end] exactly.
+	numPreferred := 0
+	for _, node := range preferred {
+		if node != nil {
+			nodes[numPreferred] = node
+			numPreferred++
+		}
+	}
+	return numPreferred
+}
+
 // RankNodes returns the input nodes ordered by their affinity to the given
 // routing properties, along with the number of nodes at the front of the
 // returned slice that are preferred.
@@ -145,67 +195,28 @@ func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *r
 	if err != nil {
 		log.Errorf("Failed to compute routing info: %s", err)
 		return nodes, 0
+	} else if preferredNodeLimit == 0 {
+		// Do not attempt to read preferred nodes from redis
+		// if preferredNodeLimit is 0.
+		return nodes, 0
 	}
-
-	// Note: if multiple executors live on the same host, the last one in the
-	// list wins. For now, this is fine because we don't recommend running
-	// multiple executors on the same host. If this use case arises then we
-	// could instead route to the last executor to run the task (by exeucutor
-	// ID), or if that executor doesn't exist then fall back to an arbitrary
-	// executor on the same host.
-	nodeByHostID := map[string]interfaces.ExecutionNode{}
-	for _, node := range nodes {
-		nodeByHostID[node.GetExecutorHostId()] = node
-	}
-
-	// The rank of each preferred node, keyed by executor ID.
-	preferredRanks := map[string]int{}
 
 	// Routing keys should be prioritized in the order they were returned
+	var preferredHostIDs []string
 	for _, routingKey := range routingKeys {
-		if preferredNodeLimit == 0 {
-			// Do not attempt to read preferred nodes from redis
-			// if preferredNodeLimit is 0.
-			break
-		}
-
-		preferredHostIDs, err := strategy.GetPreferredHostIDs(ctx, routingKey)
+		hostIDs, err := strategy.GetPreferredHostIDs(ctx, routingKey)
 		if err != nil {
 			log.Errorf("Failed to rank nodes: failed to get preferred host IDs: %s", err)
 			return nodes, 0
 		}
 
-		log.Debugf("Preferred executor host IDs for %q: %v", routingKey, preferredHostIDs)
+		log.Debugf("Preferred executor host IDs for %q: %v", routingKey, hostIDs)
 
 		// For each routing key, preferred nodes should be prioritized in the order
 		// they appear in the Redis list.
-		for _, hostID := range preferredHostIDs[:min(preferredNodeLimit, len(preferredHostIDs))] {
-			node := nodeByHostID[hostID]
-			if node == nil {
-				continue
-			}
-			if _, ok := preferredRanks[node.GetExecutorId()]; ok {
-				continue
-			}
-			preferredRanks[node.GetExecutorId()] = len(preferredRanks)
-		}
+		preferredHostIDs = append(preferredHostIDs, hostIDs[:min(preferredNodeLimit, len(hostIDs))]...)
 	}
-	if len(preferredRanks) == 0 {
-		return nodes, 0
-	}
-
-	// Place all preferred nodes first, in rank order. The sort is stable, so
-	// the non-preferred nodes stay in their shuffled order after them.
-	rank := func(node interfaces.ExecutionNode) int {
-		if r, ok := preferredRanks[node.GetExecutorId()]; ok {
-			return r
-		}
-		return len(preferredRanks)
-	}
-	slices.SortStableFunc(nodes, func(a, b interfaces.ExecutionNode) int {
-		return cmp.Compare(rank(a), rank(b))
-	})
-	return nodes, len(preferredRanks)
+	return nodes, movePreferredToFront(nodes, preferredHostIDs)
 }
 
 // MarkSucceeded updates the routing table after a task is completed, so that
