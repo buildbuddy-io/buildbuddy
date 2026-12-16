@@ -39,6 +39,7 @@ go_library(
         "//server/util/authutil",
         "//server/util/background",
         "//server/util/db",
+        "//server/util/expflag",
         "//server/util/flag",
         "//server/util/git",
         "//server/util/log",

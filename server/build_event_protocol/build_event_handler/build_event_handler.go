@@ -39,6 +39,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/background"
 	"github.com/buildbuddy-io/buildbuddy/server/util/db"
+	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/paging"
@@ -134,6 +135,8 @@ var (
 
 	buildEventFilterStartThreshold = flag.Int("app.build_event_filter_start_threshold", 100_000, "When looking up an invocation, start filtering out unimportant events after this many events have been processed.")
 	cacheStatsFinalizationDelay    = flag.Duration("cache_stats_finalization_delay", 500*time.Millisecond, "The time allowed for all metrics collectors across all apps to flush their local cache stats to the backing storage, before finalizing stats in the DB.")
+
+	invocationVisibilityOverride = expflag.String("app.invocation_visibility_override", "", "If set to PRIVATE or PUBLIC, overrides invocation visibility (VISIBILITY build metadata).")
 )
 
 var cacheArtifactsBlobstorePath = path.Join("artifacts", "cache")
@@ -1864,8 +1867,15 @@ func (e *EventChannel) tableInvocationFromProto(p *inpb.Invocation, blobID strin
 	} else {
 		i.Perms = userGroupPerms.Perms
 	}
-	if p.GetReadPermission() == inpb.InvocationPermission_PUBLIC {
+	switch invocationVisibilityOverride.Get(e.ctx) {
+	case "PRIVATE":
+		// Keep group-only perms; do not grant OTHERS_READ.
+	case "PUBLIC":
 		i.Perms |= perms.OTHERS_READ
+	default:
+		if p.GetReadPermission() == inpb.InvocationPermission_PUBLIC {
+			i.Perms |= perms.OTHERS_READ
+		}
 	}
 	i.DownloadOutputsOption = int64(p.GetDownloadOutputsOption())
 	i.RemoteExecutionEnabled = p.GetRemoteExecutionEnabled()

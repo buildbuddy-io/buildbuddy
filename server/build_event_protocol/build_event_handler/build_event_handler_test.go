@@ -2630,3 +2630,76 @@ func TestOnlyRegisteredAttemptCancelsOtherStreams(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, original.Context().Err())
 }
+
+func TestInvocationVisibilityOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		override       string
+		metadata       map[string]string
+		expectedPerm   inpb.InvocationPermission
+		allowAnonymous bool
+	}{
+		{
+			name:           "no override respects VISIBILITY=PUBLIC",
+			override:       "",
+			metadata:       map[string]string{"VISIBILITY": "PUBLIC"},
+			expectedPerm:   inpb.InvocationPermission_PUBLIC,
+			allowAnonymous: true,
+		},
+		{
+			name:           "PRIVATE override blocks VISIBILITY=PUBLIC",
+			override:       "PRIVATE",
+			metadata:       map[string]string{"VISIBILITY": "PUBLIC"},
+			expectedPerm:   inpb.InvocationPermission_GROUP,
+			allowAnonymous: false,
+		},
+		{
+			name:           "PUBLIC override forces public without VISIBILITY metadata",
+			override:       "PUBLIC",
+			metadata:       map[string]string{},
+			expectedPerm:   inpb.InvocationPermission_PUBLIC,
+			allowAnonymous: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "app.invocation_visibility_override", tc.override)
+
+			te := testenv.GetTestEnv(t)
+			auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("USER1", "GROUP1"))
+			te.SetAuthenticator(auth)
+			ctx := context.Background()
+			iid := uuid.New().String()
+
+			handler := build_event_handler.NewBuildEventHandler(te)
+			channel, err := handler.OpenChannel(ctx, iid)
+			require.NoError(t, err)
+			defer channel.Close()
+
+			require.NoError(t, channel.HandleEvent(streamRequest(
+				startedEvent("--remote_header='"+authutil.APIKeyHeader+"=USER1'", &bspb.BuildEventId_BuildMetadata{}),
+				iid, 1,
+			)))
+			require.NoError(t, channel.HandleEvent(streamRequest(buildMetadataEvent(tc.metadata), iid, 2)))
+
+			checkPerms := func() {
+				inv, err := build_event_handler.LookupInvocation(te, auth.AuthContextFromAPIKey(ctx, "USER1"), iid)
+				require.NoError(t, err)
+				assert.Equal(t, tc.expectedPerm, inv.GetReadPermission())
+
+				_, anonErr := build_event_handler.LookupInvocation(te, ctx, iid)
+				if tc.allowAnonymous {
+					assert.NoError(t, anonErr)
+				} else {
+					assert.True(t, status.IsPermissionDeniedError(anonErr), "expected PermissionDenied, got %v", anonErr)
+				}
+			}
+
+			// Verify after writeBuildMetadata (in-progress) and after FinalizeInvocation.
+			checkPerms()
+
+			require.NoError(t, channel.HandleEvent(streamRequest(finishedEvent(), iid, 3)))
+			require.NoError(t, channel.FinalizeInvocation(iid))
+			checkPerms()
+		})
+	}
+}
