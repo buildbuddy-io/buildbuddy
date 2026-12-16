@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/networking"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/vishvananda/netlink"
@@ -347,7 +348,26 @@ func (n *Network) isAllowed(addr tcpip.Address) bool {
 			return false
 		}
 	}
-	return true
+	return !isHostLocal(ip)
+}
+
+func isHostLocal(ip netip.Addr) bool {
+	routes, err := netlink.RouteGet(ip.AsSlice())
+	// Unreachable or unsupported destinations can't be host addresses.
+	if errors.Is(err, unix.ENETUNREACH) || errors.Is(err, unix.EHOSTUNREACH) || errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT) {
+		return false
+	}
+	if err != nil {
+		log.Warningf("Blocking guest traffic to %s: route lookup failed: %s", ip, err)
+		return true
+	}
+	for _, r := range routes {
+		switch r.Type {
+		case unix.RTN_LOCAL, unix.RTN_BROADCAST, unix.RTN_ANYCAST, unix.RTN_MULTICAST:
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Network) forwardTCP(ctx context.Context, r *tcp.ForwarderRequest) {
