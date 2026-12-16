@@ -8,7 +8,7 @@ go_library(
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci",
     deps = [
         "//enterprise/server/oci/ocicache",
-        "//enterprise/server/oci/ocifetcher",
+        "//enterprise/server/oci/registryclient",
         "//enterprise/server/util/ocimanifest",
         "//proto:bytestream_go_proto",
         "//proto:oci_fetcher_go_proto",
