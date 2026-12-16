@@ -179,8 +179,16 @@ func weightedResample(nodes []interfaces.ExecutionNode) []interfaces.ExecutionNo
 		return nodes
 	}
 
-	// smallest may be 0, making the ratio +Inf; the float min handles that.
-	numSamples := int(min(float64(len(nodes))*largest/smallest, float64(max(len(nodes), maxResampleSize))))
+	// smallest may be 0, making the ratio +Inf, so compare in float before
+	// converting to int.
+	ratio := largest / smallest
+	maxSamples := max(len(nodes), maxResampleSize)
+	numSamples := maxSamples
+	if float64(len(nodes))*ratio < float64(maxSamples) {
+		numSamples = int(float64(len(nodes)) * ratio)
+	}
+
+	// Leave room for the unsampled nodes appended below.
 	samples := make([]interfaces.ExecutionNode, numSamples, numSamples+len(unsampledOriginalNodes))
 	for i := 0; i < len(samples); i++ {
 		val := rand.Float64() * total
