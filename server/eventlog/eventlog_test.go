@@ -51,16 +51,18 @@ func TestGetEventLogChunkMaxBufferSize(t *testing.T) {
 	// Make a chunked log for the invocation. Chunked logs can have more chunks
 	// than LastChunkId would suggest due to latency between blobstore writes
 	// and db writes recording them.
-	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(0))] = make([]byte, 8)
-	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(1))] = make([]byte, 8)
-	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(2))] = make([]byte, 8)
-	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(3))] = make([]byte, 8)
-	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(4))] = make([]byte, 8)
-	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(5))] = make([]byte, 8)
+	// Include lines longer than the default bufio.Scanner token limit.
+	const chunkSize = 80 << 10
+	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(0))] = make([]byte, chunkSize)
+	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(1))] = make([]byte, chunkSize)
+	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(2))] = make([]byte, chunkSize)
+	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(3))] = make([]byte, chunkSize)
+	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(4))] = make([]byte, chunkSize)
+	blobstore.BlobMap[chunkstore.ChunkName(blobPath, uint16(5))] = make([]byte, chunkSize)
 
 	// Set a smaller MaxBufferSize to make testing clearer.
 	oldMaxBufferSize := eventlog.MaxBufferSize
-	eventlog.MaxBufferSize = 20
+	eventlog.MaxBufferSize = 2 * chunkSize
 	t.Cleanup(func() {
 		eventlog.MaxBufferSize = oldMaxBufferSize
 	})
@@ -78,9 +80,8 @@ func TestGetEventLogChunkMaxBufferSize(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Each chunk is size 8, so with 20 MaxBufferSize, we should only retrieve
-	// two chunks' worth of data (so 16 bytes).
-	assert.Len(t, rsp.Buffer, 16)
+	// The limit permits exactly two chunks.
+	assert.Len(t, rsp.Buffer, 2*chunkSize)
 
 	// If we retrieved two chunks starting at chunk 0, the next chunk should
 	// be index 2, and the previous chunk should be empty.
@@ -100,9 +101,8 @@ func TestGetEventLogChunkMaxBufferSize(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Each chunk is size 8, so with 20 MaxBufferSize, we should only retrieve
-	// two chunks' worth of data (so 16 bytes).
-	assert.Len(t, rsp.Buffer, 16)
+	// The limit permits exactly two chunks.
+	assert.Len(t, rsp.Buffer, 2*chunkSize)
 
 	// If we retrieved two chunks starting at chunk 5, the previous chunk should
 	// be index 3, and the next chunk should be index 6.
