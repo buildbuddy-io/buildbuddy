@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
@@ -95,8 +97,12 @@ func TestCreateListUpdateDelete(t *testing.T) {
 
 func setup(t *testing.T) (*Service, environment.Env) {
 	env := enterprise_testenv.New(t)
-	env.SetClock(clockwork.NewFakeClock())
+	// Start at the current time, which tokens are issued at.
+	env.SetClock(clockwork.NewFakeClockAt(time.Now()))
 	enterprise_testauth.Configure(t, env)
+	u, err := url.Parse(testAudience)
+	require.NoError(t, err)
+	flags.Set(t, "app.build_buddy_url", *u)
 	return newService(t, env), env
 }
 
@@ -117,13 +123,27 @@ const missingIssuerHost = "missing.example.com"
 // requests drop the slash, so the fake issuer can't tell from the request.
 const trailingSlashIssuerHost = "trailing-slash.example.com"
 
+// Keys that the fake issuer signs tokens with: issuerKey is served at most
+// paths, including the jwks_uri in discovery documents, and otherIssuerKey at
+// /other-jwks.
+var (
+	issuerKey      = mustGenerateKey()
+	otherIssuerKey = mustGenerateKey()
+)
+
+func mustGenerateKey() *ecdsa.PrivateKey {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
+
 // newFakeIssuerClient returns an HTTP client that sends every request to a
 // local server, which acts as an OIDC issuer at any URL: it serves a discovery
 // document whose issuer matches the requested URL, and a valid key set at
 // most other paths.
 func newFakeIssuerClient(t *testing.T) *http.Client {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == missingIssuerHost {
 			http.NotFound(w, r)
@@ -146,9 +166,13 @@ func newFakeIssuerClient(t *testing.T) *http.Client {
 			io.WriteString(w, `{"keys": []}`)
 		case "/not-json":
 			io.WriteString(w, "not json")
+		case "/other-jwks":
+			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+				{Key: &otherIssuerKey.PublicKey, KeyID: "other-key", Algorithm: "ES256", Use: "sig"},
+			}})
 		default:
 			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-				{Key: &key.PublicKey, KeyID: "key1", Algorithm: "ES256", Use: "sig"},
+				{Key: &issuerKey.PublicKey, KeyID: "key1", Algorithm: "ES256", Use: "sig"},
 			}})
 		}
 	}))
@@ -729,36 +753,32 @@ func signToken(t *testing.T, method jwt.SigningMethod, key any, claims jwt.MapCl
 	return token
 }
 
-func TestParseToken(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
+func TestUnverifiedIssuer(t *testing.T) {
+	key := mustGenerateKey()
 
-	issuer, claims, err := parseToken(signToken(t, jwt.SigningMethodES256, key, validTokenClaims()))
+	issuer, err := unverifiedIssuer(signToken(t, jwt.SigningMethodES256, key, validTokenClaims()))
 	require.NoError(t, err)
 	require.Equal(t, GitHubActionsIssuer, issuer)
-	require.Equal(t, "repo:octo-org/octo-repo:ref:refs/heads/main", claims["sub"])
-	require.Equal(t, "74", claims["repository_id"])
-	require.Equal(t, json.Number("12345678901234567890"), claims["large_id"])
 
 	noIssuer := validTokenClaims()
 	delete(noIssuer, "iss")
-	_, _, err = parseToken(signToken(t, jwt.SigningMethodES256, key, noIssuer))
+	_, err = unverifiedIssuer(signToken(t, jwt.SigningMethodES256, key, noIssuer))
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 
 	nonStringIssuer := validTokenClaims()
 	nonStringIssuer["iss"] = 123
-	_, _, err = parseToken(signToken(t, jwt.SigningMethodES256, key, nonStringIssuer))
+	_, err = unverifiedIssuer(signToken(t, jwt.SigningMethodES256, key, nonStringIssuer))
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 
 	// Symmetric algorithms aren't accepted.
-	_, _, err = parseToken(signToken(t, jwt.SigningMethodHS256, []byte("secret"), validTokenClaims()))
+	_, err = unverifiedIssuer(signToken(t, jwt.SigningMethodHS256, []byte("secret"), validTokenClaims()))
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 
-	_, _, err = parseToken("not a token")
+	_, err = unverifiedIssuer("not a token")
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 }
 
-func TestFindMatchingRules_CachesRules(t *testing.T) {
+func TestRulesForIssuer_CachesRules(t *testing.T) {
 	svc, env := setup(t)
 	clock := env.GetClock().(*clockwork.FakeClock)
 	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
@@ -766,28 +786,27 @@ func TestFindMatchingRules_CachesRules(t *testing.T) {
 	other := newService(t, env)
 
 	// A group without rules is cached too.
-	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
 	rsp, err := other.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
 	require.NoError(t, err)
 	id := rsp.GetTrustRule().GetTrustRuleId()
-	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
 
 	clock.Advance(ruleCacheTTL)
-	require.Equal(t, []string{id}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
-	require.Empty(t, matchingRuleIDs(t, svc, groupID, "https://other-issuer.example.com"))
+	require.Equal(t, []string{id}, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, ruleIDsForIssuer(t, svc, groupID, "https://other-issuer.example.com"))
 
 	_, err = other.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: id})
 	require.NoError(t, err)
-	require.Equal(t, []string{id}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Equal(t, []string{id}, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
 
 	clock.Advance(ruleCacheTTL)
-	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
 }
 
-// matchingRuleIDs returns the IDs of the group's rules that match a token
-// from issuerURL.
-func matchingRuleIDs(t *testing.T, svc *Service, groupID, issuerURL string) []string {
-	rules, err := svc.findMatchingRules(context.Background(), groupID, issuerURL, nil /*=claims*/)
+// ruleIDsForIssuer returns the IDs of the group's rules for issuerURL.
+func ruleIDsForIssuer(t *testing.T, svc *Service, groupID, issuerURL string) []string {
+	rules, err := svc.rulesForIssuer(context.Background(), groupID, issuerURL)
 	require.NoError(t, err)
 	var ids []string
 	for _, r := range rules {
@@ -796,25 +815,153 @@ func matchingRuleIDs(t *testing.T, svc *Service, groupID, issuerURL string) []st
 	return ids
 }
 
-func TestFindMatchingRules_WritesInvalidateCache(t *testing.T) {
+func TestRulesForIssuer_WritesInvalidateCache(t *testing.T) {
 	svc, env := setup(t)
 	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
-	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
 
 	rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
 	require.NoError(t, err)
 	rule := rsp.GetTrustRule()
-	require.Equal(t, []string{rule.GetTrustRuleId()}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Equal(t, []string{rule.GetTrustRuleId()}, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
 
 	rule.Label = "Renamed"
 	_, err = svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
 	require.NoError(t, err)
-	rules, err := svc.findMatchingRules(ctx, groupID, GitHubActionsIssuer, nil /*=claims*/)
+	rules, err := svc.rulesForIssuer(ctx, groupID, GitHubActionsIssuer)
 	require.NoError(t, err)
 	require.Len(t, rules, 1)
 	require.Equal(t, "Renamed", rules[0].GetLabel())
 
 	_, err = svc.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: rule.GetTrustRuleId()})
 	require.NoError(t, err)
-	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
+}
+
+func TestVerifyToken(t *testing.T) {
+	svc, env := setup(t)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	rules, err := svc.rulesForIssuer(ctx, groupID, GitHubActionsIssuer)
+	require.NoError(t, err)
+	now := env.GetClock().Now()
+
+	for _, tc := range []struct {
+		name   string
+		claims func(jwt.MapClaims)
+		key    *ecdsa.PrivateKey
+		valid  bool
+	}{
+		{name: "valid", valid: true},
+		{
+			name:   "audience list including this instance",
+			claims: func(c jwt.MapClaims) { c["aud"] = []string{"https://other.example.com", testAudience} },
+			valid:  true,
+		},
+		{name: "signed with another key", key: mustGenerateKey()},
+		{
+			name:   "issued for another audience",
+			claims: func(c jwt.MapClaims) { c["aud"] = "https://other.example.com" },
+		},
+		{
+			name:   "issued by another issuer",
+			claims: func(c jwt.MapClaims) { c["iss"] = "https://other-issuer.example.com" },
+		},
+		{
+			name:   "expired",
+			claims: func(c jwt.MapClaims) { c["exp"] = now.Add(-time.Minute).Unix() },
+		},
+		{
+			name:   "no expiration",
+			claims: func(c jwt.MapClaims) { delete(c, "exp") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := validTokenClaims()
+			if tc.claims != nil {
+				tc.claims(claims)
+			}
+			key := issuerKey
+			if tc.key != nil {
+				key = tc.key
+			}
+			_, _, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, key, claims), GitHubActionsIssuer, rules)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+// Rules for the same issuer can use different keys, so a token is only
+// verified for the rules whose keys signed it.
+func TestVerifyToken_UsesEachRulesKeys(t *testing.T) {
+	svc, env := setup(t)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	// discovered has no jwks_url, so it uses the keys from the issuer's
+	// discovery document: issuerKey.
+	discovered := mainBranchRule()
+	// override sets jwks_url to keys at another URL: otherIssuerKey.
+	override := mainBranchRule()
+	override.Label = "Other keys"
+	override.JwksUrl = GitHubActionsIssuer + "/other-jwks"
+	// ids holds the IDs of discovered and override, in that order.
+	var ids []string
+	for _, r := range []*opb.TrustRule{discovered, override} {
+		rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: r})
+		require.NoError(t, err)
+		ids = append(ids, rsp.GetTrustRule().GetTrustRuleId())
+	}
+	rules, err := svc.rulesForIssuer(ctx, groupID, GitHubActionsIssuer)
+	require.NoError(t, err)
+	// verifiedIDs returns the IDs of the rules that verify a token signed
+	// with key.
+	verifiedIDs := func(key *ecdsa.PrivateKey) []string {
+		_, verified, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, key, validTokenClaims()), GitHubActionsIssuer, rules)
+		require.NoError(t, err)
+		var ids []string
+		for _, r := range verified {
+			ids = append(ids, r.GetTrustRuleId())
+		}
+		return ids
+	}
+
+	// Each key verifies the token for its own rule only.
+	require.Equal(t, []string{ids[0]}, verifiedIDs(issuerKey))
+	require.Equal(t, []string{ids[1]}, verifiedIDs(otherIssuerKey))
+
+	// A token signed with neither key verifies for no rule.
+	_, _, err = svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, mustGenerateKey(), validTokenClaims()), GitHubActionsIssuer, rules)
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+}
+
+func TestVerifyToken_ReturnsClaims(t *testing.T) {
+	svc, env := setup(t)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	rules, err := svc.rulesForIssuer(ctx, groupID, GitHubActionsIssuer)
+	require.NoError(t, err)
+
+	claims, _, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, issuerKey, validTokenClaims()), GitHubActionsIssuer, rules)
+	require.NoError(t, err)
+	require.Equal(t, "repo:octo-org/octo-repo:ref:refs/heads/main", claims["sub"])
+	require.Equal(t, "74", claims["repository_id"])
+	require.Equal(t, json.Number("12345678901234567890"), claims["large_id"])
+}
+
+func TestVerifyToken_IssuerKeysUnavailable(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+	// A rule whose keys can't be fetched, as if the issuer were down.
+	rule := mainBranchRule()
+	rule.IssuerUrl = "https://" + missingIssuerHost
+	rule.JwksUrl = "https://" + missingIssuerHost + "/jwks"
+
+	_, _, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, issuerKey, validTokenClaims()), rule.IssuerUrl, []*opb.TrustRule{rule})
+	require.True(t, status.IsUnavailableError(err), "got %v", err)
+	require.NotContains(t, err.Error(), missingIssuerHost)
 }
