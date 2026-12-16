@@ -24,9 +24,6 @@ common --config=anon-bes
 # Use the local test suite by default. Suite definitions live in shared.bazelrc.
 common --config=tests-local
 
-# CI invocations from public repo should be publicly accessible.
-common:ci-shared --build_metadata=VISIBILITY=PUBLIC
-
 # Configuration used for GitHub actions-based CI
 common:ci --config=ci-shared
 common:ci --config=remote-minimal
