@@ -490,6 +490,34 @@ func TestTaskRouter_RankNodes_WeightedByCPU(t *testing.T) {
 	}
 }
 
+func TestTaskRouter_RankNodes_HighCPURatioAndZeroCPUNodes(t *testing.T) {
+	env := newTestEnv(t)
+	router := newTaskRouter(t, env)
+	ctx := withAuthUser(t, context.Background(), env, "US1")
+
+	// Unbounded resampling would allocate ~650 * 1e9 entries here.
+	var nodes []interfaces.ExecutionNode
+	for i := range 650 {
+		nodes = append(nodes, &testNode{i, fmt.Sprintf("%d", i), fmt.Sprintf("h-%d", i), 1})
+	}
+	nodes = append(nodes, &testNode{650, "650", "h-650", 1_000_000_000})
+	nodes = append(nodes, &testNode{651, "651", "h-651", 0})
+
+	for name, nodes := range map[string][]interfaces.ExecutionNode{
+		"high ratio and zero cpu node": nodes,
+		"all zero cpu": {
+			&testNode{0, "0", "h-0", 0},
+			&testNode{1, "1", "h-1", 0},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := &repb.Command{Arguments: []string{"gcc", "-c", "foo.c"}}
+			ranked := router.RankNodes(ctx, nil, cmd, "test-instance", nodes)
+			requireSameExecutionNodes(t, nodes, ranked)
+		})
+	}
+}
+
 func TestTaskRouter_RankNodes_AffinityRoutingNoOutputs(t *testing.T) {
 	env := newTestEnv(t)
 	router := newTaskRouter(t, env)

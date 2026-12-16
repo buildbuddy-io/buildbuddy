@@ -33,6 +33,10 @@ const (
 	// The TTL for each node list in the routing table.
 	routingPropsKeyTTL = 7 * day
 
+	// Upper bound on the number of samples drawn by weightedResample (not
+	// counting the original nodes it appends), regardless of the CPU ratio.
+	maxResampleSize = 4096
+
 	// The default max number of preferred nodes that are returned by the task
 	// router for routable tasks. This is intentionally less than the number of
 	// probes per task (for load balancing purposes).
@@ -143,8 +147,8 @@ func dedupe(nodes []interfaces.RankedExecutionNode) []interfaces.RankedExecution
 //
 // To ensure fairness and diversity (mostly for tests with small number of
 // nodes):
-//   - the returned number of nodes is (maxSize / minSize) times greater than
-//     the original number of nodes
+//   - the number of samples is (maxSize / minSize) times the original number
+//     of nodes, capped at max(len(nodes), maxResampleSize)
 //   - all original nodes will be returned at least once
 func weightedResample(nodes []interfaces.ExecutionNode) []interfaces.ExecutionNode {
 	if len(nodes) <= 1 {
@@ -170,9 +174,16 @@ func weightedResample(nodes []interfaces.ExecutionNode) []interfaces.ExecutionNo
 		unsampledOriginalNodes[nodes[i]] = struct{}{}
 	}
 
-	samples := make([]interfaces.ExecutionNode, len(nodes)*int(largest/smallest))
+	total := cumulativeSum[len(cumulativeSum)-1]
+	if total <= 0 {
+		return nodes
+	}
+
+	// smallest may be 0, making the ratio +Inf; the float min handles that.
+	numSamples := int(min(float64(len(nodes))*largest/smallest, float64(max(len(nodes), maxResampleSize))))
+	samples := make([]interfaces.ExecutionNode, numSamples, numSamples+len(unsampledOriginalNodes))
 	for i := 0; i < len(samples); i++ {
-		val := rand.Float64() * cumulativeSum[len(cumulativeSum)-1]
+		val := rand.Float64() * total
 		n := sort.Search(len(cumulativeSum), func(i int) bool { return cumulativeSum[i] > val })
 		sampledNode := nodes[n]
 		samples[i] = sampledNode
