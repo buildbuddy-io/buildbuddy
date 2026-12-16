@@ -17,6 +17,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/backends/redis_execution_collector"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/action_merger"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
@@ -1048,6 +1049,52 @@ func TestCancelTask_ReturnsTaskMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, cancelled)
 	require.Nil(t, auxMeta)
+}
+
+// A task that goes back to the queue has no lease to keep its action-merging
+// state alive, so that state must last as long as a queued task's, not just the
+// few lease periods that a claimed task gets.
+func TestExecutorReEnqueue_ExecutionStaysMergeable(t *testing.T) {
+	const claimedTTL = 5 * time.Second
+	env, ctx := getEnv(t, &schedulerOpts{options: Options{ActionMergingLeaseTTLOverride: claimedTTL}}, "user1")
+	s := env.GetSchedulerService().(*SchedulerServer)
+	ctx, err := prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+	require.NoError(t, err)
+
+	fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	fe.Register()
+
+	// Register an execution for an action and schedule it, like the execution
+	// server does.
+	d := &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1}
+	action := digest.NewCASResourceName(d, "" /*=instanceName*/, repb.DigestFunction_SHA256)
+	taskID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s, action, false /*=doNotCache*/)
+	require.Equal(t, action_merger.New, op)
+	req := newScheduleRequest(ctx, t, env, scheduleOpts{})
+	req.TaskId = taskID
+	_, err = s.ScheduleTask(ctx, req)
+	require.NoError(t, err)
+
+	// An executor claims the task, then hands it back to be retried.
+	fe.WaitForTask(taskID)
+	lease := fe.Claim(taskID)
+	fe.ResetTasks()
+	require.NoError(t, lease.ReEnqueue())
+	fe.WaitForTask(taskID)
+
+	keys, err := s.rdb.Keys(ctx, "pendingExecution*").Result()
+	require.NoError(t, err)
+	require.Len(t, keys, 2, "expected the forward and reverse action-merging keys")
+	for _, key := range keys {
+		ttl, err := s.rdb.TTL(ctx, key).Result()
+		require.NoError(t, err)
+		require.Greater(t, ttl, claimedTTL, "key %q should outlive a claimed execution's state", key)
+	}
+
+	// An identical action is merged into the waiting task.
+	mergedID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s, action, false /*=doNotCache*/)
+	require.Equal(t, action_merger.Merge, op)
+	require.Equal(t, taskID, mergedID)
 }
 
 func TestExecutorReEnqueue_NonMatchingLeaseID(t *testing.T) {

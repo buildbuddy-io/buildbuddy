@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2256,6 +2257,159 @@ func TestActionMerging_DisabledWithDoNotCache(t *testing.T) {
 		opsSet[op] = struct{}{}
 	}
 	require.Len(t, opsSet, numOps, "expected all ops to be unique")
+}
+
+// An execution that the scheduler is retrying after a failed attempt is still
+// pending, so identical requests should keep merging into it.
+func TestActionMerging_ExecutionRetriedByScheduler(t *testing.T) {
+	rbe := rbetest.NewRBETestEnvWithOptions(t, &rbetest.EnvOptions{ShardedRedis: true})
+	rbe.AddBuildBuddyServer()
+
+	// The first attempt fails, once the test allows it, with an error that the
+	// scheduler retries. Later attempts block until the end of the test, so the
+	// execution stays in flight.
+	var attempts atomic.Int32
+	firstAttemptMayFail := make(chan struct{})
+	failFirstAttempt := sync.OnceFunc(func() { close(firstAttemptMayFail) })
+	secondAttemptStarted := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		failFirstAttempt()
+		close(release)
+	})
+	rbe.AddExecutorWithOptions(t, &rbetest.ExecutorOptions{
+		RunInterceptor: func(ctx context.Context, original rbetest.RunFunc) *interfaces.CommandResult {
+			switch attempts.Add(1) {
+			case 1:
+				select {
+				case <-firstAttemptMayFail:
+				case <-ctx.Done():
+				}
+				return commandutil.ErrorResult(status.InternalError("first attempt fails"))
+			case 2:
+				close(secondAttemptStarted)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return &interfaces.CommandResult{}
+		},
+	})
+
+	cmd := &repb.Command{
+		// The executor only hands a failed attempt back to the scheduler when
+		// the client is not Bazel, which it infers from the CI runner command.
+		// The interceptor above replaces the command, so the args are unused.
+		Arguments: []string{"./buildbuddy_ci_runner", "..."},
+		Platform: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: "OSFamily", Value: runtime.GOOS},
+				{Name: "Arch", Value: runtime.GOARCH},
+			},
+		},
+	}
+	cmd1 := rbe.Execute(cmd, &rbetest.ExecuteOpts{CheckCache: true, InvocationID: "invocation1"})
+	op1 := cmd1.WaitAccepted()
+
+	// Before the retry, an identical request is merged.
+	cmd2 := rbe.Execute(cmd, &rbetest.ExecuteOpts{CheckCache: true, InvocationID: "invocation2"})
+	op2 := cmd2.WaitAccepted()
+	require.Equal(t, op1, op2, "expected the action to be merged into the execution on its first attempt")
+
+	failFirstAttempt()
+	select {
+	case <-secondAttemptStarted:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the scheduler did not retry the execution")
+	}
+
+	cmd3 := rbe.Execute(cmd, &rbetest.ExecuteOpts{CheckCache: true, InvocationID: "invocation3"})
+	op3 := cmd3.WaitAccepted()
+	require.Equal(t, op1, op3, "expected the action to be merged into the execution that is being retried")
+}
+
+// An execution keeps running when the app that receives its operation updates
+// shuts down: the executor moves the stream to another app. The execution is
+// still pending, so identical requests should keep merging into it.
+func TestActionMerging_PublishOperationStreamMovesToAnotherApp(t *testing.T) {
+	// Publish progress often, so that the executor notices the shutdown early.
+	flags.Set(t, "executor.task_progress_publish_interval", 50*time.Millisecond)
+
+	rbe := rbetest.NewRBETestEnvWithOptions(t, &rbetest.EnvOptions{ShardedRedis: true})
+	app1 := rbe.AddBuildBuddyServer()
+	app2 := rbe.AddBuildBuddyServer()
+
+	// Send PublishOperation to app1 while it is healthy and everything else to
+	// app2, so that stopping app1 only interrupts the operation stream.
+	var app1Healthy atomic.Bool
+	app1Healthy.Store(true)
+	rbe.AppProxy.SetDirector(func(ctx context.Context, fullMethodName string) (context.Context, *grpc.ClientConn, error) {
+		target := app2.GRPCAddress()
+		if app1Healthy.Load() && fullMethodName == "/build.bazel.remote.execution.v2.Execution/PublishOperation" {
+			target = app1.GRPCAddress()
+		}
+		conn, err := grpc_client.DialSimpleWithoutPooling(target)
+		if err != nil {
+			return nil, nil, err
+		}
+		if md, ok := metadata.FromIncomingContext(ctx); ok {
+			ctx = metadata.NewOutgoingContext(ctx, md.Copy())
+		}
+		return ctx, conn, nil
+	})
+
+	// The command blocks until the end of the test, so the execution stays in
+	// flight.
+	var started sync.Once
+	runStarted := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	initialTaskCount := testmetrics.CounterValue(t, metrics.RemoteExecutionTasksStartedCount)
+	rbe.AddExecutorWithOptions(t, &rbetest.ExecutorOptions{
+		RunInterceptor: func(ctx context.Context, original rbetest.RunFunc) *interfaces.CommandResult {
+			started.Do(func() { close(runStarted) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return &interfaces.CommandResult{}
+		},
+	})
+
+	cmd := &repb.Command{
+		Arguments: []string{"sh", "-c", "sleep 60"},
+		Platform: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: "OSFamily", Value: runtime.GOOS},
+				{Name: "Arch", Value: runtime.GOARCH},
+			},
+		},
+	}
+	cmd1 := rbe.Execute(cmd, &rbetest.ExecuteOpts{CheckCache: true, InvocationID: "invocation1"})
+	op1 := cmd1.WaitAccepted()
+	select {
+	case <-runStarted:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the command did not start")
+	}
+
+	// Before the shutdown, an identical request is merged.
+	cmd2 := rbe.Execute(cmd, &rbetest.ExecuteOpts{CheckCache: true, InvocationID: "invocation2"})
+	op2 := cmd2.WaitAccepted()
+	require.Equal(t, op1, op2, "expected the action to be merged into the running execution")
+
+	// Shut down app1 gracefully, then simulate the end of the grace period.
+	app1Healthy.Store(false)
+	app1.Shutdown()
+	time.Sleep(200 * time.Millisecond)
+	app1.Stop()
+
+	cmd3 := rbe.Execute(cmd, &rbetest.ExecuteOpts{CheckCache: true, InvocationID: "invocation3"})
+	op3 := cmd3.WaitAccepted()
+	require.Equal(t, op1, op3, "expected the action to be merged into the execution that is still running")
+	taskCount := testmetrics.CounterValue(t, metrics.RemoteExecutionTasksStartedCount)
+	require.Equal(t, 1, int(taskCount-initialTaskCount), "the task should not have been retried")
 }
 
 func TestAppShutdownDuringExecution_PublishOperationRetried(t *testing.T) {

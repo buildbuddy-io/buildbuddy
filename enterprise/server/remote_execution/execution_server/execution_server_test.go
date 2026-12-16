@@ -133,6 +133,10 @@ func (s *schedulerServerMock) AuthorizeTaskWrites(ctx context.Context, taskID st
 	return nil
 }
 
+func (s *schedulerServerMock) ExistsTask(ctx context.Context, taskID string) (bool, error) {
+	return true, nil
+}
+
 func (s *schedulerServerMock) CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error) {
 	s.canceledCount++
 	return true, nil, nil
@@ -2698,6 +2702,40 @@ func TestMarkFailed_RecordsSchedulingMetadata(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Once an execution has failed, an identical action should start a new
+// execution instead of being merged into the failed one.
+func TestMarkFailed_StopsActionMerging(t *testing.T) {
+	env, conn, _ := setupEnv(t)
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(ta)
+	ctx, err := ta.WithAuthenticatedUser(t.Context(), "US1")
+	require.NoError(t, err)
+	arn := uploadAction(ctx, t, env, "" /*=instanceName*/, repb.DigestFunction_SHA256, &repb.Action{})
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+	require.NoError(t, err)
+
+	client := repb.NewExecutionClient(conn)
+	execute := func() string {
+		stream, err := client.Execute(ctx, &repb.ExecuteRequest{
+			InstanceName:   arn.GetInstanceName(),
+			ActionDigest:   arn.GetDigest(),
+			DigestFunction: arn.GetDigestFunction(),
+		})
+		require.NoError(t, err)
+		op, err := stream.Recv()
+		require.NoError(t, err)
+		return op.GetName()
+	}
+
+	executionID := execute()
+	require.Equal(t, executionID, execute(), "expected the action to be merged into the pending execution")
+
+	err = env.GetRemoteExecutionService().MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), nil /*=auxMeta*/)
+	require.NoError(t, err)
+
+	require.NotEqual(t, executionID, execute(), "expected a new execution after the first one failed")
 }
 
 func TestDispatchFailure_MarksExecutionFailed(t *testing.T) {

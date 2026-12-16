@@ -3644,6 +3644,12 @@ func (s *SchedulerServer) reEnqueueTask(ctx context.Context, taskID, expectedLea
 	}
 	log.CtxDebugf(ctx, "Re-enqueueing task")
 
+	// No lease keeps the action-merging state alive while the task waits to be
+	// claimed again, so give it the lifetime of a queued task.
+	if err := action_merger.RecordRequeuedExecution(ctx, s.rdb, taskID); err != nil {
+		log.CtxWarningf(ctx, "could not record re-queued pending execution %q: %s", taskID, err)
+	}
+
 	if platform.IsCIRunnerCommand(task.GetCommand()) {
 		emitRemoteRunnerMetric(ctx, task, scheduledTask.metadata, "retry")
 	}
