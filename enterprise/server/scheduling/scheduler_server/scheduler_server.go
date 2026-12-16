@@ -104,6 +104,11 @@ const (
 	// this amount of time.
 	executorMaxRegistrationStaleness = 10 * time.Minute
 
+	// How often each app re-adds the pools of its connected executors to the
+	// executorPools sets, so that a lost set is rebuilt.
+	executorPoolSetRefreshInterval = 30 * time.Second
+	executorPoolSetRefreshTimeout  = 5 * time.Second
+
 	// Message attached to upgrade prompts returned by GetExecutionNodes.
 	upgradePromptMessage = "One or more of your executors are running an outdated version. The newest available version is %s."
 
@@ -1682,6 +1687,7 @@ func NewSchedulerServerWithOptions(env environment.Env, options *Options) (*Sche
 		}
 	})
 	s.goBackground(context.Background(), s.unclaimedTasksJanitor.run)
+	s.goBackground(context.Background(), s.refreshExecutorPoolSets)
 	if *taskLivenessCheckInterval > 0 {
 		s.goBackground(context.Background(), s.checkTaskLiveness)
 	}
@@ -1891,6 +1897,13 @@ func (s *SchedulerServer) AddConnectedExecutor(ctx context.Context, handle *exec
 	if !newExecutor {
 		return nil
 	}
+	// On a new registration, try to add the pool to the executor pool set for
+	// the group. This is not required for scheduling so don't fail executor
+	// registration if this fails. The pool will be added later either by
+	// another executor registration or by the background refresh.
+	if err := s.addToExecutorPoolSet(ctx, poolKey); err != nil {
+		log.CtxWarningf(ctx, "Could not add pool %+v to its executor pool set: %s", poolKey, err)
+	}
 	log.CtxInfof(ctx, "Scheduler: registered executor %q (host ID %q, host %q, version %q) for pool %+v", node.GetExecutorId(), node.GetExecutorHostId(), node.GetHost(), node.GetVersion(), poolKey)
 	metrics.RemoteExecutionExecutorRegistrationCount.With(prometheus.Labels{metrics.VersionLabel: node.GetVersion()}).Inc()
 
@@ -1908,6 +1921,68 @@ func (s *SchedulerServer) redisKeyForExecutorPools(groupID string) string {
 		key += groupID
 	}
 	return key
+}
+
+// addToExecutorPoolSet adds the pool to its group's executorPools set, which
+// GetExecutionNodes reads to find the group's pools.
+func (s *SchedulerServer) addToExecutorPoolSet(ctx context.Context, poolKey nodePoolKey) error {
+	return s.rdb.SAdd(ctx, s.redisKeyForExecutorPools(poolKey.groupID), poolKey.redisPoolKey()).Err()
+}
+
+// refreshExecutorPoolSets periodically re-adds the pools that have executors
+// connected to this app to their executorPools sets, so that a lost set is
+// rebuilt. Every app does this, so a lost set usually comes back well within
+// the interval.
+func (s *SchedulerServer) refreshExecutorPoolSets(ctx context.Context) {
+	// Start at a random point in the interval so that apps that start
+	// together refresh at different times.
+	delay := time.Duration(rand.Int63n(int64(executorPoolSetRefreshInterval)))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.clock.After(delay):
+		}
+		delay = executorPoolSetRefreshInterval
+		if err := s.addConnectedPoolsToExecutorPoolSets(ctx); err != nil {
+			log.CtxWarningf(ctx, "Could not refresh executor pool sets: %s", err)
+		}
+	}
+}
+
+// addConnectedPoolsToExecutorPoolSets adds every pool that has an executor
+// connected to this app to its executorPools set, with one SADD per set.
+func (s *SchedulerServer) addConnectedPoolsToExecutorPoolSets(ctx context.Context) error {
+	s.mu.RLock()
+	pools := make([]*nodePool, 0, len(s.pools))
+	for _, np := range s.pools {
+		pools = append(pools, np)
+	}
+	s.mu.RUnlock()
+
+	poolKeysBySet := make(map[string][]any)
+	for _, np := range pools {
+		np.mu.Lock()
+		connected := len(np.connectedExecutors) > 0
+		np.mu.Unlock()
+		if !connected {
+			continue
+		}
+		setKey := s.redisKeyForExecutorPools(np.key.groupID)
+		poolKeysBySet[setKey] = append(poolKeysBySet[setKey], np.key.redisPoolKey())
+	}
+	if len(poolKeysBySet) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, executorPoolSetRefreshTimeout)
+	defer cancel()
+	pipe := s.rdb.Pipeline()
+	for setKey, poolKeys := range poolKeysBySet {
+		pipe.SAdd(ctx, setKey, poolKeys...)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func (s *SchedulerServer) insertOrUpdateNode(ctx context.Context, executorHandle *executorHandle, node *scpb.ExecutionNode, poolKey nodePoolKey) error {
@@ -1937,12 +2012,7 @@ func (s *SchedulerServer) insertOrUpdateNode(ctx context.Context, executorHandle
 		return err
 	}
 
-	pipe := s.rdb.TxPipeline()
-	poolRedisKey := poolKey.redisPoolKey()
-	pipe.HSet(ctx, poolRedisKey, node.GetExecutorId(), b)
-	pipe.SAdd(ctx, s.redisKeyForExecutorPools(groupID), poolRedisKey)
-	_, err = pipe.Exec(ctx)
-	return err
+	return s.rdb.HSet(ctx, poolKey.redisPoolKey(), node.GetExecutorId(), b).Err()
 }
 
 func (s *SchedulerServer) RegisterAndStreamWork(stream scpb.Scheduler_RegisterAndStreamWorkServer) error {

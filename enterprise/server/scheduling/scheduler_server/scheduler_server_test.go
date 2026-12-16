@@ -3406,6 +3406,53 @@ func TestGetExecutionNodes(t *testing.T) {
 	}
 }
 
+func TestExecutorPoolSet(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	env, ctx := getEnv(t, &schedulerOpts{options: Options{Clock: clock}}, "user1")
+	s := env.GetSchedulerService().(*SchedulerServer)
+	rdb := env.GetRemoteExecutionRedisClient()
+	hsetCounter := testredis.NewCommandCounter("HSET")
+	saddCounter := testredis.NewCommandCounter("SADD")
+	rdb.AddHook(hsetCounter)
+	rdb.AddHook(saddCounter)
+
+	poolKey := nodePoolKey{os: defaultOS, arch: defaultArch}
+	setKey := s.redisKeyForExecutorPools(poolKey.groupID)
+	requirePoolInSet := func() {
+		require.Eventually(t, func() bool {
+			ok, err := rdb.SIsMember(ctx, setKey, poolKey.redisPoolKey()).Result()
+			return err == nil && ok
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+
+	// The pool is added to the set when its first executor connects.
+	executor := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	executor.Register()
+	requirePoolInSet()
+
+	// Check-ins update the pool hash but not the set.
+	hsetsBefore := hsetCounter.Count()
+	saddsBefore := saddCounter.Count()
+	for range 3 {
+		executor.Send(&scpb.RegisterAndStreamWorkRequest{
+			RegisterExecutorRequest: &scpb.RegisterExecutorRequest{Node: executor.node},
+		})
+	}
+	// The scheduler handles a stream's requests in order, so the check-ins
+	// are done once it answers this one.
+	executor.Send(&scpb.RegisterAndStreamWorkRequest{
+		AskForMoreWorkRequest: &scpb.AskForMoreWorkRequest{},
+	})
+	<-executor.schedulerMessages
+	require.GreaterOrEqual(t, hsetCounter.Count()-hsetsBefore, int64(3))
+	require.Equal(t, saddsBefore, saddCounter.Count())
+
+	// The periodic refresh rebuilds a lost set.
+	require.NoError(t, rdb.Del(ctx, setKey).Err())
+	clock.Advance(executorPoolSetRefreshInterval)
+	requirePoolInSet()
+}
+
 // testUpgradeDetector prompts an upgrade when an executor is more than 10
 // minor versions behind the newest version, escalating at 20.
 func testUpgradeDetector(newest *semver.Version) *upgrade.Detector {
