@@ -1570,9 +1570,7 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 		done, err := e.processOpUpdate(ctx, op)
 		if done {
 			log.CtxDebugf(ctx, "WaitExecution %q: progress loop exited: err: %v, done: %t", req.GetName(), err, done)
-			// If only the subscription failed, the task may still be queued.
-			// Expiring its stream early could lose updates for other clients.
-			if waitErr == nil && operation.ExtractStage(op) == repb.ExecutionStage_COMPLETED {
+			if operation.ExtractStage(op) == repb.ExecutionStage_COMPLETED {
 				if err := s.streamPubSub.Expire(ctx, subChan, completedPubSubChanExpiration); err != nil {
 					log.CtxWarningf(ctx, "could not expire channel for %q: %s", req.GetName(), err)
 				}
