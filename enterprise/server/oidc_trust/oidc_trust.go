@@ -50,6 +50,10 @@ const (
 
 var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables OIDC trust, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
 
+// errTokenNotAccepted is a generic error that is returned when a token is not accepted.
+// We don't include specific details, because it could leak information about the group's trust rules.
+var errTokenNotAccepted = status.UnauthenticatedError("the OIDC token was not accepted")
+
 const (
 	// How long each app instance caches a group's trust rules for token
 	// exchanges. If a group updates their trust rules, the cached rules are removed
@@ -545,17 +549,23 @@ func (s *Service) ExchangeToken(ctx context.Context, req *opb.ExchangeTokenReque
 	if err != nil {
 		return nil, err
 	}
+	// Errors up to here don't depend on the group's rules, so they can say
+	// what's wrong with the token. After this, we should use the generic
+	// errTokenNotAccepted error to avoid leaking information about the group's trust rules.
+	if err := s.checkClaims(ctx, req.GetOidcToken(), issuerURL); err != nil {
+		return nil, err
+	}
 	candidates, err := s.rulesForIssuer(ctx, req.GetGroupId(), issuerURL)
 	if err != nil {
 		return nil, err
 	}
 	if len(candidates) == 0 {
-		// Don't say why, so callers can't probe a group's rules.
-		return nil, status.PermissionDeniedError("the token does not match any trust rule")
+		return nil, errTokenNotAccepted
 	}
-	claims, verified, err := s.verifyToken(ctx, req.GetOidcToken(), issuerURL, candidates)
+	claims, verified, err := s.verifySignature(ctx, req.GetOidcToken(), issuerURL, candidates)
 	if err != nil {
-		return nil, err
+		log.CtxWarningf(ctx, "The signature on an OIDC token from %q was not accepted: %s", issuerURL, err)
+		return nil, errTokenNotAccepted
 	}
 
 	// TODO: Finish the exchange:
@@ -661,11 +671,14 @@ func (s *Service) invalidateRules(groupID string) {
 	s.rules.Remove(groupID)
 }
 
-// verifyToken verifies a token from issuerURL. It returns the claims from the token.
+// verifySignature verifies the signature on a token from issuerURL. It returns the claims from the token.
 //
 // Rules for the same issuer can specify different JWKS URLs, so we verify the token
 // against every JWKS URL, to return the list of matching rules.
-func (s *Service) verifyToken(ctx context.Context, token, issuerURL string, rules []*opb.TrustRule) (map[string]any, []*opb.TrustRule, error) {
+func (s *Service) verifySignature(ctx context.Context, token, issuerURL string, rules []*opb.TrustRule) (map[string]any, []*opb.TrustRule, error) {
+	if len(rules) == 0 {
+		return nil, nil, status.UnauthenticatedError("no trust rules to verify the OIDC token with")
+	}
 	var claims map[string]any
 	var verified []*opb.TrustRule
 	// Errors by jwks_url
@@ -689,13 +702,15 @@ func (s *Service) verifyToken(ctx context.Context, token, issuerURL string, rule
 	if len(verified) > 0 {
 		return claims, verified, nil
 	}
-	// If some keys couldn't be fetched, they might have verified the token,
-	// so the caller should retry.
+	// The claims passed checkClaims, so each key set either couldn't be
+	// fetched or rejected the signature. Keys that couldn't be fetched might
+	// have verified the token, so the caller should retry.
 	var err error
 	for _, e := range errs {
-		if err == nil || status.IsUnavailableError(e) {
-			err = e
+		if status.IsUnavailableError(e) {
+			return nil, nil, e
 		}
+		err = e
 	}
 	return nil, nil, err
 }
@@ -710,12 +725,7 @@ func (s *Service) verifyWithKeys(ctx context.Context, token, issuerURL, jwksURL 
 		log.CtxWarningf(ctx, "Failed to get keys for OIDC issuer %q: %s", issuerURL, err)
 		return nil, status.UnavailableError("could not fetch the OIDC issuer's keys")
 	}
-	idToken, err := issuer.Verifier(&oidc.Config{
-		// Tokens must be issued for this BuildBuddy instance, so that a
-		// token issued for another service can't be used here.
-		ClientID: build_buddy_url.String(),
-		Now:      s.env.GetClock().Now,
-	}).Verify(ctx, token)
+	idToken, err := issuer.Verifier(s.verifierConfig()).Verify(ctx, token)
 	if err != nil {
 		return nil, status.UnauthenticatedErrorf("invalid OIDC token: %s", err)
 	}
@@ -731,4 +741,28 @@ func (s *Service) verifyWithKeys(ctx context.Context, token, issuerURL, jwksURL 
 		return nil, status.UnauthenticatedErrorf("invalid OIDC token claims: %s", err)
 	}
 	return claims, nil
+}
+
+// checkClaims checks a token's issuer, audience and expiration, without
+// checking its signature.
+func (s *Service) checkClaims(ctx context.Context, token, issuerURL string) error {
+	config := s.verifierConfig()
+	// Skip verifying the signature at this point, because it can generate network traffic.
+	// We'll verify the signature later, with the keys of the matching rules.
+	config.InsecureSkipSignatureCheck = true
+	// Checks that iss is issuerURL, aud equals this BuildBuddy
+	// instance's URL, and exp is set and in the future.
+	if _, err := oidc.NewVerifier(issuerURL, nil /*=keySet*/, config).Verify(ctx, token); err != nil {
+		return status.UnauthenticatedErrorf("invalid OIDC token: %s", err)
+	}
+	return nil
+}
+
+func (s *Service) verifierConfig() *oidc.Config {
+	return &oidc.Config{
+		// Tokens must be issued for this BuildBuddy instance, so that a
+		// token issued for another service can't be used here.
+		ClientID: build_buddy_url.String(),
+		Now:      s.env.GetClock().Now,
+	}
 }

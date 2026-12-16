@@ -731,7 +731,7 @@ func TestValidation_Capabilities(t *testing.T) {
 const testAudience = "https://app.buildbuddy.io"
 
 // validTokenClaims returns the claims of a token from GitHub Actions that
-// verifyToken accepts.
+// verifySignature accepts.
 func validTokenClaims() jwt.MapClaims {
 	now := time.Now()
 	return jwt.MapClaims{
@@ -886,7 +886,7 @@ func TestVerifyToken(t *testing.T) {
 			if tc.key != nil {
 				key = tc.key
 			}
-			_, _, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, key, claims), GitHubActionsIssuer, rules)
+			_, _, err := svc.verifySignature(ctx, signToken(t, jwt.SigningMethodES256, key, claims), GitHubActionsIssuer, rules)
 			if tc.valid {
 				require.NoError(t, err)
 			} else {
@@ -920,7 +920,7 @@ func TestVerifyToken_UsesEachRulesKeys(t *testing.T) {
 	// verifiedIDs returns the IDs of the rules that verify a token signed
 	// with key.
 	verifiedIDs := func(key *ecdsa.PrivateKey) []string {
-		_, verified, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, key, validTokenClaims()), GitHubActionsIssuer, rules)
+		_, verified, err := svc.verifySignature(ctx, signToken(t, jwt.SigningMethodES256, key, validTokenClaims()), GitHubActionsIssuer, rules)
 		require.NoError(t, err)
 		var ids []string
 		for _, r := range verified {
@@ -934,7 +934,7 @@ func TestVerifyToken_UsesEachRulesKeys(t *testing.T) {
 	require.Equal(t, []string{ids[1]}, verifiedIDs(otherIssuerKey))
 
 	// A token signed with neither key verifies for no rule.
-	_, _, err = svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, mustGenerateKey(), validTokenClaims()), GitHubActionsIssuer, rules)
+	_, _, err = svc.verifySignature(ctx, signToken(t, jwt.SigningMethodES256, mustGenerateKey(), validTokenClaims()), GitHubActionsIssuer, rules)
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 }
 
@@ -946,22 +946,45 @@ func TestVerifyToken_ReturnsClaims(t *testing.T) {
 	rules, err := svc.rulesForIssuer(ctx, groupID, GitHubActionsIssuer)
 	require.NoError(t, err)
 
-	claims, _, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, issuerKey, validTokenClaims()), GitHubActionsIssuer, rules)
+	claims, _, err := svc.verifySignature(ctx, signToken(t, jwt.SigningMethodES256, issuerKey, validTokenClaims()), GitHubActionsIssuer, rules)
 	require.NoError(t, err)
 	require.Equal(t, "repo:octo-org/octo-repo:ref:refs/heads/main", claims["sub"])
 	require.Equal(t, "74", claims["repository_id"])
 	require.Equal(t, json.Number("12345678901234567890"), claims["large_id"])
 }
 
-func TestVerifyToken_IssuerKeysUnavailable(t *testing.T) {
+// Callers shouldn't be able to tell which issuers a group trusts.
+func TestExchangeToken_SameErrorWhetherOrNotIssuerIsTrusted(t *testing.T) {
 	svc, env := setup(t)
-	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
-	// A rule whose keys can't be fetched, as if the issuer were down.
-	rule := mainBranchRule()
-	rule.IssuerUrl = "https://" + missingIssuerHost
-	rule.JwksUrl = "https://" + missingIssuerHost + "/jwks"
+	adminCtx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	_, err := svc.CreateTrustRule(adminCtx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	exchange := func(claims jwt.MapClaims) error {
+		// Signed with a key that no issuer uses, as by an attacker.
+		_, err := svc.ExchangeToken(context.Background(), &opb.ExchangeTokenRequest{
+			OidcToken: signToken(t, jwt.SigningMethodES256, mustGenerateKey(), claims),
+			GroupId:   groupID,
+		})
+		return err
+	}
 
-	_, _, err := svc.verifyToken(ctx, signToken(t, jwt.SigningMethodES256, issuerKey, validTokenClaims()), rule.IssuerUrl, []*opb.TrustRule{rule})
-	require.True(t, status.IsUnavailableError(err), "got %v", err)
-	require.NotContains(t, err.Error(), missingIssuerHost)
+	trusted := validTokenClaims()
+	untrusted := validTokenClaims()
+	untrusted["iss"] = "https://untrusted-issuer.example.com"
+	trustedErr, untrustedErr := exchange(trusted), exchange(untrusted)
+	require.True(t, status.IsUnauthenticatedError(trustedErr), "got %v", trustedErr)
+	require.Equal(t, trustedErr.Error(), untrustedErr.Error())
+
+	// Errors from checks that don't depend on the rules can say what's wrong.
+	trusted["exp"] = env.GetClock().Now().Add(-time.Minute).Unix()
+	untrusted["exp"] = trusted["exp"]
+	trustedErr, untrustedErr = exchange(trusted), exchange(untrusted)
+	require.ErrorContains(t, trustedErr, "expired")
+	require.ErrorContains(t, untrustedErr, "expired")
+}
+
+func TestVerifyToken_NoRules(t *testing.T) {
+	svc, _ := setup(t)
+	_, _, err := svc.verifySignature(context.Background(), signToken(t, jwt.SigningMethodES256, issuerKey, validTokenClaims()), GitHubActionsIssuer, nil /*=rules*/)
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 }
