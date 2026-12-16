@@ -508,7 +508,10 @@ func (s *Service) groupRules(ctx context.Context, groupID string) ([]*opb.TrustR
 }
 
 func (s *Service) loadGroupRules(ctx context.Context, groupID string) ([]*opb.TrustRule, error) {
-	rq := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_list_for_exchange").Raw(
+	// Read from a replica, like API key lookups: the rules are cached anyway,
+	// so slightly stale rules are fine.
+	opts := db.Opts().WithStaleReads()
+	rq := s.env.GetDBHandle().NewQueryWithOpts(ctx, "oidc_trust_rules_list_for_exchange", opts).Raw(
 		`SELECT * FROM "OIDCTrustRules" WHERE group_id = ? ORDER BY trust_rule_id`, groupID)
 	rows, err := db.ScanAll(rq, &tables.OIDCTrustRule{})
 	if err != nil {
@@ -528,6 +531,9 @@ func (s *Service) loadGroupRules(ctx context.Context, groupID string) ([]*opb.Tr
 // invalidateRules removes a group's cached rules after they change, so this
 // app instance uses the new rules right away. Other app instances use the old
 // rules until their cache expires.
+//
+// TODO: Also invalidate the rules on other app instances, using the
+// best-effort env.GetServerNotificationService().
 func (s *Service) invalidateRules(groupID string) {
 	s.rules.Remove(groupID)
 }

@@ -122,8 +122,9 @@ message ExchangeTokenRequest {
   // group's trust rules.
   string group_id = 3;
 
-  // The requested capabilities. Each must be granted by the matching trust
-  // rule.
+  // The requested capabilities. Each must be granted by at least one matching trust
+  // rule. In other words, matching rules are additive and the granted capabilities are
+  // a union of all capabilities granted by the rules.
   repeated capability.Capability capabilities = 4;
 
   // Optional. How long the returned credential should be valid for.
