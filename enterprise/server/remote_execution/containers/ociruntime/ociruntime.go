@@ -1585,8 +1585,15 @@ func (c *ociContainer) invokeRuntime(ctx context.Context, command *repb.Command,
 		"--log-format=json",
 	}
 	runtimeName := filepath.Base(c.runtime)
+	var createLog string
 	if runtimeName == "crun" {
 		globalArgs = append(globalArgs, "--cgroup-manager=cgroupfs")
+		// Container init inherits the create pipes. WaitDelay can close them
+		// before stderr is drained, so get the diagnostic directly from crun.
+		if args[0] == "create" {
+			createLog = filepath.Join(c.bundlePath(), "create.log")
+			globalArgs = append(globalArgs, "--log="+createLog)
+		}
 	}
 	if *runtimeRoot != "" {
 		globalArgs = append(globalArgs, "--root="+*runtimeRoot)
@@ -1671,6 +1678,12 @@ func (c *ociContainer) invokeRuntime(ctx context.Context, command *repb.Command,
 	}
 	if stderr != nil {
 		result.Stderr = stderr.Bytes()
+	}
+	if createLog != "" && code != 0 {
+		// Early startup errors may only be written to stderr.
+		if data, err := os.ReadFile(createLog); err == nil && len(data) > 0 {
+			result.Stderr = data
+		}
 	}
 	return result
 }
