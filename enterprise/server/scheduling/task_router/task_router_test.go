@@ -57,10 +57,10 @@ func TestTaskRouter_RankNodes_Workflows_ReturnsLatestRunnerThatExecutedWorkflow(
 
 	// Task should now be routed to executor 1.
 
-	ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+	ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
 
 	// The remaining nodes should be shuffled.
 	requireNonSequential(t, ranked[1:])
@@ -72,10 +72,10 @@ func TestTaskRouter_RankNodes_Workflows_ReturnsLatestRunnerThatExecutedWorkflow(
 	// Task should now be routed to executor 2, since executor 2 ran the task
 	// more recently.
 
-	ranked = router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+	ranked, _ = router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, executorHostID2, ranked[0].GetExecutionNode().GetExecutorHostId())
+	require.Equal(t, executorHostID2, ranked[0].GetExecutorHostId())
 	requireNonSequential(t, ranked[2:])
 }
 
@@ -101,10 +101,10 @@ func TestTaskRouter_RankNodes_RoutesByHostID(t *testing.T) {
 
 	// Task should now be routed to executor 1.
 
-	ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+	ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
 	requireNonSequential(t, ranked[1:])
 
 	// Simulate executor 1 restarting by updating its executor ID but keeping
@@ -118,10 +118,10 @@ func TestTaskRouter_RankNodes_RoutesByHostID(t *testing.T) {
 
 	// Task should now be routed to the new node on this restarted host.
 
-	ranked = router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+	ranked, _ = router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
 	requireNonSequential(t, ranked[1:])
 }
 
@@ -144,9 +144,9 @@ func TestTaskRouter_RankNodes_RemoteSnapshotRunner(t *testing.T) {
 	router.MarkSucceeded(ctx, nil, cmd, instanceName, executorHostID1)
 
 	nodes := sequentiallyNumberedNodes(100)
-	ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+	ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
 	requireNonSequential(t, ranked[1:])
 
 	// A runner with a different recycling key should not be routed to the same
@@ -202,9 +202,9 @@ func TestTaskRouter_RankNodes_RecyclableRunnerRouterAppliesToCIRunnerAndBox(t *t
 			// Neither command has an affinity or persistent-worker routing signal,
 			// so only recyclableRunnerRouter can make the executor preferred.
 			router.MarkSucceeded(ctx, nil, tc.cmd, instanceName, executorHostID1)
-			ranked := router.RankNodes(ctx, nil, tc.cmd, instanceName, sequentiallyNumberedNodes(100))
-			require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
-			require.True(t, ranked[0].IsPreferred())
+			ranked, numPreferred := router.RankNodes(ctx, nil, tc.cmd, instanceName, sequentiallyNumberedNodes(100))
+			require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
+			require.Greater(t, numPreferred, 0)
 		})
 	}
 }
@@ -224,10 +224,10 @@ func TestTaskRouter_RankNodes_AffinityRouting(t *testing.T) {
 
 	// No executor should be preferred.
 	nodes := sequentiallyNumberedNodes(100)
-	ranked := router.RankNodes(ctx, nil, firstCmd, instanceName, nodes)
+	ranked, numPreferred := router.RankNodes(ctx, nil, firstCmd, instanceName, nodes)
 	requireNotAlwaysRanked(0, executorHostID1, t, router, ctx, firstCmd, instanceName)
 	requireNonSequential(t, ranked)
-	requireNonePreferred(t, ranked)
+	require.Equal(t, 0, numPreferred)
 
 	// Mark the task as complete by executor 1.
 	router.MarkSucceeded(ctx, nil, firstCmd, instanceName, executorHostID1)
@@ -241,13 +241,13 @@ func TestTaskRouter_RankNodes_AffinityRouting(t *testing.T) {
 	}
 
 	// Task should now be routed to executor 1.
-	ranked = router.RankNodes(ctx, nil, secondCmd, instanceName, nodes)
+	ranked, numPreferred = router.RankNodes(ctx, nil, secondCmd, instanceName, nodes)
 
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
-	require.True(t, ranked[0].IsPreferred())
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
+	require.Greater(t, numPreferred, 0)
 	requireNonSequential(t, ranked[1:])
-	requireNonePreferred(t, ranked[1:])
+	require.Equal(t, 1, numPreferred)
 
 	// Mark the task complete by executor 2 as well.
 	router.MarkSucceeded(ctx, nil, secondCmd, instanceName, executorHostID2)
@@ -262,14 +262,14 @@ func TestTaskRouter_RankNodes_AffinityRouting(t *testing.T) {
 		OutputFiles: []string{"/bazel-out/foo.a"},
 	}
 
-	ranked = router.RankNodes(ctx, nil, thirdCmd, instanceName, nodes)
+	ranked, numPreferred = router.RankNodes(ctx, nil, thirdCmd, instanceName, nodes)
 
 	// Task should now be routed to executor 2, with executor 1 ranked randomly
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, executorHostID2, ranked[0].GetExecutionNode().GetExecutorHostId())
-	require.True(t, ranked[0].IsPreferred())
+	require.Equal(t, executorHostID2, ranked[0].GetExecutorHostId())
+	require.Greater(t, numPreferred, 0)
 	requireNonSequential(t, ranked[1:])
-	requireNonePreferred(t, ranked[1:])
+	require.Equal(t, 1, numPreferred)
 
 	requireNotAlwaysRanked(1, executorHostID1, t, router, ctx, thirdCmd, instanceName)
 
@@ -359,12 +359,12 @@ func TestTaskRouter_RankNodes_AffinityRouting_UsesExperimentSelectedKey(t *testi
 	router.MarkSucceeded(selectedOrgCtx, nil, firstCmd, instanceName, executorHostID1)
 	router.MarkSucceeded(selectedOrgCtx, nil, firstCmd, instanceName, executorHostID2)
 
-	ranked := router.RankNodes(selectedOrgSameTargetCtx, nil, secondCmd, instanceName, nodes)
-	require.Equal(t, executorHostID2, ranked[0].GetExecutionNode().GetExecutorHostId())
-	require.True(t, ranked[0].IsPreferred())
-	require.Equal(t, executorHostID1, ranked[1].GetExecutionNode().GetExecutorHostId())
-	require.True(t, ranked[1].IsPreferred())
-	requireNumPreferred(t, 2, ranked)
+	ranked, numPreferred := router.RankNodes(selectedOrgSameTargetCtx, nil, secondCmd, instanceName, nodes)
+	require.Equal(t, executorHostID2, ranked[0].GetExecutorHostId())
+	require.Greater(t, numPreferred, 0)
+	require.Equal(t, executorHostID1, ranked[1].GetExecutorHostId())
+	require.Greater(t, numPreferred, 1)
+	require.Equal(t, 2, numPreferred)
 	requireNonSequential(t, ranked[2:])
 	requireNotAlwaysRanked(0, executorHostID1, t, router, selectedOrgOtherTargetCtx, secondCmd, instanceName)
 	requireNotAlwaysRanked(0, executorHostID1, t, router, selectedOrgPackageCtx, secondCmd, instanceName)
@@ -377,15 +377,15 @@ func TestTaskRouter_RankNodes_AffinityRouting_UsesExperimentSelectedKey(t *testi
 	router.MarkSucceeded(packageOrgCtx, nil, firstCmd, instanceName, executorHostID1)
 	router.MarkSucceeded(packageOrgCtx, nil, firstCmd, instanceName, executorHostID2)
 
-	ranked = router.RankNodes(packageOrgOtherTargetCtx, nil, secondCmd, instanceName, nodes)
-	require.Equal(t, executorHostID2, ranked[0].GetExecutionNode().GetExecutorHostId())
-	require.True(t, ranked[0].IsPreferred())
-	require.Equal(t, executorHostID1, ranked[1].GetExecutionNode().GetExecutorHostId())
-	require.True(t, ranked[1].IsPreferred())
-	requireNumPreferred(t, 2, ranked)
-	ranked = router.RankNodes(packageOrgPackageCtx, nil, secondCmd, instanceName, nodes)
-	require.Equal(t, executorHostID2, ranked[0].GetExecutionNode().GetExecutorHostId())
-	require.Equal(t, executorHostID1, ranked[1].GetExecutionNode().GetExecutorHostId())
+	ranked, numPreferred = router.RankNodes(packageOrgOtherTargetCtx, nil, secondCmd, instanceName, nodes)
+	require.Equal(t, executorHostID2, ranked[0].GetExecutorHostId())
+	require.Greater(t, numPreferred, 0)
+	require.Equal(t, executorHostID1, ranked[1].GetExecutorHostId())
+	require.Greater(t, numPreferred, 1)
+	require.Equal(t, 2, numPreferred)
+	ranked, _ = router.RankNodes(packageOrgPackageCtx, nil, secondCmd, instanceName, nodes)
+	require.Equal(t, executorHostID2, ranked[0].GetExecutorHostId())
+	require.Equal(t, executorHostID1, ranked[1].GetExecutorHostId())
 	requireNotAlwaysRanked(0, executorHostID1, t, router, packageOrgOtherPackageCtx, secondCmd, instanceName)
 
 	controlOrgCtx := withRequestMetadata(context.Background(), "//foo/bar:foo_lib", "GoLink")
@@ -393,9 +393,9 @@ func TestTaskRouter_RankNodes_AffinityRouting_UsesExperimentSelectedKey(t *testi
 	router.MarkSucceeded(controlOrgCtx, nil, firstCmd, instanceName, executorHostID1)
 	router.MarkSucceeded(controlOrgCtx, nil, firstCmd, instanceName, executorHostID2)
 
-	ranked = router.RankNodes(controlOrgCtx, nil, firstCmd, instanceName, nodes)
-	require.Equal(t, executorHostID2, ranked[0].GetExecutionNode().GetExecutorHostId())
-	requireNumPreferred(t, 1, ranked)
+	ranked, numPreferred = router.RankNodes(controlOrgCtx, nil, firstCmd, instanceName, nodes)
+	require.Equal(t, executorHostID2, ranked[0].GetExecutorHostId())
+	require.Equal(t, 1, numPreferred)
 	requireNotAlwaysRanked(0, executorHostID1, t, router, controlOrgOtherTargetCtx, secondCmd, instanceName)
 }
 
@@ -435,10 +435,10 @@ func TestTaskRouter_RankNodes_AffinityRouting_TargetKeyFallsBackToFirstOutput(t 
 	router.MarkSucceeded(ctx, nil, firstCmd, instanceName, executorHostID2)
 
 	nodes := sequentiallyNumberedNodes(100)
-	ranked := router.RankNodes(ctx, nil, secondCmd, instanceName, nodes)
-	require.Equal(t, executorHostID2, ranked[0].GetExecutionNode().GetExecutorHostId())
-	require.Equal(t, executorHostID1, ranked[1].GetExecutionNode().GetExecutorHostId())
-	requireNumPreferred(t, 2, ranked)
+	ranked, numPreferred := router.RankNodes(ctx, nil, secondCmd, instanceName, nodes)
+	require.Equal(t, executorHostID2, ranked[0].GetExecutorHostId())
+	require.Equal(t, executorHostID1, ranked[1].GetExecutorHostId())
+	require.Equal(t, 2, numPreferred)
 	requireNotAlwaysRanked(0, executorHostID1, t, router, ctx, thirdCmd, instanceName)
 }
 
@@ -471,8 +471,8 @@ func TestTaskRouter_RankNodes_WeightedByCPU(t *testing.T) {
 			Arguments:   []string{"gcc", "-c", "dbg", "foo.c", fmt.Sprintf("in-%d.c", i)},
 			OutputPaths: []string{"/bazel-out/foo.a"},
 		}
-		ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
-		nodeTasks[ranked[0].GetExecutionNode().GetExecutorId()]++
+		ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+		nodeTasks[ranked[0].GetExecutorId()]++
 	}
 	// Make sure every executor got *something*.
 	for _, numTasks := range nodeTasks {
@@ -503,10 +503,10 @@ func TestTaskRouter_RankNodes_OutlierCPUSizes(t *testing.T) {
 	oversized.milliCPUs = math.MaxInt64
 	nodes[1].(*testNode).milliCPUs = 0
 
-	ranked := router.RankNodes(ctx, nil /*=action*/, nil /*=cmd*/, "" /*=instanceName*/, nodes)
+	ranked, _ := router.RankNodes(ctx, nil /*=action*/, nil /*=cmd*/, "" /*=instanceName*/, nodes)
 
 	requireSameExecutionNodes(t, nodes, ranked)
-	require.Equal(t, oversized.executorID, ranked[0].GetExecutionNode().GetExecutorId())
+	require.Equal(t, oversized.executorID, ranked[0].GetExecutorId())
 }
 
 func TestTaskRouter_RankNodes_AffinityRoutingNoOutputs(t *testing.T) {
@@ -521,7 +521,7 @@ func TestTaskRouter_RankNodes_AffinityRoutingNoOutputs(t *testing.T) {
 	nodes := sequentiallyNumberedNodes(100)
 
 	// No nodes should be preferred as there are no outputs to route using.
-	ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+	ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 	requireSameExecutionNodes(t, nodes, ranked)
 	requireNonSequential(t, ranked)
 	requireNotAlwaysRanked(0, executorHostID1, t, router, ctx, cmd, instanceName)
@@ -534,7 +534,7 @@ func TestTaskRouter_RankNodes_JustShufflesIfCommandIsNotAvailable(t *testing.T) 
 	ctx := withAuthUser(t, context.Background(), env, "US1")
 	instanceName := ""
 
-	ranked := router.RankNodes(ctx, nil /*=action*/, nil /*=cmd*/, instanceName, nodes)
+	ranked, _ := router.RankNodes(ctx, nil /*=action*/, nil /*=cmd*/, instanceName, nodes)
 
 	requireReordered(t, nodes, ranked)
 }
@@ -613,8 +613,8 @@ func TestTaskRouter_WorkflowGitRefRouting(t *testing.T) {
 
 	// executor1 should now be the preferred executor when running this workflow
 	// on the main branch.
-	ranked := router.RankNodes(ctx, nil, mainBranchCmd, instanceName, nodes)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
+	ranked, _ := router.RankNodes(ctx, nil, mainBranchCmd, instanceName, nodes)
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
 
 	// executor1 should not necessarily be preferred when running this workflow
 	// on a different branch.
@@ -666,8 +666,8 @@ func TestTaskRouter_WorkflowGitRefRouting_DefaultRef(t *testing.T) {
 		},
 		Arguments: []string{"./buildbuddy_ci_runner"},
 	}
-	ranked := router.RankNodes(ctx, nil, prBranchCmd, instanceName, nodes)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
+	ranked, _ := router.RankNodes(ctx, nil, prBranchCmd, instanceName, nodes)
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
 	// Mark executor1 as having completed a workflow run on the pr branch.
 	router.MarkSucceeded(ctx, nil, prBranchCmd, instanceName, executorHostID1)
 
@@ -676,8 +676,8 @@ func TestTaskRouter_WorkflowGitRefRouting_DefaultRef(t *testing.T) {
 
 	// The router should prioritize routing a workflow for the pr branch to the
 	// executor that last ran the pr branch, not the one that last ran the default branch.
-	ranked = router.RankNodes(ctx, nil, prBranchCmd, instanceName, nodes)
-	require.Equal(t, executorHostID1, ranked[0].GetExecutionNode().GetExecutorHostId())
+	ranked, _ = router.RankNodes(ctx, nil, prBranchCmd, instanceName, nodes)
+	require.Equal(t, executorHostID1, ranked[0].GetExecutorHostId())
 }
 
 func TestTaskRouter_PersistentWorkerRouterDisabled(t *testing.T) {
@@ -772,8 +772,8 @@ func TestTaskRouter_PersistentWorkerRouterEnabled(t *testing.T) {
 	// pooled on node 0. Call RankNodes 3 times, once for each pooled runner.
 	// Node 0 should be ranked first each time.
 	for range 3 {
-		ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
-		require.Equal(t, nodes[0].GetExecutorHostId(), ranked[0].GetExecutionNode().GetExecutorHostId())
+		ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+		require.Equal(t, nodes[0].GetExecutorHostId(), ranked[0].GetExecutorHostId())
 	}
 
 	// Since all 3 runners on node 0 are now presumed to be busy, node 0 should
@@ -792,29 +792,11 @@ func TestTaskRouter_PersistentWorkerRouterEnabled(t *testing.T) {
 		expectedPreferredNodes = append(expectedPreferredNodes, nodes[i].GetExecutorHostId())
 	}
 	slices.Reverse(expectedPreferredNodes)
-	ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+	ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 	for i := range 10 {
-		require.Equal(t, expectedPreferredNodes[i], ranked[i].GetExecutionNode().GetExecutorHostId())
+		require.Equal(t, expectedPreferredNodes[i], ranked[i].GetExecutorHostId())
 	}
 	requireNonSequential(t, ranked[10:])
-}
-
-func requireNonePreferred(t *testing.T, rankedNodes []interfaces.RankedExecutionNode) {
-	t.Helper()
-	for i := 1; i < len(rankedNodes); i++ {
-		require.False(t, rankedNodes[i].IsPreferred())
-	}
-}
-
-func requireNumPreferred(t *testing.T, expected int, rankedNodes []interfaces.RankedExecutionNode) {
-	t.Helper()
-	actual := 0
-	for _, node := range rankedNodes {
-		if node.IsPreferred() {
-			actual++
-		}
-	}
-	require.Equal(t, expected, actual)
 }
 
 func BenchmarkRankNodes(b *testing.B) {
@@ -841,6 +823,9 @@ func BenchmarkRankNodes(b *testing.B) {
 		Arguments:   []string{"gcc", "-c", "dbg", "foo.c"},
 		OutputPaths: []string{"/bazel-out/foo.a"},
 	}
+	// Record a host that ran the command, so that it has a preferred node in
+	// every pool.
+	router.MarkSucceeded(ctx, nil /*=action*/, affinityCmd, "" /*=instanceName*/, executorHostID1)
 	for _, pool := range []struct {
 		name  string
 		nodes []interfaces.ExecutionNode
@@ -866,13 +851,9 @@ func BenchmarkRankNodes(b *testing.B) {
 	}
 }
 
-func requireSameExecutionNodes(t *testing.T, nodes []interfaces.ExecutionNode, ranked []interfaces.RankedExecutionNode) {
+func requireSameExecutionNodes(t *testing.T, nodes []interfaces.ExecutionNode, ranked []interfaces.ExecutionNode) {
 	t.Helper()
-	rankedNodes := make([]interfaces.ExecutionNode, len(ranked))
-	for i, rankedNode := range ranked {
-		rankedNodes[i] = rankedNode.GetExecutionNode()
-	}
-	require.ElementsMatch(t, nodes, rankedNodes)
+	require.ElementsMatch(t, nodes, ranked)
 }
 
 // requireNotAlwaysRanked requires that the task router does not
@@ -882,10 +863,10 @@ func requireNotAlwaysRanked(rank int, executorID string, t *testing.T, router in
 	nodes := sequentiallyNumberedNodes(100)
 	nTrials := 10
 	for range nTrials {
-		ranked := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
+		ranked, _ := router.RankNodes(ctx, nil, cmd, instanceName, nodes)
 
 		require.Equal(t, len(nodes), len(ranked))
-		if ranked[rank].GetExecutionNode().GetExecutorHostId() != executorID {
+		if ranked[rank].GetExecutorHostId() != executorID {
 			return
 		}
 	}
@@ -898,26 +879,26 @@ func requireNotAlwaysRanked(rank int, executorID string, t *testing.T, router in
 	)
 }
 
-func requireReordered(t *testing.T, nodes []interfaces.ExecutionNode, ranked []interfaces.RankedExecutionNode) {
+func requireReordered(t *testing.T, nodes []interfaces.ExecutionNode, ranked []interfaces.ExecutionNode) {
 	t.Helper()
 	requireSameExecutionNodes(t, nodes, ranked)
 
 	for i := range nodes {
-		if nodes[i].GetExecutorHostId() != ranked[i].GetExecutionNode().GetExecutorHostId() {
+		if nodes[i].GetExecutorHostId() != ranked[i].GetExecutorHostId() {
 			return
 		}
 	}
 	require.FailNow(t, "nodes were not reordered")
 }
 
-func requireNonSequential(t *testing.T, nodes []interfaces.RankedExecutionNode) {
+func requireNonSequential(t *testing.T, nodes []interfaces.ExecutionNode) {
 	t.Helper()
 	if len(nodes) <= 1 {
 		require.FailNow(t, "slice too short to test for sequential order")
 	}
-	prev := nodes[0].GetExecutionNode().(*testNode).index
+	prev := nodes[0].(*testNode).index
 	for i := 1; i < len(nodes); i++ {
-		cur := nodes[i].GetExecutionNode().(*testNode).index
+		cur := nodes[i].(*testNode).index
 		if cur < prev {
 			return
 		}

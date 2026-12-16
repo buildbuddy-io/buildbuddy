@@ -763,11 +763,6 @@ type executionNode struct {
 	handle *executorHandle
 }
 
-type rankedExecutionNode struct {
-	node      *executionNode
-	preferred bool
-}
-
 func nodeCanFitTask(en *scpb.ExecutionNode, size *scpb.TaskSize) bool {
 	if size.GetEstimatedMemoryBytes() > int64(float64(en.GetAssignableMemoryBytes())*tasksize.MaxResourceCapacityRatio) {
 		return false
@@ -2994,7 +2989,11 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 	}
 
 	attempts := 0
-	var rankedNodes []interfaces.RankedExecutionNode
+	// The candidate nodes that have not been probed yet, in ranked order. The
+	// first preferredCount of them are preferred for this task; the count
+	// goes negative once all the preferred nodes have been taken.
+	var rankedNodes []interfaces.ExecutionNode
+	preferredCount := 0
 
 	nonPreferredDelay := getNonPreferredSchedulingDelay(platform.GetProto(task.GetAction(), cmd))
 	delayable := enqueueRequest.GetDelay() == nil
@@ -3034,7 +3033,7 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 				return status.UnavailableErrorf("no executors found matching routing config")
 			}
 			candidateNodes = filterToDebugExecutorLabels(ctx, candidateNodes, task)
-			rankedNodes = s.taskRouter.RankNodes(ctx, task.GetAction(), cmd, remoteInstanceName, toNodeInterfaces(candidateNodes))
+			rankedNodes, preferredCount = s.taskRouter.RankNodes(ctx, task.GetAction(), cmd, remoteInstanceName, toNodeInterfaces(candidateNodes))
 		}
 
 		select {
@@ -3044,8 +3043,10 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 			// continue with for loop
 		}
 
-		rankedNode := rankedNodes[0]
+		node := rankedNodes[0].(*executionNode)
 		rankedNodes = rankedNodes[1:]
+		isPreferred := preferredCount > 0
+		preferredCount--
 		attempts++
 		if opts.maxAttempts > 0 && attempts > opts.maxAttempts {
 			return status.ResourceExhaustedErrorf("could not enqueue task reservation to executor")
@@ -3056,14 +3057,14 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 
 		// Set the executor ID in case the node is owned by another scheduler, so
 		// that the scheduler can prefer this node for the probe.
-		enqueueRequest.ExecutorId = rankedNode.GetExecutionNode().GetExecutorId()
+		enqueueRequest.ExecutorId = node.GetExecutorId()
 		enqueueStart := time.Now()
-		if delayable && scheduledOnPreferredNode && !rankedNode.IsPreferred() && nonPreferredDelay > 0*time.Second {
+		if delayable && scheduledOnPreferredNode && !isPreferred && nonPreferredDelay > 0*time.Second {
 			enqueueRequest.Delay = durationpb.New(nonPreferredDelay)
 		} else if delayable {
 			enqueueRequest.Delay = nil
 		}
-		enqueued, rpcErr := s.enqueue(ctx, rankedNode.GetExecutionNode().(*executionNode), enqueueRequest, opts)
+		enqueued, rpcErr := s.enqueue(ctx, node, enqueueRequest, opts)
 		if rpcErr != nil {
 			select {
 			case <-ctx.Done():
@@ -3072,10 +3073,10 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 			}
 		}
 		if enqueued {
-			if rankedNode.IsPreferred() {
+			if isPreferred {
 				scheduledOnPreferredNode = true
 			}
-			successfulReservations = append(successfulReservations, successfulReservation(rankedNode.GetExecutionNode().(*executionNode), enqueueStart))
+			successfulReservations = append(successfulReservations, successfulReservation(node, enqueueStart))
 		}
 	}
 	return nil

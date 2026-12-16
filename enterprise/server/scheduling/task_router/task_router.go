@@ -102,33 +102,6 @@ func New(env environment.Env) (interfaces.TaskRouter, error) {
 	}, nil
 }
 
-type rankedExecutionNode struct {
-	node      interfaces.ExecutionNode
-	preferred bool
-}
-
-func (n rankedExecutionNode) GetExecutionNode() interfaces.ExecutionNode {
-	return n.node
-}
-
-func (n rankedExecutionNode) IsPreferred() bool {
-	return n.preferred
-}
-
-// nodesAsRanked converts a slice of ExecutionNodes to a slice of
-// RankedExecutionNodes, preserving their order.
-func nodesAsRanked(nodes []interfaces.ExecutionNode) []interfaces.RankedExecutionNode {
-	// The returned interface values point into one backing array, which
-	// takes a single allocation instead of one per node.
-	backing := make([]rankedExecutionNode, len(nodes))
-	rankedNodes := make([]interfaces.RankedExecutionNode, len(nodes))
-	for i, node := range nodes {
-		backing[i].node = node
-		rankedNodes[i] = &backing[i]
-	}
-	return rankedNodes
-}
-
 // weightedShuffle shuffles nodes in place so that nodes with more assignable
 // CPU tend to come earlier and receive a share of tasks in proportion to
 // their size.
@@ -156,21 +129,22 @@ func weightedShuffle(nodes []interfaces.ExecutionNode) {
 }
 
 // RankNodes returns the input nodes ordered by their affinity to the given
-// routing properties.
-func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) []interfaces.RankedExecutionNode {
+// routing properties, along with the number of nodes at the front of the
+// returned slice that are preferred.
+func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) ([]interfaces.ExecutionNode, int) {
 	nodes = slices.Clone(nodes)
 	weightedShuffle(nodes)
 
 	params := getRoutingParams(ctx, tr.env, action, cmd, remoteInstanceName)
 	strategy := tr.selectRouter(ctx, params)
 	if strategy == nil {
-		return nodesAsRanked(nodes)
+		return nodes, 0
 	}
 
 	preferredNodeLimit, routingKeys, err := strategy.RoutingInfo(params)
 	if err != nil {
 		log.Errorf("Failed to compute routing info: %s", err)
-		return nodesAsRanked(nodes)
+		return nodes, 0
 	}
 
 	// Note: if multiple executors live on the same host, the last one in the
@@ -184,9 +158,8 @@ func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *r
 		nodeByHostID[node.GetExecutorHostId()] = node
 	}
 
-	// Executor IDs of the nodes we've added to the front of the list so far.
-	rankedNodeSet := map[string]struct{}{}
-	ranked := make([]interfaces.RankedExecutionNode, 0, len(nodes))
+	// The rank of each preferred node, keyed by executor ID.
+	preferredRanks := map[string]int{}
 
 	// Routing keys should be prioritized in the order they were returned
 	for _, routingKey := range routingKeys {
@@ -199,12 +172,11 @@ func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *r
 		preferredHostIDs, err := strategy.GetPreferredHostIDs(ctx, routingKey)
 		if err != nil {
 			log.Errorf("Failed to rank nodes: failed to get preferred host IDs: %s", err)
-			return nodesAsRanked(nodes)
+			return nodes, 0
 		}
 
 		log.Debugf("Preferred executor host IDs for %q: %v", routingKey, preferredHostIDs)
 
-		// Place all preferred nodes first.
 		// For each routing key, preferred nodes should be prioritized in the order
 		// they appear in the Redis list.
 		for _, hostID := range preferredHostIDs[:min(preferredNodeLimit, len(preferredHostIDs))] {
@@ -212,25 +184,28 @@ func (tr *taskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *r
 			if node == nil {
 				continue
 			}
-			if _, ok := rankedNodeSet[node.GetExecutorId()]; ok {
+			if _, ok := preferredRanks[node.GetExecutorId()]; ok {
 				continue
 			}
-			rankedNodeSet[node.GetExecutorId()] = struct{}{}
-			ranked = append(ranked, rankedExecutionNode{node: node, preferred: true})
+			preferredRanks[node.GetExecutorId()] = len(preferredRanks)
 		}
 	}
-
-	// Add non-preferred nodes at the end of the ranking, according to the
-	// selected strategy.
-	for _, rankedExecutionNode := range nodesAsRanked(nodes) {
-		if _, ok := rankedNodeSet[rankedExecutionNode.GetExecutionNode().GetExecutorId()]; ok {
-			continue
-		}
-		ranked = append(ranked, rankedExecutionNode)
-		rankedNodeSet[rankedExecutionNode.GetExecutionNode().GetExecutorId()] = struct{}{}
+	if len(preferredRanks) == 0 {
+		return nodes, 0
 	}
 
-	return ranked
+	// Place all preferred nodes first, in rank order. The sort is stable, so
+	// the non-preferred nodes stay in their shuffled order after them.
+	rank := func(node interfaces.ExecutionNode) int {
+		if r, ok := preferredRanks[node.GetExecutorId()]; ok {
+			return r
+		}
+		return len(preferredRanks)
+	}
+	slices.SortStableFunc(nodes, func(a, b interfaces.ExecutionNode) int {
+		return cmp.Compare(rank(a), rank(b))
+	})
+	return nodes, len(preferredRanks)
 }
 
 // MarkSucceeded updates the routing table after a task is completed, so that
