@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oidcissuers"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
@@ -34,10 +35,10 @@ var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables
 
 type Service struct {
 	env     environment.Env
-	issuers *IssuerCache
+	issuers *oidcissuers.Cache
 }
 
-func New(env environment.Env, issuers *IssuerCache) *Service {
+func New(env environment.Env, issuers *oidcissuers.Cache) *Service {
 	return &Service{env: env, issuers: issuers}
 }
 
@@ -45,7 +46,7 @@ func Register(env *real_environment.RealEnv) error {
 	if !*enabled {
 		return nil
 	}
-	issuers, err := NewIssuerCache(env.GetClock())
+	issuers, err := oidcissuers.New(env.GetClock(), oidcissuers.Options{Name: "oidc_trust"})
 	if err != nil {
 		return err
 	}
