@@ -329,6 +329,9 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 			platformProps.InputPrefetchMode = platform.InputPrefetchModeAll
 		}
 	}
+	if platformProps.InputPrefetchBlocking == nil {
+		platformProps.InputPrefetchBlocking = new(execution_experiments.DefaultInputPrefetchBlocking.Get(ctx))
+	}
 
 	// If forcedNetworkIsolationType is set, force isolation (usually to
 	// firecracker) for this command.

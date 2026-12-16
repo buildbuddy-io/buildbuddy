@@ -741,6 +741,7 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 	props := &platform.Properties{
 		EnableVFS:             true,
 		InputPrefetchMode:     platform.InputPrefetchModeAll,
+		InputPrefetchBlocking: new(false),
 		WorkloadIsolationType: string(platform.FirecrackerContainerType),
 	}
 	r, err := p.newRunner(t.Context(), &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, newTask())
@@ -863,6 +864,7 @@ func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) 
 	props := &platform.Properties{
 		EnableVFS:             true,
 		InputPrefetchMode:     platform.InputPrefetchModeAll,
+		InputPrefetchBlocking: new(true),
 		WorkloadIsolationType: string(platform.FirecrackerContainerType),
 	}
 	r, err := p.newRunner(ctx, &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, task)
@@ -878,16 +880,16 @@ func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) 
 
 	require.NoError(t, err)
 	require.False(t, props.EnableVFS)
+	require.True(t, r.Workspace.Opts.InputPrefetchBlocking)
 	require.NotNil(t, vm.fsLayout)
 	inputs := vm.fsLayout.Inputs.GetRoot().GetFiles()
 	require.Len(t, inputs, 1)
 	require.Equal(t, "input.txt", inputs[0].GetName())
-	// The workspace prefetches the input into the file cache, and doesn't
-	// write it to the workspace directory.
-	_, err = r.Workspace.TaskFinished()
-	require.NoError(t, err)
+	// The prefetch is blocking, so the input should already be in the file
+	// cache.
 	cached := fc.ContainsFile(ctx, inputs[0])
 	require.True(t, cached)
+	// The input should not be in the workspace directory.
 	_, err = os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
