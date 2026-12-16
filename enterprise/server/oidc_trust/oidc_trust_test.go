@@ -15,6 +15,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testauth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testenv"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oidcissuers"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
@@ -93,7 +94,7 @@ func TestCreateListUpdateDelete(t *testing.T) {
 func setup(t *testing.T) (*oidc_trust.Service, environment.Env) {
 	env := enterprise_testenv.New(t)
 	enterprise_testauth.Configure(t, env)
-	issuers, err := oidc_trust.NewIssuerCacheForTest(newFakeIssuerClient(t), env.GetClock())
+	issuers, err := oidcissuers.New(env.GetClock(), oidcissuers.Options{Name: "oidc_trust", HTTPClient: newFakeIssuerClient(t)})
 	require.NoError(t, err)
 	return oidc_trust.New(env, issuers), env
 }

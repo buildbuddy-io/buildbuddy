@@ -1,4 +1,4 @@
-package oidc_trust
+package oidcissuers
 
 import (
 	"context"
@@ -25,9 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIssuerCache_ConcurrentRequestsShareOneLookup(t *testing.T) {
+func TestCache_ConcurrentRequestsShareOneLookup(t *testing.T) {
 	issuer := newFakeIssuer(t)
-	cache, _ := newTestIssuerCache(t, issuer)
+	cache, _ := newTestCache(t, issuer)
 
 	// Hold the first lookup open while other requests arrive.
 	release := make(chan struct{})
@@ -110,18 +110,23 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 	return f
 }
 
-// newTestIssuerCache returns a cache that trusts the issuer's TLS certificate,
+// newTestCache returns a cache that trusts the issuer's TLS certificate,
 // which all httptest servers share.
-func newTestIssuerCache(t *testing.T, issuer *fakeIssuer) (*IssuerCache, *clockwork.FakeClock) {
+func newTestCache(t *testing.T, issuer *fakeIssuer) (*Cache, *clockwork.FakeClock) {
 	clock := clockwork.NewFakeClock()
-	cache, err := newIssuerCache(issuer.Client(), clock)
+	cache, err := New(clock, Options{Name: "test", HTTPClient: issuer.Client()})
 	require.NoError(t, err)
 	return cache, clock
 }
 
-func TestIssuerCache_RefreshesKeysInBackground(t *testing.T) {
+func TestCache_RequiresName(t *testing.T) {
+	_, err := New(clockwork.NewFakeClock(), Options{})
+	require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+}
+
+func TestCache_RefreshesKeysInBackground(t *testing.T) {
 	issuer := newFakeIssuer(t)
-	cache, clock := newTestIssuerCache(t, issuer)
+	cache, clock := newTestCache(t, issuer)
 	ctx := context.Background()
 
 	iss1, err := cache.Get(ctx, issuer.URL, "")
@@ -176,9 +181,9 @@ func TestIssuerCache_RefreshesKeysInBackground(t *testing.T) {
 	require.True(t, status.IsUnavailableError(err), "got %v", err)
 }
 
-func TestIssuerCache_KeepsKeysWhileRefreshFails(t *testing.T) {
+func TestCache_KeepsKeysWhileRefreshFails(t *testing.T) {
 	issuer := newFakeIssuer(t)
-	cache, clock := newTestIssuerCache(t, issuer)
+	cache, clock := newTestCache(t, issuer)
 	ctx := context.Background()
 
 	iss1, err := cache.Get(ctx, issuer.URL, "")
@@ -214,9 +219,9 @@ func TestIssuerCache_KeepsKeysWhileRefreshFails(t *testing.T) {
 	require.NotSame(t, iss1, iss2)
 }
 
-func TestIssuerCache_FailuresAreNotCached(t *testing.T) {
+func TestCache_FailuresAreNotCached(t *testing.T) {
 	issuer := newFakeIssuer(t)
-	cache, _ := newTestIssuerCache(t, issuer)
+	cache, _ := newTestCache(t, issuer)
 	ctx := context.Background()
 
 	issuer.discoveryStatus = http.StatusInternalServerError
@@ -228,9 +233,9 @@ func TestIssuerCache_FailuresAreNotCached(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestIssuerCache_KeysAreFetchedBeforeReturning(t *testing.T) {
+func TestCache_KeysAreFetchedBeforeReturning(t *testing.T) {
 	issuer := newFakeIssuer(t)
-	cache, _ := newTestIssuerCache(t, issuer)
+	cache, _ := newTestCache(t, issuer)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	iss, err := cache.Get(ctx, issuer.URL, "")
@@ -243,28 +248,28 @@ func TestIssuerCache_KeysAreFetchedBeforeReturning(t *testing.T) {
 	require.EqualValues(t, 1, issuer.jwksFetches.Load())
 }
 
-func TestIssuerCache_SkipsUnsupportedKeys(t *testing.T) {
+func TestCache_SkipsUnsupportedKeys(t *testing.T) {
 	issuer := newFakeIssuer(t)
 	issuer.extraKeys = []map[string]string{
 		{"kty": "unknown", "kid": "unknown-type"},
 		{"kty": "EC", "crv": "secp256k1", "kid": "unsupported-curve", "x": "AA", "y": "AA"},
 		{"kty": "OKP", "crv": "X448", "kid": "unsupported-okp-curve", "x": "AA"},
 	}
-	cache, _ := newTestIssuerCache(t, issuer)
+	cache, _ := newTestCache(t, issuer)
 
 	iss, err := cache.Get(context.Background(), issuer.URL, "")
 	require.NoError(t, err)
 	require.NoError(t, verify(iss, issuer.URL, issuer.key))
 }
 
-func TestIssuerCache_RejectsKeySetWithoutUsableKeys(t *testing.T) {
+func TestCache_RejectsKeySetWithoutUsableKeys(t *testing.T) {
 	issuer := newFakeIssuer(t)
 	// A key set at jwks_url with only an unsupported key.
 	keys := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"keys": [{"kty": "unknown", "kid": "unknown-type"}]}`)
 	}))
 	t.Cleanup(keys.Close)
-	cache, _ := newTestIssuerCache(t, issuer)
+	cache, _ := newTestCache(t, issuer)
 
 	_, err := cache.Get(context.Background(), issuer.URL, keys.URL)
 	require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
@@ -287,12 +292,12 @@ func verify(iss *Issuer, issuerURL string, key *ecdsa.PrivateKey) error {
 	return err
 }
 
-func TestIssuerCache_JWKSURLIsPartOfKey(t *testing.T) {
+func TestCache_JWKSURLIsPartOfKey(t *testing.T) {
 	issuer := newFakeIssuer(t)
 	// other serves different keys, as if another group's trust rule named the
 	// same issuer but pointed jwks_url at a server they control.
 	other := newFakeIssuer(t)
-	cache, _ := newTestIssuerCache(t, issuer)
+	cache, _ := newTestCache(t, issuer)
 	ctx := context.Background()
 
 	override, err := cache.Get(ctx, issuer.URL, other.jwksURI)
@@ -307,7 +312,7 @@ func TestIssuerCache_JWKSURLIsPartOfKey(t *testing.T) {
 	require.Error(t, verify(discovered, issuer.URL, other.key))
 }
 
-func TestIssuerCache_RestrictsRequests(t *testing.T) {
+func TestCache_RestrictsRequests(t *testing.T) {
 	ctx := context.Background()
 	var httpRequests atomic.Int32
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -317,7 +322,7 @@ func TestIssuerCache_RestrictsRequests(t *testing.T) {
 
 	t.Run("redirect to http", func(t *testing.T) {
 		issuer := newFakeIssuer(t)
-		cache, _ := newTestIssuerCache(t, issuer)
+		cache, _ := newTestCache(t, issuer)
 		redirector := httptest.NewTLSServer(http.RedirectHandler(httpServer.URL, http.StatusFound))
 		defer redirector.Close()
 		_, err := cache.Get(ctx, redirector.URL, "")
@@ -326,14 +331,14 @@ func TestIssuerCache_RestrictsRequests(t *testing.T) {
 	t.Run("http jwks_uri in discovery document", func(t *testing.T) {
 		issuer := newFakeIssuer(t)
 		issuer.jwksURI = httpServer.URL
-		cache, _ := newTestIssuerCache(t, issuer)
+		cache, _ := newTestCache(t, issuer)
 		_, err := cache.Get(ctx, issuer.URL, "")
 		require.ErrorContains(t, err, "must use https")
 	})
 	t.Run("large response", func(t *testing.T) {
 		issuer := newFakeIssuer(t)
 		issuer.jwksURI = strings.Repeat("a", 1024*1024)
-		cache, _ := newTestIssuerCache(t, issuer)
+		cache, _ := newTestCache(t, issuer)
 		_, err := cache.Get(ctx, issuer.URL, "")
 		require.ErrorContains(t, err, "too large")
 	})
@@ -341,7 +346,7 @@ func TestIssuerCache_RestrictsRequests(t *testing.T) {
 		issuer := newFakeIssuer(t)
 		issuer.discoveryStatus = http.StatusNotFound
 		issuer.jwksURI = strings.Repeat("a", 100*1024)
-		cache, _ := newTestIssuerCache(t, issuer)
+		cache, _ := newTestCache(t, issuer)
 		_, err := cache.Get(ctx, issuer.URL, "")
 		require.ErrorContains(t, err, "404")
 		require.Less(t, len(err.Error()), 1024)
@@ -350,7 +355,7 @@ func TestIssuerCache_RestrictsRequests(t *testing.T) {
 		// The test environment allows localhost by default.
 		flags.Set(t, "http.client.allow_localhost", false)
 		issuer := newFakeIssuer(t)
-		cache, err := NewIssuerCache(clockwork.NewFakeClock())
+		cache, err := New(clockwork.NewFakeClock(), Options{Name: "test"})
 		require.NoError(t, err)
 		_, err = cache.Get(ctx, issuer.URL, "")
 		require.ErrorContains(t, err, "IP address not allowed")
