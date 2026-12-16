@@ -945,3 +945,49 @@ func TestDownloadInputs_InputPrefetchMode(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadInputs_InputMissingFromCAS_FailsOnlyIfPrefetchIsBlocking(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		blocking bool
+		wantErr  bool
+	}{
+		{name: "Blocking", blocking: true, wantErr: true},
+		{name: "NotBlocking", blocking: false, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			te := testenv.GetTestEnv(t)
+			_, runServer, lis := testenv.RegisterLocalGRPCServer(t, te)
+			testcache.Setup(t, te, lis)
+			go runServer()
+			fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1e9, false)
+			require.NoError(t, err)
+			fc.WaitForDirectoryScanToComplete()
+			te.SetFileCache(fc)
+			// Add an input to the tree without uploading it to the CAS.
+			inputDigest, err := digest.Compute(strings.NewReader("input"), repb.DigestFunction_SHA256)
+			require.NoError(t, err)
+			layout := &container.FileSystemLayout{
+				DigestFunction: repb.DigestFunction_SHA256,
+				Inputs: &repb.Tree{Root: &repb.Directory{
+					Files: []*repb.FileNode{{Name: "input.txt", Digest: inputDigest}},
+				}},
+			}
+			ws, err := workspace.New(te, testfs.MakeTempDir(t), &workspace.Opts{
+				InputPrefetchMode:     workspace.InputPrefetchModeAll,
+				InputPrefetchBlocking: tc.blocking,
+			})
+			require.NoError(t, err)
+			ws.SetTask(ctx, &repb.ExecutionTask{})
+
+			err = ws.DownloadInputs(ctx, layout)
+
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

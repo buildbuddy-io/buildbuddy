@@ -476,6 +476,45 @@ func TestApplyOverrides_DefaultInputPrefetchMode(t *testing.T) {
 	}
 }
 
+func TestApplyOverrides_DefaultInputPrefetchBlocking(t *testing.T) {
+	env := testenv.GetTestEnv(t)
+	for _, tc := range []struct {
+		name            string
+		defaultBlocking string
+		property        string
+		override        string
+		want            bool
+	}{
+		{name: "Default", want: true},
+		{name: "ExperimentFalse", defaultBlocking: "false", want: false},
+		{name: "ExplicitFalse", property: "false", want: false},
+		{name: "ExplicitTrue", defaultBlocking: "false", property: "true", want: true},
+		{name: "HeaderOverride", property: "true", override: "false", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.defaultBlocking != "" {
+				flags.Set(t, execution_experiments.DefaultInputPrefetchBlocking.Name(), tc.defaultBlocking == "true")
+			}
+			task := &repb.ExecutionTask{Command: &repb.Command{}}
+			if tc.property != "" {
+				platform.SetValueForTask(task, platform.InputPrefetchBlockingPropertyName, tc.property)
+			}
+			if tc.override != "" {
+				task.PlatformOverrides = &repb.Platform{}
+				platform.SetValue(task.PlatformOverrides, platform.InputPrefetchBlockingPropertyName, tc.override)
+			}
+			props, err := platform.ParseProperties(task)
+			require.NoError(t, err)
+
+			err = ApplyOverrides(t.Context(), env, bare, props, task)
+			require.NoError(t, err)
+
+			blocking := *props.InputPrefetchBlocking
+			require.Equal(t, tc.want, blocking)
+		})
+	}
+}
+
 func TestApplyOverrides_PersistentVolumesExperiment(t *testing.T) {
 	expflag.SetFlagProvider(expflag.NewContextProvider())
 	t.Cleanup(func() { expflag.SetFlagProvider(nil) })

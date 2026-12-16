@@ -164,6 +164,11 @@ type Opts struct {
 	UseVFS bool
 	// InputPrefetchMode controls whether VFS inputs are prefetched.
 	InputPrefetchMode InputPrefetchMode
+	// InputPrefetchBlocking specifies whether DownloadInputs waits for the
+	// input prefetch to finish. It only applies to workspaces that use VFS or
+	// set InputPrefetchMode, since DownloadInputs always waits for the inputs
+	// otherwise.
+	InputPrefetchBlocking bool
 	// Pool, if set, lets this workspace start from the directory of a
 	// finished task with a similar input tree, and lets ReturnToPool keep this
 	// workspace's directory for later tasks. Workspaces are only reused within
@@ -462,8 +467,13 @@ func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileS
 				return err
 			}
 		}
-	} else {
-		// If we're not using FUSE, wait for the input tree to be fully downloaded.
+	}
+	// If the tree fetcher downloads inputs into the workspace directory, or
+	// the prefetch is blocking, wait for the input tree to be fully
+	// downloaded. Otherwise the runner starts the command while the prefetch
+	// is still running, and the command blocks on reads of files that aren't
+	// downloaded yet.
+	if !usesVFS || ws.Opts.InputPrefetchBlocking {
 		txInfo, err := ws.treeFetcher.Wait()
 		if err != nil {
 			return status.WrapError(err, "could not fetch inputs")

@@ -133,6 +133,31 @@ func TestParse_InputPrefetchMode(t *testing.T) {
 	}
 }
 
+func TestParseProperties_InputPrefetchBlocking_NilUnlessTaskSetsProperty(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  *bool
+	}{
+		{name: "Unset", value: "", want: nil},
+		{name: "True", value: "true", want: new(true)},
+		{name: "False", value: "false", want: new(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &repb.ExecutionTask{Command: &repb.Command{}}
+			if tc.value != "" {
+				SetValueForTask(task, InputPrefetchBlockingPropertyName, tc.value)
+			}
+
+			properties, err := ParseProperties(task)
+			require.NoError(t, err)
+
+			blocking := properties.InputPrefetchBlocking
+			require.Equal(t, tc.want, blocking)
+		})
+	}
+}
+
 func TestParse_FirecrackerVFS(t *testing.T) {
 	platformProto := &repb.Platform{Properties: []*repb.Platform_Property{
 		{Name: enableVFSPropertyName, Value: "true"},

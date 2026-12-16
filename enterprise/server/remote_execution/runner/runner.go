@@ -1362,6 +1362,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 				// Update the prefetch mode for the workspace to match the current
 				// task's settings.
 				r.Workspace.Opts.InputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
+				r.Workspace.Opts.InputPrefetchBlocking = *props.InputPrefetchBlocking
 			}
 			p.mu.Unlock()
 			log.CtxInfof(ctx, "Reusing existing runner %s for task", r)
@@ -1407,16 +1408,19 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	}
 	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
 	var inputPrefetchMode workspace.InputPrefetchMode
+	inputPrefetchBlocking := false
 	if props.EnableVFS || lazyInputs {
 		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
+		inputPrefetchBlocking = *props.InputPrefetchBlocking
 	}
 	wsOpts := &workspace.Opts{
-		Preserve:          props.PreserveWorkspace,
-		CleanInputs:       props.CleanWorkspaceInputs,
-		CaseInsensitive:   p.caseInsensitiveFS,
-		UseOverlayfs:      useOverlayfs,
-		UseVFS:            useHostVFS,
-		InputPrefetchMode: inputPrefetchMode,
+		Preserve:              props.PreserveWorkspace,
+		CleanInputs:           props.CleanWorkspaceInputs,
+		CaseInsensitive:       p.caseInsensitiveFS,
+		UseOverlayfs:          useOverlayfs,
+		UseVFS:                useHostVFS,
+		InputPrefetchMode:     inputPrefetchMode,
+		InputPrefetchBlocking: inputPrefetchBlocking,
 	}
 	// We only pool workspaces if all of these are true:
 	//  - The executor.workspace_pool.enabled experiment is on for the task.
