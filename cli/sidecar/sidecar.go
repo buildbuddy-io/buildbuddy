@@ -113,6 +113,24 @@ func configureLocalCache(ctx context.Context, cliCacheDir, remoteCache string, c
 	}, true
 }
 
+// socketDir returns the directory for sidecar sockets, which only the current
+// user can access.
+func socketDir() (string, error) {
+	dir := filepath.Join(os.TempDir(), fmt.Sprintf("bb-sidecar-%d", os.Getuid()))
+	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok || int(stat.Uid) != os.Getuid() || info.Mode().Perm()&0077 != 0 {
+		return "", fmt.Errorf("%s must be a directory that only the current user can access", dir)
+	}
+	return dir, nil
+}
+
 func restartSidecarIfNecessary(ctx context.Context, bbCacheDir string, args []string) (*Instance, error) {
 	// Forward args from BB_SIDECAR_ARGS env var (useful for setting debug log
 	// level, etc.)
@@ -130,8 +148,12 @@ func restartSidecarIfNecessary(ctx context.Context, bbCacheDir string, args []st
 	// To get the sidecar to restart, you can shut it down manually with
 	// `kill -INT <sidecar_pid>`, then re-run the CLI.
 	sidecarID := hashStrings(append([]string{version.String()}, args...))
+	sockDir, err := socketDir()
+	if err != nil {
+		return nil, err
+	}
 	sockName := sockPrefix + sidecarID + ".sock"
-	sockPath := filepath.Join(os.TempDir(), sockName)
+	sockPath := filepath.Join(sockDir, sockName)
 
 	logPath := filepath.Join(bbCacheDir, "sidecar-"+sidecarID+".log")
 	instance := &Instance{
