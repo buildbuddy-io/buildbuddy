@@ -192,3 +192,25 @@ describe("formatDateRange", () => {
     );
   });
 });
+
+describe("formatGitUrl", () => {
+  it("drops the .git suffix", () => {
+    expect(format.formatGitUrl("https://github.com/foo/bar.git")).toEqual(
+      "foo/bar"
+    );
+    expect(format.formatGitUrl("git@github.com:foo/bar.git")).toEqual(
+      "foo/bar"
+    );
+  });
+  it("keeps a repo name that contains .git", () => {
+    expect(
+      format.formatGitUrl("https://github.com/foo/foo.github.io.git")
+    ).toEqual("foo/foo.github.io");
+    expect(format.formatGitUrl("git@github.com:foo/foo.github.io.git")).toEqual(
+      "foo/foo.github.io"
+    );
+    expect(format.formatGitUrl("https://github.com/foo/foo.github.io")).toEqual(
+      "foo/foo.github.io"
+    );
+  });
+});
