@@ -1,7 +1,6 @@
 package eventlog
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -265,12 +264,9 @@ func GetEventLogChunk(ctx context.Context, env environment.Env, req *elpb.GetEve
 		if len(rsp.Buffer) > 0 && len(buffer)+len(rsp.Buffer) > MaxBufferSize {
 			break
 		}
-		scanner := bufio.NewScanner(bytes.NewReader(buffer))
-		for scanner.Scan() {
+		lineCount += bytes.Count(buffer, []byte{'\n'})
+		if len(buffer) > 0 && buffer[len(buffer)-1] != '\n' {
 			lineCount++
-		}
-		if err := scanner.Err(); err != nil {
-			return nil, err
 		}
 		if step == 1 {
 			// Reading forwards, append the new lines

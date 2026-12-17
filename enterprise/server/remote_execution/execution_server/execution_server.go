@@ -970,7 +970,7 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 		return nil, err
 	}
 	if len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
-		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) && !rbeOnlyAPIKeyPlatformOverridesAllowed(overrides) {
 			return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
 		}
 	}
@@ -1274,6 +1274,21 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	}
 
 	return pool, nil
+}
+
+// rbeOnlyAPIKeyPlatformOverridesAllowed reports whether all of the overrides
+// only affect executor pool routing. Other overrides could change the action
+// result without changing the action digest, allowing an RBE-only key to
+// populate an incorrect action cache entry.
+func rbeOnlyAPIKeyPlatformOverridesAllowed(overrides []*repb.Platform_Property) bool {
+	for _, override := range overrides {
+		switch strings.ToLower(override.GetName()) {
+		case platform.UseSelfHostedExecutorsPropertyName, "pool":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 const rejectAnonymousExecutionsExperiment = "remote_execution.reject_anonymous_executions"
@@ -1591,6 +1606,11 @@ func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string
 	if err != nil {
 		return err
 	}
+	// The execution is over, so identical actions should start a new execution
+	// instead of merging into this one.
+	if err := action_merger.DeletePendingExecution(ctx, s.rdb, taskID); err != nil {
+		log.CtxWarningf(ctx, "MarkExecutionFailed: could not delete pending execution %q: %s", taskID, err)
+	}
 	if err := s.streamPubSub.Publish(ctx, s.pubSubChannelForExecutionID(taskID), base64.StdEncoding.EncodeToString(data)); err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: error publishing task %q on stream pubsub: %s", taskID, err)
 		return status.InternalErrorf("Error publishing task %q on stream pubsub: %s", taskID, err)
@@ -1694,6 +1714,8 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 		}
 	}(ctx) // pass in the ctx because the main loop will modify it and race against ctx.Done() otherwise.
 
+	// Not deferred: the stream can end while the execution is still pending,
+	// e.g. when the task is retried or the stream moves to another app.
 	deletePendingExecutionOnce := sync.OnceFunc(func() {
 		if taskID == "" {
 			return
@@ -1704,7 +1726,6 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			log.CtxWarningf(ctx, "could not delete pending execution %q: %s", taskID, err)
 		}
 	})
-	defer deletePendingExecutionOnce()
 
 	flushExecutionsOnEOF := false
 	if *writeExecutionProgressStateToRedis {

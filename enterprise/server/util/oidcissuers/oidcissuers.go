@@ -1,4 +1,6 @@
-package oidc_trust
+// Package oidcissuers fetches and caches the public keys that OIDC issuers
+// publish, for verifying their tokens.
+package oidcissuers
 
 import (
 	"context"
@@ -7,9 +9,11 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/server/http/httpclient"
+	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/third_party/singleflight"
@@ -19,12 +23,23 @@ import (
 )
 
 const (
-	// Most groups are expected to use a few well-known issuers, with some using
-	// their own (such as a self-hosted GitLab).
+	// Callers are expected to use a few well-known issuers and some self-hosted
+	// ones (such as GitLab).
 	maxCachedIssuers = 100
 
-	// The longest cached keys are used before being fetched again.
-	keyTTL = 1 * time.Hour
+	// How often an issuer's keys are refreshed in the background.
+	keyRefreshInterval = 1 * time.Hour
+
+	// How long to wait before retrying a failed refresh.
+	keyRefreshRetryInterval = 1 * time.Minute
+
+	// The longest keys can be used without a successful refresh. Past this, tokens
+	// from the issuer are rejected until its keys can be fetched again.
+	maxKeyAge = 24 * time.Hour
+
+	// keyRefreshTimeout limits a key refresh, which can make
+	// two requests: discovery, then keys.
+	keyRefreshTimeout = 10 * time.Second
 
 	issuerRequestTimeout   = 10 * time.Second
 	maxIssuerResponseBytes = 256 * 1024
@@ -33,30 +48,34 @@ const (
 	maxIssuerErrorLength = 512
 )
 
-// signingAlgorithms are the algorithms that issuers can sign tokens with: the
+// SigningAlgorithms are the algorithms that issuers can sign tokens with: the
 // asymmetric algorithms that go-oidc supports.
-var signingAlgorithms = []string{
+var SigningAlgorithms = []string{
 	oidc.RS256, oidc.RS384, oidc.RS512,
 	oidc.ES256, oidc.ES384, oidc.ES512,
 	oidc.PS256, oidc.PS384, oidc.PS512,
 	oidc.EdDSA,
 }
 
-// IssuerCache caches the public keys used to verify each issuer's tokens. It
-// is shared by all groups and is safe for concurrent use. Concurrent requests
-// for the same issuer share one lookup.
+// Cache caches the public keys used to verify each issuer's tokens. It is safe
+// for concurrent use. Concurrent requests for the same issuer share one lookup.
 //
 // TODO: Cache key lookup failures too.
-type IssuerCache struct {
+type Cache struct {
 	httpClient *http.Client
+	clock      clockwork.Clock
 	issuers    lru.LRU[*Issuer]
 	lookups    singleflight.Group[string, *Issuer]
 }
 
 // Issuer holds the public keys fetched for an OIDC issuer.
 type Issuer struct {
-	url  string
-	keys *oidc.StaticKeySet
+	url     string
+	jwksURL string
+	keys    *oidc.StaticKeySet
+
+	// refreshAt is when to refresh the keys, in Unix microseconds.
+	refreshAt atomic.Int64
 }
 
 // Verifier returns a verifier for tokens from the issuer.
@@ -64,32 +83,47 @@ func (i *Issuer) Verifier(config *oidc.Config) *oidc.IDTokenVerifier {
 	if len(config.SupportedSigningAlgs) == 0 {
 		// Without this, go-oidc only accepts RS256.
 		cp := *config
-		cp.SupportedSigningAlgs = signingAlgorithms
+		cp.SupportedSigningAlgs = SigningAlgorithms
 		config = &cp
 	}
 	return oidc.NewVerifier(i.url, i.keys, config)
 }
 
-// NewIssuerCache returns a cache that contacts issuers using a client that
-// blocks private IPs.
-func NewIssuerCache(clock clockwork.Clock) (*IssuerCache, error) {
-	return newIssuerCache(httpclient.New(nil /*=allowedPrivateIPNets*/, "oidc_trust"), clock)
+type Options struct {
+	// Name labels the cache's metrics. Required, so caches don't share series.
+	Name string
+
+	// HTTPClient contacts issuers. By default it blocks private IPs, so tests
+	// pass a client that reaches their local issuer. Requests are limited to
+	// HTTPS either way.
+	HTTPClient *http.Client
 }
 
-func newIssuerCache(httpClient *http.Client, clock clockwork.Clock) (*IssuerCache, error) {
+// New returns an empty cache.
+func New(clock clockwork.Clock, opts Options) (*Cache, error) {
+	if opts.Name == "" {
+		return nil, status.InvalidArgumentError("OIDC issuer cache needs a name")
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = httpclient.New(nil /*=allowedPrivateIPNets*/, opts.Name)
+	}
 	issuers, err := lru.New(&lru.Config[*Issuer]{
-		Name:       "oidc_trust_issuers",
-		MaxSize:    maxCachedIssuers,
-		SizeFn:     func(*Issuer) int64 { return 1 },
-		TTL:        keyTTL,
+		Name:    opts.Name + "_issuers",
+		MaxSize: maxCachedIssuers,
+		SizeFn:  func(*Issuer) int64 { return 1 },
+		// The TTL counts from when the keys were last fetched successfully,
+		// because each refresh bumps up the issuer's TTL.
+		TTL:        maxKeyAge,
 		Clock:      clock,
 		ThreadSafe: true,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &IssuerCache{
+	return &Cache{
 		httpClient: restrictClient(httpClient),
+		clock:      clock,
 		issuers:    issuers,
 	}, nil
 }
@@ -99,7 +133,11 @@ func newIssuerCache(httpClient *http.Client, clock clockwork.Clock) (*IssuerCach
 func restrictClient(client *http.Client) *http.Client {
 	c := *client
 	c.Timeout = issuerRequestTimeout
-	c.Transport = &issuerTransport{inner: c.Transport}
+	inner := c.Transport
+	if inner == nil {
+		inner = http.DefaultTransport
+	}
+	c.Transport = &issuerTransport{inner: inner}
 	return &c
 }
 
@@ -121,10 +159,12 @@ func (t *issuerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return rsp, nil
 }
 
-// Get returns the keys for an issuer, fetching them if they aren't cached.
-func (c *IssuerCache) Get(ctx context.Context, issuerURL, jwksURL string) (*Issuer, error) {
+// Get returns the keys for an issuer. Keys are fetched if they aren't cached,
+// and refreshed in the background if they're due.
+func (c *Cache) Get(ctx context.Context, issuerURL, jwksURL string) (*Issuer, error) {
 	key := issuerKey(issuerURL, jwksURL)
 	if iss, ok := c.issuers.Get(key); ok {
+		c.maybeRefresh(key, iss)
 		return iss, nil
 	}
 	iss, _, err := c.lookups.Do(ctx, key, func(ctx context.Context) (*Issuer, error) {
@@ -139,25 +179,49 @@ func (c *IssuerCache) Get(ctx context.Context, issuerURL, jwksURL string) (*Issu
 
 // CheckIssuer checks that we'll be able to verify tokens from an issuer.
 // It verifies that the issuer publishes at least one public key.
-func (c *IssuerCache) CheckIssuer(ctx context.Context, issuerURL, jwksURL string) error {
+func (c *Cache) CheckIssuer(ctx context.Context, issuerURL, jwksURL string) error {
 	_, err := c.Get(ctx, issuerURL, jwksURL)
 	return err
 }
 
+// maybeRefresh fetches an issuer's keys again in the background if they're
+// due. If the fetch fails, the current keys stay cached until they reach
+// maxKeyAge.
+func (c *Cache) maybeRefresh(key string, iss *Issuer) {
+	now := c.clock.Now()
+	refreshAt := iss.refreshAt.Load()
+	if now.UnixMicro() < refreshAt {
+		return
+	}
+	// Only one caller starts the refresh. Pushing back refreshAt also sets
+	// when to retry if this refresh fails.
+	if !iss.refreshAt.CompareAndSwap(refreshAt, now.Add(keyRefreshRetryInterval).UnixMicro()) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), keyRefreshTimeout)
+		defer cancel()
+		if _, err := c.fetch(ctx, key, iss.url, iss.jwksURL); err != nil {
+			log.Warningf("Failed to refresh keys for OIDC issuer %q: %s", iss.url, err)
+		}
+	}()
+}
+
 // fetch fetches an issuer's keys and caches them.
-func (c *IssuerCache) fetch(ctx context.Context, key, issuerURL, jwksURL string) (*Issuer, error) {
+func (c *Cache) fetch(ctx context.Context, key, issuerURL, jwksURL string) (*Issuer, error) {
 	keys, err := c.fetchKeys(ctx, issuerURL, jwksURL)
 	if err != nil {
 		return nil, err
 	}
-	iss := &Issuer{url: issuerURL, keys: keys}
+	iss := &Issuer{url: issuerURL, jwksURL: jwksURL, keys: keys}
+	iss.refreshAt.Store(c.clock.Now().Add(keyRefreshInterval).UnixMicro())
 	c.issuers.Add(key, iss)
 	return iss, nil
 }
 
 // fetchKeys fetches the public keys that an issuer publishes. If jwksURL is
 // empty, it is found using the issuer's discovery document.
-func (c *IssuerCache) fetchKeys(ctx context.Context, issuerURL, jwksURL string) (*oidc.StaticKeySet, error) {
+func (c *Cache) fetchKeys(ctx context.Context, issuerURL, jwksURL string) (*oidc.StaticKeySet, error) {
 	if jwksURL == "" {
 		var err error
 		jwksURL, err = c.discoverJWKSURL(ctx, issuerURL)
@@ -181,12 +245,21 @@ func (c *IssuerCache) fetchKeys(ctx context.Context, issuerURL, jwksURL string) 
 	if rsp.StatusCode != http.StatusOK {
 		return nil, status.UnavailableErrorf("fetch keys from %q: %s", jwksURL, rsp.Status)
 	}
-	var jwks jose.JSONWebKeySet
+	// Decode each key separately: decoding a jose.JSONWebKeySet fails if any
+	// key has a type or curve that go-jose doesn't support.
+	var jwks struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
 	if err := json.NewDecoder(rsp.Body).Decode(&jwks); err != nil {
 		return nil, status.InvalidArgumentErrorf("%q does not serve a valid JSON Web Key Set: %s", jwksURL, err)
 	}
 	keys := &oidc.StaticKeySet{}
-	for _, k := range jwks.Keys {
+	for _, raw := range jwks.Keys {
+		var k jose.JSONWebKey
+		if err := k.UnmarshalJSON(raw); err != nil {
+			// Skip keys we can't use, and use the rest.
+			continue
+		}
 		// Keys marked "enc" are for encrypting messages to the issuer, not
 		// for verifying its signatures. Keys without a use can be either.
 		if k.Use == "enc" {
@@ -217,7 +290,7 @@ func issuerKey(issuerURL, jwksURL string) string {
 // discoverJWKSURL returns the URL of an issuer's keys from its discovery
 // document, which issuers publish at
 // <issuer URL>/.well-known/openid-configuration.
-func (c *IssuerCache) discoverJWKSURL(ctx context.Context, issuerURL string) (string, error) {
+func (c *Cache) discoverJWKSURL(ctx context.Context, issuerURL string) (string, error) {
 	p, err := oidc.NewProvider(oidc.ClientContext(ctx, c.httpClient), issuerURL)
 	if err != nil {
 		if ctx.Err() != nil {

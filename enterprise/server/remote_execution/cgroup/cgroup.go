@@ -639,6 +639,45 @@ func ReadMemoryStat(dir string) (map[string]int64, error) {
 	return readAllInt64Fields(filepath.Join(dir, "memory.stat"))
 }
 
+// ComputeUnreclaimableMemoryBytes returns the memory usage of the cgroup at the
+// given absolute cgroupfs directory, excluding file page cache (inactive_file
+// and active_file), which the kernel reclaims under memory pressure instead of
+// OOM killing.
+//
+// Everything else is counted: anon memory, shmem/tmpfs pages (which are tracked
+// by the anon LRU lists, not the file lists), unevictable pages, and kernel
+// memory. Without swap enabled, the kernel cannot reclaim any of these, so they
+// determine how close the cgroup is to a kernel OOM kill.
+//
+// Reclaimable slab (dentry and inode caches) is deliberately still counted:
+// slab reclaim only frees pages when whole slabs empty out, making it less
+// dependable than dropping clean file pages, and counting it errs toward
+// killing tasks early instead of letting the kernel OOM kill the executor.
+func ComputeUnreclaimableMemoryBytes(dir string) (int64, error) {
+	currentBytes, err := ReadMemoryCurrent(dir)
+	if err != nil {
+		return 0, err
+	}
+	if currentBytes < 0 {
+		return 0, fmt.Errorf("cgroup memory.current is negative (%d)", currentBytes)
+	}
+	memoryStat, err := ReadMemoryStat(dir)
+	if err != nil {
+		return 0, fmt.Errorf("read memory stats: %w", err)
+	}
+	var fileBytes int64
+	for _, field := range []string{"inactive_file", "active_file"} {
+		value, ok := memoryStat[field]
+		if !ok {
+			return 0, fmt.Errorf("memory.stat is missing field %q", field)
+		}
+		fileBytes += value
+	}
+	// memory.current and memory.stat are read separately, so the subtraction
+	// can skew slightly negative under concurrent cache growth.
+	return max(int64(0), currentBytes-fileBytes), nil
+}
+
 // ReadPidsEvents reads the "pids.events" file under the given cgroup
 // directory and returns the counter values as a map. The directory should be an
 // absolute path, including the /sys/fs/cgroup prefix.

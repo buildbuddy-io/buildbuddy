@@ -2,7 +2,9 @@ package usernet
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -28,8 +30,8 @@ import (
 
 func TestContainerNetwork(t *testing.T) {
 	testnetworking.Setup(t)
-	// The test servers listen on the host's default IP, which may be private.
-	flags.Set(t, "executor.task_allowed_private_ips", []string{"default"})
+	// The test servers listen on host addresses, which must be allowed.
+	flags.Set(t, "executor.task_allowed_private_ips", []string{"default", "2001:db8::1"})
 	ctx := context.Background()
 	hostIP4, err := networking.DefaultIP(ctx)
 	require.NoError(t, err)
@@ -274,6 +276,57 @@ func TestIsAllowed(t *testing.T) {
 		addr := tcpip.AddrFromSlice(netip.MustParseAddr(tc.addr).AsSlice())
 		require.Equal(t, tc.allowed, n.isAllowed(addr), tc.addr)
 		require.False(t, local.isAllowed(addr), tc.addr)
+	}
+
+	// Non-private addresses assigned to the host itself must not be reachable.
+	testnetworking.Setup(t)
+	lo, err := netlink.LinkByName("lo")
+	require.NoError(t, err)
+	// Unique addresses avoid interference with other tests on the host.
+	r := rand.IntN(0xfe) + 1
+	host4, neighbor4 := fmt.Sprintf("203.0.113.%d", r), fmt.Sprintf("203.0.113.%d", r+1)
+	hostAddrs := []string{host4 + "/32"}
+	type hostCase struct {
+		addr                   string
+		allowed, allowedByFlag bool
+	}
+	cases := []hostCase{
+		{host4, false, true},
+		{"::ffff:" + host4, false, true},
+		// Control: a neighbor not assigned to the host stays allowed.
+		{neighbor4, true, true},
+	}
+	_, err = os.Stat("/proc/sys/net/ipv6")
+	hasIPv6 := err == nil
+	host6 := fmt.Sprintf("2001:db8:%x::7", r)
+	if hasIPv6 {
+		hostAddrs = append(hostAddrs, host6+"/128")
+		cases = append(cases, hostCase{host6, false, true}, hostCase{fmt.Sprintf("2001:db8:%x::8", r), true, true})
+	} else {
+		t.Log("IPv6 is disabled on the host; skipping IPv6 host-local cases.")
+	}
+	var hostPrefixes []netip.Prefix
+	for _, a := range hostAddrs {
+		nlAddr, err := netlink.ParseAddr(a)
+		require.NoError(t, err)
+		// Replacing tolerates leftovers from an interrupted run.
+		require.NoError(t, netlink.AddrReplace(lo, nlAddr))
+		t.Cleanup(func() { netlink.AddrDel(lo, nlAddr) })
+		hostPrefixes = append(hostPrefixes, netip.MustParsePrefix(a))
+	}
+	if hasIPv6 {
+		// IPv6 local routes are installed asynchronously after the address.
+		require.Eventually(t, func() bool {
+			rs, err := netlink.RouteGet(net.ParseIP(host6))
+			return err == nil && len(rs) > 0 && rs[0].Type == unix.RTN_LOCAL
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	hostAllowed := &Network{allowedPrefixes: hostPrefixes}
+	hostAllowed.SetExternalNetworking(true)
+	for _, tc := range cases {
+		addr := tcpip.AddrFromSlice(netip.MustParseAddr(tc.addr).AsSlice())
+		assert.Equal(t, tc.allowed, n.isAllowed(addr), "host-local %s", tc.addr)
+		assert.Equal(t, tc.allowedByFlag, hostAllowed.isAllowed(addr), "allowed prefix %s", tc.addr)
 	}
 }
 

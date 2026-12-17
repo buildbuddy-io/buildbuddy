@@ -588,14 +588,17 @@ type CommandContainer interface {
 	// failed, then Remove should remove any created resources if applicable.
 	Remove(ctx context.Context) error
 
-	// Stats returns the current resource usage of this container.
+	// UnreclaimableHostMemoryBytes returns the container's current
+	// unreclaimable host memory usage in bytes (excluding host-reclaimable
+	// clean file page cache, while including guest page cache for VMs, which
+	// is anonymous memory on the host).
 	//
-	// A `nil` value may be returned if the resource usage is unknown.
+	// A `nil` value may be returned if memory usage is unknown.
 	//
-	// Live stats are used by the OOM killer to decide which tasks to kill when
-	// the executor is running low on memory. Paused stats are used for pooled
-	// runner accounting.
-	Stats(ctx context.Context) (*repb.UsageStats, error)
+	// This is used by the OOM killer to select victims when the executor is
+	// running low on memory, and by the runner pool for paused runner memory
+	// accounting.
+	UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error)
 }
 
 // StatsRecorder is an optional interface implemented by a [CommandContainer]
@@ -1029,7 +1032,7 @@ func (t *TracedCommandContainer) RecordStats(ctx context.Context) func() (*repb.
 	}
 }
 
-func (t *TracedCommandContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
+func (t *TracedCommandContainer) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
 	ctx, span := tracing.StartSpan(ctx, trace.WithAttributes(t.implAttr))
 	defer span.End()
 
@@ -1039,7 +1042,7 @@ func (t *TracedCommandContainer) Stats(ctx context.Context) (*repb.UsageStats, e
 		return nil, ErrRemoved
 	}
 
-	return t.Delegate.Stats(ctx)
+	return t.Delegate.UnreclaimableHostMemoryBytes(ctx)
 }
 
 func (t *TracedCommandContainer) PostCompletionStats() *espb.PostCompletionStats {

@@ -17,6 +17,8 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/cli/parser"
 	"github.com/buildbuddy-io/buildbuddy/cli/parser/test_data"
 	"github.com/buildbuddy-io/buildbuddy/cli/storage"
+	"github.com/buildbuddy-io/buildbuddy/cli/workspace"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgit"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testshell"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lockingbuffer"
@@ -605,6 +607,55 @@ func TestPrintLogs_ReturnsStreamError(t *testing.T) {
 	require.Equal(t, "Analyzing: 1\n", out)
 }
 
+func TestPrintLogs_ReconnectsAfterRetryableStreamError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{
+			// grpc-go's error when a proxy or load balancer resets the
+			// HTTP/2 stream with INTERNAL_ERROR.
+			name: "RST_STREAM INTERNAL_ERROR",
+			err:  status.InternalError("stream terminated by RST_STREAM with error code: INTERNAL_ERROR"),
+		},
+		{
+			name: "RST_STREAM CANCEL",
+			err:  status.CanceledError("stream terminated by RST_STREAM with error code: CANCEL"),
+		},
+		{
+			name: "no trailers",
+			err:  status.InternalError("server closed the stream without sending trailers"),
+		},
+		{
+			name: "unavailable",
+			err:  status.UnavailableError("connection reset by peer"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &scriptedBuildBuddyClient{
+				script: []scriptedRecv{
+					{rsp: &elpb.GetEventLogChunkResponse{
+						Buffer:      []byte("Analyzing: 1\n"),
+						NextChunkId: "0001",
+					}},
+					{err: tc.err},
+					{rsp: &elpb.GetEventLogChunkResponse{
+						Buffer: []byte("Done.\n"),
+					}},
+				},
+			}
+
+			out, err := runPrintLogsWithCapturedStdout(t, client)
+
+			require.NoError(t, err)
+			require.Equal(t, "Analyzing: 1\nDone.\n", out)
+			// The reconnect should resume from the chunk after the last one
+			// received.
+			require.Equal(t, []string{"", "0001"}, client.requestedChunkIDs)
+		})
+	}
+}
+
 func TestGitConfig_BranchAndSha(t *testing.T) {
 	// Setup the "remote" repo
 	remoteRepoPath, originalMasterHeadCommit := testgit.MakeTempRepo(t, map[string]string{"hello.txt": "exit 0"})
@@ -918,7 +969,7 @@ func resetRepoRootPathForTest(t *testing.T) {
 func TestParseArgs(t *testing.T) {
 	t.Setenv("BUILDBUDDY_API_KEY", "test-api-key")
 
-	bazelArgs, execArgs, err := parseArgs([]string{
+	bazelArgs, execArgs, _, err := parseArgs([]string{
 		"--output_base", "/tmp/output_base",
 		"test",
 		"-c", "opt",
@@ -957,7 +1008,7 @@ func TestParseArgs_RunAddsRemoteArgsBeforeExecutableArgs(t *testing.T) {
 	*runRemotely = false
 	t.Cleanup(func() { *runRemotely = originalRunRemotely })
 
-	bazelArgs, execArgs, err := parseArgs([]string{
+	bazelArgs, execArgs, _, err := parseArgs([]string{
 		"run",
 		"--noremote_upload_local_results",
 		"--remote_build_event_upload=minimal",
@@ -998,6 +1049,77 @@ func TestParseArgs_RunAddsRemoteArgsBeforeExecutableArgs(t *testing.T) {
 		quoteRemoteBazelArgs(bazelArgs),
 		`--script_path="$BUILDBUDDY_CI_RUNNER_ROOT_DIR"/bazel-run-scripts/run.sh`,
 	)
+}
+
+func TestParseArgs_CursesDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bazelrc string
+		args    []string
+		want    bool
+	}{
+		{
+			name: "unset",
+			args: []string{"test", "//foo"},
+			want: false,
+		},
+		{
+			name: "command line",
+			args: []string{"test", "--curses=no", "//foo"},
+			want: true,
+		},
+		{
+			name:    "bazelrc",
+			bazelrc: "common --curses=no",
+			args:    []string{"test", "//foo"},
+			want:    true,
+		},
+		{
+			name:    "bazelrc config",
+			bazelrc: "build:ci --curses=no",
+			args:    []string{"test", "--config=ci", "//foo"},
+			want:    true,
+		},
+		{
+			name: "auto",
+			args: []string{"test", "--curses=auto", "//foo"},
+			want: false,
+		},
+		{
+			name:    "command line overrides bazelrc",
+			bazelrc: "common --curses=no",
+			args:    []string{"test", "--curses=yes", "//foo"},
+			want:    false,
+		},
+		{
+			// Configs that are only defined on the remote runner can't be
+			// expanded locally, so --curses is treated as not set.
+			name: "config only defined on the runner",
+			args: []string{"test", "--config=buildbuddy_remote_cache", "--curses=no", "//foo"},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", testfs.MakeTempDir(t))
+			ws := testfs.MakeTempDir(t)
+			testfs.WriteAllFileContents(t, ws, map[string]string{
+				"MODULE.bazel": "",
+				".bazelrc":     tc.bazelrc,
+			})
+			workspace.SetForTest(t, ws)
+
+			// Go through parseArgs, which canonicalizes the args first. Skip
+			// the system rc file, which could set --curses on the test machine.
+			bazelArgs, _, opts, err := parseArgs(append([]string{"--nosystem_rc"}, tc.args...))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, opts.CursesDisabled)
+			// The runner doesn't have local rc files, so --curses=no must be
+			// forwarded explicitly for the remote command to use it.
+			if tc.want {
+				require.Contains(t, bazelArgs, "--curses=no")
+			}
+		})
+	}
 }
 
 func TestEnvForLocalRun(t *testing.T) {

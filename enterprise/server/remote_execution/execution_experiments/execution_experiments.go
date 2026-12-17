@@ -61,6 +61,7 @@ var (
 	// See lazyInputsEnabledForAction in the runner package for the tasks that
 	// this applies to.
 	FirecrackerVEXT4LazyInputsEnabled = register(expflag.Bool("executor.firecracker_vext4_lazy_inputs_enabled", false, "If true, create Firecracker workspace disks as virtual ext4 (VEXT4) images of the action's input tree, and fetch each input file when the guest first reads it, instead of downloading every input before the action starts.", flag.Internal))
+	DefaultInputPrefetchBlocking      = register(expflag.Bool("executor.default_input_prefetch_blocking", true, "Whether execution should wait until input prefetch has completed (for filesystems that support lazy inputs).", flag.Internal))
 )
 
 type protoGetter interface {

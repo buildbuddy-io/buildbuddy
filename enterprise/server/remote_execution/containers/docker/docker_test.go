@@ -142,10 +142,11 @@ func TestDockerLifecycleControl(t *testing.T) {
 
 	require.NoError(t, err)
 
-	stats, err := c.Stats(ctx)
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
 
 	require.NoError(t, err)
-	assert.Greater(t, stats.MemoryBytes, int64(0))
+	require.NotNil(t, mem)
+	assert.Greater(t, *mem, int64(0))
 
 	// Try executing the same command again after unpausing.
 	res = c.Exec(ctx, cmd, &interfaces.Stdio{})

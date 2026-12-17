@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -575,6 +576,7 @@ type ociContainer struct {
 	lockedImage    *LockedImage
 
 	cid                    string
+	liveCgroupPath         atomic.Pointer[string]
 	workDir                string
 	mergedMounts           []string
 	overlayfsMounted       bool
@@ -991,6 +993,7 @@ func (c *ociContainer) Remove(ctx context.Context) error {
 	}
 
 	// Remove the cgroup in case the delete command didn't work as expected.
+	c.liveCgroupPath.Store(nil)
 	if err := os.Remove(c.cgroupPath()); err != nil && firstErr == nil && !os.IsNotExist(err) {
 		firstErr = status.UnavailableErrorf("remove container cgroup: %s", err)
 	}
@@ -1051,8 +1054,23 @@ func (c *ociContainer) cleanupNetwork(ctx context.Context, recycle bool) error {
 	return n.Cleanup(ctx)
 }
 
-func (c *ociContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
-	return c.stats.BasicTaskStats(), nil
+func (c *ociContainer) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
+	dir := c.liveCgroupPath.Load()
+	if dir == nil {
+		return new(int64(0)), nil
+	}
+	memBytes, err := cgroup.ComputeUnreclaimableMemoryBytes(*dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, statErr := os.Stat(*dir); os.IsNotExist(statErr) {
+				return new(int64(0)), nil
+			}
+			// The cgroup exists but the memory controller is unavailable.
+			return nil, nil
+		}
+		return nil, err
+	}
+	return new(memBytes), nil
 }
 
 // Instruments an OCI runtime call with monitor() to ensure that resource usage
@@ -1209,6 +1227,7 @@ func (c *ociContainer) setupCgroup(ctx context.Context) error {
 	if err := cgroup.Setup(ctx, path, c.cgroupSettings, c.blockDevice); err != nil {
 		return fmt.Errorf("configure cgroup: %w", err)
 	}
+	c.liveCgroupPath.Store(new(path))
 	return nil
 }
 

@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1172,6 +1173,7 @@ type FirecrackerContainer struct {
 	// latestGuestStats is the latest UsageStats sample streamed from vmexec.
 	latestGuestStatsMu sync.Mutex
 	latestGuestStats   *repb.UsageStats
+	liveCgroupPath     atomic.Pointer[string]
 
 	useOCIFetcher bool
 
@@ -3490,6 +3492,7 @@ func (c *FirecrackerContainer) adoptPooledVM(ctx context.Context) (bool, error) 
 			log.CtxWarningf(ctx, "Failed to set up cgroup for pooled VM: %s", err)
 			return false, c.resetFailedRestore(ctx)
 		}
+		c.liveCgroupPath.Store(new(c.cgroupPath()))
 	}
 	c.createFromSnapshot = true
 	adopted = true
@@ -4544,6 +4547,7 @@ func (c *FirecrackerContainer) unmountAllVBDs(ctx context.Context, fromRemove bo
 
 func (c *FirecrackerContainer) stopMachine(ctx context.Context) error {
 	if c.machine == nil {
+		c.liveCgroupPath.Store(nil)
 		return nil
 	}
 	ctx, span := tracing.StartSpan(ctx)
@@ -4562,6 +4566,7 @@ func (c *FirecrackerContainer) stopMachine(ctx context.Context) error {
 	// Once the VM exits, delete the cgroup.
 	// Jailer docs say that this cleanup must be handled by us:
 	// https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md#observations
+	c.liveCgroupPath.Store(nil)
 	if err := os.Remove(c.cgroupPath()); err != nil && !os.IsNotExist(err) {
 		log.CtxWarningf(ctx, "Failed to remove jailer cgroup: %s", err)
 	}
@@ -5083,6 +5088,7 @@ func (c *FirecrackerContainer) setupCgroup(ctx context.Context) error {
 	if err := cgroup.Setup(ctx, c.cgroupPath(), c.cgroupSettings, c.blockDevice); err != nil {
 		return status.UnavailableErrorf("setup cgroup: %s", err)
 	}
+	c.liveCgroupPath.Store(new(c.cgroupPath()))
 	return nil
 }
 
@@ -5153,10 +5159,39 @@ func (c *FirecrackerContainer) Wait(ctx context.Context) error {
 	return c.machine.Wait(ctx)
 }
 
-func (c *FirecrackerContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
-	// TODO: figure out a clean way of separating the host cgroup stats from the
-	// VM guest stats, which may report different information.
-	return c.getLatestGuestStats(), nil
+// UnreclaimableHostMemoryBytes returns the VM's current unreclaimable host
+// cgroup memory in bytes, including guest page cache (which is anonymous
+// memory on the host). Returns 0 when no VM cgroup is active, or falls back
+// to the latest guest stats when host cgroup memory accounting is unavailable.
+func (c *FirecrackerContainer) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
+	if *debugDisableCgroup {
+		return c.guestFallbackMemoryBytes(), nil
+	}
+	dir := c.liveCgroupPath.Load()
+	if dir == nil {
+		return new(int64(0)), nil
+	}
+	memBytes, err := cgroup.ComputeUnreclaimableMemoryBytes(*dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, statErr := os.Stat(*dir); os.IsNotExist(statErr) {
+				return new(int64(0)), nil
+			}
+			// The cgroup exists but the memory controller is unavailable; fall
+			// back to the latest guest stats so OOM victim selection still has
+			// an estimate.
+			return c.guestFallbackMemoryBytes(), nil
+		}
+		return nil, err
+	}
+	return new(memBytes), nil
+}
+
+func (c *FirecrackerContainer) guestFallbackMemoryBytes() *int64 {
+	if memBytes := c.getLatestGuestStats().GetMemoryBytes(); memBytes > 0 {
+		return new(memBytes)
+	}
+	return nil
 }
 
 // parseFatalInitError looks for a fatal error logged by the init binary, and

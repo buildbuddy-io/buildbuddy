@@ -2,6 +2,8 @@ syntax = "proto3";
 
 import "proto/capability.proto";
 import "proto/context.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
 
 package oidc;
 
@@ -107,4 +109,38 @@ message DeleteTrustRuleRequest {
 
 message DeleteTrustRuleResponse {
   context.ResponseContext response_context = 1;
+}
+
+message ExchangeTokenRequest {
+  context.RequestContext request_context = 1;
+
+  // An OIDC token from an external issuer. It must match a trust rule to be
+  // exchanged.
+  string oidc_token = 2;
+
+  // The group to get a credential for. The token must match one of the
+  // group's trust rules.
+  string group_id = 3;
+
+  // The requested capabilities. Each must be granted by at least one matching trust
+  // rule. In other words, matching rules are additive and the granted capabilities are
+  // a union of all capabilities granted by the rules.
+  repeated capability.Capability capabilities = 4;
+
+  // Optional. How long the returned credential should be valid for.
+  // Defaults to 1 hour.
+  google.protobuf.Duration ttl = 5;
+}
+
+message ExchangeTokenResponse {
+  context.ResponseContext response_context = 1;
+
+  // A short-lived BuildBuddy credential.
+  string credential = 2;
+
+  // When the credential expires.
+  google.protobuf.Timestamp expiration_timestamp = 3;
+
+  // The capabilities that were granted.
+  repeated capability.Capability capabilities = 4;
 }

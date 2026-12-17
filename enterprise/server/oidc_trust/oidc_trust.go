@@ -5,10 +5,15 @@
 package oidc_trust
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/url"
 	"slices"
+	"strings"
+	"time"
 
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oidcissuers"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
@@ -17,9 +22,13 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/capabilities"
 	"github.com/buildbuddy-io/buildbuddy/server/util/db"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
+	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/buildbuddy-io/buildbuddy/third_party/singleflight"
+	"github.com/go-jose/go-jose/v4"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
 )
 
@@ -29,24 +38,55 @@ const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
 
 var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables OIDC trust, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
 
+const (
+	// How long each app instance caches a group's trust rules for token
+	// exchanges. If a group updates their trust rules, the cached rules are removed
+	// from the instance that handled the request, but cached rules on other instances
+	// can be used until this TTL expires.
+	ruleCacheTTL = 5 * time.Minute
+
+	// The max number of groups whose trust rules are cached by each app instance.
+	maxCachedRuleGroups = 10_000
+)
+
 type Service struct {
 	env     environment.Env
-	issuers *IssuerCache
+	issuers *oidcissuers.Cache
+
+	// rules caches each group's trust rules, keyed by group ID. Cached rules
+	// are shared, so callers must not modify them.
+	rules     lru.LRU[[]*opb.TrustRule]
+	ruleLoads singleflight.Group[string, []*opb.TrustRule]
 }
 
-func New(env environment.Env, issuers *IssuerCache) *Service {
-	return &Service{env: env, issuers: issuers}
+func New(env environment.Env, issuers *oidcissuers.Cache) (*Service, error) {
+	rules, err := lru.New(&lru.Config[[]*opb.TrustRule]{
+		Name:       "oidc_trust_rules",
+		MaxSize:    maxCachedRuleGroups,
+		SizeFn:     func([]*opb.TrustRule) int64 { return 1 },
+		TTL:        ruleCacheTTL,
+		Clock:      env.GetClock(),
+		ThreadSafe: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Service{env: env, issuers: issuers, rules: rules}, nil
 }
 
 func Register(env *real_environment.RealEnv) error {
 	if !*enabled {
 		return nil
 	}
-	issuers, err := NewIssuerCache(env.GetClock())
+	issuers, err := oidcissuers.New(env.GetClock(), oidcissuers.Options{Name: "oidc_trust"})
 	if err != nil {
 		return err
 	}
-	env.SetOIDCTrustService(New(env, issuers))
+	s, err := New(env, issuers)
+	if err != nil {
+		return err
+	}
+	env.SetOIDCTrustService(s)
 	return nil
 }
 
@@ -155,6 +195,7 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 	if err := s.env.GetDBHandle().NewQuery(ctx, "oidc_trust_rules_create").Create(row); err != nil {
 		return nil, err
 	}
+	s.invalidateRules(row.GroupID)
 	created, err := toProto(row)
 	if err != nil {
 		return nil, err
@@ -162,23 +203,126 @@ func (s *Service) CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleR
 	return &opb.CreateTrustRuleResponse{TrustRule: created}, nil
 }
 
-// validateTrustRule checks that a rule is safe to store.
+// validateTrustRule checks that a rule is safe to store, and normalizes its
+// fields in place.
 func (s *Service) validateTrustRule(ctx context.Context, rule *opb.TrustRule) error {
 	if rule == nil {
 		return status.InvalidArgumentError("trust_rule is required")
 	}
-	// TODO: Validate the rule before it is stored:
-	// - Normalize issuer_url and require HTTPS.
-	// - Require at least one condition, each with a non-empty claim, a known
-	//   operator, and at least one value.
+	issuerURL, err := normalizeIssuerURL(rule.GetIssuerUrl())
+	if err != nil {
+		return err
+	}
+	rule.IssuerUrl = issuerURL
+	jwksURL, err := normalizeJWKSURL(rule.GetJwksUrl())
+	if err != nil {
+		return err
+	}
+	rule.JwksUrl = jwksURL
+	if err := validateConditions(rule.GetConditions()); err != nil {
+		return err
+	}
+	if err := validateCapabilities(rule.GetCapabilities()); err != nil {
+		return err
+	}
+	// TODO: Validate the rest of the rule before it is stored:
 	// - Apply issuer-specific safeguards. For example, for shared issuers like
 	//   GitHub Actions, require an IN condition on repository_owner_id or
 	//   repository_id, and check the format of ref values.
-	// - Reject unknown values for capabilities. Otherwise passing -1 or 255 would grant
-	//   all capabilities.
 
 	// Contacting the issuer is the slowest check, so it runs last.
 	return s.issuers.CheckIssuer(ctx, rule.GetIssuerUrl(), rule.GetJwksUrl())
+}
+
+// normalizeIssuerURL checks that an issuer URL has the form OIDC requires:
+// HTTPS, with a host, and no query, fragment or user info. Tokens are matched
+// on an exact comparison with their iss claim, so it only trims whitespace and
+// lowercases the scheme and host. Everything else, including any trailing
+// slash, is kept as given, since some issuers include one in iss.
+func normalizeIssuerURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", status.InvalidArgumentError("issuer_url is required")
+	}
+	u, err := parseHTTPSURL("issuer_url", raw)
+	if err != nil {
+		return "", err
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+		return "", status.InvalidArgumentErrorf("issuer_url %q must not include a query or a fragment", raw)
+	}
+	return u.String(), nil
+}
+
+// parseHTTPSURL parses a URL that BuildBuddy will fetch, checking that it uses
+// HTTPS, has a host, and has no user info, and lowercases its host. field
+// names the URL in errors.
+func parseHTTPSURL(field, raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, status.InvalidArgumentErrorf("invalid %s %q: %s", field, raw, err)
+	}
+	if u.Scheme != "https" {
+		return nil, status.InvalidArgumentErrorf("%s %q must use https", field, raw)
+	}
+	if u.Host == "" {
+		return nil, status.InvalidArgumentErrorf("%s %q must include a host", field, raw)
+	}
+	if u.User != nil {
+		return nil, status.InvalidArgumentErrorf("%s %q must not include user info", field, raw)
+	}
+	u.Host = strings.ToLower(u.Host)
+	return u, nil
+}
+
+// normalizeJWKSURL checks that a JWKS URL, if set, is an HTTPS URL with a host
+// and no user info, and trims whitespace and lowercases its host. Unlike an
+// issuer URL, it may have a query, since it is only fetched and never compared
+// to a token.
+func normalizeJWKSURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := parseHTTPSURL("jwks_url", raw)
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
+func validateConditions(conditions []*opb.Condition) error {
+	// Require at least one condition, so that a rule never accepts every token
+	// from its issuer.
+	if len(conditions) == 0 {
+		return status.InvalidArgumentError("at least one condition is required")
+	}
+	for i, c := range conditions {
+		if len(c.GetClaim()) == 0 || slices.Contains(c.GetClaim(), "") {
+			return status.InvalidArgumentErrorf("condition %d: claim must be a non-empty path with no empty keys", i)
+		}
+		switch c.GetOperator() {
+		case opb.ConditionOperator_IN, opb.ConditionOperator_NOT_IN, opb.ConditionOperator_MATCHES_ANY:
+		default:
+			return status.InvalidArgumentErrorf("condition %d: unknown operator %d", i, c.GetOperator())
+		}
+		if len(c.GetValues()) == 0 {
+			return status.InvalidArgumentErrorf("condition %d: at least one value is required", i)
+		}
+	}
+	return nil
+}
+
+// validateCapabilities rejects values that aren't known capabilities.
+// Capabilities are stored as a bitmask, so an unknown value like -1 or 255
+// would set the bits of every capability.
+func validateCapabilities(caps []cappb.Capability) error {
+	for _, c := range caps {
+		if _, ok := cappb.Capability_name[int32(c)]; !ok || c == cappb.Capability_UNKNOWN_CAPABILITY {
+			return status.InvalidArgumentErrorf("unknown capability %d", c)
+		}
+	}
+	return nil
 }
 
 // marshalConditions encodes conditions as a JSON list of oidc.Condition protos.
@@ -233,6 +377,7 @@ func (s *Service) UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleR
 	if res.Error != nil {
 		return nil, res.Error
 	}
+	s.invalidateRules(row.GroupID)
 	if res.RowsAffected == 0 {
 		return nil, status.NotFoundErrorf("trust rule %q not found", rule.GetTrustRuleId())
 	}
@@ -255,8 +400,140 @@ func (s *Service) DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleR
 	if res.Error != nil {
 		return nil, res.Error
 	}
+	s.invalidateRules(u.GetGroupID())
 	if res.RowsAffected == 0 {
 		return nil, status.NotFoundErrorf("trust rule %q not found", req.GetTrustRuleId())
 	}
 	return &opb.DeleteTrustRuleResponse{}, nil
+}
+
+// ExchangeToken exchanges an OIDC token from an external issuer for a
+// short-lived BuildBuddy credential. The caller has no BuildBuddy credential,
+// so the OIDC token is the only thing that authorizes the request.
+func (s *Service) ExchangeToken(ctx context.Context, req *opb.ExchangeTokenRequest) (*opb.ExchangeTokenResponse, error) {
+	if req.GetOidcToken() == "" {
+		return nil, status.InvalidArgumentError("oidc_token is required")
+	}
+	if req.GetGroupId() == "" {
+		return nil, status.InvalidArgumentError("group_id is required")
+	}
+	issuerURL, claims, err := parseToken(req.GetOidcToken())
+	if err != nil {
+		return nil, err
+	}
+	candidates, err := s.findMatchingRules(ctx, req.GetGroupId(), issuerURL, claims)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		// Don't say why, so callers can't probe a group's rules.
+		return nil, status.PermissionDeniedError("the token does not match any trust rule")
+	}
+
+	// TODO: Finish the exchange:
+	// - Verify the token with each candidate's keys (once per jwks_url), and
+	//   keep only the candidates whose keys verify it. Until then, nothing
+	//   here can be trusted.
+	// - Check that a verified rule grants every requested capability.
+	// - Choose the TTL: default it when unset, and cap it.
+	// - Mint a credential with the requested capabilities.
+	return nil, status.UnimplementedError("OIDC token exchange is not implemented")
+}
+
+// parseToken returns the issuer and claims from a token.
+// They should not be trusted until the token is verified.
+func parseToken(token string) (string, map[string]any, error) {
+	jws, err := jose.ParseSignedCompact(token, joseSigningAlgorithms)
+	if err != nil {
+		return "", nil, status.UnauthenticatedErrorf("invalid OIDC token: %s", err)
+	}
+	// Keep numbers as json.Number, so large numeric IDs aren't rounded.
+	d := json.NewDecoder(bytes.NewReader(jws.UnsafePayloadWithoutVerification()))
+	d.UseNumber()
+	var claims map[string]any
+	if err := d.Decode(&claims); err != nil {
+		return "", nil, status.UnauthenticatedErrorf("invalid OIDC token claims: %s", err)
+	}
+	issuer, ok := claims["iss"].(string)
+	if !ok || issuer == "" {
+		return "", nil, status.UnauthenticatedError("OIDC token has no issuer")
+	}
+	return issuer, claims, nil
+}
+
+// joseSigningAlgorithms are oidcissuers.SigningAlgorithms, in the type go-jose
+// takes.
+var joseSigningAlgorithms = func() []jose.SignatureAlgorithm {
+	algs := make([]jose.SignatureAlgorithm, 0, len(oidcissuers.SigningAlgorithms))
+	for _, alg := range oidcissuers.SigningAlgorithms {
+		algs = append(algs, jose.SignatureAlgorithm(alg))
+	}
+	return algs
+}()
+
+// findMatchingRules returns the group's trust rules for issuerURL.
+func (s *Service) findMatchingRules(ctx context.Context, groupID, issuerURL string, claims map[string]any) ([]*opb.TrustRule, error) {
+	rules, err := s.groupRules(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	var matches []*opb.TrustRule
+	for _, rule := range rules {
+		if rule.GetIssuerUrl() != issuerURL {
+			continue
+		}
+		// TODO: Only keep rules whose conditions the claims satisfy.
+		matches = append(matches, rule)
+	}
+	return matches, nil
+}
+
+// groupRules returns all of a group's trust rules. They are cached for
+// ruleCacheTTL, including when the group has none.
+func (s *Service) groupRules(ctx context.Context, groupID string) ([]*opb.TrustRule, error) {
+	if rules, ok := s.rules.Get(groupID); ok {
+		return rules, nil
+	}
+	rules, _, err := s.ruleLoads.Do(ctx, groupID, func(ctx context.Context) ([]*opb.TrustRule, error) {
+		rules, err := s.loadGroupRules(ctx, groupID)
+		if err != nil {
+			return nil, err
+		}
+		// If the rules change during the load, this can cache the old ones,
+		// which then expire with ruleCacheTTL like any other stale rules.
+		s.rules.Add(groupID, rules)
+		return rules, nil
+	})
+	return rules, err
+}
+
+func (s *Service) loadGroupRules(ctx context.Context, groupID string) ([]*opb.TrustRule, error) {
+	// Read from a replica, like API key lookups: the rules are cached anyway,
+	// so slightly stale rules are fine.
+	opts := db.Opts().WithStaleReads()
+	rq := s.env.GetDBHandle().NewQueryWithOpts(ctx, "oidc_trust_rules_list_for_exchange", opts).Raw(
+		`SELECT * FROM "OIDCTrustRules" WHERE group_id = ? ORDER BY trust_rule_id`, groupID)
+	rows, err := db.ScanAll(rq, &tables.OIDCTrustRule{})
+	if err != nil {
+		return nil, err
+	}
+	rules := make([]*opb.TrustRule, 0, len(rows))
+	for _, r := range rows {
+		rule, err := toProto(r)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
+}
+
+// invalidateRules removes a group's cached rules after they change, so this
+// app instance uses the new rules right away. Other app instances use the old
+// rules until their cache expires.
+//
+// TODO: Also invalidate the rules on other app instances, using the
+// best-effort env.GetServerNotificationService().
+func (s *Service) invalidateRules(groupID string) {
+	s.rules.Remove(groupID)
 }

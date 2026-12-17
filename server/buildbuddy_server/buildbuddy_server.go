@@ -3277,6 +3277,14 @@ func (s *BuildBuddyServer) DeleteOidcTrustRule(ctx context.Context, request *opb
 	return ots.DeleteTrustRule(ctx, request)
 }
 
+func (s *BuildBuddyServer) ExchangeOidcToken(ctx context.Context, request *opb.ExchangeTokenRequest) (*opb.ExchangeTokenResponse, error) {
+	ots := s.env.GetOIDCTrustService()
+	if ots == nil {
+		return nil, status.UnimplementedError("OIDC trust rules are not enabled")
+	}
+	return ots.ExchangeToken(ctx, request)
+}
+
 func (s *BuildBuddyServer) GetIPRulesConfig(ctx context.Context, request *irpb.GetRulesConfigRequest) (*irpb.GetRulesConfigResponse, error) {
 	irs := s.env.GetIPRulesService()
 	if irs == nil {

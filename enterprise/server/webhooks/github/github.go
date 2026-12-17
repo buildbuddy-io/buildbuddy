@@ -189,6 +189,11 @@ func ParseWebhookData(event any) (*interfaces.WebhookData, error) {
 		if event.GetReview().GetState() != "approved" {
 			return nil, nil
 		}
+		// The approval only vouches for the reviewed commit, so ignore it if
+		// the pull request has moved on.
+		if event.GetReview().GetCommitID() != event.GetPullRequest().GetHead().GetSHA() {
+			return nil, nil
+		}
 		wd, err := parsePullRequestOrReview(event)
 		if err != nil {
 			return nil, err

@@ -165,6 +165,25 @@ func pullRequestEvent(action string) *gh.PullRequestEvent {
 	}
 }
 
+func TestParseWebhookData_ApprovingReviewOfOutdatedCommit_Ignored(t *testing.T) {
+	pr := pullRequestEvent("opened").PullRequest
+	pr.Head.SHA = new("headafterreview")
+	event := &gh.PullRequestReviewEvent{
+		Action:      new("submitted"),
+		PullRequest: pr,
+		Review: &gh.PullRequestReview{
+			State:    new("approved"),
+			User:     &gh.User{Login: new("maintainer")},
+			CommitID: new("reviewedcommit"),
+		},
+	}
+
+	data, err := github.ParseWebhookData(event)
+
+	assert.NoError(t, err)
+	assert.Nil(t, data)
+}
+
 func TestParseWebhookData_ReadyForReview_IsPullRequestEventWithAction(t *testing.T) {
 	data, err := github.ParseWebhookData(pullRequestEvent("ready_for_review"))
 

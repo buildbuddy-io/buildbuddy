@@ -1,4 +1,4 @@
-package oidc_trust_test
+package oidc_trust
 
 import (
 	"context"
@@ -11,16 +11,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oidc_trust"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testauth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testenv"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oidcissuers"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/go-jose/go-jose/v4"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/go-cmp/cmp"
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -38,7 +41,7 @@ func TestCreateListUpdateDelete(t *testing.T) {
 
 	prRule := &opb.TrustRule{
 		Label:     "PR builds",
-		IssuerUrl: oidc_trust.GitHubActionsIssuer,
+		IssuerUrl: GitHubActionsIssuer,
 		JwksUrl:   "https://example.com/jwks.json",
 		Conditions: []*opb.Condition{
 			{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
@@ -90,16 +93,29 @@ func TestCreateListUpdateDelete(t *testing.T) {
 	require.Equal(t, "PR builds", rules[0].GetLabel())
 }
 
-func setup(t *testing.T) (*oidc_trust.Service, environment.Env) {
+func setup(t *testing.T) (*Service, environment.Env) {
 	env := enterprise_testenv.New(t)
+	env.SetClock(clockwork.NewFakeClock())
 	enterprise_testauth.Configure(t, env)
-	issuers, err := oidc_trust.NewIssuerCacheForTest(newFakeIssuerClient(t), env.GetClock())
+	return newService(t, env), env
+}
+
+// newService returns a service using env, as if on its own app instance: it
+// has its own caches.
+func newService(t *testing.T, env environment.Env) *Service {
+	issuers, err := oidcissuers.New(env.GetClock(), oidcissuers.Options{Name: "oidc_trust", HTTPClient: newFakeIssuerClient(t)})
 	require.NoError(t, err)
-	return oidc_trust.New(env, issuers), env
+	svc, err := New(env, issuers)
+	require.NoError(t, err)
+	return svc
 }
 
 // missingIssuerHost is a host that the fake issuer serves no documents for.
 const missingIssuerHost = "missing.example.com"
+
+// trailingSlashIssuerHost is a host whose issuer URL ends in a slash. Discovery
+// requests drop the slash, so the fake issuer can't tell from the request.
+const trailingSlashIssuerHost = "trailing-slash.example.com"
 
 // newFakeIssuerClient returns an HTTP client that sends every request to a
 // local server, which acts as an OIDC issuer at any URL: it serves a discovery
@@ -115,8 +131,12 @@ func newFakeIssuerClient(t *testing.T) *http.Client {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if prefix, ok := strings.CutSuffix(r.URL.Path, "/.well-known/openid-configuration"); ok {
+			issuer := "https://" + r.Host + prefix
+			if r.Host == trailingSlashIssuerHost {
+				issuer += "/"
+			}
 			json.NewEncoder(w).Encode(map[string]string{
-				"issuer":   "https://" + r.Host + prefix,
+				"issuer":   issuer,
 				"jwks_uri": "https://" + r.Host + "/jwks",
 			})
 			return
@@ -165,7 +185,7 @@ func authenticate(t *testing.T, env environment.Env, userID string) context.Cont
 	return ctx
 }
 
-func listRules(t *testing.T, ctx context.Context, svc *oidc_trust.Service) []*opb.TrustRule {
+func listRules(t *testing.T, ctx context.Context, svc *Service) []*opb.TrustRule {
 	rsp, err := svc.ListTrustRules(ctx, &opb.ListTrustRulesRequest{})
 	require.NoError(t, err)
 	return rsp.GetTrustRules()
@@ -174,7 +194,7 @@ func listRules(t *testing.T, ctx context.Context, svc *oidc_trust.Service) []*op
 func mainBranchRule() *opb.TrustRule {
 	return &opb.TrustRule{
 		Label:     "Main branch CI",
-		IssuerUrl: oidc_trust.GitHubActionsIssuer,
+		IssuerUrl: GitHubActionsIssuer,
 		Conditions: []*opb.Condition{
 			{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
 			{Claim: []string{"ref"}, Operator: opb.ConditionOperator_IN, Values: []string{"refs/heads/main"}},
@@ -273,12 +293,12 @@ func TestValidation_IssuerServesKeys(t *testing.T) {
 		// InvalidArgument, and failed requests are Unavailable.
 		wantCode codes.Code
 	}{
-		{name: "keys found through discovery", issuerURL: oidc_trust.GitHubActionsIssuer, wantCode: codes.OK},
-		{name: "keys at jwks_url", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/jwks", wantCode: codes.OK},
+		{name: "keys found through discovery", issuerURL: GitHubActionsIssuer, wantCode: codes.OK},
+		{name: "keys at jwks_url", issuerURL: GitHubActionsIssuer, jwksURL: "https://keys.example.com/jwks", wantCode: codes.OK},
 		{name: "issuer has no discovery document", issuerURL: "https://" + missingIssuerHost, wantCode: codes.Unavailable},
-		{name: "jwks_url not found", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://" + missingIssuerHost + "/jwks", wantCode: codes.Unavailable},
-		{name: "jwks_url serves no keys", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/no-keys", wantCode: codes.InvalidArgument},
-		{name: "jwks_url serves invalid JSON", issuerURL: oidc_trust.GitHubActionsIssuer, jwksURL: "https://keys.example.com/not-json", wantCode: codes.InvalidArgument},
+		{name: "jwks_url not found", issuerURL: GitHubActionsIssuer, jwksURL: "https://" + missingIssuerHost + "/jwks", wantCode: codes.Unavailable},
+		{name: "jwks_url serves no keys", issuerURL: GitHubActionsIssuer, jwksURL: "https://keys.example.com/no-keys", wantCode: codes.InvalidArgument},
+		{name: "jwks_url serves invalid JSON", issuerURL: GitHubActionsIssuer, jwksURL: "https://keys.example.com/not-json", wantCode: codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := mainBranchRule()
@@ -307,4 +327,310 @@ func TestValidation_IssuerServesKeys(t *testing.T) {
 			require.Empty(t, cmp.Diff(created.GetTrustRule(), rules[0], protocmp.Transform()))
 		})
 	}
+}
+
+func TestValidation_IssuerURL(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name      string
+		issuerURL string
+		// want is the stored issuer URL, or empty if the URL is invalid.
+		want string
+	}{
+		{name: "unchanged", issuerURL: GitHubActionsIssuer, want: GitHubActionsIssuer},
+		{name: "trims whitespace", issuerURL: " https://issuer.example.com\n", want: "https://issuer.example.com"},
+		{name: "lowercases scheme and host", issuerURL: "HTTPS://Issuer.Example.COM/Tenant", want: "https://issuer.example.com/Tenant"},
+		{name: "keeps trailing slash", issuerURL: "https://" + trailingSlashIssuerHost + "/", want: "https://" + trailingSlashIssuerHost + "/"},
+		{name: "keeps path and port", issuerURL: "https://issuer.example.com:8443/a/b", want: "https://issuer.example.com:8443/a/b"},
+		{name: "empty", issuerURL: "  "},
+		{name: "http", issuerURL: "http://issuer.example.com"},
+		{name: "no scheme", issuerURL: "issuer.example.com"},
+		{name: "no host", issuerURL: "https:///path"},
+		{name: "query", issuerURL: "https://issuer.example.com?tenant=1"},
+		{name: "empty query", issuerURL: "https://issuer.example.com?"},
+		{name: "fragment", issuerURL: "https://issuer.example.com#frag"},
+		{name: "empty fragment", issuerURL: "https://issuer.example.com#"},
+		{name: "user info", issuerURL: "https://user:pass@issuer.example.com"},
+		{name: "unparseable", issuerURL: "https://issuer.example.com/%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.IssuerUrl = tc.issuerURL
+			rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if tc.want == "" {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, rsp.GetTrustRule().GetIssuerUrl())
+
+			// Updates are normalized the same way. Create normalized rule in
+			// place, so send a fresh one.
+			rule = mainBranchRule()
+			rule.IssuerUrl = tc.issuerURL
+			rule.TrustRuleId = rsp.GetTrustRule().GetTrustRuleId()
+			updateRsp, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, updateRsp.GetTrustRule().GetIssuerUrl())
+		})
+	}
+}
+
+func TestValidation_JWKSURL(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name    string
+		jwksURL string
+		valid   bool
+		// want is the stored JWKS URL, if the URL is valid.
+		want string
+	}{
+		{name: "unset", jwksURL: "", valid: true, want: ""},
+		{name: "whitespace only", jwksURL: "  ", valid: true, want: ""},
+		{name: "unchanged", jwksURL: "https://keys.example.com/jwks", valid: true, want: "https://keys.example.com/jwks"},
+		{name: "trims whitespace", jwksURL: " https://keys.example.com/jwks\n", valid: true, want: "https://keys.example.com/jwks"},
+		{name: "lowercases scheme and host", jwksURL: "HTTPS://Keys.Example.COM/JWKS", valid: true, want: "https://keys.example.com/JWKS"},
+		{name: "keeps query", jwksURL: "https://keys.example.com/jwks?tenant=1", valid: true, want: "https://keys.example.com/jwks?tenant=1"},
+		{name: "http", jwksURL: "http://keys.example.com/jwks"},
+		{name: "no host", jwksURL: "https:///jwks"},
+		{name: "user info", jwksURL: "https://user:pass@keys.example.com/jwks"},
+		{name: "unparseable", jwksURL: "https://keys.example.com/%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.JwksUrl = tc.jwksURL
+			rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if !tc.valid {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, rsp.GetTrustRule().GetJwksUrl())
+
+			// Updates are normalized the same way. Create normalized rule in
+			// place, so send a fresh one.
+			rule = mainBranchRule()
+			rule.JwksUrl = tc.jwksURL
+			rule.TrustRuleId = rsp.GetTrustRule().GetTrustRuleId()
+			updateRsp, err := svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, updateRsp.GetTrustRule().GetJwksUrl())
+		})
+	}
+}
+
+func TestValidation_Conditions(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name       string
+		conditions []*opb.Condition
+		valid      bool
+	}{
+		{
+			name: "nested claim",
+			conditions: []*opb.Condition{
+				{Claim: []string{"kubernetes.io", "namespace"}, Operator: opb.ConditionOperator_IN, Values: []string{"ci"}},
+			},
+			valid: true,
+		},
+		{
+			name: "every operator",
+			conditions: []*opb.Condition{
+				{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
+				{Claim: []string{"ref"}, Operator: opb.ConditionOperator_NOT_IN, Values: []string{"refs/heads/main", "refs/heads/dev"}},
+				{Claim: []string{"workflow_ref"}, Operator: opb.ConditionOperator_MATCHES_ANY, Values: []string{"org/repo/*"}},
+			},
+			valid: true,
+		},
+		{name: "no conditions"},
+		{
+			name:       "no claim",
+			conditions: []*opb.Condition{{Operator: opb.ConditionOperator_IN, Values: []string{"12345"}}},
+		},
+		{
+			name:       "empty claim key",
+			conditions: []*opb.Condition{{Claim: []string{"kubernetes.io", ""}, Operator: opb.ConditionOperator_IN, Values: []string{"ci"}}},
+		},
+		{
+			name:       "unset operator",
+			conditions: []*opb.Condition{{Claim: []string{"sub"}, Values: []string{"12345"}}},
+		},
+		{
+			name:       "unrecognized operator",
+			conditions: []*opb.Condition{{Claim: []string{"sub"}, Operator: opb.ConditionOperator(99), Values: []string{"12345"}}},
+		},
+		{
+			name:       "no values",
+			conditions: []*opb.Condition{{Claim: []string{"sub"}, Operator: opb.ConditionOperator_IN}},
+		},
+		{
+			name: "one bad condition among good ones",
+			conditions: []*opb.Condition{
+				{Claim: []string{"repository_owner_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"12345"}},
+				{Claim: []string{"ref"}, Operator: opb.ConditionOperator_NOT_IN},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.Conditions = tc.conditions
+			_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidation_Capabilities(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+
+	for _, tc := range []struct {
+		name  string
+		caps  []cappb.Capability
+		valid bool
+	}{
+		{name: "no capabilities", valid: true},
+		{name: "known capabilities", caps: []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability_CAS_WRITE}, valid: true},
+		{name: "unknown capability", caps: []cappb.Capability{cappb.Capability_UNKNOWN_CAPABILITY}},
+		{name: "all bits set", caps: []cappb.Capability{cappb.Capability(-1)}},
+		{name: "several bits set", caps: []cappb.Capability{cappb.Capability(255)}},
+		{name: "unassigned bit", caps: []cappb.Capability{cappb.Capability(1 << 20)}},
+		{name: "one bad capability among good ones", caps: []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability(-1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.Capabilities = tc.caps
+			_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+			}
+		})
+	}
+}
+
+const testAudience = "https://app.buildbuddy.io"
+
+// validTokenClaims returns the claims of a token from GitHub Actions that
+// verifyToken accepts.
+func validTokenClaims() jwt.MapClaims {
+	now := time.Now()
+	return jwt.MapClaims{
+		"iss":           GitHubActionsIssuer,
+		"aud":           testAudience,
+		"sub":           "repo:octo-org/octo-repo:ref:refs/heads/main",
+		"repository_id": "74",
+		// Larger than float64 can hold exactly.
+		"large_id": uint64(12345678901234567890),
+		"iat":      now.Unix(),
+		"nbf":      now.Unix(),
+		"exp":      now.Add(5 * time.Minute).Unix(),
+	}
+}
+
+func signToken(t *testing.T, method jwt.SigningMethod, key any, claims jwt.MapClaims) string {
+	token, err := jwt.NewWithClaims(method, claims).SignedString(key)
+	require.NoError(t, err)
+	return token
+}
+
+func TestParseToken(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	issuer, claims, err := parseToken(signToken(t, jwt.SigningMethodES256, key, validTokenClaims()))
+	require.NoError(t, err)
+	require.Equal(t, GitHubActionsIssuer, issuer)
+	require.Equal(t, "repo:octo-org/octo-repo:ref:refs/heads/main", claims["sub"])
+	require.Equal(t, "74", claims["repository_id"])
+	require.Equal(t, json.Number("12345678901234567890"), claims["large_id"])
+
+	noIssuer := validTokenClaims()
+	delete(noIssuer, "iss")
+	_, _, err = parseToken(signToken(t, jwt.SigningMethodES256, key, noIssuer))
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+
+	nonStringIssuer := validTokenClaims()
+	nonStringIssuer["iss"] = 123
+	_, _, err = parseToken(signToken(t, jwt.SigningMethodES256, key, nonStringIssuer))
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+
+	// Symmetric algorithms aren't accepted.
+	_, _, err = parseToken(signToken(t, jwt.SigningMethodHS256, []byte("secret"), validTokenClaims()))
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+
+	_, _, err = parseToken("not a token")
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+}
+
+func TestFindMatchingRules_CachesRules(t *testing.T) {
+	svc, env := setup(t)
+	clock := env.GetClock().(*clockwork.FakeClock)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	// other is another app instance, so its writes don't reach svc's cache.
+	other := newService(t, env)
+
+	// A group without rules is cached too.
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	rsp, err := other.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	id := rsp.GetTrustRule().GetTrustRuleId()
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	clock.Advance(ruleCacheTTL)
+	require.Equal(t, []string{id}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, "https://other-issuer.example.com"))
+
+	_, err = other.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: id})
+	require.NoError(t, err)
+	require.Equal(t, []string{id}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	clock.Advance(ruleCacheTTL)
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+}
+
+// matchingRuleIDs returns the IDs of the group's rules that match a token
+// from issuerURL.
+func matchingRuleIDs(t *testing.T, svc *Service, groupID, issuerURL string) []string {
+	rules, err := svc.findMatchingRules(context.Background(), groupID, issuerURL, nil /*=claims*/)
+	require.NoError(t, err)
+	var ids []string
+	for _, r := range rules {
+		ids = append(ids, r.GetTrustRuleId())
+	}
+	return ids
+}
+
+func TestFindMatchingRules_WritesInvalidateCache(t *testing.T) {
+	svc, env := setup(t)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	rsp, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	rule := rsp.GetTrustRule()
+	require.Equal(t, []string{rule.GetTrustRuleId()}, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
+
+	rule.Label = "Renamed"
+	_, err = svc.UpdateTrustRule(ctx, &opb.UpdateTrustRuleRequest{TrustRule: rule})
+	require.NoError(t, err)
+	rules, err := svc.findMatchingRules(ctx, groupID, GitHubActionsIssuer, nil /*=claims*/)
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	require.Equal(t, "Renamed", rules[0].GetLabel())
+
+	_, err = svc.DeleteTrustRule(ctx, &opb.DeleteTrustRuleRequest{TrustRuleId: rule.GetTrustRuleId()})
+	require.NoError(t, err)
+	require.Empty(t, matchingRuleIDs(t, svc, groupID, GitHubActionsIssuer))
 }

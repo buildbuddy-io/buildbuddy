@@ -374,9 +374,13 @@ type killableTask struct {
 }
 
 func (k *killableTask) State(ctx context.Context) (*oomkiller.TaskState, error) {
-	stats, err := k.r.Container.Stats(ctx)
+	memBytes, err := k.r.Container.UnreclaimableHostMemoryBytes(ctx)
 	if err != nil {
 		return nil, err
+	}
+	var memoryBytes int64
+	if memBytes != nil {
+		memoryBytes = *memBytes
 	}
 	return &oomkiller.TaskState{
 		EstimatedMemoryBytes:    k.r.schedulingMetadata.GetTaskSize().GetEstimatedMemoryBytes(),
@@ -385,7 +389,7 @@ func (k *killableTask) State(ctx context.Context) (*oomkiller.TaskState, error) 
 		ExecutionID:             k.r.task.GetExecutionId(),
 		RemoteExecutionPriority: k.r.schedulingMetadata.GetPriority(),
 		StartedAt:               k.startedAt,
-		UsageStats:              &repb.UsageStats{MemoryBytes: stats.GetMemoryBytes()},
+		UsageStats:              &repb.UsageStats{MemoryBytes: memoryBytes},
 		Active:                  true,
 	}, nil
 }
@@ -962,23 +966,23 @@ func (p *pool) add(ctx context.Context, r *taskRunner) *labeledError {
 		r.containerPaused = true
 	}
 
-	stats, err := r.Container.Stats(ctx)
+	memBytes, err := r.Container.UnreclaimableHostMemoryBytes(ctx)
 	if err != nil {
 		return &labeledError{
-			status.WrapError(err, "failed to compute container stats"),
+			status.WrapError(err, "failed to read container memory usage"),
 			"stats_failed",
 		}
 	}
-	// If memory usage stats are not implemented, use the configured per-runner
-	// limit as a (very) rough estimate.
-	if stats == nil {
-		stats = &repb.UsageStats{}
-		stats.MemoryBytes = p.maxRunnerMemoryUsageBytes
+	// If memory usage reporting is not implemented, use the configured
+	// per-runner limit as a (very) rough estimate.
+	memoryUsageBytes := p.maxRunnerMemoryUsageBytes
+	if memBytes != nil {
+		memoryUsageBytes = *memBytes
 	}
 
-	if stats.MemoryBytes > p.maxRunnerMemoryUsageBytes {
+	if memoryUsageBytes > p.maxRunnerMemoryUsageBytes {
 		return &labeledError{
-			status.ResourceExhaustedErrorf("runner memory usage of %d bytes exceeds limit of %d bytes", stats.MemoryBytes, p.maxRunnerMemoryUsageBytes),
+			status.ResourceExhaustedErrorf("runner memory usage of %d bytes exceeds limit of %d bytes", memoryUsageBytes, p.maxRunnerMemoryUsageBytes),
 			"max_memory_exceeded",
 		}
 	}
@@ -1026,7 +1030,7 @@ func (p *pool) add(ctx context.Context, r *taskRunner) *labeledError {
 		}
 		// If pooling this runner would put us over the total memory limit,
 		// we need to evict a runner.
-		if p.maxTotalRunnerMemoryUsageBytes > 0 && p.pausedRunnerMemoryUsageBytes()+stats.MemoryBytes > p.maxTotalRunnerMemoryUsageBytes {
+		if p.maxTotalRunnerMemoryUsageBytes > 0 && p.pausedRunnerMemoryUsageBytes()+memoryUsageBytes > p.maxTotalRunnerMemoryUsageBytes {
 			return true, fmt.Sprintf("max runner memory usage exceeded (max=%s)", units.BytesSize(float64(p.maxTotalRunnerMemoryUsageBytes)))
 		}
 		// Otherwise, we don't need to evict.
@@ -1071,7 +1075,7 @@ func (p *pool) add(ctx context.Context, r *taskRunner) *labeledError {
 
 	// Cache resource usage values so we don't need to recompute them when
 	// updating metrics upon removal.
-	r.memoryUsageBytes = stats.MemoryBytes
+	r.memoryUsageBytes = memoryUsageBytes
 	r.diskUsageBytes = diskUsageBytes
 
 	metrics.RunnerPoolDiskUsageBytes.Add(float64(r.diskUsageBytes))
@@ -1362,6 +1366,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 				// Update the prefetch mode for the workspace to match the current
 				// task's settings.
 				r.Workspace.Opts.InputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
+				r.Workspace.Opts.InputPrefetchBlocking = *props.InputPrefetchBlocking
 			}
 			p.mu.Unlock()
 			log.CtxInfof(ctx, "Reusing existing runner %s for task", r)
@@ -1407,16 +1412,19 @@ func (p *pool) newRunner(ctx context.Context, key *rnpb.RunnerKey, props *platfo
 	}
 	useHostVFS := props.EnableVFS && platform.ContainerType(props.WorkloadIsolationType) != platform.FirecrackerContainerType
 	var inputPrefetchMode workspace.InputPrefetchMode
+	inputPrefetchBlocking := false
 	if props.EnableVFS || lazyInputs {
 		inputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
+		inputPrefetchBlocking = *props.InputPrefetchBlocking
 	}
 	wsOpts := &workspace.Opts{
-		Preserve:          props.PreserveWorkspace,
-		CleanInputs:       props.CleanWorkspaceInputs,
-		CaseInsensitive:   p.caseInsensitiveFS,
-		UseOverlayfs:      useOverlayfs,
-		UseVFS:            useHostVFS,
-		InputPrefetchMode: inputPrefetchMode,
+		Preserve:              props.PreserveWorkspace,
+		CleanInputs:           props.CleanWorkspaceInputs,
+		CaseInsensitive:       p.caseInsensitiveFS,
+		UseOverlayfs:          useOverlayfs,
+		UseVFS:                useHostVFS,
+		InputPrefetchMode:     inputPrefetchMode,
+		InputPrefetchBlocking: inputPrefetchBlocking,
 	}
 	// We only pool workspaces if all of these are true:
 	//  - The executor.workspace_pool.enabled experiment is on for the task.

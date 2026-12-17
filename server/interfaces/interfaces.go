@@ -346,9 +346,8 @@ type ReferenceCache interface {
 	// r in shared storage, without writing r as an entry in this cache (so
 	// that the created reference can be claimed by another cache). The
 	// reference returned by Commit can be dereferenced with Dereference() or
-	// stored with WriteReference() by an identically-configured ReferenceCache;
-	// no cache owns the staged blob until a cache stores the reference, and at
-	// most one may do so without cloning.
+	// stored with WriteReference() by any number of identically-configured
+	// ReferenceCaches, which then share the staged blob.
 	//
 	// To release resources, callers *must* call Close() on the returned
 	// ReferenceWriter regardless of whether the commit succeeds or not.
@@ -370,10 +369,9 @@ type ReferenceCache interface {
 	Dereference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, offset, limit int64) (io.ReadCloser, error)
 
 	// Stores the resource named by r using the provided reference to a blob
-	// in shared storage instead of a byte stream. If mustClone is true, the
-	// cache first makes its own copy of the referenced blob and stores the
-	// copy; otherwise it takes ownership of the referenced blob directly.
-	WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, mustClone bool) error
+	// in shared storage instead of a byte stream. The referenced blob is not
+	// copied: other cache records may refer to the same blob.
+	WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName) error
 }
 
 type PooledByteStreamClient interface {
@@ -1866,6 +1864,7 @@ type OIDCTrustService interface {
 	CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleRequest) (*opb.CreateTrustRuleResponse, error)
 	UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleRequest) (*opb.UpdateTrustRuleResponse, error)
 	DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleRequest) (*opb.DeleteTrustRuleResponse, error)
+	ExchangeToken(ctx context.Context, req *opb.ExchangeTokenRequest) (*opb.ExchangeTokenResponse, error)
 }
 
 type ClientIdentity struct {

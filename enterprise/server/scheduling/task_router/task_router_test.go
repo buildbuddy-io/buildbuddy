@@ -490,6 +490,25 @@ func TestTaskRouter_RankNodes_WeightedByCPU(t *testing.T) {
 	}
 }
 
+func TestTaskRouter_RankNodes_OutlierCPUSizes(t *testing.T) {
+	env := newTestEnv(t)
+	router := newTaskRouter(t, env)
+	ctx := withAuthUser(t, context.Background(), env, "US1")
+
+	// Executors report their own size. One that reports a size far out of
+	// line with its peers, or no CPU at all, must neither make ranking
+	// expensive nor be dropped from the ranking.
+	nodes := sequentiallyNumberedNodes(100)
+	oversized := nodes[0].(*testNode)
+	oversized.milliCPUs = math.MaxInt64
+	nodes[1].(*testNode).milliCPUs = 0
+
+	ranked := router.RankNodes(ctx, nil /*=action*/, nil /*=cmd*/, "" /*=instanceName*/, nodes)
+
+	requireSameExecutionNodes(t, nodes, ranked)
+	require.Equal(t, oversized.executorID, ranked[0].GetExecutionNode().GetExecutorId())
+}
+
 func TestTaskRouter_RankNodes_AffinityRoutingNoOutputs(t *testing.T) {
 	env := newTestEnv(t)
 	router := newTaskRouter(t, env)
@@ -798,6 +817,55 @@ func requireNumPreferred(t *testing.T, expected int, rankedNodes []interfaces.Ra
 	require.Equal(t, expected, actual)
 }
 
+func BenchmarkRankNodes(b *testing.B) {
+	env := testenv.GetTestEnv(b)
+	env.SetRemoteExecutionRedisClient(testredis.Start(b).Client())
+	env.SetAuthenticator(testauth.NewTestAuthenticator(b, testauth.TestUsers("US1", "GR1")))
+	router := newTaskRouter(b, env)
+	ctx := withAuthUser(b, context.Background(), env, "US1")
+
+	uniform := sequentiallyNumberedNodes(3500)
+	// Sizes within about 2x of each other, like a pool that spans machine
+	// types.
+	mixed := sequentiallyNumberedNodes(1200)
+	for i, node := range mixed {
+		node.(*testNode).milliCPUs = []int64{21_000, 29_000, 32_000, 43_000}[i%4]
+	}
+	// One node reporting 1000x the CPU of its peers.
+	oneOversized := sequentiallyNumberedNodes(3500)
+	oneOversized[0].(*testNode).milliCPUs *= 1000
+
+	// The affinity router applies to this command. No router applies to a nil
+	// command, so the nodes are only shuffled.
+	affinityCmd := &repb.Command{
+		Arguments:   []string{"gcc", "-c", "dbg", "foo.c"},
+		OutputPaths: []string{"/bazel-out/foo.a"},
+	}
+	for _, pool := range []struct {
+		name  string
+		nodes []interfaces.ExecutionNode
+	}{
+		{"uniform", uniform},
+		{"mixed", mixed},
+		{"one_oversized", oneOversized},
+	} {
+		for _, routing := range []struct {
+			name string
+			cmd  *repb.Command
+		}{
+			{"no_routing", nil},
+			{"affinity", affinityCmd},
+		} {
+			b.Run(pool.name+"/"+routing.name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					router.RankNodes(ctx, nil /*=action*/, routing.cmd, "" /*=instanceName*/, pool.nodes)
+				}
+			})
+		}
+	}
+}
+
 func requireSameExecutionNodes(t *testing.T, nodes []interfaces.ExecutionNode, ranked []interfaces.RankedExecutionNode) {
 	t.Helper()
 	rankedNodes := make([]interfaces.ExecutionNode, len(ranked))
@@ -858,7 +926,7 @@ func requireNonSequential(t *testing.T, nodes []interfaces.RankedExecutionNode) 
 	require.FailNow(t, "nodes were in sequential order")
 }
 
-func newTaskRouter(t *testing.T, env environment.Env) interfaces.TaskRouter {
+func newTaskRouter(t testing.TB, env environment.Env) interfaces.TaskRouter {
 	router, err := task_router.New(env)
 	require.NoError(t, err)
 	return router
@@ -874,7 +942,7 @@ func newTestEnv(t *testing.T) *testenv.TestEnv {
 	return env
 }
 
-func withAuthUser(t *testing.T, ctx context.Context, env environment.Env, userID string) context.Context {
+func withAuthUser(t testing.TB, ctx context.Context, env environment.Env, userID string) context.Context {
 	a := env.GetAuthenticator().(*testauth.TestAuthenticator)
 	ctx, err := a.WithAuthenticatedUser(ctx, userID)
 	require.NoError(t, err)
