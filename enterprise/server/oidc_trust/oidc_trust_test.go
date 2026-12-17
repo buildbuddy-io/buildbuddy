@@ -479,12 +479,196 @@ func TestValidation_Conditions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := mainBranchRule()
+			// Use an issuer without the shared issuer checks.
+			rule.IssuerUrl = "https://issuer.example.com"
 			rule.Conditions = tc.conditions
 			_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
 			if tc.valid {
 				require.NoError(t, err)
 			} else {
 				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidation_SharedIssuers(t *testing.T) {
+	svc, env := setup(t)
+	ctx, _ := authenticatedAdmin(t, env, "org1.invalid")
+	in := func(claim string, values ...string) *opb.Condition {
+		return &opb.Condition{Claim: []string{claim}, Operator: opb.ConditionOperator_IN, Values: values}
+	}
+	notIn := func(claim string, values ...string) *opb.Condition {
+		return &opb.Condition{Claim: []string{claim}, Operator: opb.ConditionOperator_NOT_IN, Values: values}
+	}
+	matches := func(claim string, values ...string) *opb.Condition {
+		return &opb.Condition{Claim: []string{claim}, Operator: opb.ConditionOperator_MATCHES_ANY, Values: values}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		issuer     string
+		conditions []*opb.Condition
+		// wantErr is part of the expected error, or empty if the rule is
+		// valid.
+		wantErr string
+	}{
+		// GitHub Actions
+		{
+			name:       "GitHub: owner ID and full ref",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("repository_owner_id", "12345"), in("ref", "refs/heads/main")},
+		},
+		{
+			name:       "GitHub: repository ID and ref glob",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("repository_id", "74"), matches("ref", "refs/tags/v*", "refs/pull/*")},
+		},
+		{
+			name:       "GitHub: names alongside an ID",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("repository_owner_id", "12345"), in("repository", "octo-org/octo-repo"), in("ref", "refs/heads/main")},
+		},
+		{
+			name:       "GitHub: only names",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("repository_owner", "octo-org"), in("repository", "octo-org/octo-repo"), in("ref", "refs/heads/main")},
+			wantErr:    "need an IN condition on repository_owner_id",
+		},
+		{
+			name:       "GitHub: only a ref",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("ref", "refs/heads/main")},
+			wantErr:    "need an IN condition on repository_owner_id",
+		},
+		{
+			name:       "GitHub: owner in NOT_IN",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{notIn("repository_owner_id", "12345"), in("ref", "refs/heads/main")},
+			wantErr:    "need an IN condition",
+		},
+		{
+			name:       "GitHub: nested claim with a scope claim's name",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{{Claim: []string{"other", "repository_id"}, Operator: opb.ConditionOperator_IN, Values: []string{"74"}}},
+			wantErr:    "need an IN condition",
+		},
+		{
+			name:       "GitHub: short branch name",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("repository_id", "74"), in("ref", "main")},
+			wantErr:    `got "main"`,
+		},
+		{
+			name:       "GitHub: short tag name in NOT_IN",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("repository_id", "74"), notIn("ref", "refs/heads/dev", "tag-v1")},
+			wantErr:    `got "tag-v1"`,
+		},
+		{
+			name:       "GitHub: ref glob without a prefix",
+			issuer:     oidc_trust.GitHubActionsIssuer,
+			conditions: []*opb.Condition{in("repository_id", "74"), matches("ref", "*")},
+			wantErr:    `got "*"`,
+		},
+
+		// GitLab
+		{
+			name:       "GitLab: project ID, short ref and ref type",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("project_id", "42"), in("ref", "main"), in("ref_type", "branch")},
+		},
+		{
+			name:       "GitLab: namespace ID and ref_path",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("namespace_id", "7"), in("ref_path", "refs/heads/main", "refs/tags/v1")},
+		},
+		{
+			name:       "GitLab: only paths",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("namespace_path", "my-group"), in("project_path", "my-group/my-project")},
+			wantErr:    "need an IN condition on namespace_id",
+		},
+		{
+			name:       "GitLab: only a ref_path",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("ref_path", "refs/heads/main")},
+			wantErr:    "need an IN condition on namespace_id",
+		},
+		{
+			name:       "GitLab: full ref in ref",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("project_id", "42"), in("ref", "refs/heads/main"), in("ref_type", "branch")},
+			wantErr:    `got "refs/heads/main"`,
+		},
+		{
+			name:       "GitLab: short name in ref_path",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("project_id", "42"), in("ref_path", "main")},
+			wantErr:    `got "main"`,
+		},
+		{
+			name:       "GitLab: pull ref in ref_path",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("project_id", "42"), in("ref_path", "refs/pull/1")},
+			wantErr:    `got "refs/pull/1"`,
+		},
+		{
+			name:       "GitLab: ref without ref_type",
+			issuer:     oidc_trust.GitLabIssuer,
+			conditions: []*opb.Condition{in("project_id", "42"), in("ref", "main")},
+			wantErr:    "also need one on ref_type",
+		},
+
+		// Buildkite
+		{
+			name:       "Buildkite: organization ID and branch",
+			issuer:     oidc_trust.BuildkiteIssuer,
+			conditions: []*opb.Condition{in("organization_id", "org-uuid"), in("build_branch", "main")},
+		},
+		{
+			name:       "Buildkite: only a branch",
+			issuer:     oidc_trust.BuildkiteIssuer,
+			conditions: []*opb.Condition{in("build_branch", "main")},
+			wantErr:    "need an IN condition on organization_id, pipeline_id",
+		},
+		{
+			name:       "Buildkite: full ref in build_branch",
+			issuer:     oidc_trust.BuildkiteIssuer,
+			conditions: []*opb.Condition{in("pipeline_id", "pipeline-uuid"), in("build_branch", "refs/heads/main")},
+			wantErr:    `got "refs/heads/main"`,
+		},
+
+		// Google
+		{
+			name:       "Google: service account ID",
+			issuer:     oidc_trust.GoogleIssuer,
+			conditions: []*opb.Condition{in("sub", "113475438248934895348")},
+		},
+		{
+			name:       "Google: only an instance name",
+			issuer:     oidc_trust.GoogleIssuer,
+			conditions: []*opb.Condition{{Claim: []string{"google", "compute_engine", "instance_name"}, Operator: opb.ConditionOperator_IN, Values: []string{"flame-build"}}},
+			wantErr:    "need an IN condition on sub",
+		},
+
+		// Other issuers have no extra checks.
+		{
+			name:       "other issuer: only a ref",
+			issuer:     "https://gitlab.example.com",
+			conditions: []*opb.Condition{in("ref", "main")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := mainBranchRule()
+			rule.IssuerUrl = tc.issuer
+			rule.Conditions = tc.conditions
+			_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: rule})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
+				require.ErrorContains(t, err, tc.wantErr)
 			}
 		})
 	}

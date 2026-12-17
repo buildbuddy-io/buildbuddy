@@ -32,9 +32,18 @@ import (
 	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
 )
 
-// GitHubActionsIssuer is the issuer of the OIDC tokens GitHub Actions gives
-// to workflow runs.
-const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
+// Common OIDC issuers.
+const (
+	// GitHubActionsIssuer issues the tokens GitHub Actions gives to workflow
+	// runs.
+	GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
+	// GitLabIssuer issues the tokens gitlab.com gives to CI jobs.
+	GitLabIssuer = "https://gitlab.com"
+	// BuildkiteIssuer issues the tokens Buildkite gives to jobs.
+	BuildkiteIssuer = "https://agent.buildkite.com"
+	// GoogleIssuer issues the tokens Google Cloud gives to service accounts.
+	GoogleIssuer = "https://accounts.google.com"
+)
 
 var enabled = flag.Bool("auth.oidc_federation.enabled", false, "If true, enables OIDC trust, which let OIDC tokens from external issuers be exchanged for short-lived BuildBuddy credentials.")
 
@@ -225,10 +234,9 @@ func (s *Service) validateTrustRule(ctx context.Context, rule *opb.TrustRule) er
 	if err := validateCapabilities(rule.GetCapabilities()); err != nil {
 		return err
 	}
-	// TODO: Validate the rest of the rule before it is stored:
-	// - Apply issuer-specific safeguards. For example, for shared issuers like
-	//   GitHub Actions, require an IN condition on repository_owner_id or
-	//   repository_id, and check the format of ref values.
+	if err := validateSharedIssuerConditions(rule.GetIssuerUrl(), rule.GetConditions()); err != nil {
+		return err
+	}
 
 	// Contacting the issuer is the slowest check, so it runs last.
 	return s.issuers.CheckIssuer(ctx, rule.GetIssuerUrl(), rule.GetJwksUrl())
@@ -323,6 +331,116 @@ func validateCapabilities(caps []cappb.Capability) error {
 		}
 	}
 	return nil
+}
+
+// sharedIssuer is an issuer that all of a platform's customers share: their
+// issuer URL has nothing specific to a customer, unlike issuers such as
+// CircleCI's (https://oidc.circleci.com/org/<org-id>). So a rule's issuer URL
+// alone doesn't keep it from accepting other customers' tokens, and rules on
+// these issuers need extra checks on their conditions.
+type sharedIssuer struct {
+	// name is the platform's name.
+	name string
+	// requiredClaims are claims that trust rules must have an IN condition on at least
+	// one of. Otherwise a rule such as "ref is
+	// refs/heads/main" would accept main-branch runs from every repo.
+	// They are IDs, not names: a name is freed when its org or repo is renamed
+	// or deleted, and whoever registers it next would match the rule.
+	requiredClaims []string
+	// fullRefPrefixes are how the platform prefixes full Git refs.
+	// For example, GitHub Actions represents refs as "refs/heads/main" and
+	// "refs/tags/v1.0.0", while GitLab represents them as "main" and "v1.0.0".
+	// These ensure that users don't accidentally specify ref names in the wrong format.
+	fullRefPrefixes map[string][]string
+	// shortRefClaims are claims that represent short branch or tag names: their values must not
+	// start with "refs/".
+	shortRefClaims []string
+	// requiredWith lists claims that a rule can only have a condition on if
+	// it also has a condition on another claim.
+	requiredWith []requiredClaim
+}
+
+type requiredClaim struct {
+	// If a rule has a condition on claim, it also needs one on required.
+	claim, required string
+	// hint is added to the error.
+	hint string
+}
+
+var sharedIssuers = map[string]*sharedIssuer{
+	GitHubActionsIssuer: {
+		name:           "GitHub Actions",
+		requiredClaims: []string{"repository_owner_id", "repository_id"},
+		fullRefPrefixes: map[string][]string{
+			"ref": {"refs/heads/", "refs/tags/", "refs/pull/"},
+		},
+	},
+	GitLabIssuer: {
+		name:           "GitLab",
+		requiredClaims: []string{"namespace_id", "project_id"},
+		fullRefPrefixes: map[string][]string{
+			"ref_path": {"refs/heads/", "refs/tags/"},
+		},
+		shortRefClaims: []string{"ref"},
+		// A branch and a tag can have the same name.
+		requiredWith: []requiredClaim{
+			{claim: "ref", required: "ref_type", hint: "or use ref_path, which includes it"},
+		},
+	},
+	BuildkiteIssuer: {
+		name:           "Buildkite",
+		requiredClaims: []string{"organization_id", "pipeline_id"},
+		shortRefClaims: []string{"build_branch"},
+	},
+	GoogleIssuer: {
+		name: "Google",
+		// sub is a service account's unique ID. Other claims, such as an
+		// instance name, can be the same in multiple accounts.
+		requiredClaims: []string{"sub"},
+	},
+}
+
+// validateSharedIssuerConditions checks a rule's conditions against the checks
+// for its issuer, for a set of common shared issuers.
+func validateSharedIssuerConditions(issuerURL string, conditions []*opb.Condition) error {
+	issuer, ok := sharedIssuers[issuerURL]
+	if !ok {
+		return nil
+	}
+	// Only top-level claims are checked: these issuers don't nest the claims.
+	claims := map[string]bool{}
+	scoped := false
+	for i, c := range conditions {
+		if len(c.GetClaim()) != 1 {
+			continue
+		}
+		claim := c.GetClaim()[0]
+		claims[claim] = true
+		if slices.Contains(issuer.requiredClaims, claim) && c.GetOperator() == opb.ConditionOperator_IN {
+			scoped = true
+		}
+		for _, v := range c.GetValues() {
+			if prefixes, ok := issuer.fullRefPrefixes[claim]; ok && !hasAnyPrefix(v, prefixes) {
+				return status.InvalidArgumentErrorf("condition %d: %s %s values are full refs, which start with %s; got %q", i, issuer.name, claim, strings.Join(prefixes, " or "), v)
+			}
+			if slices.Contains(issuer.shortRefClaims, claim) && strings.HasPrefix(v, "refs/") {
+				return status.InvalidArgumentErrorf("condition %d: %s %s values are short names, without \"refs/\"; got %q", i, issuer.name, claim, v)
+			}
+		}
+	}
+	if !scoped {
+		return status.InvalidArgumentErrorf("rules for %s tokens need an IN condition on %s, so that they only accept your own tokens", issuer.name, strings.Join(issuer.requiredClaims, ", "))
+	}
+	for _, r := range issuer.requiredWith {
+		if claims[r.claim] && !claims[r.required] {
+			return status.InvalidArgumentErrorf("rules for %s tokens with a condition on %s also need one on %s (%s)", issuer.name, r.claim, r.required, r.hint)
+		}
+	}
+	return nil
+}
+
+func hasAnyPrefix(s string, prefixes []string) bool {
+	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(s, p) })
 }
 
 // marshalConditions encodes conditions as a JSON list of oidc.Condition protos.
