@@ -47,7 +47,6 @@ go_library(
         "//server/util/status",
         "@com_github_alecaivazis_survey_v2//:survey",
         "@org_golang_google_grpc//metadata",
-        "@org_golang_x_sync//errgroup",
         "@org_golang_x_sys//unix",
     ],
 )

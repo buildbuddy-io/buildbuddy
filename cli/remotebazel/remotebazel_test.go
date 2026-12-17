@@ -669,8 +669,8 @@ func TestPrintLogs_ReconnectsAfterRetryableStreamError(t *testing.T) {
 type runClient struct {
 	scriptedBuildBuddyClient
 
-	// Returned by successive GetInvocation calls; the last one repeats.
-	invocations []*inpb.Invocation
+	// Returned by GetInvocation.
+	invocation *inpb.Invocation
 	// If set, GetInvocation fails with this error.
 	getInvocationErr  error
 	cancelExecutionsN int
@@ -686,11 +686,7 @@ func (c *runClient) GetInvocation(ctx context.Context, req *inpb.GetInvocationRe
 	if c.getInvocationErr != nil {
 		return nil, c.getInvocationErr
 	}
-	inv := c.invocations[0]
-	if len(c.invocations) > 1 {
-		c.invocations = c.invocations[1:]
-	}
-	return &inpb.GetInvocationResponse{Invocation: []*inpb.Invocation{inv}}, nil
+	return &inpb.GetInvocationResponse{Invocation: []*inpb.Invocation{c.invocation}}, nil
 }
 
 func (c *runClient) GetExecution(ctx context.Context, req *espb.GetExecutionRequest, opts ...grpc.CallOption) (*espb.GetExecutionResponse, error) {
@@ -774,7 +770,7 @@ func runAttemptRun(t *testing.T, bbClient *runClient, execClient repb.ExecutionC
 }
 
 func TestAttemptRun_UsesWaitExecutionResult(t *testing.T) {
-	bbClient := &runClient{invocations: []*inpb.Invocation{completedInvocation(7)}}
+	bbClient := &runClient{invocation: completedInvocation(7)}
 	execClient := &waitExecutionClient{op: doneOperation(t, 3)}
 
 	inRsp, execRsp, err := runAttemptRun(t, bbClient, execClient)
@@ -789,7 +785,7 @@ func TestAttemptRun_UsesWaitExecutionResult(t *testing.T) {
 func TestAttemptRun_WaitExecutionErrorFallsBackToCompletedInvocation(t *testing.T) {
 	for _, exitCode := range []int32{0, 3} {
 		t.Run(fmt.Sprint(exitCode), func(t *testing.T) {
-			bbClient := &runClient{invocations: []*inpb.Invocation{completedInvocation(exitCode)}}
+			bbClient := &runClient{invocation: completedInvocation(exitCode)}
 			execClient := &waitExecutionClient{err: errTaskStillClaimed}
 
 			inRsp, execRsp, err := runAttemptRun(t, bbClient, execClient)
@@ -802,22 +798,7 @@ func TestAttemptRun_WaitExecutionErrorFallsBackToCompletedInvocation(t *testing.
 	}
 }
 
-func TestAttemptRun_WaitExecutionErrorRefetchesInvocation(t *testing.T) {
-	// The invocation fetched when the log ended is not yet complete, but it is
-	// by the time waiting for the execution fails.
-	inProgress := completedInvocation(0)
-	inProgress.InvocationStatus = inspb.InvocationStatus_PARTIAL_INVOCATION_STATUS
-	bbClient := &runClient{invocations: []*inpb.Invocation{inProgress, completedInvocation(3)}}
-	execClient := &waitExecutionClient{err: errTaskStillClaimed}
-
-	inRsp, execRsp, err := runAttemptRun(t, bbClient, execClient)
-
-	require.NoError(t, err)
-	require.Equal(t, inspb.InvocationStatus_COMPLETE_INVOCATION_STATUS, inRsp.GetInvocation()[0].GetInvocationStatus())
-	require.EqualValues(t, 3, execRsp.GetResult().GetExitCode())
-}
-
-func TestAttemptRun_ExecutionFailureIsNotMaskedByInvocation(t *testing.T) {
+func TestAttemptRun_ExecutionFailure(t *testing.T) {
 	failed := doneOperation(t, 0)
 	rsp, err := anypb.New(&repb.ExecuteResponse{
 		Result: &repb.ActionResult{},
@@ -840,13 +821,20 @@ func TestAttemptRun_ExecutionFailureIsNotMaskedByInvocation(t *testing.T) {
 		{"empty result", empty, "empty execute response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Even though the invocation reports success, the execution's
-			// own failure must be returned.
-			bbClient := &runClient{invocations: []*inpb.Invocation{completedInvocation(0)}}
 			execClient := &waitExecutionClient{op: tc.op}
 
-			_, _, err := runAttemptRun(t, bbClient, execClient)
+			// If the invocation completed, the command finished, so its exit
+			// code is used even though the execution failed.
+			bbClient := &runClient{invocation: completedInvocation(3)}
+			_, execRsp, err := runAttemptRun(t, bbClient, execClient)
+			require.NoError(t, err)
+			require.EqualValues(t, 3, execRsp.GetResult().GetExitCode())
 
+			// Otherwise, the execution's failure is returned.
+			incomplete := completedInvocation(0)
+			incomplete.InvocationStatus = inspb.InvocationStatus_DISCONNECTED_INVOCATION_STATUS
+			bbClient = &runClient{invocation: incomplete}
+			_, _, err = runAttemptRun(t, bbClient, execClient)
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
@@ -895,7 +883,7 @@ func TestAttemptRun_WaitExecutionErrorWithoutUsableInvocationResult(t *testing.T
 		{"no exit code field", noExitCodeField},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bbClient := &runClient{invocations: []*inpb.Invocation{tc.invocation}}
+			bbClient := &runClient{invocation: tc.invocation}
 			execClient := &waitExecutionClient{err: errTaskStillClaimed}
 
 			_, _, err := runAttemptRun(t, bbClient, execClient)

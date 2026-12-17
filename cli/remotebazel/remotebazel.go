@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,7 +42,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/rexec"
 	"github.com/buildbuddy-io/buildbuddy/server/util/shlex"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/metadata"
 
@@ -1441,9 +1441,6 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 }
 
 func attemptRun(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, execClient repb.ExecutionClient, req *rnpb.RunRequest) (*inpb.GetInvocationResponse, *repb.ExecuteResponse, error) {
-	var inRsp *inpb.GetInvocationResponse
-	var execRsp *repb.ExecuteResponse
-
 	rsp, err := bbClient.Run(ctx, req)
 	if err != nil {
 		return nil, nil, status.WrapError(err, "start remote run")
@@ -1479,100 +1476,91 @@ func attemptRun(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, exe
 	}
 	isInvocationRunning = false
 
-	eg := errgroup.Group{}
-	eg.Go(func() error {
-		var err error
-		inRsp, err = bbClient.GetInvocation(ctx, &inpb.GetInvocationRequest{Lookup: &inpb.InvocationLookup{InvocationId: iid}})
-		if err != nil {
-			return status.WrapErrorf(err, "get invocation %q", iid)
-		}
-		if len(inRsp.GetInvocation()) == 0 {
-			return fmt.Errorf("invocation not found")
-		}
-		return nil
+	var inRsp *inpb.GetInvocationResponse
+	var execRsp *repb.ExecuteResponse
+	var fetchInvErr, fetchExecutionErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		inRsp, fetchInvErr = fetchInvocation(ctx, bbClient, iid)
 	})
-	// Waiting for the execution is kept separate from the invocation lookup
-	// so that a wait failure can fall back to the invocation's result.
-	waitEG := errgroup.Group{}
-	// Set if the execution itself failed, as opposed to waiting for it.
-	executionFailed := false
-	waitEG.Go(func() error {
-		execution, err := retry.Do(ctx, &retry.Options{
-			InitialBackoff: 500 * time.Millisecond,
-			MaxBackoff:     5 * time.Second,
-			Multiplier:     2,
-			// Failed attempts are expected here since we're polling for
-			// existence.
-			DontLogFailedAttempts: true,
-		}, func(ctx context.Context) (*espb.GetExecutionResponse, error) {
-			execution, err := bbClient.GetExecution(ctx, &espb.GetExecutionRequest{ExecutionLookup: &espb.ExecutionLookup{
-				InvocationId: iid,
-			}})
-			if err != nil {
-				log.Debugf("ci_runner execution not found, retrying...: %s", err)
-				return nil, fmt.Errorf("could not retrieve ci_runner execution: %w", err)
-			}
-			if len(execution.GetExecution()) == 0 {
-				log.Debugf("ci_runner execution not found, retrying...: %s", err)
-				return nil, fmt.Errorf("ci_runner execution not found")
-			}
-			return execution, nil
-		})
-		if err != nil {
-			return err
-		}
-		executionID := execution.GetExecution()[0].GetExecutionId()
-		waitExecutionStream, err := execClient.WaitExecution(ctx, &repb.WaitExecutionRequest{
-			Name: executionID,
-		})
-		if err != nil {
-			return fmt.Errorf("wait execution: %w", err)
-		}
-		rsp, err := rexec.Wait(rexec.NewRetryingStream(ctx, execClient, waitExecutionStream, executionID))
-		if err != nil {
-			return fmt.Errorf("wait execution: %w", err)
-		} else if rsp.Err != nil {
-			executionFailed = true
-			return fmt.Errorf("wait execution: %w", rsp.Err)
-		} else if rsp.ExecuteResponse.GetResult() == nil {
-			executionFailed = true
-			return fmt.Errorf("empty execute response from WaitExecution: %v", rsp.ExecuteResponse.GetStatus())
-		}
-		execRsp = rsp.ExecuteResponse
-		return nil
+	wg.Go(func() {
+		execRsp, fetchExecutionErr = fetchExecution(ctx, bbClient, execClient, iid)
 	})
+	wg.Wait()
 
-	err = eg.Wait()
-	waitErr := waitEG.Wait()
-	if waitErr != nil {
-		// The log has ended, so the run has finished, but waiting for its
-		// execution can still fail (e.g. the execution stream breaks). Rather
-		// than dropping the result of a completed run, use the exit code its
-		// invocation reported.
-		if err == nil && !executionFailed && ctx.Err() == nil {
-			if invRsp, invExecRsp := resultFromInvocation(ctx, bbClient, iid); invExecRsp != nil {
-				log.Warnf("Failed to wait for the remote run's execution (%s); using the result reported by its completed invocation.", waitErr)
-				return invRsp, invExecRsp, nil
+	if fetchExecutionErr != nil {
+		// The log has ended, so the run has finished, but fetching its execution
+		// can still fail (e.g. the execution stream breaks). Rather than dropping
+		// the result of a completed run, use the exit code its invocation
+		// reported.
+		if fetchInvErr == nil {
+			if execRsp := executeResponseFromInvocation(inRsp.GetInvocation()[0]); execRsp != nil {
+				return inRsp, execRsp, nil
 			}
 		}
-		return nil, nil, fmt.Errorf("wait for run result: %w", waitErr)
+		return nil, nil, fmt.Errorf("wait for run result: %w", fetchExecutionErr)
 	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("wait for run result: %w", err)
+	if fetchInvErr != nil {
+		return nil, nil, fmt.Errorf("wait for run result: %w", fetchInvErr)
 	}
 
 	return inRsp, execRsp, nil
 }
 
-// resultFromInvocation re-fetches the remote run invocation iid, returning it
-// along with an execute response built from the exit code it reported. The
-// execute response is nil if the invocation has not completed with one.
-func resultFromInvocation(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, iid string) (*inpb.GetInvocationResponse, *repb.ExecuteResponse) {
-	rsp, err := bbClient.GetInvocation(ctx, &inpb.GetInvocationRequest{Lookup: &inpb.InvocationLookup{InvocationId: iid}})
-	if err != nil || len(rsp.GetInvocation()) == 0 {
-		return nil, nil
+// fetchExecution waits for the remote run's execution to complete and returns
+// its response. It returns an error if the execution failed or has no result.
+func fetchExecution(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, execClient repb.ExecutionClient, iid string) (*repb.ExecuteResponse, error) {
+	execution, err := retry.Do(ctx, &retry.Options{
+		InitialBackoff: 500 * time.Millisecond,
+		MaxBackoff:     5 * time.Second,
+		Multiplier:     2,
+		// Failed attempts are expected here since we're polling for
+		// existence.
+		DontLogFailedAttempts: true,
+	}, func(ctx context.Context) (*espb.GetExecutionResponse, error) {
+		execution, err := bbClient.GetExecution(ctx, &espb.GetExecutionRequest{ExecutionLookup: &espb.ExecutionLookup{
+			InvocationId: iid,
+		}})
+		if err != nil {
+			log.Debugf("ci_runner execution not found, retrying...: %s", err)
+			return nil, fmt.Errorf("could not retrieve ci_runner execution: %w", err)
+		}
+		if len(execution.GetExecution()) == 0 {
+			log.Debugf("ci_runner execution not found, retrying...: %s", err)
+			return nil, fmt.Errorf("ci_runner execution not found")
+		}
+		return execution, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return rsp, executeResponseFromInvocation(rsp.GetInvocation()[0])
+	executionID := execution.GetExecution()[0].GetExecutionId()
+	waitExecutionStream, err := execClient.WaitExecution(ctx, &repb.WaitExecutionRequest{
+		Name: executionID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("wait execution: %w", err)
+	}
+	rsp, err := rexec.Wait(rexec.NewRetryingStream(ctx, execClient, waitExecutionStream, executionID))
+	if err != nil {
+		return nil, fmt.Errorf("wait execution: %w", err)
+	} else if rsp.Err != nil {
+		return nil, fmt.Errorf("wait execution: %w", rsp.Err)
+	} else if rsp.ExecuteResponse.GetResult() == nil {
+		return nil, fmt.Errorf("empty execute response from WaitExecution: %v", rsp.ExecuteResponse.GetStatus())
+	}
+	return rsp.ExecuteResponse, nil
+}
+
+func fetchInvocation(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, iid string) (*inpb.GetInvocationResponse, error) {
+	rsp, err := bbClient.GetInvocation(ctx, &inpb.GetInvocationRequest{Lookup: &inpb.InvocationLookup{InvocationId: iid}})
+	if err != nil {
+		return nil, status.WrapErrorf(err, "get invocation %q", iid)
+	}
+	if len(rsp.GetInvocation()) == 0 {
+		return nil, fmt.Errorf("invocation not found")
+	}
+	return rsp, nil
 }
 
 // executeResponseFromInvocation builds an execute response from the exit code
