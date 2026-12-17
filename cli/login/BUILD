@@ -14,6 +14,7 @@ go_library(
         "//cli/log",
         "//cli/storage",
         "//cli/terminal",
+        "//cli/workspace",
         "//proto:buildbuddy_service_go_proto",
         "//proto:user_go_proto",
         "//server/util/grpc_client",

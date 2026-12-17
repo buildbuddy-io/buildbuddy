@@ -12,6 +12,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/cli/cli_command"
 	"github.com/buildbuddy-io/buildbuddy/cli/help"
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
+	"github.com/buildbuddy-io/buildbuddy/cli/login"
 	"github.com/buildbuddy-io/buildbuddy/cli/metadata"
 	"github.com/buildbuddy-io/buildbuddy/cli/parser"
 	"github.com/buildbuddy-io/buildbuddy/cli/parser/arguments"
@@ -372,6 +373,13 @@ func handleBazelCommand(start time.Time, bazelArgs *arg.BazelArgs, execArgs []st
 	// we can execute post-bazel plugins between the build and the run step.
 	bazelArgs, scriptPath, err = runscript.Configure(bazelArgs)
 	if err != nil {
+		return 1, err
+	}
+
+	// This runs after the sidecar and run log streaming are configured, since
+	// both use the API key headers.
+	bazelVersion, _ := bazelisk.ResolveVersion()
+	if err := login.ConfigureCredentialHelper(bazelArgs, bazelVersion); err != nil {
 		return 1, err
 	}
 
