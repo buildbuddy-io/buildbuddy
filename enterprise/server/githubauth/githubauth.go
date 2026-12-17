@@ -30,6 +30,9 @@ const (
 	rejectOldKeyExperiment   = "github-auth-reject-old-jwt-key"
 )
 
+// Checked on every request, so rate-limit.
+var misconfigLog = log.NamedSubLogger("githubauth").EveryDuration(time.Minute)
+
 type authenticatedGitHubUser struct {
 	Profile     *github.GithubUserResponse
 	AccessToken string
@@ -335,9 +338,11 @@ func assembleJWT(ctx context.Context, env environment.Env, c jwt.Claims) (string
 	key := *github.JwtKey
 	if experimentEnabled(ctx, env, signWithNewKeyExperiment) {
 		if *github.NewJwtKey == "" {
-			return "", status.FailedPreconditionError("signing with the new GitHub JWT key is enabled, but github.new_jwt_key is not set")
+			// Failing would break every GitHub login and cookie refresh.
+			misconfigLog.Warningf("%s is enabled but github.new_jwt_key is not set; signing with the old key", signWithNewKeyExperiment)
+		} else {
+			key = *github.NewJwtKey
 		}
-		key = *github.NewJwtKey
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString([]byte(key))
 }
@@ -350,7 +355,7 @@ func verifyTokenAndExtractUser(ctx context.Context, env environment.Env, jwtStri
 	rejectOld := experimentEnabled(ctx, env, rejectOldKeyExperiment)
 	if rejectOld && *github.NewJwtKey == "" {
 		// Rejecting the old key with no new key would log out every GitHub-login user.
-		log.Warningf("%s is enabled but github.new_jwt_key is not set; still accepting the old key", rejectOldKeyExperiment)
+		misconfigLog.Warningf("%s is enabled but github.new_jwt_key is not set; still accepting the old key", rejectOldKeyExperiment)
 		rejectOld = false
 	}
 	if !rejectOld {

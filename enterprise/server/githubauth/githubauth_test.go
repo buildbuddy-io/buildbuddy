@@ -121,24 +121,32 @@ func TestNilExperimentProviderUsesDefaults(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSignWithNewKeyFailsWithoutNewKey(t *testing.T) {
+func TestSignWithNewKeyFallsBackToOldKeyWithoutNewKey(t *testing.T) {
 	flags.Set(t, "github.jwt_key", oldKey)
 	env := testenv.GetTestEnv(t)
 	setExperiments(t, env, true, false)
 
-	_, err := assembleJWT(context.Background(), env, newToken())
-	require.Error(t, err)
+	s, err := assembleJWT(context.Background(), env, newToken())
+	require.NoError(t, err)
+	_, err = verifyTokenAndExtractUser(context.Background(), env, s, true)
+	require.NoError(t, err)
+	_, err = jwt.Parse(s, func(*jwt.Token) (any, error) { return []byte(oldKey), nil })
+	require.NoError(t, err)
 }
 
 func TestExpiredTokenRejectedOnlyWhenCheckingExpiry(t *testing.T) {
 	flags.Set(t, "github.jwt_key", oldKey)
+	flags.Set(t, "github.new_jwt_key", newKey)
 	env := testenv.GetTestEnv(t)
 	tok := newToken()
 	tok.Expiry = time.Now().Add(-time.Hour).Unix()
-	s := signWith(t, oldKey, tok)
-
-	_, err := verifyTokenAndExtractUser(context.Background(), env, s, true)
-	require.Error(t, err)
-	_, err = verifyTokenAndExtractUser(context.Background(), env, s, false)
-	require.NoError(t, err)
+	for name, key := range map[string]string{"old key": oldKey, "new key": newKey} {
+		t.Run(name, func(t *testing.T) {
+			s := signWith(t, key, tok)
+			_, err := verifyTokenAndExtractUser(context.Background(), env, s, true)
+			require.Error(t, err)
+			_, err = verifyTokenAndExtractUser(context.Background(), env, s, false)
+			require.NoError(t, err)
+		})
+	}
 }
