@@ -219,6 +219,73 @@ func TestCache_KeepsKeysWhileRefreshFails(t *testing.T) {
 	require.NotSame(t, iss1, iss2)
 }
 
+func TestCache_RefetchesKeysForUnverifiedToken(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	cache, clock := newTestCache(t, issuer)
+	ctx := context.Background()
+
+	iss, err := cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+
+	// The issuer starts signing with a new key before the hourly refresh.
+	oldKey := issuer.key
+	issuer.key = mustGenerateKey(t)
+
+	// Tokens that don't verify can't make us fetch the keys again until
+	// minKeyRefetchInterval after they were fetched.
+	clock.Advance(minKeyRefetchInterval - time.Second)
+	for range 10 {
+		require.Error(t, verify(iss, issuer.URL, issuer.key))
+	}
+	require.EqualValues(t, 1, issuer.jwksFetches.Load())
+
+	// After that, the keys are fetched again and the token verifies.
+	clock.Advance(time.Second)
+	require.NoError(t, verify(iss, issuer.URL, issuer.key))
+	require.EqualValues(t, 2, issuer.jwksFetches.Load())
+
+	// The fetched keys replace the cached ones.
+	refetched, err := cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.NotSame(t, iss, refetched)
+	require.NoError(t, verify(refetched, issuer.URL, issuer.key))
+	require.Error(t, verify(refetched, issuer.URL, oldKey))
+	require.EqualValues(t, 2, issuer.jwksFetches.Load())
+}
+
+func TestCache_FailedRefetchCountsTowardLimit(t *testing.T) {
+	issuer := newFakeIssuer(t)
+	cache, clock := newTestCache(t, issuer)
+	ctx := context.Background()
+
+	iss, err := cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	issuer.key = mustGenerateKey(t)
+	issuer.jwksStatus.Store(http.StatusInternalServerError)
+
+	clock.Advance(minKeyRefetchInterval)
+	for range 10 {
+		require.Error(t, verify(iss, issuer.URL, issuer.key))
+	}
+	require.EqualValues(t, 2, issuer.jwksFetches.Load())
+
+	// The failed fetch left the cached keys in place.
+	cached, err := cache.Get(ctx, issuer.URL, "")
+	require.NoError(t, err)
+	require.Same(t, iss, cached)
+
+	issuer.jwksStatus.Store(http.StatusOK)
+	clock.Advance(minKeyRefetchInterval)
+	require.NoError(t, verify(iss, issuer.URL, issuer.key))
+	require.EqualValues(t, 3, issuer.jwksFetches.Load())
+}
+
+func mustGenerateKey(t *testing.T) *ecdsa.PrivateKey {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	return key
+}
+
 func TestCache_FailuresAreNotCached(t *testing.T) {
 	issuer := newFakeIssuer(t)
 	cache, _ := newTestCache(t, issuer)
