@@ -344,7 +344,7 @@ func (a *githubAuthenticator) rotationStage(ctx context.Context) string {
 
 func assembleJWT(stage string, c jwt.Claims) (string, error) {
 	key := *github.JwtKey
-	if *github.NewJwtKey != "" && (stage == stageSignNew || stage == stageRejectOld) {
+	if stage == stageSignNew || stage == stageRejectOld {
 		key = *github.NewJwtKey
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString([]byte(key))
@@ -352,13 +352,11 @@ func assembleJWT(stage string, c jwt.Claims) (string, error) {
 
 func verifyTokenAndExtractUser(stage string, jwtString string, checkExpiry bool) (*github.GithubUserResponse, error) {
 	var keys []string
-	if *github.NewJwtKey == "" {
-		keys = append(keys, *github.JwtKey)
-	} else {
+	if *github.NewJwtKey != "" {
 		keys = append(keys, *github.NewJwtKey)
-		if stage != stageRejectOld {
-			keys = append(keys, *github.JwtKey)
-		}
+	}
+	if stage != stageRejectOld {
+		keys = append(keys, *github.JwtKey)
 	}
 	parser := jwt.Parser{}
 	var parsedToken token
