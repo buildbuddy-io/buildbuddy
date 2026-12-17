@@ -347,7 +347,13 @@ func verifyTokenAndExtractUser(ctx context.Context, env environment.Env, jwtStri
 	if *github.NewJwtKey != "" {
 		keys = append(keys, *github.NewJwtKey)
 	}
-	if !experimentEnabled(ctx, env, rejectOldKeyExperiment) {
+	rejectOld := experimentEnabled(ctx, env, rejectOldKeyExperiment)
+	if rejectOld && *github.NewJwtKey == "" {
+		// Rejecting the old key with no new key would log out every GitHub-login user.
+		log.Warningf("%s is enabled but github.new_jwt_key is not set; still accepting the old key", rejectOldKeyExperiment)
+		rejectOld = false
+	}
+	if !rejectOld {
 		keys = append(keys, *github.JwtKey)
 	}
 	parser := jwt.Parser{}

@@ -68,6 +68,7 @@ func TestKeyRotation(t *testing.T) {
 		{name: "defaults without new key", wantSignKey: oldKey, wantOldOK: true},
 		{name: "defaults with new key", newKeySet: true, wantSignKey: oldKey, wantOldOK: true, wantNewOK: true},
 		{name: "sign with new", newKeySet: true, signWithNew: true, wantSignKey: newKey, wantOldOK: true, wantNewOK: true},
+		{name: "reject old without new key is a no-op", rejectOld: true, wantSignKey: oldKey, wantOldOK: true},
 		{name: "reject old", newKeySet: true, rejectOld: true, wantSignKey: oldKey, wantNewOK: true},
 		{name: "sign with new and reject old", newKeySet: true, signWithNew: true, rejectOld: true, wantSignKey: newKey, wantNewOK: true},
 	} {
