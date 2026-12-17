@@ -43,10 +43,13 @@ var (
 	cert     = flag.String("auth.saml.cert", "", "PEM encoded certificate used for SAML auth.", flag.Secret)
 	keyFile  = flag.String("auth.saml.key_file", "", "Path to a PEM encoded certificate key file used for SAML auth.")
 	key      = flag.String("auth.saml.key", "", "PEM encoded certificate key used for SAML auth.", flag.Secret)
+	newCert  = flag.String("auth.saml.new_cert", "", "PEM encoded certificate used for SAML auth instead of auth.saml.cert when auth.saml.use_new_key is true.", flag.Secret)
+	newKey   = flag.String("auth.saml.new_key", "", "PEM encoded certificate key for auth.saml.new_cert.", flag.Secret)
 
 	trustedIDPCertFiles = flag.Slice("auth.saml.trusted_idp_cert_files", []string{}, "List of PEM-encoded trusted IDP certificates. Intended for testing and development only.")
 
 	perOrgSessionAudience = expflag.Bool("auth.saml.per_org_session_audience", true, "If true, the SAML audience includes the organization slug.")
+	useNewKey             = expflag.Bool("auth.saml.use_new_key", false, "If true, SAML auth uses auth.saml.new_cert and auth.saml.new_key instead of auth.saml.cert and auth.saml.key. Has no effect unless both are set. Changing it logs out SAML sessions signed with the other key.")
 )
 
 const (
@@ -238,6 +241,8 @@ type SAMLAuthenticator struct {
 	env                environment.Env
 	samlProviders      lru.LRU[*samlsp.Middleware]
 	metadataHTTPClient *http.Client
+	// newKeyPair is auth.saml.new_cert/new_key, or nil if they are unset.
+	newKeyPair *tls.Certificate
 }
 
 func IsEnabled(env environment.Env) bool {
@@ -254,6 +259,10 @@ func NewSAMLAuthenticator(env environment.Env) (*SAMLAuthenticator, error) {
 	if *key != "" && *keyFile != "" {
 		return nil, status.FailedPreconditionError("only one of SAML 'key' and 'key_file' may be set")
 	}
+	newKeyPair, err := loadNewKeyPair()
+	if err != nil {
+		return nil, err
+	}
 	cache, err := newSAMLProviderCache(env.GetClock())
 	if err != nil {
 		return nil, err
@@ -262,7 +271,75 @@ func NewSAMLAuthenticator(env environment.Env) (*SAMLAuthenticator, error) {
 		env:                env,
 		samlProviders:      cache,
 		metadataHTTPClient: httpclient.New(nil /*=allowedPrivateIPNets*/, "saml_metadata"),
+		newKeyPair:         newKeyPair,
 	}, nil
+}
+
+// loadNewKeyPair parses the new key pair at startup, so that a bad pair
+// fails the deploy instead of every SAML login after the switch.
+func loadNewKeyPair() (*tls.Certificate, error) {
+	if *newCert == "" && *newKey == "" {
+		return nil, nil
+	}
+	if *newCert == "" || *newKey == "" {
+		return nil, status.FailedPreconditionError("SAML 'new_cert' and 'new_key' must be set together")
+	}
+	keyPair, err := parseKeyPair([]byte(*newCert), []byte(*newKey))
+	if err != nil {
+		return nil, status.FailedPreconditionErrorf("invalid SAML new key pair: %s", err)
+	}
+	return keyPair, nil
+}
+
+// loadCurrentKeyPair reads auth.saml.cert/key, or the files they point to.
+func loadCurrentKeyPair() (*tls.Certificate, error) {
+	if (*certFile == "" && *cert == "") || (*keyFile == "" && *key == "") {
+		return nil, status.UnauthenticatedError("No SAML Configured")
+	}
+	if *certFile != "" && *cert != "" {
+		return nil, status.FailedPreconditionError("SAML cert should be specified as a file or directly, but not both")
+	}
+	if *keyFile != "" && *key != "" {
+		return nil, status.FailedPreconditionError("SAML key should be specified as a file or directly, but not both")
+	}
+	var certData []byte
+	if *cert != "" {
+		certData = []byte(*cert)
+	} else {
+		data, err := os.ReadFile(*certFile)
+		if err != nil {
+			return nil, err
+		}
+		certData = data
+	}
+	var keyData []byte
+	if *key != "" {
+		keyData = []byte(*key)
+	} else {
+		data, err := os.ReadFile(*keyFile)
+		if err != nil {
+			return nil, err
+		}
+		keyData = data
+	}
+	return parseKeyPair(certData, keyData)
+}
+
+// parseKeyPair parses a PEM certificate and key. The key must be RSA, since
+// samlsp signs requests and sessions with an *rsa.PrivateKey.
+func parseKeyPair(certData, keyData []byte) (*tls.Certificate, error) {
+	keyPair, err := tls.X509KeyPair(certData, keyData)
+	if err != nil {
+		return nil, err
+	}
+	keyPair.Leaf, err = x509.ParseCertificate(keyPair.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := keyPair.PrivateKey.(*rsa.PrivateKey); !ok {
+		return nil, status.InvalidArgumentErrorf("SAML key must be an RSA key, got %T", keyPair.PrivateKey)
+	}
+	return &keyPair, nil
 }
 
 func newSAMLProviderCache(clock clockwork.Clock) (lru.LRU[*samlsp.Middleware], error) {
@@ -399,8 +476,80 @@ func (a *SAMLAuthenticator) Auth(w http.ResponseWriter, r *http.Request) error {
 	slug := r.URL.Query().Get(slugParam)
 	cookie.SetCookie(w, slugCookie, slug, time.Now().Add(cookieDuration), true /* httpOnly= */)
 
+	if r.URL.Path == sp.ServiceProvider.AcsURL.Path {
+		a.serveACS(w, r, sp)
+		return nil
+	}
 	sp.ServeHTTP(w, r)
 	return nil
+}
+
+// serveACS is samlsp.Middleware.ServeACS, except that a response that fails
+// to parse is retried with the other configured key pair. IdPs that encrypt
+// assertions have our cert configured by hand, so they keep using the old one
+// after the switch until an admin uploads the new one. Only decryption uses
+// the key; the IdP signature checks are the same either way.
+func (a *SAMLAuthenticator) serveACS(w http.ResponseWriter, r *http.Request, sp *samlsp.Middleware) {
+	if err := r.ParseForm(); err != nil {
+		sp.OnError(w, r, err)
+		return
+	}
+	possibleRequestIDs := []string{}
+	if sp.ServiceProvider.AllowIDPInitiated {
+		possibleRequestIDs = append(possibleRequestIDs, "")
+	}
+	for _, tr := range sp.RequestTracker.GetTrackedRequests(r) {
+		possibleRequestIDs = append(possibleRequestIDs, tr.SAMLRequestID)
+	}
+	assertion, err := sp.ServiceProvider.ParseResponse(r, possibleRequestIDs)
+	if err != nil {
+		assertion, err = a.parseResponseWithOtherKey(r, sp, possibleRequestIDs, err)
+	}
+	if err != nil {
+		sp.OnError(w, r, err)
+		return
+	}
+	sp.CreateSessionFromAssertion(w, r, assertion, sp.ServiceProvider.DefaultRedirectURI)
+}
+
+// parseResponseWithOtherKey retries ParseResponse with the configured key
+// pair that sp isn't using. It returns parseErr if there is no other key pair
+// or the retry also fails, which is the usual outcome when the response is bad
+// for a reason unrelated to the key.
+func (a *SAMLAuthenticator) parseResponseWithOtherKey(r *http.Request, sp *samlsp.Middleware, possibleRequestIDs []string, parseErr error) (*saml.Assertion, error) {
+	// Artifacts are fetched from the IdP and can only be resolved once.
+	if r.Form.Get("SAMLart") != "" {
+		return nil, parseErr
+	}
+	other, err := a.otherKeyPair(sp.ServiceProvider.Key)
+	if err != nil {
+		log.CtxWarningf(r.Context(), "Could not load the other SAML key pair: %s", err)
+		return nil, parseErr
+	}
+	if other == nil {
+		return nil, parseErr
+	}
+	otherSP := sp.ServiceProvider
+	otherSP.Key = other.PrivateKey.(*rsa.PrivateKey)
+	otherSP.Certificate = other.Leaf
+	assertion, err := otherSP.ParseResponse(r, possibleRequestIDs)
+	if err != nil {
+		return nil, parseErr
+	}
+	log.CtxInfof(r.Context(), "SAML response for org %q was encrypted to the inactive SAML cert", a.getSlugFromRequest(r))
+	return assertion, nil
+}
+
+// otherKeyPair returns the configured key pair that doesn't hold active, or
+// nil if auth.saml.new_cert/new_key are unset.
+func (a *SAMLAuthenticator) otherKeyPair(active *rsa.PrivateKey) (*tls.Certificate, error) {
+	if a.newKeyPair == nil {
+		return nil, nil
+	}
+	if !active.Equal(a.newKeyPair.PrivateKey) {
+		return a.newKeyPair, nil
+	}
+	return loadCurrentKeyPair()
 }
 
 func (a *SAMLAuthenticator) serviceProviderFromRequest(r *http.Request) (*samlsp.Middleware, error) {
@@ -408,46 +557,25 @@ func (a *SAMLAuthenticator) serviceProviderFromRequest(r *http.Request) (*samlsp
 	if slug == "" {
 		return nil, status.FailedPreconditionError("Organization slug not set")
 	}
-	provider, ok := a.samlProviders.Get(slug)
+	// The key pair signs session cookies, so every pod has to switch at once.
+	// Choosing it per request lets the experiment do that without a restart.
+	// Separate cache entries make the switch take effect immediately.
+	useNew := a.newKeyPair != nil && useNewKey.Get(r.Context())
+	cacheKey := slug
+	if useNew {
+		cacheKey = slug + "\x00new"
+	}
+	provider, ok := a.samlProviders.Get(cacheKey)
 	if ok {
 		return provider, nil
 	}
-	if (*certFile == "" && *cert == "") || (*keyFile == "" && *key == "") {
-		return nil, status.UnauthenticatedError("No SAML Configured")
-	}
-	if *certFile != "" && *cert != "" {
-		return nil, status.FailedPreconditionError("SAML cert should be specified as a file or directly, but not both")
-	}
-	if *keyFile != "" && *key != "" {
-		return nil, status.FailedPreconditionError("SAML key should be specified as a file or directly, but not both")
-	}
-	var certData []byte
-	if *cert != "" {
-		certData = []byte(*cert)
-	} else {
-		data, err := os.ReadFile(*certFile)
+	keyPair := a.newKeyPair
+	if !useNew {
+		var err error
+		keyPair, err = loadCurrentKeyPair()
 		if err != nil {
 			return nil, err
 		}
-		certData = data
-	}
-	var keyData []byte
-	if *key != "" {
-		keyData = []byte(*key)
-	} else {
-		data, err := os.ReadFile(*keyFile)
-		if err != nil {
-			return nil, err
-		}
-		keyData = data
-	}
-	keyPair, err := tls.X509KeyPair(certData, keyData)
-	if err != nil {
-		return nil, err
-	}
-	keyPair.Leaf, err = x509.ParseCertificate(keyPair.Certificate[0])
-	if err != nil {
-		return nil, err
 	}
 	idpMetadataURL, err := a.getSAMLMetadataUrlForSlug(r.Context(), slug)
 	if err != nil {
@@ -527,7 +655,7 @@ func (a *SAMLAuthenticator) serviceProviderFromRequest(r *http.Request) (*samlsp
 		csp.oldDomain = opts.URL.Host
 	}
 	samlSP.Session = csp
-	a.samlProviders.Add(slug, samlSP)
+	a.samlProviders.Add(cacheKey, samlSP)
 	return samlSP, nil
 }
 
