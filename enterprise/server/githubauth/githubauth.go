@@ -26,8 +26,12 @@ const (
 	authPath       = "/auth/github/"
 	jwtDuration    = 24 * 365 * time.Hour
 
-	signWithNewKeyExperiment = "github-auth-sign-with-new-jwt-key"
-	rejectOldKeyExperiment   = "github-auth-reject-old-jwt-key"
+	// String experiment. "sign-new": sign with the new key, accept both keys.
+	// "reject-old": sign with the new key, accept only the new key. Anything
+	// else: sign with the old key, accept both.
+	rotationExperiment = "github-auth-jwt-key-rotation"
+	stageSignNew       = "sign-new"
+	stageRejectOld     = "reject-old"
 )
 
 type authenticatedGitHubUser struct {
@@ -94,7 +98,7 @@ func (a *githubAuthenticator) Auth(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 
-	jwt, err := assembleJWT(r.Context(), a.env, t)
+	jwt, err := assembleJWT(a.rotationStage(r.Context()), t)
 	if err != nil {
 		return err
 	}
@@ -254,9 +258,11 @@ func (a *githubAuthenticator) authenticateUser(w http.ResponseWriter, r *http.Re
 		return nil, nil, status.FailedPreconditionError("AuthDB not configured")
 	}
 
+	stage := a.rotationStage(r.Context())
+
 	// If the token is corrupt for some reason (not just out of date); then
 	// bail.
-	ut, err := verifyTokenAndExtractUser(r.Context(), a.env, jwtCookie, false /*checkExpiry*/)
+	ut, err := verifyTokenAndExtractUser(stage, jwtCookie, false /*checkExpiry*/)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -276,7 +282,7 @@ func (a *githubAuthenticator) authenticateUser(w http.ResponseWriter, r *http.Re
 	// Now try to verify the token again -- this time we check for expiry.
 	// If it succeeds, we're done! Otherwise we fall through to refreshing
 	// the token below.
-	if ut, err := verifyTokenAndExtractUser(ctx, a.env, jwtCookie, true /*=checkExpiry*/); err == nil {
+	if ut, err := verifyTokenAndExtractUser(stage, jwtCookie, true /*=checkExpiry*/); err == nil {
 		claims, err := claims.ClaimsFromSubID(ctx, a.env, subjectFromGithubUser(ut))
 		return claims, &authenticatedGitHubUser{Profile: ut, AccessToken: sesh.AccessToken}, err
 	}
@@ -308,7 +314,7 @@ func (a *githubAuthenticator) authenticateUser(w http.ResponseWriter, r *http.Re
 		return nil, nil, err
 	}
 
-	newJwt, err := assembleJWT(ctx, a.env, newToken)
+	newJwt, err := assembleJWT(stage, newToken)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -326,29 +332,31 @@ func (a *githubAuthenticator) renewToken(ctx context.Context, authToken string) 
 	return &token{GithubUser: resp, Expiry: time.Now().Add(jwtDuration).Unix()}, nil
 }
 
-func experimentEnabled(ctx context.Context, env environment.Env, name string) bool {
-	fp := env.GetExperimentFlagProvider()
-	return fp != nil && fp.Boolean(ctx, name, false)
+// rotationStage returns the key rotation stage, or "" when there is no new key
+// (the experiment is then not evaluated).
+func (a *githubAuthenticator) rotationStage(ctx context.Context) string {
+	fp := a.env.GetExperimentFlagProvider()
+	if *github.NewJwtKey == "" || fp == nil {
+		return ""
+	}
+	return fp.String(ctx, rotationExperiment, "")
 }
 
-func assembleJWT(ctx context.Context, env environment.Env, c jwt.Claims) (string, error) {
+func assembleJWT(stage string, c jwt.Claims) (string, error) {
 	key := *github.JwtKey
-	// Without a new key, keep signing with the old one rather than break login.
-	if *github.NewJwtKey != "" && experimentEnabled(ctx, env, signWithNewKeyExperiment) {
+	if *github.NewJwtKey != "" && (stage == stageSignNew || stage == stageRejectOld) {
 		key = *github.NewJwtKey
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString([]byte(key))
 }
 
-func verifyTokenAndExtractUser(ctx context.Context, env environment.Env, jwtString string, checkExpiry bool) (*github.GithubUserResponse, error) {
+func verifyTokenAndExtractUser(stage string, jwtString string, checkExpiry bool) (*github.GithubUserResponse, error) {
 	var keys []string
-	// Without a new key, keep accepting the old one rather than log out every
-	// GitHub-login user.
 	if *github.NewJwtKey == "" {
 		keys = append(keys, *github.JwtKey)
 	} else {
 		keys = append(keys, *github.NewJwtKey)
-		if !experimentEnabled(ctx, env, rejectOldKeyExperiment) {
+		if stage != stageRejectOld {
 			keys = append(keys, *github.JwtKey)
 		}
 	}
