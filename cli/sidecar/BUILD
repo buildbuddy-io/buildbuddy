@@ -10,12 +10,14 @@ go_library(
         "//cli/arg",
         "//cli/config",
         "//cli/log",
+        "//cli/login",
         "//cli/storage",
         "//cli/version",
         "//cli/workspace",
         "//proto:sidecar_go_proto",
         "//server/util/grpc_client",
         "@com_github_google_shlex//:shlex",
+        "@com_github_google_uuid//:uuid",
     ],
 )
 

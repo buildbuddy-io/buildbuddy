@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -364,6 +365,13 @@ func ConfigureAPIKey(args *arg.BazelArgs) error {
 	if args.Get(apiKeyHeader) != "" {
 		return nil
 	}
+	// The header is copied to BES, so it's only redundant if credential
+	// helpers also cover the BES backends.
+	bazelArgs := arg.GetBazelArgs(args.Resolved())
+	if remote, bes := apiKeyTargets(bazelArgs); credentialHelpersCover(bazelArgs, slices.Concat(remote, bes)) {
+		log.Debugf("Not adding the API key, since credential helpers are configured for all remote services")
+		return nil
+	}
 
 	// TODO: consider always starting an interactive login, or maybe only when
 	// using an org-specific subdomain.
@@ -410,6 +418,9 @@ func ConfigureBESAPIKey(args *arg.BazelArgs) error {
 		if name, _, _ := strings.Cut(h, "="); strings.EqualFold(name, apiKeyHeaderName) {
 			return nil
 		}
+	}
+	if _, bes := apiKeyTargets(bazelArgs); credentialHelpersCover(bazelArgs, bes) {
+		return nil
 	}
 	remoteCacheFlag := arg.Get(bazelArgs, "remote_cache")
 	remoteExecutorFlag := arg.Get(bazelArgs, "remote_executor")

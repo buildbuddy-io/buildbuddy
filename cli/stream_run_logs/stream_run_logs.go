@@ -13,6 +13,7 @@ import (
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
+	"github.com/buildbuddy-io/buildbuddy/cli/login"
 	"github.com/buildbuddy-io/buildbuddy/cli/stream_run_logs/option_definitions"
 	"github.com/buildbuddy-io/buildbuddy/cli/terminal"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
@@ -72,6 +73,14 @@ func Configure(args *arg.BazelArgs, besBackend string) (*arg.BazelArgs, *Opts, e
 	}
 
 	apiKey := args.GetRemoteHeaderVal("x-buildbuddy-api-key")
+	if apiKey == "" && besBackend != "" {
+		// bb doesn't add the header if credential helpers are configured for
+		// BuildBuddy.
+		apiKey, _, err = login.CredentialHelperAPIKey(arg.GetBazelArgs(args.Resolved()), []string{besBackend})
+		if err != nil {
+			return args, nil, handleErr(err.Error(), onFailure)
+		}
+	}
 	if apiKey == "" {
 		log.Warnf("To stream run logs, authenticate your request with `bb login` or add an API key to your run with " +
 			"`--remote_header=x-buildbuddy-api-key=XXX`")

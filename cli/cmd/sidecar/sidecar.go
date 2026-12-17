@@ -32,12 +32,15 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/rpc/interceptors"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_server"
 	"github.com/buildbuddy-io/buildbuddy/server/util/healthcheck"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
+	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
 
 	bspb "github.com/buildbuddy-io/buildbuddy/proto/bytestream"
@@ -49,6 +52,9 @@ import (
 const (
 	// Default max size for the sidecar's local cache.
 	defaultMaxCacheSizeBytes = 10_000_000_000 // 10 GB
+
+	// How long the API keys set for an invocation are used.
+	credentialsTTL = 24 * time.Hour
 )
 
 var (
@@ -125,12 +131,16 @@ func initializeEnv() *real_environment.RealEnv {
 	return env
 }
 
-func initializeGRPCServer(env *real_environment.RealEnv) (*grpc.Server, net.Listener) {
+func initializeGRPCServer(env *real_environment.RealEnv, svc *sidecarService) (*grpc.Server, net.Listener) {
 	var lis net.Listener
 	var err error
 	if after, ok := strings.CutPrefix(*listenAddr, "unix://"); ok {
 		sockPath := after
 		lis, err = net.Listen("unix", sockPath)
+		// The API keys set for invocations must only be used by the user that
+		// set them.
+		lis = sameUserListener{lis}
+		svc.credentials = make(map[string]invocationCredentials)
 	} else {
 		lis, err = net.Listen("tcp", *listenAddr)
 	}
@@ -141,8 +151,8 @@ func initializeGRPCServer(env *real_environment.RealEnv) (*grpc.Server, net.List
 	grpcOptions := []grpc.ServerOption{
 		interceptors.GetUnaryInterceptor(env),
 		interceptors.GetStreamInterceptor(env),
-		grpc.ChainUnaryInterceptor(inactivityUnaryInterceptor(), interceptors.PropagateMetadataUnaryInterceptor(authutil.APIKeyHeader)),
-		grpc.ChainStreamInterceptor(inactivityStreamInterceptor(), interceptors.PropagateMetadataStreamInterceptor(authutil.APIKeyHeader)),
+		grpc.ChainUnaryInterceptor(inactivityUnaryInterceptor(), svc.credentialsUnaryInterceptor(), interceptors.PropagateMetadataUnaryInterceptor(authutil.APIKeyHeader)),
+		grpc.ChainStreamInterceptor(inactivityStreamInterceptor(), svc.credentialsStreamInterceptor(), interceptors.PropagateMetadataStreamInterceptor(authutil.APIKeyHeader)),
 		grpc.MaxRecvMsgSize(grpc_server.MaxRecvMsgSizeBytes()),
 		grpc_server.KeepaliveEnforcementPolicy(),
 	}
@@ -187,7 +197,112 @@ func registerCacheProxy(ctx context.Context, env *real_environment.RealEnv, grpc
 	log.Infof("Cache proxy: will proxy requests to %s", cacheTarget)
 }
 
-type sidecarService struct{}
+type sidecarService struct {
+	mu sync.Mutex
+	// credentials maps invocation IDs to the API keys set for them. It is nil
+	// unless the sidecar listens on a unix socket.
+	credentials map[string]invocationCredentials
+}
+
+type invocationCredentials struct {
+	cacheAPIKey, besAPIKey string
+	expires                time.Time
+}
+
+func (s *sidecarService) SetCredentials(ctx context.Context, req *scpb.SetCredentialsRequest) (*scpb.SetCredentialsResponse, error) {
+	if req.GetInvocationId() == "" {
+		return nil, status.InvalidArgumentError("invocation_id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.credentials == nil {
+		return nil, status.FailedPreconditionError("credentials can only be set over a unix socket")
+	}
+	now := time.Now()
+	for iid, c := range s.credentials {
+		if now.After(c.expires) {
+			delete(s.credentials, iid)
+		}
+	}
+	s.credentials[req.GetInvocationId()] = invocationCredentials{
+		cacheAPIKey: req.GetCacheApiKey(),
+		besAPIKey:   req.GetBesApiKey(),
+		expires:     now.Add(credentialsTTL),
+	}
+	return &scpb.SetCredentialsResponse{}, nil
+}
+
+// withCredentials adds the API key set for the invocation of a request to its
+// incoming metadata if it doesn't carry one, so that the request is forwarded
+// as if Bazel had sent the API key.
+func (s *sidecarService) withCredentials(ctx context.Context, fullMethod string) context.Context {
+	md, _ := metadata.FromIncomingContext(ctx)
+	if len(md.Get(authutil.APIKeyHeader)) > 0 {
+		return ctx
+	}
+	iid := bazel_request.GetInvocationID(ctx)
+	if iid == "" {
+		return ctx
+	}
+	s.mu.Lock()
+	c, ok := s.credentials[iid]
+	s.mu.Unlock()
+	if !ok || time.Now().After(c.expires) {
+		return ctx
+	}
+	apiKey := c.cacheAPIKey
+	if strings.HasPrefix(fullMethod, "/"+pepb.PublishBuildEvent_ServiceDesc.ServiceName+"/") {
+		apiKey = c.besAPIKey
+	}
+	if apiKey == "" {
+		return ctx
+	}
+	md = md.Copy()
+	md.Set(authutil.APIKeyHeader, apiKey)
+	return metadata.NewIncomingContext(ctx, md)
+}
+
+func (s *sidecarService) credentialsUnaryInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		return handler(s.withCredentials(ctx, info.FullMethod), req)
+	}
+}
+
+func (s *sidecarService) credentialsStreamInterceptor() grpc.StreamServerInterceptor {
+	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		return handler(srv, &contextServerStream{stream, s.withCredentials(stream.Context(), info.FullMethod)})
+	}
+}
+
+type contextServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *contextServerStream) Context() context.Context {
+	return s.ctx
+}
+
+// sameUserListener only accepts connections from processes of the user that
+// runs the sidecar.
+type sameUserListener struct {
+	net.Listener
+}
+
+func (l sameUserListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		uid, err := peerUID(conn)
+		if err == nil && uid == os.Getuid() {
+			return conn, nil
+		}
+		log.Warningf("Rejecting connection from user %d: %v", uid, err)
+		conn.Close()
+	}
+}
 
 func (s *sidecarService) Ping(ctx context.Context, req *scpb.PingRequest) (*scpb.PingResponse, error) {
 	return &scpb.PingResponse{}, nil
@@ -227,7 +342,8 @@ func Handle() {
 	}
 
 	env := initializeEnv()
-	grpcServer, lis := initializeGRPCServer(env)
+	svc := &sidecarService{}
+	grpcServer, lis := initializeGRPCServer(env, svc)
 	env.GetHealthChecker().RegisterShutdownFunction(grpc_server.GRPCShutdownFunc(grpcServer))
 
 	// Shutdown the server gracefully after a period of inactivity configurable
@@ -249,7 +365,7 @@ func Handle() {
 		log.Fatal("No services configured. At least one of --bes_backend or --remote_cache must be provided!")
 	}
 
-	scpb.RegisterSidecarServer(grpcServer, &sidecarService{})
+	scpb.RegisterSidecarServer(grpcServer, svc)
 
 	log.Printf("Listening on %s", lis.Addr())
 	grpcServer.Serve(lis)

@@ -33,11 +33,13 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
 	"github.com/buildbuddy-io/buildbuddy/cli/config"
 	"github.com/buildbuddy-io/buildbuddy/cli/log"
+	"github.com/buildbuddy-io/buildbuddy/cli/login"
 	"github.com/buildbuddy-io/buildbuddy/cli/storage"
 	"github.com/buildbuddy-io/buildbuddy/cli/version"
 	"github.com/buildbuddy-io/buildbuddy/cli/workspace"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
 	"github.com/google/shlex"
+	"github.com/google/uuid"
 
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/sidecar"
 )
@@ -367,6 +369,16 @@ func ConfigureSidecar(args *arg.BazelArgs) (*Instance, error) {
 			log.Debugf("Sidecar connection error (retryable): %s", err)
 			continue
 		}
+		var credentialsBESBackend, credentialsRemoteCache string
+		if sidecarBESEnabled {
+			credentialsBESBackend = besBackendFlag
+		}
+		if sidecarCacheEnabled {
+			credentialsRemoteCache = remoteCacheFlag
+		}
+		if err := setCredentials(ctx, instance.SockPath, args, credentialsBESBackend, credentialsRemoteCache); err != nil {
+			return nil, err
+		}
 		if sidecarBESEnabled {
 			if err := args.Append(fmt.Sprintf("--bes_backend=unix://%s", instance.SockPath)); err != nil {
 				return nil, err
@@ -390,6 +402,51 @@ func ConfigureSidecar(args *arg.BazelArgs) (*Instance, error) {
 		return nil, err
 	}
 	return nil, nil
+}
+
+// setCredentials passes the API keys from the credential helpers that the user
+// configured for the BES backend and remote cache that the sidecar proxies to
+// the sidecar, since Bazel doesn't run these credential helpers for the sidecar.
+// An empty BES backend or remote cache isn't proxied by the sidecar.
+func setCredentials(ctx context.Context, sockPath string, args *arg.BazelArgs, besBackend, remoteCache string) error {
+	bazelArgs := arg.GetBazelArgs(args.Resolved())
+	req := &scpb.SetCredentialsRequest{}
+	var err error
+	if besBackend != "" && !hasAPIKeyHeader(bazelArgs, "bes_header") {
+		if req.BesApiKey, _, err = login.CredentialHelperAPIKey(bazelArgs, strings.Split(besBackend, ",")); err != nil {
+			return err
+		}
+	}
+	if remoteCache != "" && !hasAPIKeyHeader(bazelArgs, "remote_header") {
+		if req.CacheApiKey, _, err = login.CredentialHelperAPIKey(bazelArgs, []string{remoteCache}); err != nil {
+			return err
+		}
+	}
+	if req.GetBesApiKey() == "" && req.GetCacheApiKey() == "" {
+		return nil
+	}
+	req.InvocationId = args.Get("invocation_id")
+	if req.GetInvocationId() == "" {
+		req.InvocationId = uuid.NewString()
+		if err := args.Append("--invocation_id=" + req.GetInvocationId()); err != nil {
+			return err
+		}
+	}
+	conn, err := grpc_client.DialSimple("unix://" + sockPath)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = scpb.NewSidecarClient(conn).SetCredentials(ctx, req)
+	return err
+}
+
+// hasAPIKeyHeader returns whether a header flag sets the BuildBuddy API key.
+func hasAPIKeyHeader(bazelArgs []string, flag string) bool {
+	return slices.ContainsFunc(arg.GetMulti(bazelArgs, flag), func(header string) bool {
+		name, _, _ := strings.Cut(header, "=")
+		return strings.EqualFold(name, "x-buildbuddy-api-key")
+	})
 }
 
 func bytestreamURIPrefix(cacheTarget, instanceName string) string {
