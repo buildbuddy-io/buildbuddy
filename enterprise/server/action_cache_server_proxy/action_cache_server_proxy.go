@@ -374,6 +374,17 @@ func (s *ActionCacheServerProxy) getActionResult(ctx context.Context, req *repb.
 			// Remote returned the full result, either because the local result
 			// was missing or changed; store it locally for subsequent reads.
 			s.cacheActionResultToLocalCAS(ctx, localKey, req, resp)
+		} else if local != nil && status.IsNotFoundError(err) {
+			// The remote cache no longer has this result, so delete the local
+			// AC entry. Otherwise it could be served from the TTL fast path
+			// again: its mtime can be refreshed without the remote cache
+			// validating it, e.g. when the distributed cache backfills the
+			// entry to another peer.
+			deleteCtx, cancel := background.ExtendContextForFinalization(ctx, 5*time.Second)
+			if deleteErr := s.localCache.Delete(deleteCtx, localKey.ToProto()); deleteErr != nil && !status.IsNotFoundError(deleteErr) {
+				log.CtxInfof(ctx, "Error deleting AC entry that is missing from the remote cache: %s", deleteErr)
+			}
+			cancel()
 		}
 		labels[metrics.CacheHitMissStatus] = metrics.MissStatusLabel
 		labels[metrics.CacheProxyResultSource] = "remote_result"
