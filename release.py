@@ -316,7 +316,7 @@ def update_docker_images(images, version_tag, skip_update_latest_tag, arch_speci
 
     # OSS app
     if 'buildbuddy-app-onprem' in images:
-        push_multi_platform_image_for_project("flame-public/buildbuddy-app-onprem", version_tag, '//server/cmd/buildbuddy:buildbuddy_image', skip_update_latest_tag)
+        push_index_for_target(version_tag, '//server/cmd/buildbuddy:release_image', skip_update_latest_tag)
     # Enterprise app
     if 'buildbuddy-app-enterprise' in images:
         push_index_for_target(version_tag, '//enterprise/server/cmd/server:release_image', skip_update_latest_tag)
