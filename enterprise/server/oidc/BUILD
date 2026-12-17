@@ -39,9 +39,13 @@ go_test(
     deps = [
         "//enterprise/server/testutil/enterprise_testenv",
         "//server/tables",
+        "//server/testutil/testkeys",
         "//server/util/authutil",
+        "//server/util/claims",
         "//server/util/cookie",
         "//server/util/status",
+        "//server/util/testing/flags",
+        "@com_github_golang_jwt_jwt_v4//:jwt",
         "@com_github_stretchr_testify//require",
         "@org_golang_x_oauth2//:oauth2",
     ],

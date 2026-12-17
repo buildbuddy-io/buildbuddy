@@ -6,12 +6,17 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/enterprise_testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cookie"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
+	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 )
@@ -141,6 +146,85 @@ func TestAuthenticateHTTPRequest(t *testing.T) {
 	require.NotNil(t, newJwtCookie, "JWT cookie should be updated")
 	require.Equal(t, refreshedJWT, newJwtCookie.Value, "JWT cookie should be updated")
 	require.Equal(t, validUserToken, authCtx.Value(contextUserKey), "context user details should match details returned by provider")
+}
+
+func TestAuthenticateHTTPRequest_JWTHeader(t *testing.T) {
+	env := enterprise_testenv.GetCustomTestEnv(t, &enterprise_testenv.Options{})
+	auth, err := newForTesting(context.Background(), env, &fakeOidcAuthenticator{})
+	require.NoError(t, err)
+
+	// Mint a credential signed by a key the app doesn't trust.
+	setES256Key(t, testkeys.GenerateES256KeyPair(t).PrivateKeyPEM)
+	untrustedJWT := mintJWT(t, time.Now().Add(time.Hour))
+
+	setES256Key(t, testkeys.GenerateES256KeyPair(t).PrivateKeyPEM)
+	validJWT := mintJWT(t, time.Now().Add(time.Hour))
+	expiredJWT := mintJWT(t, time.Now().Add(-time.Minute))
+
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		wantErr bool
+	}{
+		{
+			name:    "valid",
+			headers: map[string]string{authutil.ContextTokenStringKey: validJWT},
+		},
+		{
+			name:    "expired",
+			headers: map[string]string{authutil.ContextTokenStringKey: expiredJWT},
+			wantErr: true,
+		},
+		{
+			name:    "untrusted key",
+			headers: map[string]string{authutil.ContextTokenStringKey: untrustedJWT},
+			wantErr: true,
+		},
+		{
+			name:    "malformed",
+			headers: map[string]string{authutil.ContextTokenStringKey: "not-a-jwt"},
+			wantErr: true,
+		},
+		{
+			// API keys take precedence over JWTs, so an invalid API key fails
+			// even with a valid JWT.
+			name: "invalid API key takes precedence",
+			headers: map[string]string{
+				authutil.APIKeyHeader:          "invalid-api-key",
+				authutil.ContextTokenStringKey: validJWT,
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+			authCtx := auth.AuthenticatedHTTPContext(httptest.NewRecorder(), request)
+			if tc.wantErr {
+				requireAuthenticationError(t, authCtx)
+				return
+			}
+			requireAuthenticated(t, authCtx)
+			c, err := claims.ClaimsFromContext(authCtx)
+			require.NoError(t, err)
+			require.Equal(t, "GR123", c.GetGroupID())
+		})
+	}
+}
+
+func setES256Key(t *testing.T, privateKeyPEM string) {
+	flags.Set(t, "auth.jwt_es256_private_key", privateKeyPEM)
+	require.NoError(t, claims.Init())
+}
+
+func mintJWT(t *testing.T, expiresAt time.Time) string {
+	c := &claims.Claims{GroupID: "GR123", AllowedGroups: []string{"GR123"}}
+	c.ExpiresAt = expiresAt.Unix()
+	token, err := claims.AssembleJWT(c, jwt.SigningMethodES256)
+	require.NoError(t, err)
+	return token
 }
 
 func getResponseCookie(response *http.Response, name string) *http.Cookie {

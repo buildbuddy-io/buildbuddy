@@ -586,6 +586,14 @@ func (a *OpenIDAuthenticator) authenticateUser(w http.ResponseWriter, r *http.Re
 		return claims, nil, err
 	}
 
+	if tokenString := r.Header.Get(authutil.ContextTokenStringKey); tokenString != "" {
+		claims, err := a.parseClaims(ctx, tokenString)
+		if err != nil {
+			return nil, nil, status.PermissionDeniedErrorf("invalid JWT: %s", err)
+		}
+		return claims, nil, nil
+	}
+
 	jwt := cookie.GetCookie(r, cookie.JWTCookie)
 	if jwt == "" {
 		return nil, nil, status.PermissionDeniedErrorf("%s: no jwt set", authutil.LoggedOutMsg)
