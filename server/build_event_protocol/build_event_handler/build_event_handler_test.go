@@ -2690,7 +2690,9 @@ func TestInvocationVisibilityOverride(t *testing.T) {
 				if tc.allowAnonymous {
 					assert.NoError(t, anonErr)
 				} else {
-					assert.True(t, status.IsPermissionDeniedError(anonErr), "expected PermissionDenied, got %v", anonErr)
+					// Anonymous lookups of non-public invocations fail with the
+					// authenticator's "user not found" error.
+					assert.True(t, status.IsUnauthenticatedError(anonErr), "expected Unauthenticated, got %v", anonErr)
 				}
 			}
 
