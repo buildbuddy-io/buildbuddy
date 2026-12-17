@@ -7083,15 +7083,15 @@ func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
 	require.NoError(t, err)
 
 	const estMem = 32 << 20
-	const memLimit = 64 << 20
-	const allocProg = `BEGIN{s="a"; for(i=0;i<28;i++) s=s s}`
-	const allocCmd = `awk '` + allocProg + `'`
-	const subCgroupAllocCmd = `mkdir -p /sys/fs/cgroup/sub && echo 33554432 > /sys/fs/cgroup/sub/memory.max && sh -c 'echo $$ > /sys/fs/cgroup/sub/cgroup.procs && exec awk "$1"' _ '` + allocProg + `'; rc=$?; exit $rc`
+	const expectedGuestLimit = (32*3/2 + 512) << 20 // 560 MiB
+	const allocCmd = `dd if=/dev/zero of=/dev/null bs=768M count=1`
+	const subCgroupAllocCmd = `mkdir -p /sys/fs/cgroup/sub && echo 33554432 > /sys/fs/cgroup/sub/memory.max && sh -c 'echo $$ > /sys/fs/cgroup/sub/cgroup.procs && exec dd if=/dev/zero of=/dev/null bs=64M count=1'; rc=$?; exit $rc`
 
 	for _, tc := range []struct {
 		name              string
 		shellCmd          string
 		oomResizeEnabled  bool
+		cgroupMemLimit    int64
 		wantOOMError      bool
 		wantNonZeroExit   bool
 		wantExitCode      int
@@ -7113,6 +7113,14 @@ func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
 			name:             "oom resize disabled preserves non-zero exit without retryable oom error",
 			shellCmd:         allocCmd + "; rc=$?; exit $rc",
 			oomResizeEnabled: false,
+			wantNonZeroExit:  true,
+			wantExitCode:     137,
+		},
+		{
+			name:             "cgroup memory limit clamp disables retryable oom error",
+			shellCmd:         `dd if=/dev/zero of=/dev/null bs=128M count=1 2>/dev/null; rc=$?; exit $rc`,
+			oomResizeEnabled: true,
+			cgroupMemLimit:   64 << 20,
 			wantNonZeroExit:  true,
 			wantExitCode:     137,
 		},
@@ -7139,21 +7147,24 @@ func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
 				UseGenericSnapshot:    true,
 			}
 			cmd := &repb.Command{Arguments: []string{"sh", "-c", tc.shellCmd}}
+			meta := &scpb.SchedulingMetadata{
+				TaskSize: &scpb.TaskSize{
+					EstimatedMilliCpu:      600,
+					EstimatedMemoryBytes:   estMem,
+					EstimatedFreeDiskBytes: 1e8,
+				},
+				OomResizeEnabled: tc.oomResizeEnabled,
+			}
+			if tc.cgroupMemLimit > 0 {
+				meta.CgroupSettings = &scpb.CgroupSettings{
+					MemoryLimitBytes: proto.Int64(tc.cgroupMemLimit),
+				}
+			}
 			c, err := p.New(ctx, &container.Init{
 				WorkDir: workDir,
 				Task: &repb.ScheduledTask{
-					ExecutionTask: &repb.ExecutionTask{Command: cmd},
-					SchedulingMetadata: &scpb.SchedulingMetadata{
-						TaskSize: &scpb.TaskSize{
-							EstimatedMilliCpu:      600,
-							EstimatedMemoryBytes:   estMem,
-							EstimatedFreeDiskBytes: 1e8,
-						},
-						CgroupSettings: &scpb.CgroupSettings{
-							MemoryLimitBytes: proto.Int64(memLimit),
-						},
-						OomResizeEnabled: tc.oomResizeEnabled,
-					},
+					ExecutionTask:      &repb.ExecutionTask{Command: cmd},
+					SchedulingMetadata: meta,
 				},
 				Props: props,
 			})
@@ -7168,7 +7179,7 @@ func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
 				details, ok := oom.DetailsFromError(res.Error)
 				require.True(t, ok)
 				assert.Equal(t, int64(estMem), details.EstimatedMemoryBytes)
-				assert.Greater(t, details.ObservedMemoryBytes, int64(memLimit))
+				assert.Greater(t, details.ObservedMemoryBytes, int64(expectedGuestLimit))
 			case tc.wantNonZeroExit:
 				require.NoError(t, res.Error)
 				assert.Equal(t, tc.wantExitCode, res.ExitCode, "stderr=%s", res.Stderr)

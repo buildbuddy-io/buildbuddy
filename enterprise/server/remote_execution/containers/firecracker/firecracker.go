@@ -890,7 +890,10 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 		if cgroupSettings != nil {
 			cgroupSettings = cgroupSettings.CloneVT()
 			if cgroupLimit := cgroupSettings.GetMemoryLimitBytes(); cgroupLimit > 0 {
-				buffered = min(buffered, max(overhead, cgroupLimit))
+				if capped := max(overhead, cgroupLimit); capped < buffered {
+					buffered = capped
+					retryOnGuestOOM = false
+				}
 			}
 			cgroupSettings.MemoryLimitBytes = nil
 		}
@@ -989,9 +992,11 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 		estCap := int64(float64(estMem)*genericGuestMemLimitMultiplier) + genericGuestMemLimitAddBytes
 		guestMemLimit = min(guestMemLimit, estCap)
 	}
+	retryOnGuestOOM := args.Task.GetSchedulingMetadata().GetOomResizeEnabled()
 	if cgroupSettings != nil {
 		if cgroupLimit := cgroupSettings.GetMemoryLimitBytes(); cgroupLimit > 0 && cgroupLimit < guestMemLimit {
 			guestMemLimit = cgroupLimit
+			retryOnGuestOOM = false
 		}
 		cgroupSettings.MemoryLimitBytes = nil
 	}
@@ -1000,7 +1005,7 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 		GenericSnapshot:        true,
 		GuestMemoryLimitBytes:  guestMemLimit,
 		EstimatedMemoryBytes:   sizeEstimate.GetEstimatedMemoryBytes(),
-		RetryOnGuestOOM:        args.Task.GetSchedulingMetadata().GetOomResizeEnabled(),
+		RetryOnGuestOOM:        retryOnGuestOOM,
 		ContainerImage:         props.ContainerImage,
 		User:                   containerUser(props),
 		ActionWorkingDirectory: args.WorkDir,
