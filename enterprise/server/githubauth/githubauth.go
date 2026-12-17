@@ -30,9 +30,6 @@ const (
 	rejectOldKeyExperiment   = "github-auth-reject-old-jwt-key"
 )
 
-// Checked on every request, so rate-limit.
-var misconfigLog = log.NamedSubLogger("githubauth").EveryDuration(time.Minute)
-
 type authenticatedGitHubUser struct {
 	Profile     *github.GithubUserResponse
 	AccessToken string
@@ -336,30 +333,24 @@ func experimentEnabled(ctx context.Context, env environment.Env, name string) bo
 
 func assembleJWT(ctx context.Context, env environment.Env, c jwt.Claims) (string, error) {
 	key := *github.JwtKey
-	if experimentEnabled(ctx, env, signWithNewKeyExperiment) {
-		if *github.NewJwtKey == "" {
-			// Failing would break every GitHub login and cookie refresh.
-			misconfigLog.Warningf("%s is enabled but github.new_jwt_key is not set; signing with the old key", signWithNewKeyExperiment)
-		} else {
-			key = *github.NewJwtKey
-		}
+	// Without a new key, keep signing with the old one rather than break login.
+	if *github.NewJwtKey != "" && experimentEnabled(ctx, env, signWithNewKeyExperiment) {
+		key = *github.NewJwtKey
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString([]byte(key))
 }
 
 func verifyTokenAndExtractUser(ctx context.Context, env environment.Env, jwtString string, checkExpiry bool) (*github.GithubUserResponse, error) {
 	var keys []string
-	if *github.NewJwtKey != "" {
-		keys = append(keys, *github.NewJwtKey)
-	}
-	rejectOld := experimentEnabled(ctx, env, rejectOldKeyExperiment)
-	if rejectOld && *github.NewJwtKey == "" {
-		// Rejecting the old key with no new key would log out every GitHub-login user.
-		misconfigLog.Warningf("%s is enabled but github.new_jwt_key is not set; still accepting the old key", rejectOldKeyExperiment)
-		rejectOld = false
-	}
-	if !rejectOld {
+	// Without a new key, keep accepting the old one rather than log out every
+	// GitHub-login user.
+	if *github.NewJwtKey == "" {
 		keys = append(keys, *github.JwtKey)
+	} else {
+		keys = append(keys, *github.NewJwtKey)
+		if !experimentEnabled(ctx, env, rejectOldKeyExperiment) {
+			keys = append(keys, *github.JwtKey)
+		}
 	}
 	parser := jwt.Parser{}
 	var parsedToken token
