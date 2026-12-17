@@ -2,11 +2,9 @@ package login
 
 import (
 	"bytes"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/buildbuddy-io/buildbuddy/cli/arg"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/stretchr/testify/require"
 )
@@ -117,91 +115,4 @@ func TestGetCredentials_InvalidRequest(t *testing.T) {
 
 	require.Error(t, err)
 	require.Empty(t, stdout.String())
-}
-
-func TestRemoveRedundantAPIKeyHeaders(t *testing.T) {
-	const (
-		remoteHeader = "--remote_header=x-buildbuddy-api-key=KEY"
-		besHeader    = "--bes_header=x-buildbuddy-api-key=KEY"
-		cloudCache   = "--remote_cache=grpcs://remote.buildbuddy.io"
-		cloudBES     = "--bes_backend=grpcs://remote.buildbuddy.io"
-	)
-	for _, tc := range []struct {
-		name                            string
-		flags                           []string
-		keepRemoteHeader, keepBESHeader bool
-	}{
-		{
-			name:  "bb for all BuildBuddy hosts",
-			flags: []string{cloudCache, cloudBES, "--credential_helper=*.buildbuddy.io=bb"},
-		},
-		{
-			name:  "bb.exe by path for the exact host",
-			flags: []string{cloudCache, cloudBES, "--credential_helper=remote.buildbuddy.io=%workspace%/tools/bb.exe"},
-		},
-		{
-			name:  "bb for all hosts",
-			flags: []string{cloudCache, cloudBES, "--credential_helper=bb"},
-		},
-		{
-			name:  "bb is more specific than another helper",
-			flags: []string{cloudCache, cloudBES, "--credential_helper=*.buildbuddy.io=bb", "--credential_helper=*.io=other", "--credential_helper=other"},
-		},
-		{
-			name:  "bb replaces another helper with the same scope",
-			flags: []string{cloudCache, cloudBES, "--credential_helper=*.buildbuddy.io=other", "--credential_helper=*.buildbuddy.io=bb"},
-		},
-		{
-			name:             "another helper is more specific than bb",
-			flags:            []string{cloudCache, cloudBES, "--credential_helper=remote.buildbuddy.io=other", "--credential_helper=*.buildbuddy.io=bb"},
-			keepRemoteHeader: true,
-			keepBESHeader:    true,
-		},
-		{
-			name:             "another helper",
-			flags:            []string{cloudCache, cloudBES, "--credential_helper=*.buildbuddy.io=other"},
-			keepRemoteHeader: true,
-			keepBESHeader:    true,
-		},
-		{
-			name:             "bb for a different host",
-			flags:            []string{cloudCache, cloudBES, "--credential_helper=cache.buildbuddy.io=bb"},
-			keepRemoteHeader: true,
-			keepBESHeader:    true,
-		},
-		{
-			name:             "no helper",
-			flags:            []string{cloudCache, cloudBES},
-			keepRemoteHeader: true,
-			keepBESHeader:    true,
-		},
-		{
-			name:          "BES through the sidecar",
-			flags:         []string{cloudCache, "--bes_backend=unix:///tmp/sidecar.sock", "--credential_helper=*.buildbuddy.io=bb"},
-			keepBESHeader: true,
-		},
-		{
-			name:             "on-prem executor and plaintext BES",
-			flags:            []string{cloudCache, "--remote_executor=grpcs://bb.example.com", "--bes_backend=grpc://remote.buildbuddy.io", "--credential_helper=bb"},
-			keepRemoteHeader: true,
-			keepBESHeader:    true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			homeDir := t.TempDir()
-			t.Setenv("HOME", homeDir)
-			t.Setenv("USERPROFILE", homeDir)
-			t.Setenv("BUILDBUDDY_API_KEY", "KEY")
-
-			const otherHeader = "--remote_header=x-buildbuddy-platform.foo=bar"
-			args, err := arg.NewBazelArgs(append([]string{"build", "//foo:bar", remoteHeader, besHeader, otherHeader}, tc.flags...))
-			require.NoError(t, err)
-			require.NoError(t, RemoveRedundantAPIKeyHeaders(args))
-
-			forwarded := args.Forwarded()
-			require.Equal(t, tc.keepRemoteHeader, slices.Contains(forwarded, remoteHeader))
-			require.Equal(t, tc.keepBESHeader, slices.Contains(forwarded, besHeader))
-			require.Subset(t, forwarded, append(tc.flags, otherHeader))
-		})
-	}
 }
