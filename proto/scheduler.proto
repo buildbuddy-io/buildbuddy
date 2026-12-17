@@ -302,7 +302,7 @@ message CgroupSettings {
   optional int32 numa_node = 19;
 }
 
-// Next ID: 19
+// Next ID: 20
 message SchedulingMetadata {
   // DEPRECATED. This field has two different meanings:
   // 1. The execution server sets this to the task size "estimate" which only
@@ -400,6 +400,10 @@ message SchedulingMetadata {
   //
   // Ex. "firecracker"
   string requested_isolation_type = 18;
+
+  // Xcode builds required by Bazel's "requires-xcode:<version>" platform
+  // properties. The executor must report each build in xcode_versions.
+  repeated string required_xcode_versions = 19;
 }
 
 message RoutingConfig {

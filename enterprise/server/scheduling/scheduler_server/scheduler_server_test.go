@@ -3202,6 +3202,73 @@ func assertLabelsIgnored(taskID string, executor1, executor2 *fakeExecutor) {
 	executor2.WaitForTask(taskID)
 }
 
+func TestAskForMoreWork_RespectXcodeVersion(t *testing.T) {
+	flags.Set(t, "remote_execution.unclaimed_tasks_cache_ttl", 0*time.Second)
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+
+	matching := newFakeExecutorWithId(ctx, t, "matching", env.GetSchedulerClient())
+	matching.node.AssignableMilliCpu = 1000
+	matching.node.XcodeVersions = []string{"16.0.0.16A242d", "26.1.0.17B55"}
+	matching.Register()
+
+	other := newFakeExecutorWithId(ctx, t, "other", env.GetSchedulerClient())
+	other.node.AssignableMilliCpu = 1000
+	other.node.XcodeVersions = []string{"26.1.0.17B56"}
+	// A manually configured label is not evidence of an installed build.
+	other.node.Labels = map[string]string{"requires-xcode:26.1.0.17B55": ""}
+	other.Register()
+
+	taskID := scheduleTask(ctx, t, env, map[string]string{"requires-xcode:26.1.0.17B55": ""})
+	reservation := nextReservation(t, matching, taskID)
+	require.Equal(t, []string{"26.1.0.17B55"}, reservation.GetSchedulingMetadata().GetRequiredXcodeVersions())
+	matching.EnsureNoSchedulerMessage()
+	other.Send(&scpb.RegisterAndStreamWorkRequest{
+		AskForMoreWorkRequest: &scpb.AskForMoreWorkRequest{},
+	})
+	rsp := other.NextSchedulerMessage()
+	require.Nil(t, rsp.GetEnqueueTaskReservationRequest())
+	require.Greater(t, rsp.GetAskForMoreWorkResponse().GetDelay().AsDuration(), time.Duration(0))
+
+	matching.Send(&scpb.RegisterAndStreamWorkRequest{
+		AskForMoreWorkRequest: &scpb.AskForMoreWorkRequest{},
+	})
+	nextReservation(t, matching, taskID)
+
+	req := newScheduleRequest(ctx, t, env, scheduleOpts{props: map[string]string{"requires-xcode:26.1.0.17B57": ""}})
+	_, err := env.GetSchedulerService().ScheduleTask(ctx, req)
+	require.True(t, status.IsUnavailableError(err))
+	require.ErrorContains(t, err, "26.1.0.17B57")
+}
+
+func TestScheduleTask_NoXcodeVersionRequired(t *testing.T) {
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+	executor := newFakeExecutorWithId(ctx, t, "no-xcode", env.GetSchedulerClient())
+	executor.Register()
+
+	taskID := scheduleTask(ctx, t, env, map[string]string{"requires-xcode-label:beta": ""})
+	nextReservation(t, executor, taskID)
+}
+
+func TestEnqueueTaskReservation_RespectXcodeVersionOnReroute(t *testing.T) {
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+
+	executor := newFakeExecutorWithId(ctx, t, "other", env.GetSchedulerClient())
+	executor.node.AssignableMilliCpu = 1000
+	executor.node.XcodeVersions = []string{"26.1.0.17B56"}
+	executor.Register()
+
+	// The receiving scheduler only needs the forwarded reservation.
+	task := newScheduleRequest(ctx, t, env, scheduleOpts{})
+	task.Metadata.RequiredXcodeVersions = []string{"26.1.0.17B55"}
+	_, err := env.GetSchedulerService().EnqueueTaskReservation(ctx, &scpb.EnqueueTaskReservationRequest{
+		TaskId:             task.GetTaskId(),
+		TaskSize:           task.GetMetadata().GetTaskSize(),
+		SchedulingMetadata: task.GetMetadata(),
+		ExecutorId:         "disconnected",
+	})
+	require.ErrorContains(t, err, "26.1.0.17B55")
+}
+
 // When the debug_executor_labels_key flag is unset, anyone can use
 // debug-executor-labels without supplying a key.
 func TestAskForMoreWork_RespectDebugExecutorLabels(t *testing.T) {

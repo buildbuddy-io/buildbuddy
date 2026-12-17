@@ -817,6 +817,27 @@ func nodeSupportsIsolationType(en *scpb.ExecutionNode, isolationType string) boo
 	return slices.Contains(en.GetSupportedIsolationTypes(), isolationType)
 }
 
+func requiredXcodeVersions(task *repb.ExecutionTask) []string {
+	var versions []string
+	for _, p := range []*repb.Platform{platform.GetProto(task.GetAction(), task.GetCommand()), task.GetPlatformOverrides()} {
+		for _, prop := range p.GetProperties() {
+			if version, ok := strings.CutPrefix(prop.GetName(), "requires-xcode:"); ok {
+				versions = append(versions, version)
+			}
+		}
+	}
+	return versions
+}
+
+func nodeHasXcodeVersions(node *scpb.ExecutionNode, versions []string) bool {
+	for _, version := range versions {
+		if !slices.Contains(node.GetXcodeVersions(), version) {
+			return false
+		}
+	}
+	return true
+}
+
 func (en *executionNode) String() string {
 	if en.handle != nil {
 		return fmt.Sprintf("connected executor(%s)", en.GetExecutorId())
@@ -2397,6 +2418,9 @@ func (s *SchedulerServer) sampleUnclaimedTasks(ctx context.Context, count int, n
 		if !nodeSupportsIsolationType(node, task.metadata.GetRequestedIsolationType()) {
 			continue
 		}
+		if !nodeHasXcodeVersions(node, task.metadata.GetRequiredXcodeVersions()) {
+			continue
+		}
 		// Filter to tasks with a compatible hostname pattern.
 		if pattern := task.metadata.GetHostnamePattern(); pattern != "" {
 			p, err := regexp.Compile(pattern)
@@ -3012,6 +3036,7 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 	hostnamePattern := enqueueRequest.GetSchedulingMetadata().GetHostnamePattern()
 	routingConfig := enqueueRequest.GetSchedulingMetadata().GetRoutingConfig()
 	isolationType := enqueueRequest.GetSchedulingMetadata().GetRequestedIsolationType()
+	xcodeVersions := enqueueRequest.GetSchedulingMetadata().GetRequiredXcodeVersions()
 
 	key := nodePoolKey{os: os, arch: arch, pool: pool, groupID: groupID}
 
@@ -3087,6 +3112,15 @@ func (s *SchedulerServer) enqueueTaskReservations(ctx context.Context, enqueueRe
 			candidateNodes = filterToIsolationType(candidateNodes, isolationType)
 			if len(candidateNodes) == 0 {
 				return errIsolationTypeUnsupported(pool, os, arch, isolationType)
+			}
+			if len(xcodeVersions) > 0 {
+				candidateNodes = slices.DeleteFunc(candidateNodes, func(n *executionNode) bool {
+					return !nodeHasXcodeVersions(n.ExecutionNode, xcodeVersions)
+				})
+				if len(candidateNodes) == 0 {
+					return status.UnavailableErrorf("no executors in pool %q with os %q and arch %q have Xcode %s installed", pool, os, arch, strings.Join(xcodeVersions, ", "))
+				}
+				probeCount = min(probeCount, len(candidateNodes))
 			}
 			var debugExecutorID string
 			debugExecutorID, candidateNodes = filterToDebugExecutorID(candidateNodes, task)
@@ -3283,8 +3317,13 @@ func (s *SchedulerServer) ScheduleTask(ctx context.Context, req *scpb.ScheduleTa
 	if len(req.GetSerializedTask()) == 0 {
 		return nil, status.FailedPreconditionError("Serialized task is required")
 	}
+	task := &repb.ExecutionTask{}
+	if err := proto.Unmarshal(req.GetSerializedTask(), task); err != nil {
+		return nil, status.InternalErrorf("failed to unmarshal ExecutionTask: %s", err)
+	}
 	taskID := req.GetTaskId()
 	metadata := req.GetMetadata()
+	metadata.RequiredXcodeVersions = requiredXcodeVersions(task)
 	jwt := s.reservationJWT(ctx, metadata)
 	if err := s.insertTask(ctx, taskID, metadata, req.GetSerializedTask(), jwt); err != nil {
 		return nil, err
@@ -3299,10 +3338,6 @@ func (s *SchedulerServer) ScheduleTask(ctx context.Context, req *scpb.ScheduleTa
 	opts := enqueueTaskReservationOpts{
 		numReplicas:                  probesPerTask,
 		scheduleOnConnectedExecutors: false,
-	}
-	task := &repb.ExecutionTask{}
-	if err := proto.Unmarshal(req.GetSerializedTask(), task); err != nil {
-		return nil, status.InternalErrorf("failed to unmarshal ExecutionTask: %s", err)
 	}
 	if platform.IsCIRunnerCommand(task.GetCommand()) {
 		emitRemoteRunnerMetric(ctx, task, metadata, "initial")
