@@ -970,7 +970,7 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 		return nil, err
 	}
 	if len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
-		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) && !rbeOnlyAPIKeyPlatformOverridesAllowed(overrides) {
 			return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
 		}
 	}
@@ -1265,6 +1265,21 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	}
 
 	return pool, nil
+}
+
+// rbeOnlyAPIKeyPlatformOverridesAllowed reports whether all of the overrides
+// only affect executor pool routing. Other overrides could change the action
+// result without changing the action digest, allowing an RBE-only key to
+// populate an incorrect action cache entry.
+func rbeOnlyAPIKeyPlatformOverridesAllowed(overrides []*repb.Platform_Property) bool {
+	for _, override := range overrides {
+		switch strings.ToLower(override.GetName()) {
+		case platform.UseSelfHostedExecutorsPropertyName, "pool":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 const rejectAnonymousExecutionsExperiment = "remote_execution.reject_anonymous_executions"
