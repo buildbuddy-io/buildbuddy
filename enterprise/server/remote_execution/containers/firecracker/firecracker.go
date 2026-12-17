@@ -189,14 +189,14 @@ const (
 	// Log prefix used by goinit when logging fatal errors.
 	fatalInitLogPrefix = "die: "
 
-	// VBD mount directory name inside the chroot.
+	// Shared FUSE mount directory name inside the chroot.
 	// Example:
-	//	"{chrootPath}/vbd/rootfs.ext4"
-	//	"{chrootPath}/vbd/rootfs.erofs"
-	//	"{chrootPath}/vbd/scratchfs.ext4"
-	//	"{chrootPath}/vbd/workspacefs.ext4"
-	vbdDirName = "vbd"
-	// Legacy chroot-relative path for EXT4 rootfs, symlinked to ../vbd/rootfs.ext4
+	//	"{chrootPath}/fuse/rootfs.ext4"
+	//	"{chrootPath}/fuse/rootfs.erofs"
+	//	"{chrootPath}/fuse/scratchfs.ext4"
+	//	"{chrootPath}/fuse/workspacefs.ext4"
+	fuseDirName = "fuse"
+	// Legacy chroot-relative path for EXT4 rootfs, symlinked to ../fuse/rootfs.ext4
 	// so snapshots referencing the old path remain restorable.
 	legacyRootVBDDir  = "rootfs.vbd"
 	legacyRootVBDFile = "file"
@@ -2094,9 +2094,9 @@ func (c *FirecrackerContainer) createVEXT4WorkspaceImage(ctx context.Context, wo
 	return store.SizeBytes()
 }
 
-// vbdPath returns the chroot-relative path of a device on the VBD mount.
-func vbdPath(name string) string {
-	return filepath.Join(vbdDirName, name)
+// fusePath returns the chroot-relative path of a file on the shared FUSE mount.
+func fusePath(name string) string {
+	return filepath.Join(fuseDirName, name)
 }
 
 func (c *FirecrackerContainer) rootVBDFileName() string {
@@ -2108,9 +2108,9 @@ func (c *FirecrackerContainer) rootVBDFileName() string {
 
 func (c *FirecrackerContainer) rootDriveVBDPath() string {
 	if c.erofsRoot() {
-		return vbdPath(rootErofsName)
+		return fusePath(rootErofsName)
 	}
-	// TODO: Switch to vbdPath(rootFSName) once the vbd/ layout and
+	// TODO: Switch to fusePath(rootFSName) once the fuse/ layout and
 	// rootfs.vbd/file symlink are deployed everywhere.
 	return filepath.Join(legacyRootVBDDir, legacyRootVBDFile)
 }
@@ -2277,7 +2277,7 @@ func (c *FirecrackerContainer) createAndAttachWorkspace(ctx context.Context) err
 		imageSizeBytes = sizeBytes
 		// The VM has to read the image through VBD, since the image file
 		// doesn't contain any file data.
-		chrootRelativeImagePath = vbdPath(workspaceFSName)
+		chrootRelativeImagePath = fusePath(workspaceFSName)
 	} else {
 		if err := c.createWorkspaceImage(ctx, c.actionWorkingDir, workspaceExt4Path); err != nil {
 			return status.WrapError(err, "failed to create workspace image")
@@ -2605,7 +2605,7 @@ func (c *FirecrackerContainer) copyOutputsToWorkspace(ctx context.Context) error
 		if c.workspaceStore != nil {
 			// The workspace is VEXT4, so read the image through VBD. The image
 			// file is missing any file data that the guest didn't write.
-			workspaceExt4Path = filepath.Join(c.getChroot(), vbdPath(workspaceFSName))
+			workspaceExt4Path = filepath.Join(c.getChroot(), fusePath(workspaceFSName))
 		}
 		if exists, err := disk.FileExists(ctx, workspaceExt4Path); err != nil || !exists {
 			return status.FailedPreconditionErrorf("workspacefs path %q not found", workspaceExt4Path)
@@ -2747,7 +2747,7 @@ func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
 		}
 		if c.vbd == nil {
 			d := vbd.New()
-			mountPath := filepath.Join(c.getChroot(), vbdDirName)
+			mountPath := filepath.Join(c.getChroot(), fuseDirName)
 			if err := d.Mount(c.vmCtx, mountPath); err != nil {
 				return err
 			}
@@ -2769,7 +2769,7 @@ func (c *FirecrackerContainer) setupVBDMounts(ctx context.Context) error {
 				return status.WrapError(err, "create legacy rootfs VBD symlink dir")
 			}
 			symlinkPath := filepath.Join(legacyDir, legacyRootVBDFile)
-			if err := os.Symlink(filepath.Join("..", vbdDirName, rootFSName), symlinkPath); err != nil && !os.IsExist(err) {
+			if err := os.Symlink(filepath.Join("..", fuseDirName, rootFSName), symlinkPath); err != nil && !os.IsExist(err) {
 				return status.WrapError(err, "create legacy rootfs VBD symlink")
 			}
 		}
@@ -3592,7 +3592,7 @@ func (c *FirecrackerContainer) create(ctx context.Context) error {
 			if err := c.initErofsScratchDisk(ctx); err != nil {
 				return status.WrapError(err, "create scratch disk")
 			}
-			scratchFSPath = filepath.Join(c.getChroot(), vbdPath(scratchFSName))
+			scratchFSPath = filepath.Join(c.getChroot(), fusePath(scratchFSName))
 		}
 	} else {
 		rootFSPath = filepath.Join(c.getChroot(), c.rootDriveVBDPath())

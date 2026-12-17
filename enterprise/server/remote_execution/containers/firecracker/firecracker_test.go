@@ -5599,7 +5599,7 @@ func assertCommandResult(t testing.TB, expected *interfaces.CommandResult, actua
 
 func assertSharedVBDMount(t *testing.T, chroot string, erofsRoot bool) {
 	t.Helper()
-	mount := filepath.Join(chroot, "vbd")
+	mount := filepath.Join(chroot, "fuse")
 	if erofsRoot {
 		require.FileExists(t, filepath.Join(mount, "rootfs.erofs"))
 		require.FileExists(t, filepath.Join(mount, "scratchfs.ext4"))
@@ -5609,7 +5609,7 @@ func assertSharedVBDMount(t *testing.T, chroot string, erofsRoot bool) {
 		require.FileExists(t, filepath.Join(mount, "rootfs.ext4"))
 		target, err := os.Readlink(filepath.Join(chroot, "rootfs.vbd", "file"))
 		require.NoError(t, err)
-		require.Equal(t, filepath.Join("..", "vbd", "rootfs.ext4"), target)
+		require.Equal(t, filepath.Join("..", "fuse", "rootfs.ext4"), target)
 		require.FileExists(t, filepath.Join(chroot, "rootfs.vbd", "file"))
 	}
 	_, err := os.Stat(filepath.Join(chroot, "scratchfs.vbd"))
