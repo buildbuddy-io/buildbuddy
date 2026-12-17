@@ -11,6 +11,7 @@ import rpc_service from "../../../app/service/rpc_service";
 import ApiKeysComponent from "../api_keys/api_keys";
 import EncryptionComponent from "../encryption/encryption";
 import IpRulesComponent from "../iprules/iprules";
+import OidcTrustComponent from "../oidc_trust/oidc_trust";
 import EditOrgComponent from "../org/edit_org";
 import OrgJoinRequests from "../org/org_join_requests";
 import OrgMembersComponent from "../org/org_members";
@@ -38,6 +39,7 @@ enum TabId {
   OrgSecrets = "org/secrets",
   OrgCacheEncryption = "org/cache-encryption",
   OrgIpRules = "org/ip-rules",
+  OrgOidcTrust = "org/oidc-trust",
   OrgSSO = "org/sso",
 
   PersonalPreferences = "personal/preferences",
@@ -169,6 +171,11 @@ export default class SettingsComponent extends React.Component<SettingsProps> {
                 {capabilities.config.ipRulesEnabled && router.canAccessIpRulesPage(this.props.user) && (
                   <SettingsTab id={TabId.OrgIpRules} activeTabId={activeTabId}>
                     IP rules
+                  </SettingsTab>
+                )}
+                {capabilities.config.oidcTrustEnabled && this.props.user.canCall("createOidcTrustRule") && (
+                  <SettingsTab id={TabId.OrgOidcTrust} activeTabId={activeTabId}>
+                    OIDC trust
                   </SettingsTab>
                 )}
                 {router.canAccessOrgSSOPage(this.props.user) && (
@@ -398,6 +405,16 @@ export default class SettingsComponent extends React.Component<SettingsProps> {
                         IP rules give you the ability to restrict organization access to specific IP ranges.
                       </div>
                       <IpRulesComponent user={this.props.user} />
+                    </>
+                  )}
+                  {activeTabId === TabId.OrgOidcTrust && capabilities.config.oidcTrustEnabled && (
+                    <>
+                      <div className="settings-option-title">OIDC trust</div>
+                      <div className="settings-option-description">
+                        Trust rules let workloads running on other platforms exchange OIDC tokens for short-lived
+                        BuildBuddy credentials, so they don't need a stored BuildBuddy API key.
+                      </div>
+                      <OidcTrustComponent user={this.props.user} />
                     </>
                   )}
                   {activeTabId === TabId.OrgSSO && <SSOConfigComponent user={this.props.user} />}

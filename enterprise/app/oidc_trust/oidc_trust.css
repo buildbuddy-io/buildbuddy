@@ -1,0 +1,248 @@
+.oidc-trust > :not(:last-child) {
+  margin-bottom: 16px;
+}
+
+.oidc-trust-dialog.dialog-card {
+  width: 760px;
+}
+
+.oidc-trust-form .oidc-trust-intro {
+  color: var(--color-text-secondary);
+  margin-bottom: 20px;
+}
+
+.oidc-trust-form .form-error {
+  margin-bottom: 16px;
+  color: #f44336;
+}
+
+.oidc-trust-form .monospace {
+  font-family: "Source Code Pro", monospace;
+  font-size: 14px;
+}
+
+.oidc-trust-form .field-container {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 20px;
+}
+
+.oidc-trust-form .field-label,
+.oidc-trust-form legend {
+  font-weight: 600;
+}
+
+.oidc-trust-form .field-description {
+  color: var(--color-text-emphasis);
+  font-weight: normal;
+}
+
+.oidc-trust-form .field-help {
+  color: var(--color-text-secondary);
+  font-size: 14px;
+  margin-top: 6px;
+}
+
+.oidc-trust-form .form-section {
+  border: 0;
+  padding: 0;
+  margin: 0 0 20px;
+  min-width: 0;
+}
+
+.oidc-trust-form .form-section legend {
+  padding: 0;
+  margin-bottom: 8px;
+}
+
+.oidc-trust-form .issuer-row {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 8px;
+}
+
+.oidc-trust-form input[readonly] {
+  background: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+}
+
+.oidc-trust-form .advanced {
+  margin-top: 8px;
+}
+
+.oidc-trust-form .advanced summary {
+  cursor: pointer;
+  color: var(--color-text-secondary);
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+
+.oidc-trust-form .conditions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.oidc-trust-form .condition {
+  display: grid;
+  grid-template-columns: 200px 160px 1fr 40px;
+  gap: 8px;
+  /* Line the claim and operator up with the first value. */
+  align-items: start;
+}
+
+.oidc-trust-form .condition-values {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.oidc-trust-form .condition-value {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.oidc-trust-form .condition-value .text-input {
+  flex-grow: 1;
+  min-width: 0;
+}
+
+.oidc-trust-form .remove-value-button {
+  display: inline-flex;
+  padding: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.oidc-trust-form .remove-value-button:hover {
+  background: var(--color-bg-secondary);
+}
+
+.oidc-trust-form .remove-value-button .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.oidc-trust-form .add-value-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 14px;
+  color: var(--color-link);
+  cursor: pointer;
+}
+
+.oidc-trust-form .add-value-button .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.oidc-trust-form .required-condition {
+  background: var(--color-bg-secondary);
+  border-radius: 8px;
+  padding: 8px;
+  margin: 0 -8px;
+}
+
+.oidc-trust-form .required-condition-hint {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.oidc-trust-form .required-condition-hint .icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.oidc-trust-form .remove-condition-button {
+  /* Buttons center themselves by default; line it up with the first row. */
+  align-self: start;
+  width: 40px;
+  padding: 0;
+  justify-content: center;
+}
+
+.oidc-trust-form .add-condition-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: var(--color-link);
+  cursor: pointer;
+}
+
+.oidc-trust-form .add-condition-button .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.oidc-trust-form .checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  user-select: none;
+}
+
+.oidc-trust-form .dialog-footer {
+  margin-top: 16px;
+}
+
+.oidc-trust-form .claim-keys {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.oidc-trust-form .claim-key {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.oidc-trust-form .claim-key .text-input {
+  flex-grow: 1;
+  min-width: 0;
+}
+
+.oidc-trust-form .claim-key-separator {
+  color: var(--color-text-secondary);
+}
+
+/* Make the disabled state more obvious in Firefox by dimming the entire row. */
+.oidc-trust-form .checkbox-row:has(input:disabled) {
+  opacity: 0.5;
+}
+
+.oidc-trust-form .capability-group-header {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  margin: 12px 0 8px;
+}
+
+.oidc-trust-form legend + .capability-group-header {
+  margin-top: 0;
+}
