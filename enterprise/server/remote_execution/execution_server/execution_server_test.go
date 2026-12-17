@@ -4086,34 +4086,84 @@ func TestPublishOperation_RBECacheWrite(t *testing.T) {
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got: %v", err)
 	})
 
-	t.Run("RBE-only key rejects platform header overrides on cacheable actions", func(t *testing.T) {
+	t.Run("restricted keys allow pool routing platform header overrides", func(t *testing.T) {
 		env, conn, _ := setupEnv(t)
 		env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
 		client := repb.NewExecutionClient(conn)
 
-		taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), "rbe-key")
-		require.NoError(t, err)
-
-		// Cacheable action with platform override header must be rejected.
-		arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
-		overrideCtx := metadata.AppendToOutgoingContext(taskCtx, platform.OverrideHeader, "container-image=docker://evil")
-		execStream, err := client.Execute(overrideCtx, &repb.ExecuteRequest{
-			ActionDigest:   arn.GetDigest(),
-			DigestFunction: arn.GetDigestFunction(),
-		})
-		require.NoError(t, err)
-		_, err = execStream.Recv()
-		require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDeniedError, got: %v", err)
-
-		// Uncacheable action (DoNotCache) with platform override header is still allowed.
-		uncacheableARN := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{DoNotCache: true}, &repb.Command{Arguments: []string{"test"}})
-		execStream, err = client.Execute(overrideCtx, &repb.ExecuteRequest{
-			ActionDigest:   uncacheableARN.GetDigest(),
-			DigestFunction: uncacheableARN.GetDigestFunction(),
-		})
-		require.NoError(t, err)
-		require.NoError(t, execStream.CloseSend())
-		_, err = execStream.Recv()
-		require.NoError(t, err)
+		for _, tc := range []struct {
+			name       string
+			taskKey    string
+			headers    []string
+			doNotCache bool
+			wantDenied bool
+		}{
+			{
+				name:    "RBE-only key allows any values using prefixed headers",
+				taskKey: "rbe-key",
+				headers: []string{
+					platform.DeprecatedOverrideHeaderPrefix + platform.UseSelfHostedExecutorsPropertyName, "any-value",
+					platform.DeprecatedOverrideHeaderPrefix + "Pool", "any-pool",
+				},
+			},
+			{
+				name:    "RBE-only key allows value-format headers",
+				taskKey: "rbe-key",
+				headers: []string{
+					platform.OverrideHeader, platform.UseSelfHostedExecutorsPropertyName + "=true",
+					platform.OverrideHeader, "Pool=selfhosted-pr",
+				},
+			},
+			{
+				name:    "CAS-only key allows pool routing overrides",
+				taskKey: "cas-key",
+				headers: []string{
+					platform.DeprecatedOverrideHeaderPrefix + platform.UseSelfHostedExecutorsPropertyName, "any-value",
+					platform.DeprecatedOverrideHeaderPrefix + "Pool", "any-pool",
+				},
+			},
+			{
+				name:       "RBE-only key rejects other overrides",
+				taskKey:    "rbe-key",
+				headers:    []string{platform.OverrideHeader, "container-image=docker://evil"},
+				wantDenied: true,
+			},
+			{
+				name:    "RBE-only key rejects other overrides alongside allowed overrides",
+				taskKey: "rbe-key",
+				headers: []string{
+					platform.OverrideHeader, "Pool=selfhosted-pr",
+					platform.OverrideHeader, "container-image=docker://evil",
+				},
+				wantDenied: true,
+			},
+			{
+				name:       "RBE-only key allows other overrides for uncacheable actions",
+				taskKey:    "rbe-key",
+				headers:    []string{platform.OverrideHeader, "container-image=docker://evil"},
+				doNotCache: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), tc.taskKey)
+				require.NoError(t, err)
+				action := &repb.Action{DoNotCache: tc.doNotCache}
+				command := &repb.Command{Arguments: []string{"test", tc.name}}
+				arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, action, command)
+				overrideCtx := metadata.AppendToOutgoingContext(taskCtx, tc.headers...)
+				execStream, err := client.Execute(overrideCtx, &repb.ExecuteRequest{
+					ActionDigest:   arn.GetDigest(),
+					DigestFunction: arn.GetDigestFunction(),
+				})
+				require.NoError(t, err)
+				require.NoError(t, execStream.CloseSend())
+				_, err = execStream.Recv()
+				if tc.wantDenied {
+					require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDeniedError, got: %v", err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
 	})
 }
