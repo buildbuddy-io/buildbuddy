@@ -139,6 +139,18 @@ func (c *localOnlyCache) Set(ctx context.Context, r *rspb.ResourceName, data []b
 	return nil
 }
 
+func (c *localOnlyCache) Delete(ctx context.Context, r *rspb.ResourceName) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := cacheKey(r)
+	if _, ok := c.values[key]; !ok {
+		return status.NotFoundError("not found")
+	}
+	delete(c.values, key)
+	delete(c.mtimes, key)
+	return nil
+}
+
 func (c *localOnlyCache) Writer(ctx context.Context, r *rspb.ResourceName) (interfaces.CommittedWriteCloser, error) {
 	w := &localWriteCloser{}
 	w.commit = func() error {
@@ -556,6 +568,46 @@ func TestActionCacheProxy_TTLExpiredValidatesWithRemote(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(1), rsp.GetExitCode())
 	require.Equal(t, 1, countingClient.getCount)
+}
+
+// When the remote cache no longer has a result, the proxy should stop holding
+// on to its local copy, so that nothing can make that copy look fresh again.
+func TestActionCacheProxy_DeletesLocalResultMissingFromRemote(t *testing.T) {
+	flags.Set(t, "cache_proxy.cache_action_results", true)
+	flags.Set(t, "cache.check_client_action_result_digests", true)
+
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("user", "GR123"))
+	ctx, err := ta.WithAuthenticatedUser(context.Background(), "user")
+	require.NoError(t, err)
+
+	// The remote cache has no result for the action.
+	countingClient := &countingActionCacheClient{realAC: runACServer(ctx, t, ta)}
+
+	env := testenv.GetTestEnv(t)
+	env.SetAuthenticator(ta)
+	flags.Set(t, "cache_proxy.action_cache_ttl_seconds", int64(60))
+
+	req := &repb.GetActionResultRequest{
+		ActionDigest:   &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1024},
+		DigestFunction: repb.DigestFunction_SHA256,
+	}
+	// The proxy still has a copy that the remote cache validated a while ago.
+	cache := newLocalOnlyCache()
+	oldMTime := env.GetClock().Now().Add(-2 * time.Minute).UnixMicro()
+	localKey := seedLocalActionResult(t, cache, req, &repb.ActionResult{ExitCode: 1}, oldMTime)
+	proxy := &ActionCacheServerProxy{
+		env:            env,
+		authenticator:  env.GetAuthenticator(),
+		localCache:     cache,
+		remoteACClient: countingClient,
+	}
+
+	_, err = proxy.GetActionResult(ctx, req)
+	require.True(t, status.IsNotFoundError(err), "expected NotFound, got %v", err)
+	require.Equal(t, 1, countingClient.getCount)
+
+	_, err = cache.Get(ctx, localKey.ToProto())
+	require.True(t, status.IsNotFoundError(err), "the local AC entry should have been deleted, got %v", err)
 }
 
 func TestActionCacheProxy_DoesNotCacheHashOnlyRemoteResponse(t *testing.T) {
