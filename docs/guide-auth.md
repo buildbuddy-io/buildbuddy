@@ -52,6 +52,11 @@ If no API key is set, builds that use BuildBuddy fail with a message to run
 `bb login`. Don't check in this line if people also build without an API key,
 for example in an open source project.
 
+When you build with `bb`, it doesn't pass its own API key to hosts that a
+credential helper is configured for, whether that's `bb` or another helper.
+Bazel doesn't run credential helpers for the `bb` sidecar, so `bb` runs the
+helper itself and passes the API key that it returns to the sidecar.
+
 On Windows, the helper has to be specified as `bb.exe`. If your `.bazelrc` is
 also used on Windows, add these lines instead:
 

@@ -5,7 +5,24 @@ package sidecar;
 message PingRequest {}
 message PingResponse {}
 
+message SetCredentialsRequest {
+  // The tool_invocation_id in the RequestMetadata of the requests that the API
+  // keys are for.
+  string invocation_id = 1;
+
+  // The API key for remote cache requests that don't carry one.
+  string cache_api_key = 2;
+
+  // The API key for build event requests that don't carry one.
+  string bes_api_key = 3;
+}
+message SetCredentialsResponse {}
+
 service Sidecar {
   // Checks if the sidecar is alive and resets the inactivity timer.
   rpc Ping(PingRequest) returns (PingResponse);
+
+  // Sets the API keys for the requests of an invocation, which the CLI got from
+  // credential helpers that Bazel doesn't run for the sidecar.
+  rpc SetCredentials(SetCredentialsRequest) returns (SetCredentialsResponse);
 }

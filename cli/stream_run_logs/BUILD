@@ -13,6 +13,7 @@ go_library(
     deps = [
         "//cli/arg",
         "//cli/log",
+        "//cli/login",
         "//cli/stream_run_logs/option_definitions",
         "//cli/terminal",
         "//proto:buildbuddy_service_go_proto",
