@@ -717,7 +717,7 @@ func (r *dockerCommandContainer) Remove(ctx context.Context) error {
 	return nil
 }
 
-func (r *dockerCommandContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
+func (r *dockerCommandContainer) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
 	stats, err := r.client.ContainerStats(ctx, r.id, dockerclient.ContainerStatsOptions{})
 	if err != nil {
 		return nil, err
@@ -735,10 +735,8 @@ func (r *dockerCommandContainer) Stats(ctx context.Context) (*repb.UsageStats, e
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, err
 	}
-	return &repb.UsageStats{
-		// See formula here: https://docs.docker.com/engine/api/v1.41/#operation/ContainerStats
-		MemoryBytes: response.MemoryStats.Usage - response.MemoryStats.Stats.Cache,
-	}, nil
+	// See formula here: https://docs.docker.com/engine/api/v1.41/#operation/ContainerStats
+	return new(response.MemoryStats.Usage - response.MemoryStats.Stats.Cache), nil
 }
 
 // See https://docs.docker.com/engine/api/v1.41/#operation/ContainerStats
