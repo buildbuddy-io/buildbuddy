@@ -223,8 +223,15 @@ func (p *StreamPubSub) checkMonitoredChannelExists(ctx context.Context, channel 
 		// later than a read of its own would.
 		return p.checker.check(ctx, channel)
 	}
+	return p.CheckMonitoredChannel(ctx, channel)
+}
+
+// CheckMonitoredChannel checks that the stream exists and that the first
+// entry is the start marker.
+func (p *StreamPubSub) CheckMonitoredChannel(ctx context.Context, channel *Channel) error {
 	result, err := p.rdb.XRead(ctx, &redis.XReadArgs{
 		Streams: []string{channel.name, "0"},
+		Count:   1,
 		Block:   -1, // No blocking.
 	}).Result()
 	return checkMonitoredStreamResult(channel, result, err)

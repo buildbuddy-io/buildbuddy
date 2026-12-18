@@ -2860,6 +2860,69 @@ func TestDispatchFailure_MarksExecutionFailed(t *testing.T) {
 	require.Contains(t, executeResponse.GetStatus().GetMessage(), "Secrets requested but secret service not available")
 }
 
+func TestExecute_SameActionInFlight(t *testing.T) {
+	setup := func(t *testing.T) (func() string, redis.UniversalClient) {
+		env, conn, _ := setupEnv(t)
+		ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "US1")
+		require.NoError(t, err)
+		arn := uploadAction(ctx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{})
+		client := repb.NewExecutionClient(conn)
+		execute := func() string {
+			stream, err := client.Execute(ctx, &repb.ExecuteRequest{ActionDigest: arn.GetDigest()})
+			require.NoError(t, err)
+			op, err := stream.Recv()
+			require.NoError(t, err)
+			require.Equal(t, repb.ExecutionStage_QUEUED, operation.ExtractStage(op))
+			return op.GetName()
+		}
+		return execute, env.GetRemoteExecutionRedisPubSubClient()
+	}
+
+	const streamKey = "monitoredPubSub/taskStatusStream/{%s}"
+	loseStream := func(t *testing.T, rdb redis.UniversalClient, id string) {
+		deleted, err := rdb.Del(t.Context(), fmt.Sprintf(streamKey, id)).Result()
+		require.NoError(t, err)
+		require.Equal(t, int64(1), deleted)
+	}
+	publishNewUpdate := func(t *testing.T, rdb redis.UniversalClient, id string) {
+		require.NoError(t, rdb.XAdd(t.Context(), &redis.XAddArgs{
+			Stream: fmt.Sprintf(streamKey, id),
+			Values: map[string]any{"data": "late update"},
+		}).Err())
+	}
+
+	t.Run("MonitoringDisabled_ReusesExecution", func(t *testing.T) {
+		flags.Set(t, "remote_execution.enable_redis_availability_monitoring", false)
+		execute, _ := setup(t)
+		id := execute()
+		require.Equal(t, id, execute())
+	})
+
+	t.Run("IntactStatusStream_ReusesExecution", func(t *testing.T) {
+		flags.Set(t, "remote_execution.enable_redis_availability_monitoring", true)
+		execute, _ := setup(t)
+		id := execute()
+		require.Equal(t, id, execute())
+	})
+
+	t.Run("MissingStatusStream_CreatesNewExecution", func(t *testing.T) {
+		flags.Set(t, "remote_execution.enable_redis_availability_monitoring", true)
+		execute, rdb := setup(t)
+		id := execute()
+		loseStream(t, rdb, id)
+		require.NotEqual(t, id, execute())
+	})
+
+	t.Run("StatusStreamRecreatedWithoutMarker_CreatesNewExecution", func(t *testing.T) {
+		flags.Set(t, "remote_execution.enable_redis_availability_monitoring", true)
+		execute, rdb := setup(t)
+		id := execute()
+		loseStream(t, rdb, id)
+		publishNewUpdate(t, rdb, id)
+		require.NotEqual(t, id, execute())
+	})
+}
+
 func TestExecute_LostTaskEndsWait(t *testing.T) {
 	env, conn, _ := setupEnv(t)
 	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))

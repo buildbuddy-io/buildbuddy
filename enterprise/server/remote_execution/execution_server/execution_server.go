@@ -1364,6 +1364,17 @@ func (s *ExecutionServer) execute(req *repb.ExecuteRequest, stream streamLike) e
 
 	// Check if there's already an identical action pending execution that this request can be merged into.
 	executionID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s.env.GetSchedulerService(), adInstanceDigest, action.DoNotCache)
+	if op != action_merger.New && s.enableRedisAvailabilityMonitoring {
+		// Make sure the status stream is valid before merging. If the PubSub
+		// check fails later, waitExecution reports NOT_FOUND to Bazel.
+		if err := s.streamPubSub.CheckMonitoredChannel(ctx, s.pubSubChannelForExecutionID(executionID)); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.CtxWarningf(ctx, "Skipping merge into execution %q: %s", executionID, err)
+			executionID, op = adInstanceDigest.NewUploadString(), action_merger.New
+		}
+	}
 	if op == action_merger.New {
 		log.CtxDebugf(ctx, "Scheduling new execution %s for %q for invocation %q", executionID, downloadString, invocationID)
 
