@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -416,8 +417,33 @@ func TestSeccompSyscalls(t *testing.T) {
 		{name: "run_clone3_sys_admin", syscall: "clone3", disableNewUserNS: true, capAdd: []string{"CAP_SYS_ADMIN"}, wantErrno: unix.EINVAL},
 		{name: "exec_clone3_denied", syscall: "clone3", disableNewUserNS: true, createExec: true, wantErrno: unix.ENOSYS},
 		{name: "exec_clone3_sys_admin", syscall: "clone3", disableNewUserNS: true, capAdd: []string{"CAP_SYS_ADMIN"}, createExec: true, wantErrno: unix.EINVAL},
+
+		// Attaching a TCP upper layer protocol such as kernel TLS is denied
+		// with the errno that the kernel uses for an unavailable protocol.
+		// An allowed call reaches the kernel, which rejects the empty option
+		// value with EINVAL.
+		{name: "run_tcp_ulp_denied", syscall: "setsockopt_tcp_ulp", wantErrno: unix.ENOENT},
+		{name: "run_tcp_ulp_denied_nonroot", syscall: "setsockopt_tcp_ulp", user: "1000:1000", wantErrno: unix.ENOENT},
+		{name: "run_tcp_ulp_denied_no_new_userns", syscall: "setsockopt_tcp_ulp", disableNewUserNS: true, wantErrno: unix.ENOENT},
+		{name: "run_tcp_ulp_high_bits_denied", syscall: "setsockopt_tcp_ulp_high_bits", wantErrno: unix.ENOENT},
+		{name: "run_tcp_ulp_additional", syscall: "setsockopt_tcp_ulp", additionalSyscalls: []string{"setsockopt"}, wantErrno: unix.EINVAL},
+		{name: "exec_tcp_ulp_denied", syscall: "setsockopt_tcp_ulp", createExec: true, wantErrno: unix.ENOENT},
+		{name: "run_setsockopt_other_option", syscall: "setsockopt_so_reuseaddr"},
+		{name: "exec_setsockopt_other_option", syscall: "setsockopt_so_reuseaddr", createExec: true},
+		// The same through the 32-bit x86 entry points. socketcall hides its
+		// arguments from seccomp, so it is denied as a whole. An allowed
+		// socketcall reaches the kernel, which rejects the null argument
+		// block with EFAULT.
+		{name: "run_i386_tcp_ulp_denied", syscall: "i386_setsockopt_tcp_ulp", wantErrno: unix.ENOENT},
+		{name: "run_i386_socketcall_denied", syscall: "i386_socketcall_setsockopt", wantErrno: unix.EPERM},
+		{name: "exec_i386_socketcall_denied", syscall: "i386_socketcall_setsockopt", createExec: true, wantErrno: unix.EPERM},
+		{name: "run_i386_socketcall_additional", syscall: "i386_socketcall_setsockopt", additionalSyscalls: []string{"socketcall"}, wantErrno: unix.EFAULT},
+		{name: "run_i386_tcp_ulp_denied_socketcall_additional", syscall: "i386_setsockopt_tcp_ulp", additionalSyscalls: []string{"socketcall"}, wantErrno: unix.ENOENT},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
+			if strings.HasPrefix(testCase.syscall, "i386_") && runtime.GOARCH != "amd64" {
+				t.Skip("32-bit x86 system calls are only available on amd64")
+			}
 			flags.Set(t, "executor.oci.seccomp_disable_new_userns", testCase.disableNewUserNS)
 			flags.Set(t, "executor.oci.seccomp_additional_syscalls", testCase.additionalSyscalls)
 			flags.Set(t, "executor.oci.cap_add", testCase.capAdd)

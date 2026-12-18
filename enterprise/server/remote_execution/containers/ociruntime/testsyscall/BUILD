@@ -5,7 +5,12 @@ package(default_visibility = ["//enterprise:__subpackages__"])
 
 go_library(
     name = "testsyscall_lib",
-    srcs = ["testsyscall.go"],
+    srcs = [
+        "int80_amd64.go",
+        "int80_amd64.s",
+        "int80_other.go",
+        "testsyscall.go",
+    ],
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/ociruntime/testsyscall",
     target_compatible_with = ["@platforms//os:linux"],
     visibility = ["//visibility:private"],
