@@ -22,6 +22,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/capabilities"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/db"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
@@ -30,7 +31,9 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/third_party/singleflight"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/go-jose/go-jose/v4"
+	"github.com/golang-jwt/jwt/v4"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
@@ -64,6 +67,17 @@ const (
 
 	// The max number of groups whose trust rules are cached by each app instance.
 	maxCachedRuleGroups = 10_000
+
+	// How long credentials from token exchanges last, if the request doesn't
+	// set a TTL. It's short because credentials can't be revoked: clients are
+	// expected to exchange again before their credential expires.
+	defaultCredentialTTL = 15 * time.Minute
+
+	// The longest a credential from a token exchange can last. Credentials
+	// can't be revoked, so this bounds how long one stays usable after its
+	// trust rule is deleted or it leaks. It matches the default of
+	// auth.jwt_duration.
+	maxCredentialTTL = 6 * time.Hour
 )
 
 type Service struct {
@@ -543,6 +557,10 @@ func (s *Service) ExchangeToken(ctx context.Context, req *opb.ExchangeTokenReque
 	if req.GetGroupId() == "" {
 		return nil, status.InvalidArgumentError("group_id is required")
 	}
+	ttl, err := credentialTTL(req)
+	if err != nil {
+		return nil, err
+	}
 	// The token's issuer can't be trusted yet. It only picks which of the
 	// group's rules to verify the token with, so that we only fetch keys from
 	// issuers that the group trusts.
@@ -573,11 +591,35 @@ func (s *Service) ExchangeToken(ctx context.Context, req *opb.ExchangeTokenReque
 		return nil, errTokenNotAccepted
 	}
 	granted := grantedCapabilities(matchedRules)
-	// TODO: Finish the exchange:
-	// - Choose the TTL: default it when unset, and cap it.
-	// - Mint a credential with the requested capabilities.
-	_ = granted
-	return nil, status.UnimplementedError("OIDC token exchange is not implemented")
+
+	expiresAt := s.env.GetClock().Now().Add(ttl)
+	credential, err := mintCredential(req.GetGroupId(), granted, expiresAt)
+	if err != nil {
+		return nil, err
+	}
+	return &opb.ExchangeTokenResponse{
+		Credential:          credential,
+		ExpirationTimestamp: timestamppb.New(expiresAt),
+		Capabilities:        granted,
+	}, nil
+}
+
+// credentialTTL returns how long the requested credential should last.
+func credentialTTL(req *opb.ExchangeTokenRequest) (time.Duration, error) {
+	if req.GetTtl() == nil {
+		return defaultCredentialTTL, nil
+	}
+	if err := req.GetTtl().CheckValid(); err != nil {
+		return 0, status.InvalidArgumentErrorf("invalid ttl: %s", err)
+	}
+	ttl := req.GetTtl().AsDuration()
+	if ttl <= 0 {
+		return 0, status.InvalidArgumentErrorf("ttl must be positive, got %s", ttl)
+	}
+	if ttl > maxCredentialTTL {
+		return 0, status.InvalidArgumentErrorf("ttl must be at most %s, got %s", maxCredentialTTL, ttl)
+	}
+	return ttl, nil
 }
 
 // unverifiedIssuer returns a token's issuer, without verifying the token.
@@ -794,6 +836,32 @@ func grantedCapabilities(rules []*opb.TrustRule) []cappb.Capability {
 	caps := capabilities.FromInt(mask)
 	slices.Sort(caps)
 	return caps
+}
+
+// mintCredential returns a JWT that authenticates as groupID with caps until
+// expiresAt. It is signed with ES256, like the JWTs that executors get from
+// AuthService.Authenticate, so that services with the app's public keys can
+// verify it.
+func mintCredential(groupID string, caps []cappb.Capability, expiresAt time.Time) (string, error) {
+	c := &claims.Claims{
+		GroupID:       groupID,
+		AllowedGroups: []string{groupID},
+		GroupMemberships: []*interfaces.GroupMembership{{
+			GroupID:      groupID,
+			Capabilities: caps,
+		}},
+		Capabilities: caps,
+		// TODO: Set the group's settings, as claims.APIKeyGroupClaims does
+		// for API keys: UseGroupOwnedExecutors, CacheEncryptionEnabled,
+		// EnforceIPRules and GroupStatus. Until then, credentials skip IP
+		// rules and cache encryption.
+	}
+	c.ExpiresAt = expiresAt.Unix()
+	credential, err := claims.AssembleJWT(c, jwt.SigningMethodES256)
+	if err != nil {
+		return "", status.InternalErrorf("mint credential: %s", err)
+	}
+	return credential, nil
 }
 
 // matchesConditions reports whether a token's claims satisfy every condition.

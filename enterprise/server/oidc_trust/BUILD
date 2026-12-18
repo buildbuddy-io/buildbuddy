@@ -17,6 +17,7 @@ go_library(
         "//server/tables",
         "//server/util/authutil",
         "//server/util/capabilities",
+        "//server/util/claims",
         "//server/util/db",
         "//server/util/flag",
         "//server/util/log",
@@ -25,7 +26,9 @@ go_library(
         "//third_party/singleflight",
         "@com_github_coreos_go_oidc_v3//oidc",
         "@com_github_go_jose_go_jose_v4//:go-jose",
+        "@com_github_golang_jwt_jwt_v4//:jwt",
         "@org_golang_google_protobuf//encoding/protojson",
+        "@org_golang_google_protobuf//types/known/timestamppb",
     ],
 )
 
@@ -42,6 +45,8 @@ go_test(
         "//server/environment",
         "//server/tables",
         "//server/testutil/testauth",
+        "//server/testutil/testkeys",
+        "//server/util/claims",
         "//server/util/status",
         "//server/util/testing/flags",
         "@com_github_go_jose_go_jose_v4//:go-jose",
@@ -52,5 +57,6 @@ go_test(
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
         "@org_golang_google_protobuf//testing/protocmp",
+        "@org_golang_google_protobuf//types/known/durationpb",
     ],
 )

@@ -21,6 +21,8 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
+	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/go-jose/go-jose/v4"
@@ -30,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
@@ -141,6 +144,9 @@ func setup(t *testing.T) (*Service, environment.Env) {
 	u, err := url.Parse(testAudience)
 	require.NoError(t, err)
 	flags.Set(t, "app.build_buddy_url", *u)
+	// Credentials are signed with ES256.
+	flags.Set(t, "auth.jwt_es256_private_key", testkeys.GenerateES256KeyPair(t).PrivateKeyPEM)
+	require.NoError(t, claims.Init())
 	return newService(t, env), env
 }
 
@@ -1336,10 +1342,7 @@ func TestExchangeToken_ChecksConditions(t *testing.T) {
 		return err
 	}
 
-	// A token that satisfies the rule's conditions gets past matching, to
-	// the parts of the exchange that aren't implemented yet.
-	err = exchange("refs/heads/main")
-	require.True(t, status.IsUnimplementedError(err), "got %v", err)
+	require.NoError(t, exchange("refs/heads/main"))
 
 	// A verified token that doesn't satisfy them is rejected like any other.
 	err = exchange("refs/heads/dev")
@@ -1377,5 +1380,78 @@ func TestGrantedCapabilities(t *testing.T) {
 			require.ElementsMatch(t, tc.want, got)
 			require.True(t, slices.IsSorted(got), "got %v", got)
 		})
+	}
+}
+
+func TestExchangeToken_MintsCredential(t *testing.T) {
+	svc, env := setup(t)
+	adminCtx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	// Two rules that the token matches, with different capabilities.
+	mainBranch := mainBranchRule()
+	notifications := mainBranchRule()
+	notifications.Label = "Notifications"
+	notifications.Capabilities = []cappb.Capability{cappb.Capability_SEND_NOTIFICATION}
+	for _, r := range []*opb.TrustRule{mainBranch, notifications} {
+		_, err := svc.CreateTrustRule(adminCtx, &opb.CreateTrustRuleRequest{TrustRule: r})
+		require.NoError(t, err)
+	}
+	tokenClaims := validTokenClaims()
+	tokenClaims["repository_owner_id"] = "12345"
+	tokenClaims["ref"] = "refs/heads/main"
+
+	rsp, err := svc.ExchangeToken(context.Background(), &opb.ExchangeTokenRequest{
+		OidcToken: signToken(t, jwt.SigningMethodES256, issuerKey, tokenClaims),
+		GroupId:   groupID,
+	})
+	require.NoError(t, err)
+	wantCaps := []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability_SEND_NOTIFICATION}
+	require.Equal(t, wantCaps, rsp.GetCapabilities())
+	// Without a TTL in the request, the credential lasts for the default.
+	wantExpiration := env.GetClock().Now().Add(defaultCredentialTTL)
+	require.Equal(t, wantExpiration.Unix(), rsp.GetExpirationTimestamp().AsTime().Unix())
+
+	// The credential authenticates as the group, with the granted
+	// capabilities.
+	parser, err := claims.NewClaimsParser(claims.DefaultKeyProvider)
+	require.NoError(t, err)
+	c, err := parser.Parse(context.Background(), rsp.GetCredential())
+	require.NoError(t, err)
+	require.Equal(t, groupID, c.GetGroupID())
+	require.Equal(t, []string{groupID}, c.GetAllowedGroups())
+	require.ElementsMatch(t, wantCaps, c.GetCapabilities())
+	require.Equal(t, wantExpiration.Unix(), c.ExpiresAt)
+}
+
+func TestExchangeToken_TTL(t *testing.T) {
+	svc, env := setup(t)
+	adminCtx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	_, err := svc.CreateTrustRule(adminCtx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	tokenClaims := validTokenClaims()
+	tokenClaims["repository_owner_id"] = "12345"
+	tokenClaims["ref"] = "refs/heads/main"
+	exchange := func(ttl *durationpb.Duration) (*opb.ExchangeTokenResponse, error) {
+		return svc.ExchangeToken(context.Background(), &opb.ExchangeTokenRequest{
+			OidcToken: signToken(t, jwt.SigningMethodES256, issuerKey, tokenClaims),
+			GroupId:   groupID,
+			Ttl:       ttl,
+		})
+	}
+
+	for _, ttl := range []time.Duration{10 * time.Minute, maxCredentialTTL} {
+		rsp, err := exchange(durationpb.New(ttl))
+		require.NoError(t, err)
+		require.Equal(t, env.GetClock().Now().Add(ttl).Unix(), rsp.GetExpirationTimestamp().AsTime().Unix())
+	}
+
+	for _, ttl := range []*durationpb.Duration{
+		durationpb.New(0),
+		durationpb.New(-time.Minute),
+		// Seconds and nanos with different signs.
+		{Seconds: 1, Nanos: -1},
+		durationpb.New(maxCredentialTTL + time.Second),
+	} {
+		_, err := exchange(ttl)
+		require.True(t, status.IsInvalidArgumentError(err), "ttl %v: got %v", ttl, err)
 	}
 }
