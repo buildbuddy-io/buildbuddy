@@ -212,9 +212,16 @@ const (
 )
 
 const (
-	InputPrefetchModeAll  = "all"
-	InputPrefetchModeNone = "none"
+	InputPrefetchModeAll      = "all"
+	InputPrefetchModeNone     = "none"
+	InputPrefetchModeUsedOnly = "used-only"
 )
+
+// IsValidInputPrefetchMode reports whether mode is a supported value of
+// the input-prefetch-mode platform property.
+func IsValidInputPrefetchMode(mode string) bool {
+	return mode == InputPrefetchModeAll || mode == InputPrefetchModeNone || mode == InputPrefetchModeUsedOnly
+}
 
 // KnownContainerTypes are all the types that are currently supported, or were
 // previously supported.
@@ -497,9 +504,7 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 	// Leave the mode unset so the executor can distinguish an explicit
 	// "all" from a task that should use the experiment's default.
 	inputPrefetchMode := stringProp(m, InputPrefetchModePropertyName, "")
-	switch inputPrefetchMode {
-	case "", InputPrefetchModeAll, InputPrefetchModeNone:
-	default:
+	if inputPrefetchMode != "" && !IsValidInputPrefetchMode(inputPrefetchMode) {
 		return nil, status.InvalidArgumentErrorf("%s is not a valid value for the %q platform property", inputPrefetchMode, InputPrefetchModePropertyName)
 	}
 	// Leave input-prefetch-blocking unset too, so that the executor can apply

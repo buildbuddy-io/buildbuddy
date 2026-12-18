@@ -844,14 +844,18 @@ func UploadFromReaderWithCompression(ctx context.Context, bsClient bspb.ByteStre
 	}
 }
 
-func GetActionResult(ctx context.Context, acClient repb.ActionCacheClient, ar *digest.ACResourceName) (*repb.ActionResult, error) {
+// GetActionResult reads the action result for ar and asks the server to inline
+// the contents of the paths in inlineOutputFiles. The server may return just
+// the digests.
+func GetActionResult(ctx context.Context, acClient repb.ActionCacheClient, ar *digest.ACResourceName, inlineOutputFiles ...string) (*repb.ActionResult, error) {
 	if acClient == nil {
 		return nil, status.FailedPreconditionError("ActionCacheClient not configured")
 	}
 	req := &repb.GetActionResultRequest{
-		ActionDigest:   ar.GetDigest(),
-		InstanceName:   ar.GetInstanceName(),
-		DigestFunction: ar.GetDigestFunction(),
+		ActionDigest:      ar.GetDigest(),
+		InstanceName:      ar.GetInstanceName(),
+		DigestFunction:    ar.GetDigestFunction(),
+		InlineOutputFiles: inlineOutputFiles,
 	}
 	return retry.Do(ctx, retryOptions("GetActionResult"), func(ctx context.Context) (*repb.ActionResult, error) {
 		ctx, cancel := context.WithTimeout(ctx, *acRPCTimeout)

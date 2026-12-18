@@ -321,13 +321,11 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 	}
 	if platformProps.InputPrefetchMode == "" {
 		mode := execution_experiments.DefaultInputPrefetchMode.Get(ctx)
-		switch mode {
-		case platform.InputPrefetchModeAll, platform.InputPrefetchModeNone:
-			platformProps.InputPrefetchMode = mode
-		default:
+		if !platform.IsValidInputPrefetchMode(mode) {
 			log.CtxWarningf(ctx, "Invalid default input prefetch mode %q, falling back to all", mode)
-			platformProps.InputPrefetchMode = platform.InputPrefetchModeAll
+			mode = platform.InputPrefetchModeAll
 		}
+		platformProps.InputPrefetchMode = mode
 	}
 	if platformProps.InputPrefetchBlocking == nil {
 		platformProps.InputPrefetchBlocking = new(execution_experiments.DefaultInputPrefetchBlocking.Get(ctx))
