@@ -2141,6 +2141,42 @@ func (cc *controlledCache) InjectGetMultiPause(dk digest.Key) func() {
 	}
 }
 
+func TestTreeFetcher_PrefetchPaths_FetchesOnlyListedFiles(t *testing.T) {
+	env, ctx := testEnv(t)
+	a := &repb.FileNode{Name: "a", Digest: setFile(t, env, ctx, "", "a")}
+	b := &repb.FileNode{Name: "b", Digest: setFile(t, env, ctx, "", "b")}
+	tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{a, b}}}
+	tf, err := dirtools.NewTreeFetcher(ctx, env, "", repb.DigestFunction_SHA256, tree, &dirtools.DownloadTreeOpts{
+		PrefetchPaths:            map[fspath.Key]struct{}{fspath.NewKey("b", false): {}},
+		TrackTransfers:           true,
+		RecordInputFetchMetadata: true,
+	})
+	require.NoError(t, err)
+	state, err := tf.Start()
+	require.NoError(t, err)
+	info, err := tf.Wait()
+	require.NoError(t, err)
+
+	require.Equal(t, map[string]*repb.FileNode{"a": a, "b": b}, state.NeedFetching)
+	require.False(t, env.GetFileCache().ContainsFile(ctx, a))
+	require.True(t, env.GetFileCache().ContainsFile(ctx, b))
+
+	bitmap := roaring.New()
+	require.NoError(t, bitmap.UnmarshalBinary(info.InputFetchMetadata.GetDownloadedFileIndicesBitmap()))
+	// b should be recorded at index 1 even though a was skipped, because
+	// bitmap indexes count every file in the tree.
+	require.Equal(t, []uint32{1}, bitmap.ToArray())
+}
+
+func TestNewTreeFetcher_PrefetchPathsWithRootDir_ReturnsInvalidArgument(t *testing.T) {
+	env, ctx := testEnv(t)
+	_, err := dirtools.NewTreeFetcher(ctx, env, "", repb.DigestFunction_SHA256, &repb.Tree{}, &dirtools.DownloadTreeOpts{
+		RootDir:       testfs.MakeTempDir(t),
+		PrefetchPaths: map[fspath.Key]struct{}{},
+	})
+	require.True(t, status.IsInvalidArgumentError(err))
+}
+
 func TestDownloadTreeDirectlyToFileCache(t *testing.T) {
 	env, ctx := testEnv(t)
 

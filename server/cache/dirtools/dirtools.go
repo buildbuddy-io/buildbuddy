@@ -1569,6 +1569,12 @@ type DownloadTreeOpts struct {
 	// The directory must already exist.
 	// If not specified, tree digests will be downloaded directly into the filecache.
 	RootDir string
+	// PrefetchPaths limits prefetch to the listed paths relative to the
+	// workspace root. Nil allows all paths, and an empty map skips all paths.
+	// NewTreeFetcher returns an error if RootDir is also set, because only
+	// callers serving inputs from the file cache can fetch skipped files on
+	// demand.
+	PrefetchPaths map[fspath.Key]struct{}
 	// TrackTransfers specifies whether to record the full set of files downloaded
 	// and return them in TransferInfo.Transfers.
 	TrackTransfers bool
@@ -1821,7 +1827,8 @@ func DownloadTree(ctx context.Context, env environment.Env, instanceName string,
 
 type InputsState struct {
 	// NeedFetching tracks the input files that need to be fetched, keyed by
-	// their workspace-relative paths.
+	// their workspace-relative paths. The map also includes paths that the
+	// fetcher skips because they are outside PrefetchPaths.
 	NeedFetching map[string]*repb.FileNode
 	// Exist tracks the files that already exist, keyed by their
 	// workspace-relative paths.
@@ -1829,6 +1836,9 @@ type InputsState struct {
 }
 
 func NewTreeFetcher(ctx context.Context, env environment.Env, instanceName string, digestFunction repb.DigestFunction_Value, tree *repb.Tree, opts *DownloadTreeOpts) (*TreeFetcher, error) {
+	if opts.RootDir != "" && opts.PrefetchPaths != nil {
+		return nil, status.InvalidArgumentError("cannot limit prefetch paths when downloading a tree to disk")
+	}
 	return &TreeFetcher{
 		ctx:            ctx,
 		env:            env,
@@ -1935,6 +1945,18 @@ func (f *TreeFetcher) Start() (*InputsState, error) {
 						return err
 					}
 				}
+				// Record skipped paths in NeedFetching because the task can
+				// still read those files on demand. The caller adds
+				// NeedFetching to the tracked workspace inputs. On later tasks,
+				// the caller removes tracked inputs that are no longer in the
+				// tree. Start already assigned bitsetIndex above, so returning
+				// here doesn't shift later bitmap indexes.
+				trackTransfersFn(relPath, node)
+				if f.opts.PrefetchPaths != nil {
+					if _, ok := f.opts.PrefetchPaths[pathKey]; !ok {
+						return nil
+					}
+				}
 				dk := newFetchKey(d, node.IsExecutable)
 				f.filesToFetch[dk] = append(f.filesToFetch[dk], &FilePointer{
 					FileNode:     node,
@@ -1942,7 +1964,6 @@ func (f *TreeFetcher) Start() (*InputsState, error) {
 					RelativePath: relPath,
 					BitsetIndex:  bitsetIndex,
 				})
-				trackTransfersFn(relPath, node)
 				return nil
 			}(fileNode, parentDir)
 			if err != nil {
@@ -2032,7 +2053,11 @@ func (f *TreeFetcher) Wait() (*TransferInfo, error) {
 	return f.txInfo, err
 }
 
-// Fetch blocks until the specified node has been fetched.
+// Fetch waits for any pending fetch matching node's digest and executable bit,
+// and returns an error if ctx is canceled or the fetcher fails before that
+// fetch finishes. If no fetch for node is pending, Fetch returns nil, so
+// callers using the file cache must still check for the file and download it on
+// demand if it was skipped or evicted.
 func (f *TreeFetcher) Fetch(ctx context.Context, node *repb.FileNode) error {
 	return f.ff.Fetch(ctx, node)
 }

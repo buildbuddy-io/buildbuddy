@@ -20,6 +20,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testcache"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
@@ -33,6 +34,98 @@ import (
 
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 )
+
+func TestDownloadInputs_UsedOnlyMode_PrefetchesMaskedFilesOrFallsBackToAll(t *testing.T) {
+	ctx := t.Context()
+	te := newPoolTestEnv(t)
+	const instance = "test-instance"
+	const fn = repb.DigestFunction_SHA256
+	upload := func(t *testing.T, content string) *repb.Digest {
+		d, err := cachetools.UploadBlob(ctx, te.GetByteStreamClient(), instance, fn, strings.NewReader(content))
+		require.NoError(t, err)
+		return d
+	}
+
+	// Include a path that is gone from the current input tree. DownloadInputs
+	// should skip that path and still prefetch dir/b.
+	mask := &repb.TreeMask{IncludedPaths: []string{"dir/b", "removed"}}
+	usedMaskDigest, err := cachetools.UploadProto(ctx, te.GetByteStreamClient(), instance, fn, mask)
+	require.NoError(t, err)
+	// Make the mask too large to inline so FetchUsedInputs has to read it from
+	// CAS.
+	largeMask := &repb.TreeMask{IncludedPaths: []string{"dir/b"}}
+	for i := range 100_000 {
+		largeMask.IncludedPaths = append(largeMask.IncludedPaths, fmt.Sprintf("padding/%050d", i))
+	}
+	largeMaskDigest, err := cachetools.UploadProto(ctx, te.GetByteStreamClient(), instance, fn, largeMask)
+	require.NoError(t, err)
+	// Compute a digest without uploading a blob to simulate CAS eviction.
+	evictedMaskDigest, err := digest.Compute(strings.NewReader("evicted"), fn)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		// If nil, omit the action cache entry.
+		maskDigest               *repb.Digest
+		wantACached, wantBCached bool
+	}{
+		{name: "previously used", maskDigest: usedMaskDigest, wantBCached: true},
+		{name: "mask too large to inline", maskDigest: largeMaskDigest, wantBCached: true},
+		{name: "no inputs used", maskDigest: &repb.Digest{Hash: digest.EmptySha256}},
+		{name: "no previous execution", wantACached: true, wantBCached: true},
+		{name: "evicted mask", maskDigest: evictedMaskDigest, wantACached: true, wantBCached: true},
+		{name: "malformed mask", maskDigest: upload(t, "\xff"), wantACached: true, wantBCached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Give each subtest different file contents so a cache hit from an
+			// earlier case can't hide a missed prefetch.
+			a := &repb.FileNode{Name: "a", Digest: upload(t, tc.name+" a")}
+			b := &repb.FileNode{Name: "b", Digest: upload(t, tc.name+" b")}
+			dir := &repb.Directory{Files: []*repb.FileNode{b}}
+			dirDigest, err := digest.ComputeForMessage(dir, fn)
+			require.NoError(t, err)
+			tree := &repb.Tree{
+				Root: &repb.Directory{
+					Files:       []*repb.FileNode{a},
+					Directories: []*repb.DirectoryNode{{Name: "dir", Digest: dirDigest}},
+				},
+				Children: []*repb.Directory{dir},
+			}
+
+			key, err := digest.Compute(strings.NewReader(tc.name), fn)
+			require.NoError(t, err)
+			usedInputsRN := digest.NewACResourceName(key, instance, fn)
+			if tc.maskDigest != nil {
+				// Seed the action cache with the mask reference the app would
+				// write after a successful execution.
+				ar := &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "used_inputs", Digest: tc.maskDigest}}}
+				err := cachetools.UploadActionResult(ctx, te.GetActionCacheClient(), usedInputsRN, ar)
+				require.NoError(t, err)
+			}
+
+			ws, err := workspace.New(te, testfs.MakeTempDir(t), &workspace.Opts{InputPrefetchMode: workspace.InputPrefetchModeUsedOnly})
+			require.NoError(t, err)
+			ws.SetTask(ctx, &repb.ExecutionTask{
+				ExecuteRequest: &repb.ExecuteRequest{InstanceName: instance, DigestFunction: fn},
+			})
+
+			ws.InputFetchMask = workspace.FetchUsedInputs(ctx, te, usedInputsRN.ActionCacheString())
+			layout := &container.FileSystemLayout{
+				RemoteInstanceName: instance,
+				DigestFunction:     fn,
+				Inputs:             tree,
+			}
+			require.NoError(t, ws.DownloadInputs(ctx, layout))
+			// Wait for prefetch before checking the file cache. DownloadInputs
+			// starts prefetch in the background in this test.
+			_, err = ws.TaskFinished()
+			require.NoError(t, err)
+
+			require.Equal(t, tc.wantACached, te.GetFileCache().ContainsFile(ctx, a))
+			require.Equal(t, tc.wantBCached, te.GetFileCache().ContainsFile(ctx, b))
+		})
+	}
+}
 
 func TestPool_ReusedWorkspaceMatchesFreshSetup(t *testing.T) {
 	flags.Set(t, "executor.workspace_pool.slots", 4)

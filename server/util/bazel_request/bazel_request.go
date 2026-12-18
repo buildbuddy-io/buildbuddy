@@ -191,3 +191,24 @@ func WithRequestMetadata(ctx context.Context, md *repb.RequestMetadata) (context
 	}
 	return metadata.AppendToOutgoingContext(ctx, RequestMetadataKey, string(mdBytes)), nil
 }
+
+// WithoutInvocationID returns ctx with the tool invocation ID cleared in the
+// request metadata that client interceptors forward on outgoing RPCs. Cache
+// servers receiving those requests still record usage, but skip invocation
+// cache stats.
+func WithoutInvocationID(ctx context.Context) context.Context {
+	s, ok := ctx.Value(RequestMetadataKey).(string)
+	if !ok {
+		return ctx
+	}
+	rmd := &repb.RequestMetadata{}
+	if err := proto.Unmarshal([]byte(s), rmd); err != nil || rmd.GetToolInvocationId() == "" {
+		return ctx
+	}
+	rmd.ToolInvocationId = ""
+	b, err := proto.Marshal(rmd)
+	if err != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, RequestMetadataKey, string(b))
+}
