@@ -24,8 +24,7 @@ func TestMain(m *testing.M) {
 func TestEmptyVBD(t *testing.T) {
 	ctx := context.Background()
 	dir := testfs.MakeTempDir(t)
-	v, err := vbd.New(nil)
-	require.NoError(t, err)
+	v := vbd.New()
 	require.NoError(t, v.Mount(ctx, dir))
 	t.Cleanup(func() { require.NoError(t, v.Unmount(ctx)) })
 
@@ -33,12 +32,9 @@ func TestEmptyVBD(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, entries)
 	require.Equal(t, int64(0), v.LiveFiles())
-	require.Nil(t, v.GetFile(vbd.FileName))
-	require.Nil(t, v.File())
-	_, err = v.FilePath()
-	require.Error(t, err)
+	require.Nil(t, v.GetFile("rootfs.erofs"))
 
-	for _, name := range []string{vbd.FileName, "scratchfs", "workspacefs"} {
+	for _, name := range []string{"rootfs.erofs", "scratchfs.ext4", "workspacefs.ext4"} {
 		f, err := os.CreateTemp(testfs.MakeTempDir(t), "device")
 		require.NoError(t, err)
 		t.Cleanup(func() { f.Close() })
@@ -47,12 +43,6 @@ func TestEmptyVBD(t *testing.T) {
 		dev := &FileBlockDevice{f}
 		require.NoError(t, v.AddFile(ctx, name, dev))
 		require.Equal(t, vbd.BlockDevice(dev), v.GetFile(name))
-		if name == vbd.FileName {
-			require.Equal(t, vbd.BlockDevice(dev), v.File())
-			filePath, err := v.FilePath()
-			require.NoError(t, err)
-			require.Equal(t, filepath.Join(dir, vbd.FileName), filePath)
-		}
 		require.Error(t, v.AddFile(ctx, name, dev))
 
 		device, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0)
@@ -68,9 +58,9 @@ func TestEmptyVBD(t *testing.T) {
 	}
 	require.Equal(t, int64(3), v.LiveFiles())
 
-	v.RemoveFile("workspacefs")
-	require.Nil(t, v.GetFile("workspacefs"))
-	_, err = os.Stat(filepath.Join(dir, "workspacefs"))
+	v.RemoveFile("workspacefs.ext4")
+	require.Nil(t, v.GetFile("workspacefs.ext4"))
+	_, err = os.Stat(filepath.Join(dir, "workspacefs.ext4"))
 	require.True(t, os.IsNotExist(err))
 	require.Eventually(t, func() bool {
 		return v.LiveFiles() == 2
@@ -80,8 +70,7 @@ func TestEmptyVBD(t *testing.T) {
 func TestEmptyVBDUnmountWithoutFiles(t *testing.T) {
 	ctx := context.Background()
 	dir := testfs.MakeTempDir(t)
-	v, err := vbd.New(nil)
-	require.NoError(t, err)
+	v := vbd.New()
 	require.NoError(t, v.Mount(ctx, dir))
 	require.Equal(t, int64(0), v.LiveFiles())
 	require.NoError(t, v.Unmount(ctx))
@@ -102,8 +91,7 @@ func TestVBD(t *testing.T) {
 	require.NoError(t, err)
 
 	// Mount as VBD
-	v, err := vbd.New(&FileBlockDevice{f})
-	require.NoError(t, err)
+	v := vbd.New()
 	dir, err := os.MkdirTemp(root, "mount-*")
 	require.NoError(t, err)
 	err = v.Mount(ctx, dir)
@@ -112,9 +100,10 @@ func TestVBD(t *testing.T) {
 		err := v.Unmount(ctx)
 		require.NoError(t, err)
 	})
+	require.NoError(t, v.AddFile(ctx, "file", &FileBlockDevice{f}))
 
 	// Try stat() on the virtual file
-	s, err := os.Stat(filepath.Join(dir, vbd.FileName))
+	s, err := os.Stat(filepath.Join(dir, "file"))
 	require.NoError(t, err)
 	require.Equal(t, int64(fSize), s.Size())
 
@@ -144,7 +133,7 @@ func TestVBD(t *testing.T) {
 
 	// Try random reads and writes to the virtual file
 	{
-		f, err := os.OpenFile(filepath.Join(dir, vbd.FileName), os.O_RDWR, 0)
+		f, err := os.OpenFile(filepath.Join(dir, "file"), os.O_RDWR, 0)
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			err := f.Close()
@@ -195,11 +184,11 @@ func TestRemoveFileReleasesInode(t *testing.T) {
 	require.NoError(t, backing.Truncate(1024*1024))
 	store := &FileBlockDevice{backing}
 
-	v, err := vbd.New(store)
-	require.NoError(t, err)
+	v := vbd.New()
 	dir := filepath.Join(root, "mount")
 	require.NoError(t, v.Mount(ctx, dir))
 	t.Cleanup(func() { require.NoError(t, v.Unmount(ctx)) })
+	require.NoError(t, v.AddFile(ctx, "file", store))
 	baseline := v.LiveFiles()
 
 	const n = 20
@@ -239,45 +228,50 @@ func BenchmarkWorkspaceVBD(b *testing.B) {
 			b.Cleanup(func() { require.NoError(b, backing.Close()) })
 			require.NoError(b, backing.Truncate(4096))
 			store := &FileBlockDevice{backing}
-			mounts := make(chan *vbd.FS, runtime.GOMAXPROCS(0))
+			type mountedVBD struct {
+				fs  *vbd.FS
+				dir string
+			}
+			mounts := make(chan mountedVBD, runtime.GOMAXPROCS(0))
 			for i := 0; i < cap(mounts); i++ {
-				scratch, err := vbd.New(store)
-				require.NoError(b, err)
-				require.NoError(b, scratch.Mount(ctx, filepath.Join(root, fmt.Sprint(i))))
+				scratch := vbd.New()
+				dir := filepath.Join(root, fmt.Sprint(i))
+				require.NoError(b, scratch.Mount(ctx, dir))
 				b.Cleanup(func() { require.NoError(b, scratch.Unmount(ctx)) })
-				mounts <- scratch
+				require.NoError(b, scratch.AddFile(ctx, "scratchfs.ext4", store))
+				mounts <- mountedVBD{fs: scratch, dir: dir}
 			}
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
-				scratch := <-mounts
-				path, _ := scratch.FilePath() // Mounted during setup.
-				mountPath := filepath.Dir(path) + "-workspace"
-				path = filepath.Join(filepath.Dir(path), "workspace")
+				m := <-mounts
+				scratch := m.fs
+				mountPath := m.dir + "-workspace"
+				path := filepath.Join(m.dir, "workspacefs.ext4")
 				for pb.Next() {
 					var workspace *vbd.FS
 					filePath := path
 					if reuse {
-						if err := scratch.AddFile(ctx, "workspace", store); err != nil {
+						if err := scratch.AddFile(ctx, "workspacefs.ext4", store); err != nil {
 							b.Error(err)
 							return
 						}
 					} else {
-						var err error
-						workspace, err = vbd.New(store)
+						workspace = vbd.New()
+						err := workspace.Mount(ctx, mountPath)
 						if err == nil {
-							err = workspace.Mount(ctx, mountPath)
+							err = workspace.AddFile(ctx, "workspacefs.ext4", store)
 						}
 						if err != nil {
 							b.Error(err)
 							return
 						}
-						filePath = filepath.Join(mountPath, vbd.FileName)
+						filePath = filepath.Join(mountPath, "workspacefs.ext4")
 					}
 					// Exercise kernel lookup so both paths expose a usable device.
 					_, statErr := os.Stat(filePath)
 					var unmountErr error
 					if reuse {
-						scratch.RemoveFile("workspace")
+						scratch.RemoveFile("workspacefs.ext4")
 					} else {
 						unmountErr = workspace.Unmount(ctx)
 					}
