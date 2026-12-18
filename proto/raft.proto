@@ -204,6 +204,10 @@ message SnapshotClusterHook {}
 message StartShardHook {
   uint64 range_id = 1;
   map<uint64, string> initial_member = 2;
+  // Logical [copy_start, copy_end) span to copy from the parent replica into
+  // the new shard before starting it. Empty when no data copy is needed.
+  bytes copy_start = 3;
+  bytes copy_end = 4;
 }
 
 message PostCommitHook {

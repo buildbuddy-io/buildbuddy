@@ -516,6 +516,12 @@ func (fs *FakeStore) SnapshotCluster(ctx context.Context, rangeID uint64) error 
 func (fs *FakeStore) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
 	return nil, nil
 }
+func (fs *FakeStore) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (*rfpb.StartShardResponse, error) {
+	return fs.StartShard(ctx, req)
+}
+func (fs *FakeStore) SSTTempDir() string {
+	return ""
+}
 func (fs *FakeStore) NHID() string {
 	return ""
 }
