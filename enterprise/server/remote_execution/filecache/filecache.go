@@ -113,8 +113,8 @@ type fileCache struct {
 	l            lru.LRU[*entry]
 	dirScanDone  chan struct{}
 	scanComplete atomic.Bool
-	// Directories that are marked for deletion and are waiting for the last
-	// user to unlock the directory. The key is the directory path.
+	// Entries that are marked for deletion and are waiting for the last
+	// user to unlock/unpin them. Keyed by full on-disk path.
 	awaitingDeletion map[string]*entry
 	trashList        []string
 	trashCh          chan struct{}
@@ -141,33 +141,36 @@ type entry struct {
 	// directoryHandle contains a non-nil directory handle if this entry
 	// represents an external directory.
 	directoryHandle *directoryHandle
+
+	// pinCount tracks active PinFile references for regular files.
+	// Incremented under fileCache.lock; unpin decrements atomically and only
+	// takes fileCache.lock when evicted is true.
+	pinCount atomic.Int32
+	evicted  atomic.Bool
 }
 
 func sizeFn(v *entry) int64 {
 	return v.sizeBytes
 }
 
-func evictFn(rootDir string) func(string, *entry, lru.EvictionReason) {
-	// Note: this returned function will get called with the filecache lock
-	// held. This is because all LRU operations (Add/Contains etc.) are done
-	// with the lock held, and LRU operations are the only operations that can
-	// trigger eviction, and eviction is triggered synchronously as part of the
-	// LRU operation.
-	return func(key string, v *entry, reason lru.EvictionReason) {
-		if v.directoryHandle != nil {
-			if err := tryMoveDirToTrash(v); err != nil {
-				log.Errorf("Failed to trash directory %q: %s", v.directoryHandle.path, err)
-			}
-		} else {
-			fp := filecachePath(rootDir, key)
-			if err := syscall.Unlink(fp); err != nil {
-				log.Errorf("Failed to unlink filecache entry %q: %s", fp, err)
-			}
+// evict is the LRU OnEvict callback; called with c.lock held.
+func (c *fileCache) evict(key string, v *entry, reason lru.EvictionReason) {
+	if v.directoryHandle != nil {
+		if err := tryMoveDirToTrash(v); err != nil {
+			log.Errorf("Failed to trash directory %q: %s", v.directoryHandle.path, err)
 		}
-		if reason == lru.SizeEviction {
-			age := time.Since(time.UnixMicro(v.addedAtUsec)).Microseconds()
-			metrics.FileCacheLastEvictionAgeUsec.Set(float64(age))
+	} else {
+		fp := filecachePath(c.rootDir, key)
+		v.evicted.Store(true)
+		if v.pinCount.Load() > 0 {
+			c.awaitingDeletion[fp] = v
+		} else if err := syscall.Unlink(fp); err != nil {
+			log.Errorf("Failed to unlink filecache entry %q: %s", fp, err)
 		}
+	}
+	if reason == lru.SizeEviction {
+		age := time.Since(time.UnixMicro(v.addedAtUsec)).Microseconds()
+		metrics.FileCacheLastEvictionAgeUsec.Set(float64(age))
 	}
 }
 
@@ -240,13 +243,8 @@ func NewFileCache(rootDir string, maxSizeBytes int64, deleteContent bool) (*file
 		return nil, fmt.Errorf("check and recover from unclean shutdown: %w", err)
 	}
 
-	l, err := lru.New[*entry](&lru.Config[*entry]{MaxSize: maxSizeBytes, OnEvict: evictFn(rootDir), SizeFn: sizeFn})
-	if err != nil {
-		return nil, err
-	}
 	c := &fileCache{
 		rootDir:                  rootDir,
-		l:                        l,
 		dirScanDone:              make(chan struct{}),
 		awaitingDeletion:         make(map[string]*entry),
 		closed:                   make(chan struct{}),
@@ -260,6 +258,11 @@ func NewFileCache(rootDir string, maxSizeBytes int64, deleteContent bool) (*file
 		},
 		trashCh: make(chan struct{}, 1),
 	}
+	l, err := lru.New[*entry](&lru.Config[*entry]{MaxSize: maxSizeBytes, OnEvict: c.evict, SizeFn: sizeFn})
+	if err != nil {
+		return nil, err
+	}
+	c.l = l
 	if err := os.RemoveAll(c.TempDir()); err != nil {
 		return nil, fmt.Errorf("clear filecache temp dir: %w", err)
 	}
@@ -731,6 +734,84 @@ func (c *fileCache) Open(ctx context.Context, node *repb.FileNode) (f *os.File, 
 	return os.Open(filecachePath(c.rootDir, key))
 }
 
+func (c *fileCache) PinFile(ctx context.Context, node *repb.FileNode) (path string, unpin func(), err error) {
+	defer func() {
+		c.requestCounter[err == nil].Inc()
+	}()
+
+	keyPrefix := keyPrefixFromContext(ctx)
+	k, err := namespacedKey(keyPrefix, node)
+	if err != nil {
+		return "", nil, err
+	}
+	fp := filecachePath(c.rootDir, k)
+
+	c.lock.Lock()
+	if e, ok := c.l.Get(k); ok {
+		e.pinCount.Add(1)
+		c.lock.Unlock()
+		return fp, c.unpinFunc(fp, e), nil
+	}
+	c.lock.Unlock()
+
+	if c.scanComplete.Load() || !*enableDiskFallbackOnStartup {
+		return "", nil, status.NotFoundErrorf("digest %s not found", node.GetDigest().GetHash())
+	}
+
+	info, err := os.Stat(fp)
+	if err != nil {
+		return "", nil, status.NotFoundErrorf("digest %s not found", node.GetDigest().GetHash())
+	}
+	sizeOnDisk, err := disk.EstimatedFileDiskUsage(info)
+	if err != nil {
+		log.Warningf("Failed to estimate filecache entry size for %q: %s", fp, err)
+		return "", nil, status.NotFoundErrorf("digest %s not found", node.GetDigest().GetHash())
+	}
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if e, ok := c.l.Get(k); ok {
+		e.pinCount.Add(1)
+		return fp, c.unpinFunc(fp, e), nil
+	}
+	if _, awaiting := c.awaitingDeletion[fp]; awaiting {
+		return "", nil, status.NotFoundErrorf("digest %s not found", node.GetDigest().GetHash())
+	}
+	e := &entry{
+		addedAtUsec: time.Now().UnixMicro(),
+		sizeBytes:   sizeOnDisk,
+	}
+	e.pinCount.Store(1)
+	if !c.l.Add(k, e) {
+		log.Warningf("Could not add key %q to filecache LRU after stat fallback", k)
+		return "", nil, status.NotFoundErrorf("digest %s not found", node.GetDigest().GetHash())
+	}
+	return fp, c.unpinFunc(fp, e), nil
+}
+
+func (c *fileCache) unpinFunc(fp string, e *entry) func() {
+	var done atomic.Bool
+	return func() {
+		if done.Swap(true) {
+			return
+		}
+		if e.pinCount.Add(-1) == 0 && e.evicted.Load() {
+			c.unlinkIfAwaitingDeletion(fp, e)
+		}
+	}
+}
+
+func (c *fileCache) unlinkIfAwaitingDeletion(fp string, e *entry) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if e.pinCount.Load() == 0 && c.awaitingDeletion[fp] == e {
+		delete(c.awaitingDeletion, fp)
+		if err := syscall.Unlink(fp); err != nil && !os.IsNotExist(err) {
+			log.Errorf("Failed to unlink filecache entry %q: %s", fp, err)
+		}
+	}
+}
+
 func (c *fileCache) addFileWithKeyPrefix(keyPrefix string, node *repb.FileNode, existingFilePath string) error {
 	// Remove any existing entry. We can't update in-place because if we
 	// overwrite an existing link with different contents, all pointers
@@ -769,6 +850,28 @@ func (c *fileCache) addFileWithKeyPrefix(keyPrefix string, node *repb.FileNode, 
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	// If a previously evicted entry for this path is still awaiting deletion,
+	// resurrect it if still pinned or clear it before re-adding.
+	if e, ok := c.awaitingDeletion[fp]; ok {
+		if e.pinCount.Load() > 0 {
+			delete(c.awaitingDeletion, fp)
+			e.evicted.Store(false)
+			e.addedAtUsec = time.Now().UnixMicro()
+			if !c.l.Add(k, e) {
+				e.evicted.Store(true)
+				c.awaitingDeletion[fp] = e
+				return status.InternalErrorf("could not add key %s to filecache lru", k)
+			}
+			return nil
+		}
+		delete(c.awaitingDeletion, fp)
+		if !existingFileIsInPlace {
+			if err := syscall.Unlink(fp); err != nil && !os.IsNotExist(err) {
+				log.Errorf("Failed to unlink filecache entry %q: %s", fp, err)
+			}
+		}
+	}
+
 	// If we're adding the file from the path where it should already exist
 	// (i.e. during the initial directory scan), and if it's already tracked in
 	// the LRU (i.e. another action added it concurrently with the scan), then
@@ -778,6 +881,11 @@ func (c *fileCache) addFileWithKeyPrefix(keyPrefix string, node *repb.FileNode, 
 			return nil
 		}
 	} else {
+		// Keep a pinned immutable entry in place rather than unlinking it
+		// under active readers.
+		if e, ok := c.l.Get(k); ok && e.pinCount.Load() > 0 {
+			return nil
+		}
 		// If the file being added is not already at the path where we expect it
 		// (i.e. it's being added from some action workspace), then remove and
 		// unlink any existing entry, then hardlink to the destination path.
@@ -1209,6 +1317,9 @@ func (c *fileCache) containsWithStatFallback(key string) bool {
 	defer c.lock.Unlock()
 	if c.l.Contains(key) {
 		return true
+	}
+	if _, awaiting := c.awaitingDeletion[path]; awaiting {
+		return false
 	}
 	success := c.l.Add(key, &entry{
 		addedAtUsec: time.Now().UnixMicro(),

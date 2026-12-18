@@ -2092,3 +2092,144 @@ func TestFilecache_ConcurrentDirectoryEvictionAndLocking(t *testing.T) {
 	err = eg.Wait()
 	require.NoError(t, err)
 }
+
+func TestFilecache_PinFile(t *testing.T) {
+	ctx := context.Background()
+	fcDir := testfs.MakeTempDir(t)
+	fc, err := filecache.NewFileCache(fcDir, 1<<20, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fc.Close() })
+	fc.WaitForDirectoryScanToComplete()
+
+	nsA := fc.WithSharedDirectory(ctx, "ns_a")
+	nsB := fc.WithSharedDirectory(ctx, "ns_b")
+
+	content := "pinned-chunk-payload"
+	node := nodeFromString(content, false)
+	srcPath := writeFileContent(t, testfs.MakeTempDir(t), "chunk", content, false)
+	require.NoError(t, fc.AddFile(nsA, node, srcPath))
+
+	// Namespace isolation: nsB must not see nsA's entry.
+	_, _, err = fc.PinFile(nsB, node)
+	require.True(t, status.IsNotFoundError(err))
+
+	path1, unpin1, err := fc.PinFile(nsA, node)
+	require.NoError(t, err)
+	path2, unpin2, err := fc.PinFile(nsA, node)
+	require.NoError(t, err)
+	require.Equal(t, path1, path2)
+	assertFileContents(t, path1, content)
+
+	// Evict via DeleteFile while two pins are held.
+	require.True(t, fc.DeleteFile(nsA, node))
+	require.False(t, fc.ContainsFile(nsA, node))
+	_, _, err = fc.PinFile(nsA, node)
+	require.True(t, status.IsNotFoundError(err))
+
+	// File remains on disk while pinned.
+	assertFileContents(t, path1, content)
+
+	// First unpin (called twice to test idempotence) must leave file intact.
+	unpin1()
+	unpin1()
+	assertFileContents(t, path1, content)
+
+	// Final unpin triggers the deferred unlink.
+	unpin2()
+	require.NoFileExists(t, path1)
+}
+
+func TestFilecache_PinFile_ReAddWhilePinned(t *testing.T) {
+	ctx := context.Background()
+	fcDir := testfs.MakeTempDir(t)
+	fc, err := filecache.NewFileCache(fcDir, 1<<20, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fc.Close() })
+	fc.WaitForDirectoryScanToComplete()
+
+	content := "readd-pinned-payload"
+	node := nodeFromString(content, false)
+	src1 := writeFileContent(t, testfs.MakeTempDir(t), "c1", content, false)
+	src2 := writeFileContent(t, testfs.MakeTempDir(t), "c2", content, false)
+	require.NoError(t, fc.AddFile(ctx, node, src1))
+
+	path, unpin, err := fc.PinFile(ctx, node)
+	require.NoError(t, err)
+
+	// Re-adding while still pinned in the LRU succeeds without EEXIST.
+	require.NoError(t, fc.AddFile(ctx, node, src2))
+	assertFileContents(t, path, content)
+
+	// Evict into awaitingDeletion, then re-add while still pinned.
+	require.True(t, fc.DeleteFile(ctx, node))
+	require.False(t, fc.ContainsFile(ctx, node))
+	require.NoError(t, fc.AddFile(ctx, node, src2))
+	require.True(t, fc.ContainsFile(ctx, node))
+
+	// Unpinning after resurrection must NOT unlink the resurrected entry.
+	unpin()
+	require.True(t, fc.ContainsFile(ctx, node))
+	assertFileContents(t, path, content)
+}
+
+func TestFilecache_PinFile_ConcurrentEvictionStress(t *testing.T) {
+	ctx := context.Background()
+	fcDir := testfs.MakeTempDir(t)
+	// Small cache to force constant size evictions alongside pins.
+	fc, err := filecache.NewFileCache(fcDir, 24*1024, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fc.Close() })
+	fc.WaitForDirectoryScanToComplete()
+
+	const (
+		numFiles      = 12
+		numGoroutines = 16
+		opsPerRoutine = 150
+	)
+	srcDir := testfs.MakeTempDir(t)
+	var nodes [numFiles]*repb.FileNode
+	var paths [numFiles]string
+	var contents [numFiles]string
+	for i := range numFiles {
+		contents[i] = fmt.Sprintf("file-%02d-%04096d", i, i)
+		nodes[i] = nodeFromString(contents[i], false)
+		paths[i] = writeFileContent(t, srcDir, fmt.Sprintf("f-%d", i), contents[i], false)
+	}
+
+	eg := &errgroup.Group{}
+	eg.SetLimit(numGoroutines)
+	for g := range numGoroutines {
+		eg.Go(func() error {
+			rng := rand.New(rand.NewSource(int64(g + 1)))
+			for range opsPerRoutine {
+				idx := rng.Intn(numFiles)
+				switch rng.Intn(4) {
+				case 0:
+					if err := fc.AddFile(ctx, nodes[idx], paths[idx]); err != nil {
+						return fmt.Errorf("AddFile %d: %w", idx, err)
+					}
+				case 1, 2:
+					p, unpin, err := fc.PinFile(ctx, nodes[idx])
+					if err != nil {
+						if status.IsNotFoundError(err) {
+							continue
+						}
+						return fmt.Errorf("PinFile %d: %w", idx, err)
+					}
+					b, readErr := os.ReadFile(p)
+					unpin()
+					if readErr != nil {
+						return fmt.Errorf("read pinned file %d (%s): %w", idx, p, readErr)
+					}
+					if string(b) != contents[idx] {
+						return fmt.Errorf("content mismatch for file %d", idx)
+					}
+				case 3:
+					fc.DeleteFile(ctx, nodes[idx])
+				}
+			}
+			return nil
+		})
+	}
+	require.NoError(t, eg.Wait())
+}
