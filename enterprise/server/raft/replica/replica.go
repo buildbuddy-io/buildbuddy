@@ -2654,7 +2654,5 @@ func getName(rangeID, replicaID uint64) string {
 }
 
 func LocalKeyPrefix(rangeID, replicaID uint64) []byte {
-	name := getName(rangeID, replicaID)
-	prefixString := fmt.Sprintf("%s-", name)
-	return append(constants.LocalPrefix, []byte(prefixString)...)
+	return keys.MakeKey(constants.LocalPrefix, keys.ReplicaDataPrefix(rangeID, replicaID))
 }

@@ -53,6 +53,78 @@ func Range(key []byte) ([]byte, []byte) {
 	return MakeKey(key, MinByte), MakeKey(key, MaxByte)
 }
 
+func appendReplicaDataPrefix(dst []byte, rangeID, replicaID uint64) []byte {
+	dst = append(dst, 'c')
+	dst = strconv.AppendUint(dst, rangeID, 10)
+	dst = append(dst, 'n')
+	dst = strconv.AppendUint(dst, replicaID, 10)
+	return append(dst, '-')
+}
+
+// ReplicaDataPrefix returns the Pebble key prefix "c<rangeID>n<replicaID>-"
+// used to isolate a replica's non-local data keys from all other replicas.
+func ReplicaDataPrefix(rangeID, replicaID uint64) []byte {
+	return appendReplicaDataPrefix(make([]byte, 0, 24), rangeID, replicaID)
+}
+
+// ReplicaDataKey returns "c<rangeID>n<replicaID>-<logicalKey>".
+func ReplicaDataKey(rangeID, replicaID uint64, logicalKey []byte) []byte {
+	k := make([]byte, 0, 24+len(logicalKey))
+	k = appendReplicaDataPrefix(k, rangeID, replicaID)
+	return append(k, logicalKey...)
+}
+
+// ParseReplicaDataKey parses a key created by ReplicaDataKey into its range ID,
+// replica ID, and logical key. It returns ok=false if key does not have a valid
+// canonical "c<rangeID>n<replicaID>-" prefix with positive IDs.
+func ParseReplicaDataKey(key []byte) (rangeID, replicaID uint64, logicalKey []byte, ok bool) {
+	if len(key) == 0 || key[0] != 'c' {
+		return 0, 0, nil, false
+	}
+	rest := key[1:]
+	rangeBytes, rest, found := bytes.Cut(rest, []byte{'n'})
+	if !found || len(rangeBytes) == 0 || rangeBytes[0] == '0' {
+		return 0, 0, nil, false
+	}
+	replicaBytes, logical, found := bytes.Cut(rest, []byte{'-'})
+	if !found || len(replicaBytes) == 0 || replicaBytes[0] == '0' {
+		return 0, 0, nil, false
+	}
+	rid, err := strconv.ParseUint(string(rangeBytes), 10, 64)
+	if err != nil {
+		return 0, 0, nil, false
+	}
+	nid, err := strconv.ParseUint(string(replicaBytes), 10, 64)
+	if err != nil {
+		return 0, 0, nil, false
+	}
+	return rid, nid, logical, true
+}
+
+// ReplicaDataPrefixBounds returns the exact half-open Pebble bounds
+// [c<rangeID>n<replicaID>-, c<rangeID>n<replicaID>.) covering every data key
+// belonging to (rangeID, replicaID) without overlapping any other replica ID
+// (in ASCII, '-' is 0x2d, '.' is 0x2e, and '0' is 0x30).
+func ReplicaDataPrefixBounds(rangeID, replicaID uint64) (lower, upper []byte) {
+	lower = ReplicaDataPrefix(rangeID, replicaID)
+	upper = bytes.Clone(lower)
+	upper[len(upper)-1] = '.'
+	return lower, upper
+}
+
+// ReplicaDataBounds returns the half-open Pebble bounds for logical span
+// [start, end) within (rangeID, replicaID). An empty start begins at the
+// replica's prefix; an empty end extends to the end of the replica's prefix.
+func ReplicaDataBounds(rangeID, replicaID uint64, start, end []byte) (lower, upper []byte) {
+	lower = ReplicaDataKey(rangeID, replicaID, start)
+	if len(end) == 0 {
+		_, upper = ReplicaDataPrefixBounds(rangeID, replicaID)
+	} else {
+		upper = ReplicaDataKey(rangeID, replicaID, end)
+	}
+	return lower, upper
+}
+
 // AtimeIndexPrefix is the keyspace of the node-local atime index: one entry
 // per file record, sorted by (partition, atime). It is in the unreplicated
 // local region, outside every replica's prefix, so it is never part of a
