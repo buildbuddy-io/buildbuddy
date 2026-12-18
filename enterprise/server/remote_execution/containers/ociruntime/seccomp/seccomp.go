@@ -118,7 +118,7 @@ func New(additionalSyscalls, capabilities []string, disableNewUserNS bool) (*spe
 	// socketcall has to keep an unconditional rule ahead of every rule for a
 	// socket syscall, see denyTCPULP, so when it is allowed it gets a rule of
 	// its own at the front. The other names go in one rule at the end.
-	if i, ok := slices.BinarySearch(names, "socketcall"); ok {
+	if i := slices.Index(names, "socketcall"); i != -1 {
 		names = slices.Delete(names, i, i+1)
 		profile.Syscalls = slices.Insert(profile.Syscalls, 0, specs.LinuxSyscall{
 			Names:  []string{"socketcall"},
