@@ -28,6 +28,7 @@ func rulesFor(profile *specs.LinuxSeccomp, name string) []specs.LinuxSyscall {
 // matchingRules returns the rules for the named syscall whose argument
 // comparisons all hold for the given argument values.
 func matchingRules(t *testing.T, profile *specs.LinuxSeccomp, name string, args ...uint64) []specs.LinuxSyscall {
+	t.Helper()
 	var matching []specs.LinuxSyscall
 	for _, rule := range rulesFor(profile, name) {
 		matches := true
@@ -136,9 +137,57 @@ func TestNew_AdditionalSyscallsLiftTCPULPRestriction(t *testing.T) {
 		assert.Equal(t, specs.ActAllow, rules[0].Action)
 		assert.Empty(t, rules[0].Args)
 	}
-	// The rule allowing socketcall has to come before every rule that
-	// filters a socket syscall by argument. See denyTCPULP.
-	assert.Contains(t, profile.Syscalls[0].Names, "socketcall")
+	// socketcall gets a rule of its own at the front, and the other names
+	// go in one rule at the end.
+	assert.Equal(t, []string{"socketcall"}, profile.Syscalls[0].Names)
+	assert.Equal(t, []string{"setsockopt"}, profile.Syscalls[len(profile.Syscalls)-1].Names)
+}
+
+func TestNew_SocketcallRulePrecedesSocketSyscallRules(t *testing.T) {
+	// On architectures that have socketcall, libseccomp turns each rule for a
+	// socket syscall into an extra socketcall rule. That is only safe when
+	// socketcall already has an unconditional rule by then, whichever
+	// syscalls the operator allows. See denyTCPULP.
+	socketSyscalls := []string{
+		"accept", "accept4", "bind", "connect", "getpeername", "getsockname",
+		"getsockopt", "listen", "recv", "recvfrom", "recvmmsg", "recvmsg",
+		"send", "sendmmsg", "sendmsg", "sendto", "setsockopt", "shutdown",
+		"socket", "socketpair",
+	}
+	for _, additionalSyscalls := range [][]string{
+		nil,
+		{"setsockopt"},
+		{"socket", "bind"},
+		{"socketcall"},
+		{"setsockopt", "socketcall"},
+		{"io_uring_setup", "socketcall", "userfaultfd"},
+	} {
+		for _, disableNewUserNS := range []bool{false, true} {
+			profile, err := New(additionalSyscalls, nil, disableNewUserNS)
+			require.NoError(t, err)
+			socketcallIndex := slices.IndexFunc(profile.Syscalls, func(rule specs.LinuxSyscall) bool {
+				return slices.Contains(rule.Names, "socketcall")
+			})
+			require.NotEqual(t, -1, socketcallIndex, "additional syscalls %v", additionalSyscalls)
+			require.Len(t, rulesFor(profile, "socketcall"), 1, "additional syscalls %v", additionalSyscalls)
+			assert.Empty(t, profile.Syscalls[socketcallIndex].Args, "additional syscalls %v", additionalSyscalls)
+			firstSocketRule := slices.IndexFunc(profile.Syscalls, func(rule specs.LinuxSyscall) bool {
+				return slices.ContainsFunc(rule.Names, func(name string) bool {
+					return slices.Contains(socketSyscalls, name)
+				})
+			})
+			require.NotEqual(t, -1, firstSocketRule)
+			assert.LessOrEqual(t, socketcallIndex, firstSocketRule, "additional syscalls %v", additionalSyscalls)
+			if runtime.GOARCH == "amd64" {
+				wantAction := specs.ActErrno
+				if slices.Contains(additionalSyscalls, "socketcall") {
+					wantAction = specs.ActAllow
+				}
+				assert.Equal(t, 0, socketcallIndex, "additional syscalls %v", additionalSyscalls)
+				assert.Equal(t, wantAction, profile.Syscalls[0].Action, "additional syscalls %v", additionalSyscalls)
+			}
+		}
+	}
 }
 
 func TestNew_DefaultArchitectures(t *testing.T) {

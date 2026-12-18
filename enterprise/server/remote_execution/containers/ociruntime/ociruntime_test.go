@@ -430,6 +430,10 @@ func TestSeccompSyscalls(t *testing.T) {
 		{name: "exec_tcp_ulp_denied", syscall: "setsockopt_tcp_ulp", createExec: true, wantErrno: unix.ENOENT},
 		{name: "run_setsockopt_other_option", syscall: "setsockopt_so_reuseaddr"},
 		{name: "exec_setsockopt_other_option", syscall: "setsockopt_so_reuseaddr", createExec: true},
+		// Options that share only the level or only the option number with
+		// TCP_ULP reach the kernel too.
+		{name: "run_setsockopt_other_tcp_option", syscall: "setsockopt_tcp_nodelay"},
+		{name: "run_setsockopt_same_option_other_level", syscall: "setsockopt_sol_socket_option_31", wantErrno: unix.ENOPROTOOPT},
 		// The same through the 32-bit x86 entry points. socketcall hides its
 		// arguments from seccomp, so it is denied as a whole. An allowed
 		// socketcall reaches the kernel, which rejects the null argument
@@ -439,6 +443,8 @@ func TestSeccompSyscalls(t *testing.T) {
 		{name: "exec_i386_socketcall_denied", syscall: "i386_socketcall_setsockopt", createExec: true, wantErrno: unix.EPERM},
 		{name: "run_i386_socketcall_additional", syscall: "i386_socketcall_setsockopt", additionalSyscalls: []string{"socketcall"}, wantErrno: unix.EFAULT},
 		{name: "run_i386_tcp_ulp_denied_socketcall_additional", syscall: "i386_setsockopt_tcp_ulp", additionalSyscalls: []string{"socketcall"}, wantErrno: unix.ENOENT},
+		// Allowing setsockopt does not reopen socketcall.
+		{name: "run_i386_socketcall_denied_setsockopt_additional", syscall: "i386_socketcall_setsockopt", additionalSyscalls: []string{"setsockopt"}, wantErrno: unix.EPERM},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			if strings.HasPrefix(testCase.syscall, "i386_") && runtime.GOARCH != "amd64" {

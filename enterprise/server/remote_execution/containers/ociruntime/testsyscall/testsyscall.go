@@ -53,6 +53,17 @@ func main() {
 		if err := unix.SetsockoptInt(int(tcpSocket()), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
 			errno = err.(unix.Errno)
 		}
+	case "setsockopt_tcp_nodelay":
+		// The same level as TCP_ULP with a different option.
+		if err := unix.SetsockoptInt(int(tcpSocket()), unix.SOL_TCP, unix.TCP_NODELAY, 1); err != nil {
+			errno = err.(unix.Errno)
+		}
+	case "setsockopt_sol_socket_option_31":
+		// The same option number as TCP_ULP at a different level, where it
+		// cannot be set: an allowed call returns ENOPROTOOPT.
+		if err := unix.SetsockoptInt(int(tcpSocket()), unix.SOL_SOCKET, unix.TCP_ULP, 1); err != nil {
+			errno = err.(unix.Errno)
+		}
 	case "i386_setsockopt_tcp_ulp":
 		errno = i386Syscall(i386SysSetsockopt, tcpSocket(), unix.SOL_TCP, unix.TCP_ULP, 0, 0)
 	case "i386_socketcall_setsockopt":

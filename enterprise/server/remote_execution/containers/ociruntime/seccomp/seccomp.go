@@ -115,14 +115,22 @@ func New(additionalSyscalls, capabilities []string, disableNewUserNS bool) (*spe
 	// one, keeps whichever unconditional rule for a syscall comes first.
 	removeSyscalls(profile, names)
 
-	// The allow rule goes first because of socketcall, which must have an
-	// unconditional rule ahead of every rule that filters a socket syscall by
-	// argument, see denyTCPULP. Position does not matter for the other names,
-	// since this is now the only rule matching them.
-	profile.Syscalls = slices.Insert(profile.Syscalls, 0, specs.LinuxSyscall{
-		Names:  names,
-		Action: specs.ActAllow,
-	})
+	// socketcall has to keep an unconditional rule ahead of every rule for a
+	// socket syscall, see denyTCPULP, so when it is allowed it gets a rule of
+	// its own at the front. The other names go in one rule at the end.
+	if i, ok := slices.BinarySearch(names, "socketcall"); ok {
+		names = slices.Delete(names, i, i+1)
+		profile.Syscalls = slices.Insert(profile.Syscalls, 0, specs.LinuxSyscall{
+			Names:  []string{"socketcall"},
+			Action: specs.ActAllow,
+		})
+	}
+	if len(names) > 0 {
+		profile.Syscalls = append(profile.Syscalls, specs.LinuxSyscall{
+			Names:  names,
+			Action: specs.ActAllow,
+		})
+	}
 	return profile, nil
 }
 
@@ -132,6 +140,10 @@ func New(additionalSyscalls, capabilities []string, disableNewUserNS bool) (*spe
 // Kernel TLS has had bugs that let an unprivileged process overwrite the page
 // cache of files it can only read (CVE-2026-145930), and a socket has to go
 // through this call before it can reach that code.
+//
+// io_uring can issue setsockopt by itself since Linux 6.7. The default profile
+// does not allow io_uring, but allowing it through additional syscalls reopens
+// this path.
 func denyTCPULP(profile *specs.LinuxSeccomp) {
 	removeSyscalls(profile, []string{"setsockopt"})
 	options := []struct {
@@ -186,7 +198,7 @@ func denyTCPULP(profile *specs.LinuxSeccomp) {
 	// argument and applying the others to socketcall's own arguments. The
 	// rules this produces for "socket" contradict each other, and the runtime
 	// then fails to build the filter. libseccomp discards the extra rules
-	// only when socketcall already has an unconditional rule, so this rule is
+	// when socketcall already has an unconditional rule, so this rule is
 	// unconditional and comes before all others. Its errno also has to differ
 	// from the profile's default, because crun drops rules that repeat the
 	// default action.
