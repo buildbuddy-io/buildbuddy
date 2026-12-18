@@ -1741,7 +1741,10 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 	for {
 		op, err := stream.Recv()
 		if err == io.EOF {
-			if flushExecutionsOnEOF {
+			// Only flush if this stream completed the execution. A stream can
+			// also end cleanly while the execution is still pending, e.g. when
+			// the executor hands the task back to the scheduler to be retried.
+			if flushExecutionsOnEOF && stage == repb.ExecutionStage_COMPLETED {
 				s.flushAndRecordUsage(ctx, taskID, cmd)
 			}
 			return stream.SendAndClose(&repb.PublishOperationResponse{})
