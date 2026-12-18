@@ -206,9 +206,11 @@ func (g *generator) generateKubernetesCerts(c *claims, req *cgpb.GenerateRequest
 			Cert: kc.parsedClientCA,
 			Key:  kc.parsedClientCAKey,
 		}
+		// The apiserver takes the common name as the username, so audit logs
+		// name the caller. Access comes from the system:masters group.
 		subject := pkix.Name{
 			Organization: []string{"system:masters"},
-			CommonName:   "system:admin",
+			CommonName:   c.Email,
 		}
 		cert, key, err := ssl.GenerateCert(subject, caCert, *kubernetesCertDuration)
 		if err != nil {
