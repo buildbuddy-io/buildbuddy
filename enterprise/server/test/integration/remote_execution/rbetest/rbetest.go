@@ -488,7 +488,7 @@ func (s *BuildBuddyServer) start() {
 	// Configure services needed by remote execution.
 
 	require.NotNil(s.t, s.env.GetAuthenticator())
-	authpb.RegisterAuthServiceServer(grpcServer, auth_service.New(s.env.GetAuthenticator()))
+	authpb.RegisterAuthServiceServer(grpcServer, auth_service.New(s.env))
 	s.env.SetSchedulerService(s.schedulerServer)
 	scpb.RegisterSchedulerServer(grpcServer, s.schedulerServer)
 	repb.RegisterExecutionServer(grpcServer, s.executionServer)

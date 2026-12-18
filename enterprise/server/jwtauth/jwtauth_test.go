@@ -9,6 +9,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/auth_service"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remoteauth/publickeys"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
+	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
@@ -365,7 +366,7 @@ type appAuthServiceClient struct {
 }
 
 func (appAuthServiceClient) GetPublicKeys(ctx context.Context, req *authpb.GetPublicKeysRequest, opts ...grpc.CallOption) (*authpb.GetPublicKeysResponse, error) {
-	return auth_service.New(nil).GetPublicKeys(ctx, req)
+	return auth_service.New(real_environment.NewBatchEnv()).GetPublicKeys(ctx, req)
 }
 
 func appJWT(t *testing.T, c *claims.Claims) string {
