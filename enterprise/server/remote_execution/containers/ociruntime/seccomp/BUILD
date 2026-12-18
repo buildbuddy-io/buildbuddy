@@ -23,5 +23,6 @@ go_test(
         "@com_github_opencontainers_runtime_spec//specs-go",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
+        "@org_golang_x_sys//unix",
     ],
 )
