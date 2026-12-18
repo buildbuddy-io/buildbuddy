@@ -267,7 +267,12 @@ func NewFileCache(rootDir string, maxSizeBytes int64, deleteContent bool) (*file
 		return nil, fmt.Errorf("create filecache temp dir: %w", err)
 	}
 	if !testOnlyDisableInitialDirectoryScan {
-		go c.scanDir()
+		if *deleteFilecacheOnUncleanShutdown {
+			c.wg.Go(c.scanDir)
+		} else {
+			// The cache remains usable after Close when recovery is disabled.
+			go c.scanDir()
+		}
 	}
 	c.wg.Go(c.handleTrashNotifications)
 	return c, nil
@@ -493,6 +498,9 @@ func (c *fileCache) scanDir() {
 	fileCount := 0
 	scanStart := time.Now()
 	walkFn := func(path string, d fs.DirEntry, err error) error {
+		if c.checkClosed() {
+			return fs.SkipAll
+		}
 		if err != nil {
 			return err
 		}
@@ -528,6 +536,9 @@ func (c *fileCache) scanDir() {
 		log.Errorf("Error reading existing filecache dir: %q: %s", c.rootDir, err)
 	}
 	for _, entry := range entries {
+		if c.checkClosed() {
+			break
+		}
 		if !entry.IsDir() {
 			continue
 		}
