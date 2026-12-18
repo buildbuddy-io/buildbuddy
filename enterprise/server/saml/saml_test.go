@@ -25,6 +25,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/app"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testport"
 	"github.com/crewjam/saml"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -112,6 +113,11 @@ func encodeKeyPEM(key *rsa.PrivateKey) []byte {
 func startBuildBuddy(t *testing.T, idp *testIDP, extraArgs ...string) *app.App {
 	t.Helper()
 	spCert, spKey := generateSelfSignedCert(t)
+	return startBuildBuddyWithSPKey(t, idp, spCert, spKey, extraArgs...)
+}
+
+func startBuildBuddyWithSPKey(t *testing.T, idp *testIDP, spCert *x509.Certificate, spKey *rsa.PrivateKey, extraArgs ...string) *app.App {
+	t.Helper()
 	appConfig := buildbuddy_enterprise.DefaultAppConfig(t)
 	appConfig.HttpPort = testport.FindFree(t)
 	bbURL := fmt.Sprintf("http://localhost:%d", appConfig.HttpPort)
@@ -441,4 +447,128 @@ func TestSAMLOrgSessionAudience(t *testing.T) {
 	_, err = callGetUserForSlug(t, bb, sessionOnly, testSlug)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "User session expired")
+}
+
+// spMetadataCert returns the certificate published in BuildBuddy's SP metadata.
+func spMetadataCert(t *testing.T, md *saml.EntityDescriptor) *x509.Certificate {
+	t.Helper()
+	kds := md.SPSSODescriptors[0].KeyDescriptors
+	require.NotEmpty(t, kds, "SP metadata has no KeyDescriptor")
+	certs := kds[0].KeyInfo.X509Data.X509Certificates
+	require.NotEmpty(t, certs, "SP metadata KeyDescriptor has no certificate")
+	der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(certs[0].Data), ""))
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return cert
+}
+
+func TestSAMLNewKey(t *testing.T) {
+	newCert, newKey := generateSelfSignedCert(t)
+	for _, useNew := range []bool{false, true} {
+		t.Run(fmt.Sprintf("use_new_key=%t", useNew), func(t *testing.T) {
+			idp := startTestIDP(t)
+			bb := startBuildBuddy(t, idp,
+				"--auth.saml.new_cert="+string(encodeCertPEM(newCert)),
+				"--auth.saml.new_key="+string(encodeKeyPEM(newKey)),
+				fmt.Sprintf("--auth.saml.use_new_key=%t", useNew),
+			)
+			spMetadata := fetchSPMetadata(t, bb)
+			assert.Equal(t, useNew, spMetadataCert(t, spMetadata).Equal(newCert),
+				"SP metadata should publish the new cert only when use_new_key is set")
+
+			cookies := loginViaSAML(t, bb, makeSignedSAMLResponse(t, idp, spMetadata, emailSession("alice", "alice@example.com")))
+			status, body := callCreateUser(t, bb, cookies)
+			require.Equalf(t, http.StatusOK, status, "CreateUser failed: body=%s", body)
+			_, err := callGetUser(t, bb, cookies)
+			require.NoError(t, err)
+
+			_, err = jwt.Parse(sessionToken(t, cookies), func(*jwt.Token) (any, error) { return &newKey.PublicKey, nil })
+			if useNew {
+				assert.NoError(t, err, "session should be signed with the new key")
+			} else {
+				assert.Error(t, err, "session should not be signed with the new key")
+			}
+		})
+	}
+}
+
+func sessionToken(t *testing.T, cookies []*http.Cookie) string {
+	t.Helper()
+	for _, c := range cookies {
+		if c.Name == "token" {
+			return c.Value
+		}
+	}
+	require.FailNow(t, "no SAML session cookie set")
+	return ""
+}
+
+// withEncryptionCert returns a copy of md that advertises cert for encryption,
+// so the test IdP encrypts assertions to cert, like an IdP whose admin
+// uploaded that cert.
+func withEncryptionCert(md *saml.EntityDescriptor, cert *x509.Certificate) *saml.EntityDescriptor {
+	out := *md
+	out.SPSSODescriptors = append([]saml.SPSSODescriptor(nil), md.SPSSODescriptors...)
+	out.SPSSODescriptors[0].KeyDescriptors = []saml.KeyDescriptor{{
+		Use: "encryption",
+		KeyInfo: saml.KeyInfo{X509Data: saml.X509Data{X509Certificates: []saml.X509Certificate{{
+			Data: base64.StdEncoding.EncodeToString(cert.Raw),
+		}}}},
+	}}
+	return &out
+}
+
+// postACS posts a SAML response to the ACS endpoint and returns the status
+// code and cookies without requiring success.
+func postACS(t *testing.T, bb *app.App, samlResponse string) (int, []*http.Cookie) {
+	t.Helper()
+	form := url.Values{
+		"SAMLResponse": []string{samlResponse},
+		"RelayState":   []string{""},
+	}
+	resp, err := noFollowClient().PostForm(bb.HTTPURL()+"/auth/saml/acs?slug="+testSlug, form)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, resp.Cookies()
+}
+
+func TestSAMLDecryptsWithOtherKey(t *testing.T) {
+	for _, useNew := range []bool{false, true} {
+		t.Run(fmt.Sprintf("use_new_key=%t", useNew), func(t *testing.T) {
+			currentCert, currentKey := generateSelfSignedCert(t)
+			newCert, newKey := generateSelfSignedCert(t)
+			idp := startTestIDP(t)
+			bb := startBuildBuddyWithSPKey(t, idp, currentCert, currentKey,
+				"--auth.saml.new_cert="+string(encodeCertPEM(newCert)),
+				"--auth.saml.new_key="+string(encodeKeyPEM(newKey)),
+				fmt.Sprintf("--auth.saml.use_new_key=%t", useNew),
+			)
+			activeKey, otherCert := currentKey, newCert
+			if useNew {
+				activeKey, otherCert = newKey, currentCert
+			}
+			spMetadata := fetchSPMetadata(t, bb)
+
+			// An IdP that encrypts to the inactive cert can still log users
+			// in, and the session is signed with the active key.
+			resp := makeSignedSAMLResponse(t, idp, withEncryptionCert(spMetadata, otherCert), emailSession("alice", "alice@example.com"))
+			code, cookies := postACS(t, bb, resp)
+			require.Less(t, code, 400, "ACS should accept an assertion encrypted to the inactive cert")
+			code, body := callCreateUser(t, bb, cookies)
+			require.Equalf(t, http.StatusOK, code, "CreateUser failed: body=%s", body)
+			_, err := callGetUser(t, bb, cookies)
+			require.NoError(t, err)
+			_, err = jwt.Parse(sessionToken(t, cookies), func(*jwt.Token) (any, error) { return &activeKey.PublicKey, nil })
+			require.NoError(t, err, "session should be signed with the active key")
+
+			// An assertion encrypted to a cert we have no key for still fails.
+			unknownCert, _ := generateSelfSignedCert(t)
+			resp = makeSignedSAMLResponse(t, idp, withEncryptionCert(spMetadata, unknownCert), emailSession("bob", "bob@example.com"))
+			code, _ = postACS(t, bb, resp)
+			require.Equal(t, http.StatusForbidden, code)
+		})
+	}
 }
