@@ -629,10 +629,12 @@ func (s *CacheProxyRegistryServer) forwardGetCacheProxy(ctx context.Context, gro
 	fwdReq.DoNotForward = true
 	rsp, err := client.GetCacheProxy(ctx, fwdReq)
 	if err != nil {
-		// The peer shares this deadline but sees it slightly later, so when
-		// the proxy doesn't answer, this call times out first.
 		if ctx.Err() != nil {
 			err = detailsWaitError(ctx, proxyID)
+		} else if deadline, ok := ctx.Deadline(); ok && status.IsDeadlineExceededError(err) && time.Until(deadline) <= 0 {
+			// gRPC can observe the shared deadline before the context timer fires.
+			// Preserve earlier errors from the peer's own deadlines.
+			err = status.DeadlineExceededErrorf("cache proxy %q did not respond in time", proxyID)
 		}
 		log.CtxInfof(ctx, "Forwarding GetCacheProxy for cache proxy %q (group %q) to %q failed: %s", proxyID, groupID, peer, err)
 		return nil, err
