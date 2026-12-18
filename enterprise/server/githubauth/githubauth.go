@@ -25,6 +25,13 @@ const (
 	loginPath      = "/login/github/"
 	authPath       = "/auth/github/"
 	jwtDuration    = 24 * 365 * time.Hour
+
+	// String experiment. "sign-new": sign with the new key, accept both keys.
+	// "reject-old": sign with the new key, accept only the new key. Anything
+	// else: sign with the old key, accept both.
+	rotationExperiment = "github-auth-jwt-key-rotation"
+	stageSignNew       = "sign-new"
+	stageRejectOld     = "reject-old"
 )
 
 type authenticatedGitHubUser struct {
@@ -91,7 +98,7 @@ func (a *githubAuthenticator) Auth(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 
-	jwt, err := assembleJWT(t)
+	jwt, err := assembleJWT(a.rotationStage(r.Context()), t)
 	if err != nil {
 		return err
 	}
@@ -251,9 +258,11 @@ func (a *githubAuthenticator) authenticateUser(w http.ResponseWriter, r *http.Re
 		return nil, nil, status.FailedPreconditionError("AuthDB not configured")
 	}
 
+	stage := a.rotationStage(r.Context())
+
 	// If the token is corrupt for some reason (not just out of date); then
 	// bail.
-	ut, err := verifyTokenAndExtractUser(jwtCookie, false /*checkExpiry*/)
+	ut, err := verifyTokenAndExtractUser(stage, jwtCookie, false /*checkExpiry*/)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -273,7 +282,7 @@ func (a *githubAuthenticator) authenticateUser(w http.ResponseWriter, r *http.Re
 	// Now try to verify the token again -- this time we check for expiry.
 	// If it succeeds, we're done! Otherwise we fall through to refreshing
 	// the token below.
-	if ut, err := verifyTokenAndExtractUser(jwtCookie, true /*=checkExpiry*/); err == nil {
+	if ut, err := verifyTokenAndExtractUser(stage, jwtCookie, true /*=checkExpiry*/); err == nil {
 		claims, err := claims.ClaimsFromSubID(ctx, a.env, subjectFromGithubUser(ut))
 		return claims, &authenticatedGitHubUser{Profile: ut, AccessToken: sesh.AccessToken}, err
 	}
@@ -305,7 +314,7 @@ func (a *githubAuthenticator) authenticateUser(w http.ResponseWriter, r *http.Re
 		return nil, nil, err
 	}
 
-	newJwt, err := assembleJWT(newToken)
+	newJwt, err := assembleJWT(stage, newToken)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -323,20 +332,44 @@ func (a *githubAuthenticator) renewToken(ctx context.Context, authToken string) 
 	return &token{GithubUser: resp, Expiry: time.Now().Add(jwtDuration).Unix()}, nil
 }
 
-func jwtKeyFunc(token *jwt.Token) (any, error) {
-	return []byte(*github.JwtKey), nil
+// rotationStage returns the key rotation stage, or "" when there is no new key
+// (the experiment is then not evaluated).
+func (a *githubAuthenticator) rotationStage(ctx context.Context) string {
+	fp := a.env.GetExperimentFlagProvider()
+	if *github.NewJwtKey == "" || fp == nil {
+		return ""
+	}
+	return fp.String(ctx, rotationExperiment, "")
 }
 
-func assembleJWT(c jwt.Claims) (string, error) {
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, c)
-	tokenString, err := token.SignedString([]byte(*github.JwtKey))
-	return tokenString, err
+func assembleJWT(stage string, c jwt.Claims) (string, error) {
+	key := *github.JwtKey
+	if stage == stageSignNew || stage == stageRejectOld {
+		key = *github.NewJwtKey
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString([]byte(key))
 }
 
-func verifyTokenAndExtractUser(jwtString string, checkExpiry bool) (*github.GithubUserResponse, error) {
+func verifyTokenAndExtractUser(stage string, jwtString string, checkExpiry bool) (*github.GithubUserResponse, error) {
+	var keys []string
+	if *github.NewJwtKey != "" {
+		keys = append(keys, *github.NewJwtKey)
+	}
+	if stage != stageRejectOld {
+		keys = append(keys, *github.JwtKey)
+	}
 	parser := jwt.Parser{}
-	parsedToken := token{}
-	_, err := parser.ParseWithClaims(jwtString, &parsedToken, jwtKeyFunc)
+	var parsedToken token
+	var err error = status.UnauthenticatedError("no GitHub JWT keys accepted")
+	for _, key := range keys {
+		parsedToken = token{}
+		_, err = parser.ParseWithClaims(jwtString, &parsedToken, func(*jwt.Token) (any, error) {
+			return []byte(key), nil
+		})
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
