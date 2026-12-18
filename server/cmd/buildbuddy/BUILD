@@ -1,5 +1,3 @@
-load("@io_bazel_rules_docker//container:container.bzl", "container_image")
-load("@io_bazel_rules_docker//go:image.bzl", "go_image")
 load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library")
 load("@rules_distroless//distroless:defs.bzl", "flatten")
 load("@rules_img//img:image.bzl", "image_index", "image_manifest")
@@ -9,7 +7,6 @@ load("@rules_img//img:push.bzl", "image_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//images:common.bzl", "APP_PACKAGE_ROOT")
 load("//rules:utils.bzl", "runfiles_directory")
-
 
 BINARY_NAME = "buildbuddy"
 
@@ -48,8 +45,8 @@ go_binary(
         "--app_directory=/app",
     ],
     data = [
-        ":runfiles",
         ":config_files",
+        ":runfiles",
     ],
     embed = [":buildbuddy_lib"],
     visibility = ["//visibility:public"],
