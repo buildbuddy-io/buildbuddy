@@ -318,6 +318,7 @@ func (s *CacheProxyRegistryServer) RegisterAndStreamHeartbeat(stream cppb.CacheP
 			if id := req.GetRequestId(); id != "" {
 				if p, ok := pending[id]; ok {
 					delete(pending, id)
+					backfillSummaryStatistics(req.GetDetails().GetSummary(), req.GetStatistics())
 					p.rsp <- req.GetDetails()
 				}
 			}
@@ -485,6 +486,14 @@ func (s *CacheProxyRegistryServer) GetCacheProxies(ctx context.Context, req *cpp
 	}, nil
 }
 
+// Proxies before v2.331.0 send statistics at the top level of each
+// registration message, even when the caller doesn't request details statistics.
+func backfillSummaryStatistics(summary *cppb.CacheProxySummary, stats *cppb.Statistics) {
+	if summary != nil && summary.Statistics == nil {
+		summary.Statistics = stats
+	}
+}
+
 func (s *CacheProxyRegistryServer) ListCacheProxies(ctx context.Context, req *cppb.ListCacheProxiesRequest) (*cppb.ListCacheProxiesResponse, error) {
 	getReq := cppb.GetCacheProxiesRequest{RequestContext: req.GetRequestContext()}
 	getResp, err := s.GetCacheProxies(ctx, &getReq)
@@ -495,8 +504,9 @@ func (s *CacheProxyRegistryServer) ListCacheProxies(ctx context.Context, req *cp
 		UpgradePrompt: getResp.GetUpgradePrompt(),
 	}
 	summaries := []*cppb.CacheProxySummary{}
-	for _, summary := range getResp.GetCacheProxy() {
-		summaries = append(summaries, summary.GetSummary())
+	for _, proxy := range getResp.GetCacheProxy() {
+		backfillSummaryStatistics(proxy.GetSummary(), proxy.GetStatistics())
+		summaries = append(summaries, proxy.GetSummary())
 	}
 	resp.Summary = summaries
 	return &resp, nil

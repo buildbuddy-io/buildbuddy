@@ -124,15 +124,17 @@ func TestListCacheProxies(t *testing.T) {
 
 	// Insert two proxies out of host-order; expect them returned alphabetically.
 	require.NoError(t, s.insertOrUpdateProxy(context.Background(), testGroupID, &cppb.CacheProxySummary{
-		Host:    "host-b",
-		ProxyId: "id-b",
-		Version: "1.0",
-	}, nil))
+		Host:       "host-b",
+		ProxyId:    "id-b",
+		Version:    "1.0",
+		Statistics: &cppb.Statistics{CasReadHits: 7},
+	}, &cppb.Statistics{CasReadHits: 3}))
+	// Older proxies only send top-level statistics.
 	require.NoError(t, s.insertOrUpdateProxy(context.Background(), testGroupID, &cppb.CacheProxySummary{
 		Host:    "host-a",
 		ProxyId: "id-a",
 		Version: "1.0",
-	}, nil))
+	}, &cppb.Statistics{CasReadHits: 5}))
 
 	ctx := claims.AuthContextWithJWT(context.Background(), user.(*claims.Claims), nil)
 	resp, err := s.ListCacheProxies(ctx, &cppb.ListCacheProxiesRequest{
@@ -141,7 +143,9 @@ func TestListCacheProxies(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.GetSummary(), 2)
 	assert.Equal(t, "host-a", resp.GetSummary()[0].GetHost())
+	assert.Equal(t, int64(5), resp.GetSummary()[0].GetStatistics().GetCasReadHits())
 	assert.Equal(t, "host-b", resp.GetSummary()[1].GetHost())
+	assert.Equal(t, int64(7), resp.GetSummary()[1].GetStatistics().GetCasReadHits())
 }
 
 func TestUpgradeTriggersFromFlags(t *testing.T) {
@@ -789,13 +793,37 @@ func answerDetailsRequest(stream cppb.CacheProxyRegistry_RegisterAndStreamHeartb
 			errCh <- err
 			return
 		}
+		details := &cppb.CacheProxyDetails{Summary: summary}
+		if rsp.GetDetailsRequest().GetIncludeStatistics() {
+			details.Statistics = stats
+		}
 		errCh <- stream.Send(&cppb.RegisterCacheProxyRequest{
-			Summary:   summary,
-			Details:   &cppb.CacheProxyDetails{Summary: summary, Statistics: stats},
-			RequestId: rsp.GetRequestId(),
+			Summary:    summary,
+			Statistics: stats,
+			Details:    details,
+			RequestId:  rsp.GetRequestId(),
 		})
 	}()
 	return errCh
+}
+
+func TestGetCacheProxy_LegacyStatistics(t *testing.T) {
+	streamUser := userWithCapabilities("U1", testGroupID, cappb.Capability_REGISTER_CACHE_PROXY)
+	readerUser := userWithCapabilities("U2", testGroupID)
+	s, client := startGRPCRegistry(t, map[string]interfaces.UserInfo{"CP_KEY": streamUser})
+	stream := registerProxy(t, s, client, "id-1")
+	summary := &cppb.CacheProxySummary{Host: "host", ProxyId: "id-1"}
+	proxyErr := answerDetailsRequest(stream, summary, &cppb.Statistics{CasReadHits: 42})
+
+	// The UI reads summary statistics without requesting the legacy details field.
+	ctx := claims.AuthContextWithJWT(context.Background(), readerUser.(*claims.Claims), nil)
+	req := getCacheProxyRequest("id-1")
+	req.IncludeStatistics = false
+	rsp, err := s.GetCacheProxy(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, <-proxyErr)
+	assert.Nil(t, rsp.GetDetails().GetStatistics())
+	assert.Equal(t, int64(42), rsp.GetDetails().GetSummary().GetStatistics().GetCasReadHits())
 }
 
 func TestGetCacheProxy_ForwardsToPeer(t *testing.T) {
