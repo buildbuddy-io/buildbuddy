@@ -122,7 +122,7 @@ const (
 	// are cleaned up automatically on startup.
 	//
 	// Must match the versionDirRegexp below ("v" followed by an integer).
-	imageCacheVersion = "v3"
+	imageCacheVersion = "v4"
 
 	// Maximum length of overlayfs mount options string.
 	maxMntOptsLength = 4095
@@ -1882,7 +1882,7 @@ func (s *ImageStore) populateFileCache() error {
 	ctx := context.Background()
 
 	// The layers directory structure is: {layersDir}/{version}/{algorithm}/{hash}/
-	// e.g., /cache/images/oci/v3/sha256/abc123.../
+	// e.g., /cache/images/oci/v4/sha256/abc123.../
 	// We only scan the current version directory.
 	versionDir := filepath.Join(s.layersDir, imageCacheVersion)
 	entries, err := os.ReadDir(versionDir)
@@ -2205,9 +2205,10 @@ func downloadLayer(ctx context.Context, layer ctr.Layer, expectedDiffID ctr.Hash
 		const whiteoutPrefix = ".wh."
 		// Handle whiteout
 		if strings.HasPrefix(base, whiteoutPrefix) {
-			// Directory whiteout
+			// Directory whiteouts must use the same xattr namespace as the
+			// userxattr overlay mounts in createRootfs.
 			if base == whiteoutPrefix+whiteoutPrefix+".opq" {
-				if err := root.Setxattr(dir, "trusted.overlay.opaque", []byte{'y'}, 0); err != nil {
+				if err := root.Setxattr(dir, "user.overlay.opaque", []byte{'y'}, 0); err != nil {
 					return 0, status.UnavailableErrorf("setxattr on deleted dir: %s", err)
 				}
 				continue

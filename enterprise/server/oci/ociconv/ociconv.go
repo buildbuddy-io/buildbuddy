@@ -619,19 +619,19 @@ func OverlayfsLayerToTarball(ctx context.Context, w io.Writer, layerDir string) 
 				return fmt.Errorf("copy file %s: %w", relpath, err)
 			}
 		} else if info.Mode().IsDir() {
+			// The opaque marker hides lower entries, but the directory's own
+			// mode and ownership still need to survive the round trip.
+			if err := tw.WriteHeader(header); err != nil {
+				return fmt.Errorf("write header for %s: %w", relpath, err)
+			}
 			rawXattr := make([]byte, 4)
-			sz, err := unix.Getxattr(path, "trusted.overlay.opaque", rawXattr)
-			if err == nil && sz >= 0 && string(rawXattr[:sz]) == "y" {
-				tw.WriteHeader(&tar.Header{
+			sz, err := unix.Getxattr(path, "user.overlay.opaque", rawXattr)
+			if err == nil && string(rawXattr[:sz]) == "y" {
+				return tw.WriteHeader(&tar.Header{
 					Name: filepath.Join(relpath, dirWhiteoutChildFileName),
 					Mode: 0644,
 					Size: 0,
 				})
-				return nil
-			} else {
-				if err := tw.WriteHeader(header); err != nil {
-					return fmt.Errorf("write header for %s: %w", relpath, err)
-				}
 			}
 		} else if info.Mode()&os.ModeSymlink != 0 {
 			target, err := os.Readlink(path)

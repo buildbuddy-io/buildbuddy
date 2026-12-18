@@ -3,6 +3,7 @@ package ociruntime_test
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/bazelbuild/rules_go/go/runfiles"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ociconv"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/cgroup"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/container"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/ociruntime"
@@ -2013,10 +2015,10 @@ func TestImageStoreRejectsLayerSymlinkEscape(t *testing.T) {
 				escapeDir := filepath.Join(rootDir, "escape")
 				require.NoError(t, os.MkdirAll(escapeDir, 0755))
 				escapeFile := filepath.Join(escapeDir, "pwned.txt")
-				// Extracted layers are unpacked below v2/<algorithm>/<digest>.tmp.
+				// Extracted layers are unpacked below v4/<algorithm>/<digest>.tmp.
 				// Compute the relative symlink target from that depth so the test
 				// keeps pointing at the escape dir if the root path changes.
-				unpackDir := filepath.Join(layerDir, "v3", "sha256", "layer.tmp")
+				unpackDir := filepath.Join(layerDir, "v4", "sha256", "layer.tmp")
 				linkname, err := filepath.Rel(unpackDir, escapeFile)
 				require.NoError(t, err)
 				require.Equal(t, escapeFile, filepath.Clean(filepath.Join(unpackDir, linkname)))
@@ -2135,7 +2137,7 @@ func TestImageStoreRejectsLayerWithMismatchedDiffID(t *testing.T) {
 				}
 				require.Error(t, err, "pulling an image with a mismatched DiffID should fail")
 				assert.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
-				_, err = os.Stat(filepath.Join(layersDir, "v3", "sha256", realDiffID.Hex))
+				_, err = os.Stat(filepath.Join(layersDir, "v4", "sha256", realDiffID.Hex))
 				assert.True(t, os.IsNotExist(err), "nothing should be cached at the real layer's DiffID path")
 
 				lockedReal, err := store.PullAndLockImage(ctx, realImage, oci.Credentials{}, false)
@@ -2271,14 +2273,13 @@ func TestImageStoreAppliesLayerRootOwnership(t *testing.T) {
 func TestImageStoreExtractsWhiteouts(t *testing.T) {
 	dir := testfs.MakeTempDir(t)
 	// Whiteout extraction depends on filesystem and privilege support for the
-	// trusted.overlay.opaque xattr and character device nodes.
-	if err := syscall.Setxattr(dir, "trusted.overlay.opaque", []byte{'y'}, 0); err != nil {
-		t.Skipf("setting trusted.overlay.opaque requires whiteout xattr support: %s", err)
+	// user.overlay.opaque xattr and character device nodes.
+	if err := syscall.Setxattr(dir, "user.overlay.opaque", []byte{'y'}, 0); err != nil {
+		t.Skipf("setting user.overlay.opaque requires whiteout xattr support: %s", err)
 	}
 	if err := syscall.Mknod(filepath.Join(dir, "deleted"), syscall.S_IFCHR, 0); err != nil {
 		t.Skipf("creating overlayfs whiteout marker requires mknod support: %s", err)
 	}
-	setupNetworking(t)
 
 	uid := os.Getuid()
 	gid := os.Getgid()
@@ -2317,10 +2318,52 @@ func TestImageStoreExtractsWhiteouts(t *testing.T) {
 	lockedImg := pullSingleLayerImage(t, image)
 	layerPath := singleLayerPath(t, lockedImg)
 
-	buf := make([]byte, 1)
-	n, err := syscall.Getxattr(filepath.Join(layerPath, "opaque"), "trusted.overlay.opaque", buf)
-	require.NoError(t, err)
-	assert.Equal(t, []byte{'y'}, buf[:n])
+	t.Run("merged view", func(t *testing.T) {
+		// Check the merged view, not just the metadata on the upper layer.
+		lower := testfs.MakeTempDir(t)
+		testfs.WriteAllFileContents(t, lower, map[string]string{
+			"opaque/old": "hidden",
+			"deleted":    "hidden",
+			"keep":       "visible",
+		})
+		merged := testfs.MakeTempDir(t)
+		opts := fmt.Sprintf("lowerdir=%s:%s,userxattr", layerPath, lower)
+		err := unix.Mount("overlay", merged, "overlay", unix.MS_RDONLY, opts)
+		if errors.Is(err, unix.EPERM) {
+			t.Skip("mounting overlayfs requires mount permissions")
+		}
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, unix.Unmount(merged, 0)) })
+		require.FileExists(t, filepath.Join(merged, "keep"))
+		require.DirExists(t, filepath.Join(merged, "opaque"))
+		for _, name := range []string{"opaque/old", "deleted"} {
+			_, err := os.Stat(filepath.Join(merged, name))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+	})
+
+	// Exporting the layer must preserve both kinds of deletion.
+	var buf bytes.Buffer
+	require.NoError(t, ociconv.OverlayfsLayerToTarball(t.Context(), &buf, layerPath))
+	tr := tar.NewReader(&buf)
+	var names []string
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if hdr.Name == "opaque" {
+			assert.Equal(t, byte(tar.TypeDir), hdr.Typeflag)
+			assert.Equal(t, int64(0755), hdr.Mode)
+			assert.Equal(t, uid, hdr.Uid)
+			assert.Equal(t, gid, hdr.Gid)
+		}
+		names = append(names, hdr.Name)
+	}
+	require.Contains(t, names, "opaque")
+	require.Contains(t, names, "opaque/.wh..wh..opq")
+	require.Contains(t, names, ".wh.deleted")
 
 	// File whiteouts should become character-device deletion markers, and the
 	// original .wh.* archive entry should not be left behind.
@@ -2329,7 +2372,7 @@ func TestImageStoreExtractsWhiteouts(t *testing.T) {
 	require.NoError(t, syscall.Lstat(whiteoutPath, &st))
 	assert.Equal(t, uint32(syscall.S_IFCHR), st.Mode&syscall.S_IFMT)
 	assert.Equal(t, uint64(0), uint64(st.Rdev))
-	_, err = os.Lstat(filepath.Join(layerPath, ".wh.deleted"))
+	_, err := os.Lstat(filepath.Join(layerPath, ".wh.deleted"))
 	assert.True(t, os.IsNotExist(err), "whiteout marker should be represented as the deleted path")
 }
 
@@ -3135,8 +3178,8 @@ func TestImageEvictionAfterContainerRemoval(t *testing.T) {
 	require.NoError(t, err)
 
 	// Find the layer directory path by scanning the image cache.
-	// The structure is: {cacheRoot}/images/oci/v3/sha256/{hash}/
-	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v3", "sha256")
+	// The structure is: {cacheRoot}/images/oci/v4/sha256/{hash}/
+	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v4", "sha256")
 	layerEntries, err := os.ReadDir(layersRoot)
 	require.NoError(t, err)
 	require.NotEmpty(t, layerEntries, "expected at least one layer directory")
@@ -3239,7 +3282,7 @@ func TestImageEvictionWithMultipleContainers(t *testing.T) {
 	require.NoError(t, err)
 
 	// Find the layer directory path
-	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v3", "sha256")
+	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v4", "sha256")
 	layerEntries, err := os.ReadDir(layersRoot)
 	require.NoError(t, err)
 	require.NotEmpty(t, layerEntries, "expected at least one layer directory")
@@ -3343,7 +3386,7 @@ func TestImageRePullAfterEviction(t *testing.T) {
 	require.NoError(t, err)
 
 	// Find the layer directory path
-	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v3", "sha256")
+	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v4", "sha256")
 	layerEntries, err := os.ReadDir(layersRoot)
 	require.NoError(t, err)
 	require.NotEmpty(t, layerEntries, "expected at least one layer directory")
@@ -3448,7 +3491,7 @@ func TestFileCachePopulatedOnStartup(t *testing.T) {
 	require.NoError(t, err)
 
 	// Find the layer directory
-	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v3", "sha256")
+	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v4", "sha256")
 	layerEntries, err := os.ReadDir(layersRoot)
 	require.NoError(t, err)
 	require.NotEmpty(t, layerEntries)
@@ -3538,7 +3581,7 @@ func TestImageResurrection(t *testing.T) {
 	require.NoError(t, err)
 
 	// Find the layer directory
-	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v3", "sha256")
+	layersRoot := filepath.Join(cacheRoot, "images", "oci", "v4", "sha256")
 	layerEntries, err := os.ReadDir(layersRoot)
 	require.NoError(t, err)
 	require.NotEmpty(t, layerEntries)
@@ -3652,7 +3695,7 @@ func TestPopulateFileCacheTracksLayerDirsNotAlgorithmDir(t *testing.T) {
 
 	// Sanity check that the layer directories still exist after "shutting
 	// down" the executor
-	algorithmDir := filepath.Join(cacheRoot, "images", "oci", "v3", "sha256")
+	algorithmDir := filepath.Join(cacheRoot, "images", "oci", "v4", "sha256")
 	layerEntries, err := os.ReadDir(algorithmDir)
 	require.NoError(t, err)
 	require.NotEmpty(t, layerEntries, "expected at least one layer directory")

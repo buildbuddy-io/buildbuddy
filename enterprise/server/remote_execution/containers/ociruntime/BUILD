@@ -105,6 +105,7 @@ go_test(
     },
     deps = [
         ":ociruntime",
+        "//enterprise/server/oci/ociconv",
         "//enterprise/server/remote_execution/cgroup",
         "//enterprise/server/remote_execution/container",
         "//enterprise/server/remote_execution/containers/ociruntime/fileaccess",
