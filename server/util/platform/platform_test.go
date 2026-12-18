@@ -109,6 +109,11 @@ func TestParse_InputPrefetchMode(t *testing.T) {
 			expectedValue: InputPrefetchModeNone,
 		},
 		{
+			name:          "used-only",
+			value:         "used-only",
+			expectedValue: InputPrefetchModeUsedOnly,
+		},
+		{
 			name:      "invalid",
 			value:     "invalid",
 			wantError: true,

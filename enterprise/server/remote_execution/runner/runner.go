@@ -220,7 +220,8 @@ type taskRunner struct {
 	lazyInputs bool
 
 	// task is the current task assigned to the runner.
-	task *repb.ExecutionTask
+	task         *repb.ExecutionTask
+	usedInputsCh <-chan *repb.TreeMask
 	// schedulingMetadata is the current task's scheduling metadata.
 	schedulingMetadata *scpb.SchedulingMetadata
 	// State is the current state of the runner as it pertains to reuse. It is
@@ -331,6 +332,12 @@ func (r *taskRunner) DownloadInputs(ctx context.Context) error {
 		return status.WrapError(err, "could not get input tree")
 	}
 
+	r.Workspace.InputFetchMask = nil
+	if r.usedInputsCh != nil {
+		_, span := tracing.StartNamedSpan(ctx, "WaitForUsedInputs")
+		r.Workspace.InputFetchMask = <-r.usedInputsCh
+		span.End()
+	}
 	layout := &container.FileSystemLayout{
 		RemoteInstanceName: r.task.GetExecuteRequest().GetInstanceName(),
 		DigestFunction:     r.task.GetExecuteRequest().GetDigestFunction(),
@@ -1320,6 +1327,9 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 	if err != nil {
 		return nil, err
 	}
+	// Fetch used inputs in the background (in parallel with runner setup and
+	// GetTree).
+	usedInputsCh := startUsedInputsFetch(ctx, p.env, props, task)
 	user, err := auth.UserFromTrustedJWT(ctx)
 	if err != nil && !authutil.IsAnonymousUserError(err) {
 		return nil, err
@@ -1362,11 +1372,13 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 			r.schedulingMetadata = st.GetSchedulingMetadata()
 			r.metadata.TaskNumber++
 			r.PlatformProperties = props
-			if r.Workspace.Opts.UseVFS {
+			r.usedInputsCh = nil
+			if r.Workspace.PrefetchesInputs() {
 				// Update the prefetch mode for the workspace to match the current
 				// task's settings.
 				r.Workspace.Opts.InputPrefetchMode = workspace.InputPrefetchMode(props.InputPrefetchMode)
 				r.Workspace.Opts.InputPrefetchBlocking = *props.InputPrefetchBlocking
+				r.usedInputsCh = usedInputsCh
 			}
 			p.mu.Unlock()
 			log.CtxInfof(ctx, "Reusing existing runner %s for task", r)
@@ -1389,6 +1401,7 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 	if err != nil {
 		return nil, err
 	}
+	r.usedInputsCh = usedInputsCh
 
 	return r, nil
 }
@@ -1548,6 +1561,24 @@ func lazyInputsEnabledForAction(ctx context.Context, props *platform.Properties,
 		return false
 	}
 	return true
+}
+
+// startUsedInputsFetch fetches the used inputs mask in a background goroutine
+// and returns a buffered channel that delivers exactly one value, which is
+// possibly nil if the mask is unavailable. It returns nil if the task does not
+// prefetch in used-only mode or if the mask resource name is not set.
+func startUsedInputsFetch(ctx context.Context, env environment.Env, props *platform.Properties, task *repb.ExecutionTask) <-chan *repb.TreeMask {
+	if props.InputPrefetchMode != platform.InputPrefetchModeUsedOnly || task.GetUsedInputsResourceName() == "" {
+		return nil
+	}
+	if !props.EnableVFS && !lazyInputsEnabledForAction(ctx, props, task) {
+		return nil
+	}
+	ch := make(chan *repb.TreeMask, 1)
+	go func() {
+		ch <- workspace.FetchUsedInputs(ctx, env, task.GetUsedInputsResourceName())
+	}()
+	return ch
 }
 
 func isOverlayfsEnabledForAction(ctx context.Context, props *platform.Properties) (bool, error) {
