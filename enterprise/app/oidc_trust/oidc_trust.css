@@ -246,3 +246,120 @@
 .oidc-trust-form legend + .capability-group-header {
   margin-top: 0;
 }
+
+.oidc-trust .monospace {
+  font-family: "Source Code Pro", monospace;
+}
+
+.oidc-trust-empty {
+  border: 1px dashed var(--color-border-primary);
+  border-radius: 8px;
+  padding: 32px;
+  text-align: center;
+  color: var(--color-text-secondary);
+  max-width: 900px;
+  box-sizing: border-box;
+}
+
+.oidc-trust-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 900px;
+}
+
+.oidc-trust-rule {
+  border: 1px solid var(--color-border-primary);
+  border-radius: 8px;
+  padding: 16px 20px;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px 24px;
+}
+
+.oidc-trust-rule .rule-header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.oidc-trust-rule .rule-label {
+  font-weight: 600;
+  font-size: 17px;
+}
+
+.oidc-trust-rule .rule-label.untitled {
+  color: var(--color-text-secondary);
+  font-style: italic;
+  font-weight: normal;
+}
+
+.oidc-trust-rule .rule-issuer {
+  color: var(--color-text-secondary);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.oidc-trust-rule .rule-issuer .monospace {
+  font-size: 13px;
+}
+
+.oidc-trust-rule .rule-actions {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.oidc-trust-rule .rule-conditions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 14px;
+  min-width: 0;
+}
+
+.oidc-trust-rule .rule-condition {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.oidc-trust-rule .rule-claim {
+  font-family: "Source Code Pro", monospace;
+  font-size: 13px;
+  background: var(--color-bg-secondary);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.oidc-trust-rule .rule-operator {
+  color: var(--color-text-secondary);
+}
+
+.oidc-trust-rule .rule-value {
+  font-family: "Source Code Pro", monospace;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.oidc-trust-rule .rule-capabilities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.oidc-trust-rule .rule-capability {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-border-primary);
+  border-radius: 999px;
+  padding: 2px 10px;
+}

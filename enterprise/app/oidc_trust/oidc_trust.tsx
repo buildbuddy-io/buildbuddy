@@ -2,7 +2,6 @@ import { Lock, Plus, X } from "lucide-react";
 import React from "react";
 import { User } from "../../../app/auth/auth_service";
 import capabilities from "../../../app/capabilities/capabilities";
-import Banner from "../../../app/components/banner/banner";
 import FilledButton, { OutlinedButton } from "../../../app/components/button/button";
 import Dialog, {
   DialogBody,
@@ -15,6 +14,7 @@ import TextInput from "../../../app/components/input/input";
 import Modal from "../../../app/components/modal/modal";
 import Select, { Option } from "../../../app/components/select/select";
 import Spinner from "../../../app/components/spinner/spinner";
+import errorService from "../../../app/errors/error_service";
 import rpcService from "../../../app/service/rpc_service";
 import { BuildBuddyError } from "../../../app/util/errors";
 import { capability } from "../../../proto/capability_ts_proto";
@@ -25,33 +25,63 @@ export interface Props {
 }
 
 interface State {
-  createModalOpen: boolean;
+  /** The group's trust rules, or null while they load. */
+  rules: oidc.TrustRule[] | null;
+
+  formModalOpen: boolean;
+  /** The ID of the rule being edited, or "" when creating one. */
+  editingRuleId: string;
   form: FormState;
   submitting: boolean;
   error: string;
-  createdRule: oidc.TrustRule | null;
+
+  /** The rule to confirm deleting, if any. */
+  deletingRule: oidc.TrustRule | null;
+  deleteSubmitting: boolean;
 }
 
 /**
- * OidcTrustComponent lets admins create trust rules, which let CI jobs and
- * other workloads exchange OIDC tokens for short-lived BuildBuddy credentials.
+ * OidcTrustComponent lets admins view and manage trust rules, which let CI
+ * jobs and other workloads exchange OIDC tokens for short-lived BuildBuddy
+ * credentials.
  */
 export default class OidcTrustComponent extends React.Component<Props, State> {
   state: State = {
-    createModalOpen: false,
+    rules: null,
+    formModalOpen: false,
+    editingRuleId: "",
     form: newForm(ISSUERS[0]),
     submitting: false,
     error: "",
-    createdRule: null,
+    deletingRule: null,
+    deleteSubmitting: false,
   };
 
-  private onClickCreate() {
-    this.setState({ createModalOpen: true, form: newForm(ISSUERS[0]), error: "" });
+  componentDidMount() {
+    this.fetchRules();
   }
 
-  private onCloseCreateModal() {
+  private async fetchRules() {
+    try {
+      const response = await rpcService.service.listOidcTrustRules(oidc.ListTrustRulesRequest.create());
+      this.setState({ rules: response.trustRules });
+    } catch (e) {
+      errorService.handleError(e);
+      this.setState({ rules: [] });
+    }
+  }
+
+  private onClickCreate() {
+    this.setState({ formModalOpen: true, editingRuleId: "", form: newForm(ISSUERS[0]), error: "" });
+  }
+
+  private onClickEdit(rule: oidc.TrustRule) {
+    this.setState({ formModalOpen: true, editingRuleId: rule.trustRuleId, form: formFromRule(rule), error: "" });
+  }
+
+  private onCloseFormModal() {
     if (this.state.submitting) return;
-    this.setState({ createModalOpen: false, error: "" });
+    this.setState({ formModalOpen: false, error: "" });
   }
 
   private updateForm(update: Partial<FormState>) {
@@ -107,41 +137,163 @@ export default class OidcTrustComponent extends React.Component<Props, State> {
 
     this.setState({ submitting: true, error: "" });
     try {
-      const response = await rpcService.service.createOidcTrustRule(oidc.CreateTrustRuleRequest.create({ trustRule }));
-      this.setState({ createModalOpen: false, createdRule: response.trustRule ?? trustRule });
+      if (this.state.editingRuleId) {
+        trustRule.trustRuleId = this.state.editingRuleId;
+        await rpcService.service.updateOidcTrustRule(oidc.UpdateTrustRuleRequest.create({ trustRule }));
+      } else {
+        await rpcService.service.createOidcTrustRule(oidc.CreateTrustRuleRequest.create({ trustRule }));
+      }
+      this.setState({ formModalOpen: false });
     } catch (e) {
       this.setState({ error: BuildBuddyError.parse(e).description });
+      return;
     } finally {
       this.setState({ submitting: false });
     }
+    await this.fetchRules();
+  }
+
+  private onClickDelete(rule: oidc.TrustRule) {
+    this.setState({ deletingRule: rule });
+  }
+
+  private onCloseDeleteModal() {
+    if (this.state.deleteSubmitting) return;
+    this.setState({ deletingRule: null });
+  }
+
+  private async onConfirmDelete() {
+    const rule = this.state.deletingRule;
+    if (!rule) return;
+    this.setState({ deleteSubmitting: true });
+    try {
+      await rpcService.service.deleteOidcTrustRule(
+        oidc.DeleteTrustRuleRequest.create({ trustRuleId: rule.trustRuleId })
+      );
+      this.setState({ deletingRule: null });
+    } catch (e) {
+      errorService.handleError(e);
+    } finally {
+      this.setState({ deleteSubmitting: false });
+    }
+    await this.fetchRules();
   }
 
   render() {
     return (
       <div className="oidc-trust">
-        {this.state.createdRule && (
-          <Banner type="success" onDismiss={() => this.setState({ createdRule: null })}>
-            Created trust rule{this.state.createdRule.label ? ` "${this.state.createdRule.label}"` : ""}.
-          </Banner>
-        )}
         <div>
           <FilledButton className="big-button" onClick={this.onClickCreate.bind(this)}>
             Create trust rule
           </FilledButton>
         </div>
-        {this.renderCreateModal()}
+        {this.renderRules()}
+        {this.renderFormModal()}
+        {this.renderDeleteModal()}
       </div>
     );
   }
 
-  private renderCreateModal() {
+  private renderRules() {
+    const rules = this.state.rules;
+    if (rules === null) {
+      return <div className="loading" />;
+    }
+    if (rules.length === 0) {
+      return (
+        <div className="oidc-trust-empty">
+          No trust rules yet. Create one to let CI jobs authenticate with their OIDC tokens instead of an API key.
+        </div>
+      );
+    }
+    return (
+      <div className="oidc-trust-rules">
+        {rules.map((rule) => (
+          <div className="oidc-trust-rule" key={rule.trustRuleId}>
+            <div className="rule-header">
+              {rule.label ? (
+                <span className="rule-label">{rule.label}</span>
+              ) : (
+                <span className="rule-label untitled">Untitled rule</span>
+              )}
+              <span className="rule-issuer">
+                {issuerForRule(rule).name} · <span className="monospace">{rule.issuerUrl}</span>
+              </span>
+            </div>
+            <div className="rule-actions">
+              <OutlinedButton onClick={this.onClickEdit.bind(this, rule)}>Edit</OutlinedButton>
+              <OutlinedButton className="destructive" onClick={this.onClickDelete.bind(this, rule)}>
+                Delete
+              </OutlinedButton>
+            </div>
+            <div className="rule-conditions">
+              {rule.conditions.map((c, i) => (
+                <div className="rule-condition" key={i}>
+                  <span className="rule-claim">{c.claim.join(" › ")}</span>
+                  <span className="rule-operator">{OPERATOR_LABELS[c.operator] ?? "?"}</span>
+                  {c.values.map((v, j) => (
+                    <React.Fragment key={j}>
+                      {j > 0 && <span className="rule-operator">or</span>}
+                      <span className="rule-value">{v}</span>
+                    </React.Fragment>
+                  ))}
+                </div>
+              ))}
+            </div>
+            <div className="rule-capabilities">
+              {capabilityLabels(rule.capabilities).map((label) => (
+                <span className="rule-capability" key={label}>
+                  {label}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  private renderDeleteModal() {
+    const rule = this.state.deletingRule;
+    return (
+      <Modal isOpen={rule !== null} onRequestClose={this.onCloseDeleteModal.bind(this)}>
+        <Dialog>
+          <DialogHeader>
+            <DialogTitle>Delete trust rule</DialogTitle>
+          </DialogHeader>
+          <DialogBody>
+            Are you sure you want to delete {rule?.label ? `the trust rule "${rule.label}"` : "this trust rule"}? Tokens
+            that only match this rule will no longer be accepted. Credentials already issued stay valid until they
+            expire.
+          </DialogBody>
+          <DialogFooter>
+            <DialogFooterButtons>
+              {this.state.deleteSubmitting && <Spinner />}
+              <OutlinedButton disabled={this.state.deleteSubmitting} onClick={this.onCloseDeleteModal.bind(this)}>
+                Cancel
+              </OutlinedButton>
+              <FilledButton
+                className="destructive"
+                disabled={this.state.deleteSubmitting}
+                onClick={this.onConfirmDelete.bind(this)}>
+                Delete
+              </FilledButton>
+            </DialogFooterButtons>
+          </DialogFooter>
+        </Dialog>
+      </Modal>
+    );
+  }
+
+  private renderFormModal() {
     const form = this.state.form;
     const issuer = issuerById(form.issuerId);
+    const editing = Boolean(this.state.editingRuleId);
     return (
-      <Modal isOpen={this.state.createModalOpen} onRequestClose={this.onCloseCreateModal.bind(this)}>
+      <Modal isOpen={this.state.formModalOpen} onRequestClose={this.onCloseFormModal.bind(this)}>
         <Dialog className="oidc-trust-dialog">
           <DialogHeader>
-            <DialogTitle>New trust rule</DialogTitle>
+            <DialogTitle>{editing ? "Edit trust rule" : "New trust rule"}</DialogTitle>
           </DialogHeader>
           <form className="oidc-trust-form" onSubmit={this.onSubmit.bind(this)}>
             <DialogBody>
@@ -221,11 +373,11 @@ export default class OidcTrustComponent extends React.Component<Props, State> {
                 <OutlinedButton
                   type="button"
                   disabled={this.state.submitting}
-                  onClick={this.onCloseCreateModal.bind(this)}>
+                  onClick={this.onCloseFormModal.bind(this)}>
                   Cancel
                 </OutlinedButton>
                 <FilledButton type="submit" disabled={this.state.submitting}>
-                  Create
+                  {editing ? "Save" : "Create"}
                 </FilledButton>
               </DialogFooterButtons>
             </DialogFooter>
@@ -300,7 +452,6 @@ export default class OidcTrustComponent extends React.Component<Props, State> {
     );
   }
 
-  /** Renders a box for each of a condition's values, which match if any of them do. */
   /** Renders a box for each key in a claim's path, such as kubernetes.io › namespace. */
   private renderClaim(keys: string[], onChange: (keys: string[]) => void, allowNested: boolean) {
     return (
@@ -335,6 +486,7 @@ export default class OidcTrustComponent extends React.Component<Props, State> {
     );
   }
 
+  /** Renders a box for each of a condition's values, which match if any of them do. */
   private renderValues(values: string[], onChange: (values: string[]) => void, placeholder = "") {
     return (
       <div className="condition-values">
@@ -415,6 +567,8 @@ interface IssuerPreset {
   required?: RequiredCondition;
 }
 
+const CUSTOM_ISSUER_ID = "custom";
+
 const ISSUERS: IssuerPreset[] = [
   {
     id: "github",
@@ -449,13 +603,22 @@ const ISSUERS: IssuerPreset[] = [
     },
   },
   {
-    id: "custom",
+    id: CUSTOM_ISSUER_ID,
     name: "Other issuer",
   },
 ];
 
 function issuerById(id: string): IssuerPreset {
   return ISSUERS.find((i) => i.id === id) ?? ISSUERS[0];
+}
+
+/**
+ * Returns the preset for a saved rule's issuer, or the "Other issuer" preset if
+ * the rule's issuer isn't one of the presets. A rule with a JWKS URL counts as
+ * another issuer too, since only that preset has a field for it.
+ */
+function issuerForRule(rule: oidc.TrustRule): IssuerPreset {
+  return ISSUERS.find((i) => i.url === rule.issuerUrl && !rule.jwksUrl) ?? issuerById(CUSTOM_ISSUER_ID);
 }
 
 const OPERATORS = [oidc.ConditionOperator.IN, oidc.ConditionOperator.NOT_IN, oidc.ConditionOperator.MATCHES_ANY];
@@ -479,6 +642,31 @@ const CACHE_ACCESS_OPTIONS: Array<{ value: CacheAccess; label: string; capabilit
   },
   { value: "write", label: "AC and CAS write", capabilities: [capability.Capability.CACHE_WRITE] },
 ];
+
+/** Returns the cache access level that a rule's capabilities grant. */
+function cacheAccessOf(caps: capability.Capability[]): CacheAccess {
+  if (caps.includes(capability.Capability.CACHE_WRITE)) return "write";
+  if (caps.includes(capability.Capability.RBE_CACHE_WRITE)) return "rbe";
+  if (caps.includes(capability.Capability.CAS_WRITE)) return "cas";
+  return "read";
+}
+
+const CACHE_CAPABILITIES = [
+  capability.Capability.CACHE_WRITE,
+  capability.Capability.CAS_WRITE,
+  capability.Capability.RBE_CACHE_WRITE,
+];
+
+/** Returns labels for a rule's capabilities, starting with its cache access. */
+function capabilityLabels(caps: capability.Capability[]): string[] {
+  const cacheAccess = CACHE_ACCESS_OPTIONS.find((o) => o.value === cacheAccessOf(caps));
+  const labels = cacheAccess ? [cacheAccess.label] : [];
+  for (const cap of caps) {
+    if (CACHE_CAPABILITIES.includes(cap)) continue;
+    labels.push(OTHER_CAPABILITIES.find((o) => o.capability === cap)?.label ?? capability.Capability[cap]);
+  }
+  return labels;
+}
 
 const OTHER_CAPABILITIES: Array<{
   capability: capability.Capability;
@@ -551,6 +739,40 @@ function newForm(issuer: IssuerPreset): FormState {
     cacheAccess: null,
     capabilities: [],
   };
+}
+
+/** Returns a form for editing a saved rule. */
+function formFromRule(rule: oidc.TrustRule): FormState {
+  const issuer = issuerForRule(rule);
+  const form = newForm(issuer);
+  form.label = rule.label;
+  if (issuer.url === undefined) {
+    form.issuerUrl = rule.issuerUrl;
+    form.jwksUrl = rule.jwksUrl;
+  }
+
+  let conditions = rule.conditions;
+  const required = issuer.required;
+  if (required) {
+    const i = conditions.findIndex(
+      (c) => c.operator === oidc.ConditionOperator.IN && c.claim.length === 1 && required.claims.includes(c.claim[0])
+    );
+    if (i >= 0) {
+      form.requiredClaim = conditions[i].claim[0];
+      form.requiredValues = [...conditions[i].values];
+      conditions = conditions.filter((_, j) => j !== i);
+    }
+  }
+  form.conditions = conditions.map((c) => ({
+    key: nextConditionKey++,
+    claim: [...c.claim],
+    operator: c.operator,
+    values: c.values.length ? [...c.values] : [""],
+  }));
+
+  form.cacheAccess = cacheAccessOf(rule.capabilities);
+  form.capabilities = rule.capabilities.filter((c) => !CACHE_CAPABILITIES.includes(c));
+  return form;
 }
 
 let nextConditionKey = 0;
