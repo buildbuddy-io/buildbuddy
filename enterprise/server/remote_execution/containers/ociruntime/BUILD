@@ -28,6 +28,7 @@ go_library(
         "//enterprise/server/remote_execution/containers/ociruntime/seccomp",
         "//enterprise/server/remote_execution/execution_experiments",
         "//enterprise/server/remote_execution/executor_auth",
+        "//enterprise/server/remote_execution/executorplatform",
         "//enterprise/server/remote_execution/gpu",
         "//enterprise/server/util/oci",
         "//enterprise/server/util/usernet",
@@ -70,6 +71,7 @@ go_test(
     name = "ociruntime_test",
     srcs = ["ociruntime_test.go"],
     data = [
+        ":busybox",
         ":crun",
         "//enterprise/server/cmd/executor:tini",
         "//enterprise/server/remote_execution/containers/ociruntime/testsyscall:testsyscall_no_cov",
@@ -98,6 +100,7 @@ go_test(
     ],
     x_defs = {
         "crunRlocationpath": "$(rlocationpath :crun)",
+        "busyboxBinaryRlocationpath": "$(rlocationpath :busybox)",
         "busyboxImageRlocationpath": "$(rlocationpath @busybox)",
         "netToolsImageRlocationpath": "$(rlocationpath @net_tools)",
         "testworkerRlocationpath": "$(rlocationpath //enterprise/server/remote_execution/runner/testworker)",

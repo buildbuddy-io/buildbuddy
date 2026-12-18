@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -987,6 +988,71 @@ func TestSnapshotSalt(t *testing.T) {
 			assert.Equal(t, tc.wantSalt, platform.FindValue(task.Command.Platform, platform.SnapshotSaltPropertyName))
 			if tc.wantSalt == "" {
 				require.Empty(t, cmp.Diff(original, task, protocmp.Transform()))
+			}
+		})
+	}
+}
+
+func TestOfflineOCIRequiresDedicatedExecutor(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("OCI is only supported on Linux")
+	}
+	flags.Set(t, "executor.enable_oci", true)
+	flags.Set(t, "executor.enable_bare_runner", true)
+	require.NoError(t, ValidateIsolationTypes())
+
+	flags.Set(t, "executor.oci.offline", true)
+	require.ErrorContains(t, ValidateIsolationTypes(), "only enabled isolation type")
+	flags.Set(t, "executor.enable_bare_runner", false)
+	require.NoError(t, ValidateIsolationTypes())
+	flags.Set(t, "executor.enable_oci", false)
+	require.ErrorContains(t, ValidateIsolationTypes(), "only enabled isolation type")
+}
+
+func TestOfflineOCINetworkPolicy(t *testing.T) {
+	flags.Set(t, "executor.oci.offline", true)
+	env := testenv.GetTestEnv(t)
+	execProps := &ExecutorProperties{SupportedIsolationTypes: []platform.ContainerType{platform.OCIContainerType}}
+	for _, tc := range []struct {
+		name, network, dockerNetwork string
+		rejected                     bool
+	}{
+		{name: "default OCI"},
+		{name: "legacy none", dockerNetwork: "none"},
+		{name: "legacy off", dockerNetwork: "off"},
+		{
+			name:          "network overrides bridge",
+			network:       "off",
+			dockerNetwork: "bridge",
+		},
+		{
+			name:          "network overrides none",
+			network:       "external",
+			dockerNetwork: "none",
+			rejected:      true,
+		},
+		{name: "legacy host", dockerNetwork: "host", rejected: true},
+		{name: "legacy bridge", dockerNetwork: "bridge", rejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &repb.ExecutionTask{
+				Command: &repb.Command{Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+					{Name: "container-image", Value: "docker://alpine"},
+					{Name: "dockerNetwork", Value: tc.dockerNetwork},
+					{Name: "recycle-runner", Value: "true"},
+				}}},
+				PlatformOverrides: &repb.Platform{Properties: []*repb.Platform_Property{
+					{Name: "network", Value: tc.network},
+				}},
+			}
+			props, err := platform.ParseProperties(task)
+			require.NoError(t, err)
+			err = ApplyOverrides(t.Context(), env, execProps, props, task)
+			if tc.rejected {
+				require.True(t, status.IsInvalidArgumentError(err), "%v", err)
+				require.ErrorContains(t, err, "offline OCI executor")
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}

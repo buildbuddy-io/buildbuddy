@@ -43,6 +43,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/ociruntime/seccomp"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executorplatform"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/gpu"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/usernet"
@@ -295,8 +296,11 @@ func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, e
 	}
 	log.Infof("Configured OCI seccomp profile source=%q additional_syscalls=%v sha256=%x", "embedded default", *seccompAdditionalSyscalls, sha256.Sum256(profileJSON))
 
-	// Enable masquerading on the host if it isn't enabled already.
-	if err := networking.EnableMasquerading(env.GetServerContext()); err != nil {
+	if *executorplatform.OCIOffline {
+		if *defaultNetworkMode == "bridge" {
+			return nil, status.InvalidArgumentError("executor.oci.offline conflicts with executor.oci.default_network_mode=bridge")
+		}
+	} else if err := networking.EnableMasquerading(env.GetServerContext()); err != nil {
 		return nil, status.WrapError(err, "enable masquerading")
 	}
 
@@ -442,8 +446,11 @@ func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, e
 	}
 	statusz.AddSection(imagesStatuszSectionName, "OCI images", imageStore)
 
-	networkPool := networking.NewContainerNetworkPool(*netPoolSize)
-	env.GetHealthChecker().RegisterShutdownFunction(networkPool.Shutdown)
+	var networkPool *networking.ContainerNetworkPool
+	if !*executorplatform.OCIOffline {
+		networkPool = networking.NewContainerNetworkPool(*netPoolSize)
+		env.GetHealthChecker().RegisterShutdownFunction(networkPool.Shutdown)
+	}
 
 	var cdiRegistry *cdi.Cache
 	if len(*cdiDevices) > 0 {
@@ -492,7 +499,7 @@ func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, e
 }
 
 func (p *provider) New(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
-	networkMode, err := platform.GetEffectiveDockerNetwork(args.Props.Network, args.Props.DockerNetwork)
+	networkMode, err := executorplatform.OCINetworkMode(args.Props)
 	if err != nil {
 		return nil, err
 	}
@@ -1006,6 +1013,11 @@ func (c *ociContainer) Remove(ctx context.Context) error {
 }
 
 func (c *ociContainer) createNetwork(ctx context.Context) error {
+	if *executorplatform.OCIOffline {
+		// crun creates the namespace and brings up loopback; no parent
+		// namespace, veth, or iptables operations are needed.
+		return nil
+	}
 	if c.networkEnabled && c.userspaceNetwork {
 		network, err := usernet.NewContainerNetwork(ctx, c.enableIPv6)
 		if err != nil {
@@ -1348,6 +1360,12 @@ func (c *ociContainer) createSpec(ctx context.Context, cmd *repb.Command) (*spec
 	}
 
 	caps := append(capabilities, *capAdd...)
+	// Keep the namespace entry even when no pre-created network exists.
+	// An empty path requests a new namespace, not the executor's network.
+	var networkPath string
+	if !*executorplatform.OCIOffline {
+		networkPath = c.network.NamespacePath()
+	}
 	spec := specs.Spec{
 		Version: ociVersion,
 		Process: &specs.Process{
@@ -1471,7 +1489,7 @@ func (c *ociContainer) createSpec(ctx context.Context, cmd *repb.Command) (*spec
 				{Type: specs.CgroupNamespace},
 				{
 					Type: specs.NetworkNamespace,
-					Path: c.network.NamespacePath(),
+					Path: networkPath,
 				},
 			},
 			Seccomp: c.seccompProfile,

@@ -32,6 +32,7 @@ var (
 	defaultIsolationType       = flag.String("executor.default_isolation_type", "", "The default workload isolation type when no type is specified in an action. If not set, we use the first of the following that is set: docker, podman, firecracker, or none (bare).")
 	enableBareRunner           = flag.Bool("executor.enable_bare_runner", false, "Enables running execution commands directly on the host without isolation.")
 	enablePodman               = flag.Bool("executor.enable_podman", false, "Enables running execution commands inside podman containers.")
+	OCIOffline                 = flag.Bool("executor.oci.offline", false, "Require OCI as the only isolation type, run actions with private loopback only, and reject requests for external networking.")
 	enableOCI                  = flag.Bool("executor.enable_oci", false, "Enables running execution commands using an OCI runtime directly.")
 	enableSandbox              = flag.Bool("executor.enable_sandbox", false, "Enables running execution commands inside of sandbox-exec.")
 	EnableFirecracker          = flag.Bool("executor.enable_firecracker", false, "Enables running execution commands inside of firecracker VMs")
@@ -154,7 +155,32 @@ func containerImageName(input string) string {
 	return strings.ReplaceAll(withoutDockerPrefix, registryRegionPlaceholder, *containerRegistryRegion)
 }
 
+// OCINetworkMode resolves action network properties and enforces the executor
+// policy. An offline executor must not treat a request for connectivity as a
+// request for a different default.
+func OCINetworkMode(props *platform.Properties) (string, error) {
+	mode, err := platform.GetEffectiveDockerNetwork(props.Network, props.DockerNetwork)
+	if err != nil || !*OCIOffline {
+		return mode, err
+	}
+	switch mode {
+	case "", "none", "off":
+		return "off", nil
+	default:
+		return "", status.InvalidArgumentErrorf("network mode %q is unavailable on an offline OCI executor", mode)
+	}
+}
+
 func ValidateIsolationTypes() error {
+	// Runner keys use the original platform, not the effective isolation
+	// after header overrides. A mixed pool could otherwise reuse a connected
+	// runner from another provider for an offline OCI action.
+	if *OCIOffline {
+		props := GetExecutorProperties()
+		if len(props.SupportedIsolationTypes) != 1 || !props.SupportsIsolation(platform.OCIContainerType) {
+			return status.InvalidArgumentError("executor.oci.offline requires OCI as the only enabled isolation type")
+		}
+	}
 	if *defaultIsolationType == "" {
 		return nil
 	}
@@ -351,6 +377,13 @@ func ApplyOverrides(ctx context.Context, env environment.Env, executorProps *Exe
 	// Check that the selected isolation type is supported by this executor.
 	if !executorProps.SupportsIsolation(platform.ContainerType(platformProps.WorkloadIsolationType)) {
 		return status.InvalidArgumentErrorf("The requested workload isolation type %q is unsupported by this executor. Supported types: %s)", platformProps.WorkloadIsolationType, executorProps.SupportedIsolationTypes)
+	}
+
+	// A recycled runner need not call the provider's New method again.
+	if *OCIOffline && platformProps.WorkloadIsolationType == string(platform.OCIContainerType) {
+		if _, err := OCINetworkMode(platformProps); err != nil {
+			return err
+		}
 	}
 
 	if platformProps.WorkloadIsolationType == string(platform.FirecrackerContainerType) && platformProps.RecycleRunner {

@@ -15,6 +15,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/oci/ociconv"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/cgroup"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/ociruntime"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executorplatform"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/cpuset"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
@@ -303,6 +304,11 @@ func moveTiniToExecutorCgroup(executorCgroupPath string) error {
 }
 
 func setupNetworking(rootContext context.Context) {
+	if *executorplatform.OCIOffline {
+		// ValidateIsolationTypes requires an OCI-only pool in this mode.
+		return
+	}
+
 	// Clean up net namespaces in case vestiges remain from a previous executor.
 	if !networking.PreserveExistingNetNamespaces() {
 		if err := networking.DeleteNetNamespaces(rootContext); err != nil {

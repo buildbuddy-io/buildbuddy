@@ -68,6 +68,7 @@ import (
 var (
 	crunRlocationpath          string
 	busyboxImageRlocationpath  string
+	busyboxBinaryRlocationpath string
 	netToolsImageRlocationpath string
 	testworkerRlocationpath    string
 	testsyscallRlocationpath   string
@@ -1428,6 +1429,103 @@ func TestSignal(t *testing.T) {
 	assert.NoError(t, res.Error)
 	assert.Equal(t, "Got SIGTERM\n", string(res.Stdout))
 	assert.Empty(t, string(res.Stderr))
+}
+
+func TestOfflineOCI(t *testing.T) {
+	flags.Set(t, "executor.cgroup_stats_poll_interval", 25*time.Millisecond)
+	flags.Set(t, "executor.oci.offline", true)
+	flags.Set(t, "executor.oci.runtime_root", testfs.MakeTempDir(t))
+	env := testenv.GetTestEnv(t)
+	installLeaserInEnv(t, env)
+	installFileCacheInEnv(t, env)
+	buildRoot := testfs.MakeTempDir(t)
+	t.Run("conflicting default", func(t *testing.T) {
+		flags.Set(t, "executor.oci.default_network_mode", "bridge")
+		_, err := ociruntime.NewProvider(env, buildRoot, testfs.MakeTempDir(t))
+		require.ErrorContains(t, err, "conflicts")
+	})
+	provider, err := ociruntime.NewProvider(env, buildRoot, testfs.MakeTempDir(t))
+	require.NoError(t, err)
+	_, err = provider.New(t.Context(), &container.Init{Props: &platform.Properties{Network: "external"}})
+	require.ErrorContains(t, err, "offline OCI executor")
+
+	// Use a single-owner layer so this test also runs in a user namespace
+	// with only one mapped UID/GID.
+	path, err := runfiles.Rlocation(busyboxBinaryRlocationpath)
+	require.NoError(t, err)
+	bin, err := os.ReadFile(path)
+	require.NoError(t, err)
+	layer := testregistry.NewBytesLayer(t, testtar.EntriesBytes(t, []testtar.Entry{
+		{Header: &tar.Header{Name: "bin/busybox", Mode: 0755, Typeflag: tar.TypeReg}, Data: bin},
+		{Header: &tar.Header{Name: "bin/sleep", Linkname: "busybox", Typeflag: tar.TypeSymlink}},
+	}))
+	image := pushSingleLayerImage(t, "offline:latest", layer)
+	parentNet, err := os.Readlink("/proc/self/ns/net")
+	require.NoError(t, err)
+	parentPID, err := os.Readlink("/proc/self/ns/pid")
+	require.NoError(t, err)
+	// A Kubernetes pod may already have a seccomp filter. Mode 2 alone
+	// wouldn't tell us whether the runtime installed the action filter.
+	statusData, err := os.ReadFile("/proc/self/status")
+	require.NoError(t, err)
+	_, counts, found := strings.Cut(string(statusData), "Seccomp_filters:")
+	require.True(t, found)
+	var parentFilters int
+	_, err = fmt.Sscan(counts, &parentFilters)
+	require.NoError(t, err)
+	for _, method := range []string{"Run", "CreateExec"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := t.Context()
+			wd := testfs.MakeDirAll(t, buildRoot, method)
+			require.NoError(t, os.WriteFile(filepath.Join(wd, "input"), []byte("hello"), 0644))
+			c, err := provider.New(ctx, &container.Init{
+				Props: &platform.Properties{ContainerImage: image},
+				Task: &repb.ScheduledTask{SchedulingMetadata: &scpb.SchedulingMetadata{
+					CgroupSettings: &scpb.CgroupSettings{PidsMax: proto.Int64(256)},
+				}},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Remove(env.GetServerContext())) })
+
+			cmd := &repb.Command{Arguments: []string{"/bin/busybox", "sh", "-ec", `
+				b=/bin/busybox
+				$b readlink /proc/self/ns/net
+				$b readlink /proc/self/ns/pid
+				test "$($b readlink /proc/1/ns/pid)" = "$($b readlink /proc/self/ns/pid)"
+				$b awk '/^Seccomp_filters:/ {print $2}' /proc/self/status
+				$b grep -qx '0::/' /proc/self/cgroup
+				$b awk -F: 'NR > 2 {print $1}' /proc/net/dev
+				$b grep -q 127.0.0.1 /proc/net/fib_trie
+				$b cat /sys/fs/cgroup/pids.max
+				$b cat input > output
+				# Allow the executor to sample the live action cgroup.
+				$b sleep 0.2
+			`}}
+			var res *interfaces.CommandResult
+			if method == "Run" {
+				res = c.Run(ctx, cmd, wd, oci.Credentials{})
+			} else {
+				require.NoError(t, c.PullImage(ctx, oci.Credentials{}))
+				require.NoError(t, c.Create(ctx, wd))
+				res = c.Exec(ctx, cmd, &interfaces.Stdio{})
+			}
+			require.NoError(t, res.Error, "stderr: %s", res.Stderr)
+			require.Zero(t, res.ExitCode, "stdout: %s stderr: %s", res.Stdout, res.Stderr)
+			fields := strings.Fields(string(res.Stdout))
+			require.Len(t, fields, 5)
+			assert.NotEqual(t, parentNet, fields[0])
+			assert.NotEqual(t, parentPID, fields[1])
+			actionFilters, err := strconv.Atoi(fields[2])
+			require.NoError(t, err)
+			assert.Greater(t, actionFilters, parentFilters)
+			assert.Equal(t, []string{"lo", "256"}, fields[3:])
+			assert.Positive(t, res.UsageStats.GetCpuNanos())
+			assert.Positive(t, res.UsageStats.GetPeakMemoryBytes())
+			output, err := os.ReadFile(filepath.Join(wd, "output"))
+			require.NoError(t, err)
+			assert.Equal(t, "hello", string(output))
+		})
+	}
 }
 
 func TestNetworking(t *testing.T) {
