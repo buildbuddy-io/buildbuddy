@@ -222,6 +222,22 @@ func TestRun(t *testing.T) {
 	buildRoot := testfs.MakeTempDir(t)
 	cacheRoot := testfs.MakeTempDir(t)
 
+	// Observe the namespace that crun uses for forced deletion without
+	// relying on a particular process occupying the saved PID in this test.
+	parentPIDNS, err := os.Readlink("/proc/self/ns/pid")
+	require.NoError(t, err)
+	deletePIDNS := filepath.Join(runtimeRoot, "delete-pidns")
+	t.Setenv("DELETE_PIDNS", deletePIDNS)
+	t.Setenv("REAL_CRUN", *ociruntime.Runtime)
+	wrapper := filepath.Join(runtimeRoot, "crun")
+	require.NoError(t, os.WriteFile(wrapper, []byte(`#!/bin/sh
+for arg; do
+  if [ "$arg" = delete ]; then readlink /proc/self/ns/pid > "$DELETE_PIDNS"; fi
+done
+exec "$REAL_CRUN" "$@"
+`), 0755))
+	flags.Set(t, "executor.oci.runtime", wrapper)
+
 	provider, err := ociruntime.NewProvider(env, buildRoot, cacheRoot)
 	require.NoError(t, err)
 	wd := testfs.MakeDirAll(t, buildRoot, "work")
@@ -236,6 +252,10 @@ func TestRun(t *testing.T) {
 	t.Cleanup(func() {
 		err := c.Remove(ctx)
 		require.NoError(t, err)
+		data, err := os.ReadFile(deletePIDNS)
+		require.NoError(t, err)
+		require.NotEmpty(t, data)
+		assert.NotEqual(t, parentPIDNS, strings.TrimSpace(string(data)))
 	})
 
 	// Run

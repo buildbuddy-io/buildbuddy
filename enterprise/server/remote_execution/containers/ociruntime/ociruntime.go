@@ -596,6 +596,8 @@ type ociContainer struct {
 	releaseCPUs            func()
 	isPersistentWorker     bool
 
+	ranInPrivatePIDNamespace bool
+
 	imageRef         string
 	networkEnabled   bool
 	userspaceNetwork bool
@@ -824,7 +826,9 @@ func (c *ociContainer) Run(ctx context.Context, cmd *repb.Command, workDir strin
 		// Use --keep to prevent the cgroup from being deleted when the
 		// container exits, since we still want to be able to look at stats,
 		// events, etc. after completion.
-		return c.invokeRuntime(ctx, nil /*=cmd*/, &interfaces.Stdio{}, 0 /*=waitDelay*/, "run", "--keep", "--bundle="+c.bundlePath(), c.cid)
+		res := c.invokeRuntime(ctx, nil /*=cmd*/, &interfaces.Stdio{}, 0 /*=waitDelay*/, "run", "--keep", "--bundle="+c.bundlePath(), c.cid)
+		c.ranInPrivatePIDNamespace = true
+		return res
 	})
 }
 
@@ -1698,6 +1702,13 @@ func (c *ociContainer) invokeRuntime(ctx context.Context, command *repb.Command,
 	// instead of getting reparented and continuing to execute.
 	// TODO: figure out why this is only needed for run and not exec.
 	if args[0] == "run" {
+		cmd.SysProcAttr.Cloneflags = syscall.CLONE_NEWPID
+	}
+	// crun run --keep records the init PID relative to the runtime's PID
+	// namespace. By the time Run returns that namespace and all its children
+	// are gone. Delete in a fresh namespace so --force cannot signal the same
+	// PID in the executor. Create/Exec uses executor-relative PIDs instead.
+	if args[0] == "delete" && c.ranInPrivatePIDNamespace && runtimeName == "crun" {
 		cmd.SysProcAttr.Cloneflags = syscall.CLONE_NEWPID
 	}
 
