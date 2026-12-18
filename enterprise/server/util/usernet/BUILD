@@ -11,6 +11,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//proto:remote_execution_go_proto",
+        "//server/util/log",
         "//server/util/networking",
         "//server/util/status",
         "@com_github_vishvananda_netlink//:netlink",

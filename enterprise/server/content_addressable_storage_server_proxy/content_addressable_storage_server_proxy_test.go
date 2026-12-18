@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/atime_updater"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/byte_stream_server_proxy"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/proxy_util"
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/byte_stream_server"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
@@ -21,6 +24,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/cas"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/cdc"
@@ -37,6 +41,7 @@ import (
 
 	bspb "github.com/buildbuddy-io/buildbuddy/proto/bytestream"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
+	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 )
 
 const (
@@ -91,6 +96,10 @@ func runLocalCASS(ctx context.Context, env *testenv.TestEnv, t testing.TB) repb.
 }
 
 func runCASProxy(ctx context.Context, clientConn *grpc.ClientConn, env *testenv.TestEnv, t testing.TB) *grpc.ClientConn {
+	return runCASProxyWithShadowHook(ctx, clientConn, env, t, nil)
+}
+
+func runCASProxyWithShadowHook(ctx context.Context, clientConn *grpc.ClientConn, env *testenv.TestEnv, t testing.TB, shadowDone func()) *grpc.ClientConn {
 	env.SetByteStreamClient(bspb.NewByteStreamClient(clientConn))
 	env.SetContentAddressableStorageClient(repb.NewContentAddressableStorageClient(clientConn))
 	bss, err := byte_stream_server.NewByteStreamServer(env)
@@ -101,6 +110,7 @@ func runCASProxy(ctx context.Context, clientConn *grpc.ClientConn, env *testenv.
 	env.SetLocalCASServer(cas)
 	casServer, err := New(env)
 	require.NoError(t, err)
+	casServer.SetGetTreeShadowDoneHook(shadowDone)
 	bsServer, err := byte_stream_server_proxy.New(env)
 	require.NoError(t, err)
 	grpcServer, runFunc, lis := testenv.RegisterLocalGRPCServer(t, env)
@@ -699,6 +709,210 @@ func testGetTree(t *testing.T, withCaching bool) {
 		require.Equal(t, int32(0), unaryRequests.Load())
 		require.Equal(t, int32(1), streamRequests.Load())
 	}
+}
+
+// gatedCache blocks reads while a gate is installed, so tests can hold a
+// shadow walk open.
+type gatedCache struct {
+	interfaces.Cache
+	gate atomic.Pointer[chan struct{}]
+}
+
+func (c *gatedCache) wait(ctx context.Context) error {
+	if g := c.gate.Load(); g != nil {
+		<-*g
+	}
+	return ctx.Err()
+}
+
+func (c *gatedCache) Get(ctx context.Context, r *rspb.ResourceName) ([]byte, error) {
+	if err := c.wait(ctx); err != nil {
+		return nil, err
+	}
+	return c.Cache.Get(ctx, r)
+}
+
+func (c *gatedCache) GetMulti(ctx context.Context, rs []*rspb.ResourceName) (map[*repb.Digest][]byte, error) {
+	if err := c.wait(ctx); err != nil {
+		return nil, err
+	}
+	return c.Cache.GetMulti(ctx, rs)
+}
+
+type shadowTest struct {
+	ctx        context.Context
+	remoteBS   bspb.ByteStreamClient
+	proxyBS    bspb.ByteStreamClient
+	proxyCAS   repb.ContentAddressableStorageClient
+	remoteCAS  repb.ContentAddressableStorageClient
+	cache      *gatedCache
+	shadowDone chan struct{}
+}
+
+func newShadowTest(t *testing.T, enabled bool, encrypted bool) *shadowTest {
+	flags.Set(t, "cache_proxy.shadow_get_tree", enabled)
+	flags.Set(t, "metrics.observed_group_ids", []string{"GR1"})
+	ctx := testContext()
+	conn, _, _ := runRemoteCASS(ctx, testenv.GetTestEnv(t), t)
+	proxyEnv := testenv.GetTestEnv(t)
+	cache := &gatedCache{Cache: proxyEnv.GetCache()}
+	proxyEnv.SetCache(cache)
+	users := testauth.TestUsers("US1", "GR1")
+	users["US1"].(*testauth.TestUser).CacheEncryptionEnabled = encrypted
+	proxyEnv.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+	st := &shadowTest{
+		ctx:        metadata.AppendToOutgoingContext(ctx, authutil.APIKeyHeader, "US1"),
+		cache:      cache,
+		shadowDone: make(chan struct{}, 16),
+	}
+	proxyConn := runCASProxyWithShadowHook(ctx, conn, proxyEnv, t, func() { st.shadowDone <- struct{}{} })
+	st.remoteBS = bspb.NewByteStreamClient(conn)
+	st.remoteCAS = repb.NewContentAddressableStorageClient(conn)
+	st.proxyBS = bspb.NewByteStreamClient(proxyConn)
+	st.proxyCAS = repb.NewContentAddressableStorageClient(proxyConn)
+	return st
+}
+
+func (st *shadowTest) waitForShadow(t *testing.T) {
+	select {
+	case <-st.shadowDone:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "timed out waiting for the shadow walk to finish")
+	}
+}
+
+// holdShadowWalks blocks local cache reads until the returned function is
+// called or the test ends.
+func (st *shadowTest) holdShadowWalks(t *testing.T) (release func()) {
+	gate := make(chan struct{})
+	var closeGate sync.Once
+	release = func() { closeGate.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	st.cache.gate.Store(&gate)
+	return release
+}
+
+func shadowWalksInFlight() float64 {
+	return testutil.ToFloat64(metrics.ProxyGetTreeShadowWalksInFlight)
+}
+
+// expectNoShadow reads the tree and checks that no shadow walk was started.
+// The gauge is incremented before the request is forwarded, and a started walk
+// is held by the gate, so it would still be counted when ReadTree returns.
+func (st *shadowTest) expectNoShadow(t *testing.T, root *repb.Digest, files []string) {
+	st.holdShadowWalks(t)
+	before := shadowWalksInFlight()
+	require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
+	require.Equal(t, before, shadowWalksInFlight())
+}
+
+func shadowOutcomeCount(outcome string) float64 {
+	return testutil.ToFloat64(metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome, "GR1"))
+}
+
+func TestGetTreeShadow(t *testing.T) {
+	// A tree with the root and a subtree on the proxy, and another subtree
+	// only on the remote.
+	makeSplitTree := func(st *shadowTest) (*repb.Digest, []string) {
+		first, firstFiles := makeTree(st.ctx, st.proxyBS, t)
+		second, secondFiles := makeTree(st.ctx, st.remoteBS, t)
+		root := &repb.Directory{Directories: []*repb.DirectoryNode{
+			{Name: "first", Digest: first},
+			{Name: "second", Digest: second},
+		}}
+		rootDigest, err := cachetools.UploadProto(st.ctx, st.proxyBS, "", repb.DigestFunction_SHA256, root)
+		require.NoError(t, err)
+		files := append([]string{"first", "second"}, firstFiles...)
+		return rootDigest, append(files, secondFiles...)
+	}
+
+	tests := []struct {
+		name    string
+		outcome string
+		setup   func(t *testing.T, st *shadowTest) (*repb.Digest, []string)
+	}{
+		{
+			name:    "all local",
+			outcome: "would_serve",
+			setup: func(t *testing.T, st *shadowTest) (*repb.Digest, []string) {
+				return makeTree(st.ctx, st.proxyBS, t)
+			},
+		},
+		{
+			name:    "missing root",
+			outcome: "missing_root",
+			setup: func(t *testing.T, st *shadowTest) (*repb.Digest, []string) {
+				return makeTree(st.ctx, st.remoteBS, t)
+			},
+		},
+		{
+			name:    "missing below root",
+			outcome: "missing_below_root",
+			setup: func(t *testing.T, st *shadowTest) (*repb.Digest, []string) {
+				return makeSplitTree(st)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newShadowTest(t, true, false)
+			root, files := tc.setup(t, st)
+			before := shadowOutcomeCount(tc.outcome)
+			bytesBefore := testutil.ToFloat64(metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(tc.outcome, "GR1"))
+
+			require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
+			st.waitForShadow(t)
+
+			require.Equal(t, before+1, shadowOutcomeCount(tc.outcome))
+			require.Greater(t, testutil.ToFloat64(metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(tc.outcome, "GR1")), bytesBefore)
+		})
+	}
+
+	t.Run("disabled", func(t *testing.T) {
+		st := newShadowTest(t, false, false)
+		root, files := makeTree(st.ctx, st.proxyBS, t)
+		st.expectNoShadow(t, root, files)
+	})
+
+	t.Run("shadow walk survives request completion", func(t *testing.T) {
+		st := newShadowTest(t, true, false)
+		root, files := makeTree(st.ctx, st.proxyBS, t)
+		before := shadowOutcomeCount("would_serve")
+
+		// Deterministic: grpc-go cancels the server stream's context
+		// (http2Server.finishStream calls s.cancel()) before queuing trailers,
+		// so ReadTree returns only after the handler's context is canceled.
+		release := st.holdShadowWalks(t)
+		require.ElementsMatch(t, files, cas.ReadTree(st.ctx, t, st.proxyCAS, "", root))
+		release()
+		st.waitForShadow(t)
+
+		require.Equal(t, before+1, shadowOutcomeCount("would_serve"))
+	})
+
+	t.Run("forward error", func(t *testing.T) {
+		st := newShadowTest(t, true, false)
+		root, _ := testdigest.RandomCASResourceBuf(t, 100)
+		before := shadowOutcomeCount("forward_error")
+		missingRootBefore := shadowOutcomeCount("missing_root")
+
+		stream, err := st.proxyCAS.GetTree(st.ctx, &repb.GetTreeRequest{RootDigest: root.GetDigest()})
+		require.NoError(t, err)
+		for err == nil {
+			_, err = stream.Recv()
+		}
+		require.NotEqual(t, io.EOF, err)
+		st.waitForShadow(t)
+
+		require.Equal(t, before+1, shadowOutcomeCount("forward_error"))
+		require.Equal(t, missingRootBefore, shadowOutcomeCount("missing_root"))
+	})
+
+	t.Run("encrypted group without proxy encryption support", func(t *testing.T) {
+		st := newShadowTest(t, true, true)
+		root, files := makeTree(st.ctx, st.proxyBS, t)
+		st.expectNoShadow(t, root, files)
+	})
 }
 
 func BenchmarkFindMissingBlobs(b *testing.B) {

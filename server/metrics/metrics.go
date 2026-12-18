@@ -210,6 +210,9 @@ const (
 	// Outcome of a cache proxy fast path attempt.
 	FastPathOutcomeLabel = "outcome"
 
+	// Outcome of a cache proxy GetTree shadow walk.
+	GetTreeShadowOutcomeLabel = "outcome"
+
 	// The name of the table in Clickhouse
 	ClickhouseTableName = "clickhouse_table_name"
 
@@ -318,7 +321,8 @@ const (
 	// local filecache) or `remote` (remote cache).
 	CacheLocationLabel = "location"
 
-	// The Lookaside cache status: hit/miss.
+	// The Lookaside cache status: hit, miss, or too_large (bigger than the
+	// max lookaside entry size, so never looked up).
 	LookasideCacheLookupStatus = "status"
 
 	// The reason an item was evicted from the lookaside cache.
@@ -507,6 +511,7 @@ const (
 const (
 	HitStatusLabel         = "hit"
 	MissStatusLabel        = "miss"
+	TooLargeStatusLabel    = "too_large"
 	PartialStatusLabel     = "partial"
 	UncacheableStatusLabel = "uncacheable"
 
@@ -2448,41 +2453,6 @@ var (
 		Name:      "write_duration_usec",
 		Buckets:   coarseMicrosecondToHour,
 		Help:      "Duration per blobstore file write, in **microseconds**.",
-	}, []string{
-		BlobstoreTypeLabel,
-	})
-
-	BlobstoreCloneCount = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: bbNamespace,
-		Subsystem: "blobstore",
-		Name:      "clone_count",
-		Help:      "Number of files cloned (copied storage-side, without the bytes leaving the blobstore).",
-	}, []string{
-		StatusLabel,
-		BlobstoreTypeLabel,
-	})
-
-	// ```promql
-	// # Bytes cloned per second (these bytes never leave the blobstore)
-	// sum(rate(buildbuddy_blobstore_clone_size_bytes[5m]))
-	// ```
-
-	BlobstoreCloneSizeBytes = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: bbNamespace,
-		Subsystem: "blobstore",
-		Name:      "clone_size_bytes",
-		Buckets:   prometheus.ExponentialBuckets(1, 10, 9),
-		Help:      "Number of bytes cloned per file.",
-	}, []string{
-		BlobstoreTypeLabel,
-	})
-
-	BlobstoreCloneDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: bbNamespace,
-		Subsystem: "blobstore",
-		Name:      "clone_duration_usec",
-		Buckets:   coarseMicrosecondToHour,
-		Help:      "Duration per blobstore file clone, in **microseconds**.",
 	}, []string{
 		BlobstoreTypeLabel,
 	})
@@ -4873,6 +4843,53 @@ var (
 		CASOperation,
 		CacheHitMissStatus,
 		CompressionType,
+	})
+
+	ProxyGetTreeShadowOutcomes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_outcomes",
+		Help:      "Number of sampled GetTree requests the Cache Proxy also walked over its local cache without serving, by outcome.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+		GroupID,
+	})
+
+	ProxyGetTreeShadowWalksInFlight = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_walks_in_flight",
+		Help:      "Number of GetTree shadow walks currently running in the Cache Proxy, including those waiting for the forwarded request.",
+	})
+
+	ProxyGetTreeShadowLocalDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_local_duration_usec",
+		Buckets:   durationUsecBuckets(1*time.Millisecond, 10*time.Second, 1.3),
+		Help:      "Duration of the local GetTree shadow walk, in **microseconds**.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+	})
+
+	ProxyGetTreeShadowForwardDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_forward_duration_usec",
+		Buckets:   durationUsecBuckets(1*time.Millisecond, 1*time.Minute, 1.3),
+		Help:      "Duration of the forwarded GetTree for requests that were also shadow-walked, in **microseconds**.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+	})
+
+	ProxyGetTreeShadowForwardedBytes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "proxy",
+		Name:      "get_tree_shadow_forwarded_bytes",
+		Help:      "Response bytes of forwarded GetTree requests that were also shadow-walked, by shadow outcome. Serving locally would remove this egress.",
+	}, []string{
+		GetTreeShadowOutcomeLabel,
+		GroupID,
 	})
 
 	FindMissingBlobsCacheLookups = promauto.NewCounterVec(prometheus.CounterOpts{

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,7 +42,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/rexec"
 	"github.com/buildbuddy-io/buildbuddy/server/util/shlex"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/metadata"
 
@@ -53,6 +53,7 @@ import (
 	espb "github.com/buildbuddy-io/buildbuddy/proto/execution_stats"
 	gitpb "github.com/buildbuddy-io/buildbuddy/proto/git"
 	inpb "github.com/buildbuddy-io/buildbuddy/proto/invocation"
+	inspb "github.com/buildbuddy-io/buildbuddy/proto/invocation_status"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rnpb "github.com/buildbuddy-io/buildbuddy/proto/runner"
 	trpb "github.com/buildbuddy-io/buildbuddy/proto/target"
@@ -147,6 +148,8 @@ type RunOpts struct {
 	RunOutputLocally bool
 	// If RunOutputLocally=true, execution arguments for running the target locally.
 	ExecArgs []string
+	// Whether the remote bazel command runs with --curses=no.
+	CursesDisabled bool
 
 	// RelativeWorkspaceDir is the Bazel workspace directory relative to the Git repository root (applies to both the remote runner and the local machine).
 	// This is a relative path so that the remote runner can navigate to it, despite having a different absolute filesystem path.
@@ -156,6 +159,13 @@ type RunOpts struct {
 	// AbsLocalWorkingDirectory is the absolute path from which the user invoked the CLI on the local machine.
 	// This can be different from AbsWorkspaceDir if the CLI was invoked from a subdirectory.
 	AbsLocalWorkingDirectory string
+}
+
+// bazelArgOptions are settings that parseArgs reads from the user's bazel
+// args.
+type bazelArgOptions struct {
+	// Whether the bazel command runs with --curses=no.
+	CursesDisabled bool
 }
 
 type gitRemote struct {
@@ -684,10 +694,10 @@ func (s *logStream) Recv() (string, *elpb.GetEventLogChunkResponse, error) {
 		if err == nil {
 			return l, nil
 		}
-		if err == io.EOF || !status.IsUnavailableError(err) {
+		if !isRetryableLogStreamError(ctx, err) {
 			return nil, retry.NonRetryableError(err)
 		}
-		log.Debugf("Log stream interrupted, reconnecting: %s", err)
+		log.Warnf("Log stream interrupted, reconnecting: %s", err)
 		// Reconnect so the next attempt reads from the new stream. If
 		// reconnecting fails, stay on the broken stream: its next Recv
 		// returns the same error, consuming another retry attempt.
@@ -704,6 +714,27 @@ func (s *logStream) Recv() (string, *elpb.GetEventLogChunkResponse, error) {
 		s.chunkID = l.GetNextChunkId()
 	}
 	return chunkID, l, nil
+}
+
+// isRetryableLogStreamError reports whether the log stream should be
+// reconnected after err instead of failing the run. Reconnecting is safe:
+// the stream is read-only and resumes from the current chunk.
+func isRetryableLogStreamError(ctx context.Context, err error) bool {
+	if err == io.EOF || ctx.Err() != nil {
+		return false
+	}
+	return !(status.IsNotFoundError(err) ||
+		status.IsPermissionDeniedError(err) ||
+		status.IsUnauthenticatedError(err) ||
+		status.IsInvalidArgumentError(err) ||
+		status.IsFailedPreconditionError(err) ||
+		status.IsUnimplementedError(err) ||
+		status.IsAlreadyExistsError(err) ||
+		status.IsOutOfRangeError(err) ||
+		status.IsDataLossError(err) ||
+		// GetEventLog returns ResourceExhausted once a log hits its chunk
+		// limit, which retrying cannot fix.
+		status.IsResourceExhaustedError(err))
 }
 
 // streamLogs streams the logs with real-time progress updates. It uses ANSI
@@ -1229,6 +1260,12 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 	for _, filter := range *gitFetchFilters {
 		req.RunnerFlags = append(req.RunnerFlags, "--git_fetch_filters="+filter)
 	}
+	if opts.CursesDisabled {
+		// The bazel command won't redraw its output, so tell the server that
+		// the runner's logs are append-only. The server then finalizes each
+		// runner log line as soon as it ends, matching the inner build.
+		req.RunnerFlags = append(req.RunnerFlags, "--append_only_output")
+	}
 
 	req.GetRepoState().Patch = append(req.GetRepoState().Patch, repoConfig.Patches...)
 
@@ -1404,9 +1441,6 @@ func Run(ctx context.Context, opts RunOpts, repoConfig *RepoConfig) (int, error)
 }
 
 func attemptRun(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, execClient repb.ExecutionClient, req *rnpb.RunRequest) (*inpb.GetInvocationResponse, *repb.ExecuteResponse, error) {
-	var inRsp *inpb.GetInvocationResponse
-	var execRsp *repb.ExecuteResponse
-
 	rsp, err := bbClient.Run(ctx, req)
 	if err != nil {
 		return nil, nil, status.WrapError(err, "start remote run")
@@ -1442,68 +1476,114 @@ func attemptRun(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, exe
 	}
 	isInvocationRunning = false
 
-	eg := errgroup.Group{}
-	eg.Go(func() error {
-		var err error
-		inRsp, err = bbClient.GetInvocation(ctx, &inpb.GetInvocationRequest{Lookup: &inpb.InvocationLookup{InvocationId: iid}})
-		if err != nil {
-			return status.WrapErrorf(err, "get invocation %q", iid)
-		}
-		if len(inRsp.GetInvocation()) == 0 {
-			return fmt.Errorf("invocation not found")
-		}
-		return nil
+	var inRsp *inpb.GetInvocationResponse
+	var execRsp *repb.ExecuteResponse
+	var fetchInvErr, fetchExecutionErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		inRsp, fetchInvErr = fetchInvocation(ctx, bbClient, iid)
 	})
-	eg.Go(func() error {
-		execution, err := retry.Do(ctx, &retry.Options{
-			InitialBackoff: 500 * time.Millisecond,
-			MaxBackoff:     5 * time.Second,
-			Multiplier:     2,
-			// Failed attempts are expected here since we're polling for
-			// existence.
-			DontLogFailedAttempts: true,
-		}, func(ctx context.Context) (*espb.GetExecutionResponse, error) {
-			execution, err := bbClient.GetExecution(ctx, &espb.GetExecutionRequest{ExecutionLookup: &espb.ExecutionLookup{
-				InvocationId: iid,
-			}})
-			if err != nil {
-				log.Debugf("ci_runner execution not found, retrying...: %s", err)
-				return nil, fmt.Errorf("could not retrieve ci_runner execution: %w", err)
-			}
-			if len(execution.GetExecution()) == 0 {
-				log.Debugf("ci_runner execution not found, retrying...: %s", err)
-				return nil, fmt.Errorf("ci_runner execution not found")
-			}
-			return execution, nil
-		})
-		if err != nil {
-			return err
-		}
-		executionID := execution.GetExecution()[0].GetExecutionId()
-		waitExecutionStream, err := execClient.WaitExecution(ctx, &repb.WaitExecutionRequest{
-			Name: executionID,
-		})
-		if err != nil {
-			return fmt.Errorf("wait execution: %w", err)
-		}
-		rsp, err := rexec.Wait(rexec.NewRetryingStream(ctx, execClient, waitExecutionStream, executionID))
-		if err != nil {
-			return fmt.Errorf("wait execution: %w", err)
-		} else if rsp.Err != nil {
-			return fmt.Errorf("wait execution: %w", rsp.Err)
-		} else if rsp.ExecuteResponse.GetResult() == nil {
-			return fmt.Errorf("empty execute response from WaitExecution: %v", rsp.ExecuteResponse.GetStatus())
-		}
-		execRsp = rsp.ExecuteResponse
-		return nil
+	wg.Go(func() {
+		execRsp, fetchExecutionErr = fetchExecution(ctx, bbClient, execClient, iid)
 	})
+	wg.Wait()
 
-	err = eg.Wait()
-	if err != nil {
-		return nil, nil, fmt.Errorf("wait for run result: %w", err)
+	if fetchExecutionErr != nil {
+		// The log has ended, so the run has finished, but fetching its execution
+		// can still fail (e.g. the execution stream breaks). Rather than dropping
+		// the result of a completed run, use the exit code its invocation
+		// reported.
+		if fetchInvErr == nil {
+			if execRsp := executeResponseFromInvocation(inRsp.GetInvocation()[0]); execRsp != nil {
+				return inRsp, execRsp, nil
+			}
+		}
+		return nil, nil, fmt.Errorf("wait for run result: %w", fetchExecutionErr)
+	}
+	if fetchInvErr != nil {
+		return nil, nil, fmt.Errorf("wait for run result: %w", fetchInvErr)
 	}
 
 	return inRsp, execRsp, nil
+}
+
+// fetchExecution waits for the remote run's execution to complete and returns
+// its response. It returns an error if the execution failed or has no result.
+func fetchExecution(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, execClient repb.ExecutionClient, iid string) (*repb.ExecuteResponse, error) {
+	execution, err := retry.Do(ctx, &retry.Options{
+		InitialBackoff: 500 * time.Millisecond,
+		MaxBackoff:     5 * time.Second,
+		Multiplier:     2,
+		// Failed attempts are expected here since we're polling for
+		// existence.
+		DontLogFailedAttempts: true,
+	}, func(ctx context.Context) (*espb.GetExecutionResponse, error) {
+		execution, err := bbClient.GetExecution(ctx, &espb.GetExecutionRequest{ExecutionLookup: &espb.ExecutionLookup{
+			InvocationId: iid,
+		}})
+		if err != nil {
+			log.Debugf("ci_runner execution not found, retrying...: %s", err)
+			return nil, fmt.Errorf("could not retrieve ci_runner execution: %w", err)
+		}
+		if len(execution.GetExecution()) == 0 {
+			log.Debugf("ci_runner execution not found, retrying...: %s", err)
+			return nil, fmt.Errorf("ci_runner execution not found")
+		}
+		return execution, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	executionID := execution.GetExecution()[0].GetExecutionId()
+	waitExecutionStream, err := execClient.WaitExecution(ctx, &repb.WaitExecutionRequest{
+		Name: executionID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("wait execution: %w", err)
+	}
+	rsp, err := rexec.Wait(rexec.NewRetryingStream(ctx, execClient, waitExecutionStream, executionID))
+	if err != nil {
+		return nil, fmt.Errorf("wait execution: %w", err)
+	} else if rsp.Err != nil {
+		return nil, fmt.Errorf("wait execution: %w", rsp.Err)
+	} else if rsp.ExecuteResponse.GetResult() == nil {
+		return nil, fmt.Errorf("empty execute response from WaitExecution: %v", rsp.ExecuteResponse.GetStatus())
+	}
+	return rsp.ExecuteResponse, nil
+}
+
+func fetchInvocation(ctx context.Context, bbClient bbspb.BuildBuddyServiceClient, iid string) (*inpb.GetInvocationResponse, error) {
+	rsp, err := bbClient.GetInvocation(ctx, &inpb.GetInvocationRequest{Lookup: &inpb.InvocationLookup{InvocationId: iid}})
+	if err != nil {
+		return nil, status.WrapErrorf(err, "get invocation %q", iid)
+	}
+	if len(rsp.GetInvocation()) == 0 {
+		return nil, fmt.Errorf("invocation not found")
+	}
+	return rsp, nil
+}
+
+// executeResponseFromInvocation builds an execute response from the exit code
+// a completed remote run invocation reported, or returns nil if the
+// invocation did not report one.
+func executeResponseFromInvocation(inv *inpb.Invocation) *repb.ExecuteResponse {
+	if inv.GetInvocationStatus() != inspb.InvocationStatus_COMPLETE_INVOCATION_STATUS {
+		return nil
+	}
+	for _, e := range inv.GetEvent() {
+		finished, ok := e.GetBuildEvent().GetPayload().(*bespb.BuildEvent_Finished)
+		if !ok {
+			continue
+		}
+		exitCode := finished.Finished.GetExitCode()
+		// The ci_runner reports a negative exit code when it fails without
+		// a command exit code; its process then exits with a different code.
+		if exitCode == nil || exitCode.GetCode() < 0 {
+			return nil
+		}
+		return &repb.ExecuteResponse{Result: &repb.ActionResult{ExitCode: exitCode.GetCode()}}
+	}
+	return nil
 }
 
 func normalizeGRPCTarget(target string) string {
@@ -1568,6 +1648,7 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 	fetchOutputs := false
 	runOutputLocally := false
 	var localExecArgs []string
+	cursesDisabled := false
 	if *script != "" {
 		cmd = *script
 
@@ -1575,10 +1656,11 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 		apiKey = arg.Get(commandLineArgs, "remote_header=x-buildbuddy-api-key")
 	} else {
 		// If no script passed in, parse the bazel command to run from the command line.
-		bazelArgs, execArgs, err := parseArgs(commandLineArgs)
+		bazelArgs, execArgs, bazelOpts, err := parseArgs(commandLineArgs)
 		if err != nil {
 			return 1, status.WrapError(err, "parse args")
 		}
+		cursesDisabled = bazelOpts.CursesDisabled
 
 		// Read API key from command line if it is set.
 		apiKey = arg.Get(bazelArgs, "remote_header=x-buildbuddy-api-key")
@@ -1619,6 +1701,7 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 		Command:                  cmd,
 		RunOutputLocally:         runOutputLocally,
 		ExecArgs:                 localExecArgs,
+		CursesDisabled:           cursesDisabled,
 		RelativeWorkspaceDir:     workingDirectory,
 		FetchOutputs:             fetchOutputs,
 		AbsLocalWorkspaceDir:     filepath.Dir(wsFilePath),
@@ -1630,13 +1713,20 @@ func HandleRemoteBazel(commandLineArgs []string) (int, error) {
 	return exitCode, err
 }
 
-func parseArgs(commandLineArgs []string) ([]string, []string, error) {
+// parseArgs returns the bazel and executable args to run on the remote runner,
+// and settings read from the user's bazel args.
+func parseArgs(commandLineArgs []string) ([]string, []string, bazelArgOptions, error) {
 	bazelArgs, execArgs := arg.SplitExecutableArgs(commandLineArgs)
 
 	var err error
 	bazelArgs, err = parser.CanonicalizeArgs(bazelArgs)
 	if err != nil {
-		return nil, nil, fmt.Errorf("canonicalize bazel args: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("canonicalize bazel args: %w", err)
+	}
+	// Read the user's args before adding configs that are only defined on the
+	// remote runner, which would fail to expand locally.
+	opts := bazelArgOptions{
+		CursesDisabled: bazelCursesDisabled(bazelArgs),
 	}
 
 	// Because Remote Bazel just forwards the command to a remote runner, it
@@ -1645,16 +1735,16 @@ func parseArgs(commandLineArgs []string) ([]string, []string, error) {
 	// are only defined on the remote runners.)
 	bazelArgsStruct, err := arg.NewBazelArgsNoResolve(bazelArgs)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse bazel args: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("parse bazel args: %w", err)
 	}
 	// Ensure all bazel remote runs use the remote cache.
 	// The goal is to keep remote workloads close to our servers, so use the same
 	// app backend as the remote runner.
 	if _, err := bazelArgsStruct.Pop("bes_backend"); err != nil {
-		return nil, nil, fmt.Errorf("remove BES backend: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("remove BES backend: %w", err)
 	}
 	if _, err := bazelArgsStruct.Pop("remote_cache"); err != nil {
-		return nil, nil, fmt.Errorf("remove remote cache: %w", err)
+		return nil, nil, bazelArgOptions{}, fmt.Errorf("remove remote cache: %w", err)
 	}
 	extraArgs := []string{
 		"--config=buildbuddy_bes_backend",
@@ -1676,20 +1766,47 @@ func parseArgs(commandLineArgs []string) ([]string, []string, error) {
 	if !*runRemotely && bazelCmd == "run" {
 		requiredArgs = append(requiredArgs, runScriptPathFlag)
 	}
+	// --curses=no may come from local rc files that the remote runner doesn't
+	// have (e.g. a git-ignored user.bazelrc), so pass it explicitly. This keeps
+	// the remote bazel output consistent with --append_only_output.
+	if opts.CursesDisabled {
+		requiredArgs = append(requiredArgs, "--curses=no")
+	}
 	for _, extraArg := range extraArgs {
 		if err := bazelArgsStruct.Prepend(extraArg); err != nil {
-			return nil, nil, fmt.Errorf("add remote bazel arg: %w", err)
+			return nil, nil, bazelArgOptions{}, fmt.Errorf("add remote bazel arg: %w", err)
 		}
 	}
 	// These flags are required for fetching or locally running outputs, so append
 	// them after user flags and config expansions to ensure they take precedence.
 	for _, requiredArg := range requiredArgs {
 		if err := bazelArgsStruct.Append(requiredArg); err != nil {
-			return nil, nil, fmt.Errorf("add required remote bazel arg: %w", err)
+			return nil, nil, bazelArgOptions{}, fmt.Errorf("add required remote bazel arg: %w", err)
 		}
 	}
 
-	return bazelArgsStruct.Forwarded(), execArgs, nil
+	return bazelArgsStruct.Forwarded(), execArgs, opts, nil
+}
+
+// bazelCursesDisabled returns whether bazel runs the command in args with
+// --curses=no, after applying the local rc files.
+func bazelCursesDisabled(args []string) bool {
+	parsedArgs, err := parser.ParseArgs(args)
+	if err != nil {
+		log.Debugf("Could not parse args to read --curses: %s", err)
+		return false
+	}
+	resolvedArgs, err := parser.ResolveArgs(parsedArgs)
+	if err != nil {
+		log.Debugf("Could not read rc files to read --curses: %s", err)
+		return false
+	}
+	curses, err := parser.GetBazelCommandOptionVal(resolvedArgs, "curses")
+	if err != nil {
+		log.Debugf("Could not read --curses: %s", err)
+		return false
+	}
+	return curses == "no"
 }
 
 // quoteRemoteBazelArgs quotes Bazel args for the remote shell so that the command will be correctly parsed by the shell

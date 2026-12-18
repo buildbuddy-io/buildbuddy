@@ -456,7 +456,16 @@ func (s *ExecutionServer) updateExecutionPostCompletion(ctx context.Context, exe
 	return s.executionCollector.UpdateInProgressExecution(ctx, execution)
 }
 
-func (s *ExecutionServer) updateExecution(ctx context.Context, executionID string, stage repb.ExecutionStage_Value, executeResponse *repb.ExecuteResponse, auxMeta *espb.ExecutionAuxiliaryMetadata, properties *platform.Properties, action *repb.Action, cmd *repb.Command) error {
+func (s *ExecutionServer) updateExecution(
+	ctx context.Context,
+	executionID string,
+	stage repb.ExecutionStage_Value,
+	executeResponse *repb.ExecuteResponse,
+	auxMeta *espb.ExecutionAuxiliaryMetadata,
+	properties *platform.Properties,
+	action *repb.Action,
+	cmd *repb.Command,
+) error {
 	ctx, cancel := background.ExtendContextForFinalization(ctx, updateExecutionTimeout)
 	defer cancel()
 	execution := &tables.Execution{
@@ -532,6 +541,7 @@ func (s *ExecutionServer) updateExecution(ctx context.Context, executionID strin
 			executionProto.IoPressureFullStallUsec = md.GetUsageStats().GetIoPressure().GetFull().GetTotal()
 
 			executionProto.ExecutorHostname = auxMeta.GetExecutorHostname()
+			executionProto.AttemptNumber = auxMeta.GetAttemptNumber()
 			executionProto.Experiments = auxMeta.GetExperiments()
 			executionProto.ExperimentVariants = experiments.ProtoToVariantMap(auxMeta.GetExperimentFlags())
 
@@ -960,7 +970,7 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 		return nil, err
 	}
 	if len(overrides) > 0 && !action.GetDoNotCache() && !opts.teedRequest {
-		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) {
+		if c, err := claims.ClaimsFromContext(ctx); err == nil && !c.HasCapability(capability.Capability_CACHE_WRITE) && c.HasCapability(capability.Capability_RBE_CACHE_WRITE) && !rbeOnlyAPIKeyPlatformOverridesAllowed(overrides) {
 			return nil, status.PermissionDeniedError("platform header overrides are not permitted on cacheable actions with an RBE-only API key")
 		}
 	}
@@ -1257,6 +1267,21 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 	return pool, nil
 }
 
+// rbeOnlyAPIKeyPlatformOverridesAllowed reports whether all of the overrides
+// only affect executor pool routing. Other overrides could change the action
+// result without changing the action digest, allowing an RBE-only key to
+// populate an incorrect action cache entry.
+func rbeOnlyAPIKeyPlatformOverridesAllowed(overrides []*repb.Platform_Property) bool {
+	for _, override := range overrides {
+		switch strings.ToLower(override.GetName()) {
+		case platform.UseSelfHostedExecutorsPropertyName, "pool":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 const rejectAnonymousExecutionsExperiment = "remote_execution.reject_anonymous_executions"
 
 // checkAnonymousExecutionExperiment returns an error if anonymous execution is
@@ -1335,7 +1360,7 @@ func (s *ExecutionServer) execute(req *repb.ExecuteRequest, stream streamLike) e
 
 		if err := s.Dispatch(ctx, req, action, executionID); err != nil {
 			log.CtxWarningf(ctx, "Error dispatching execution for %q: %s", downloadString, err)
-			if err := s.MarkExecutionFailed(ctx, executionID, err); err != nil {
+			if err := s.MarkExecutionFailed(ctx, executionID, err, nil /*=auxMeta*/); err != nil {
 				log.CtxWarningf(ctx, "Error marking execution failed: %s", err)
 			}
 			return err
@@ -1557,7 +1582,7 @@ func (s *ExecutionServer) waitExecution(ctx context.Context, req *repb.WaitExecu
 	}
 }
 
-func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string, reason error) error {
+func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string, reason error, auxMeta *espb.ExecutionAuxiliaryMetadata) error {
 	r, err := digest.ParseUploadResourceName(taskID)
 	if err != nil {
 		log.CtxWarningf(ctx, "Could not parse taskID: %s", err)
@@ -1572,11 +1597,16 @@ func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string
 	if err != nil {
 		return err
 	}
+	// The execution is over, so identical actions should start a new execution
+	// instead of merging into this one.
+	if err := action_merger.DeletePendingExecution(ctx, s.rdb, taskID); err != nil {
+		log.CtxWarningf(ctx, "MarkExecutionFailed: could not delete pending execution %q: %s", taskID, err)
+	}
 	if err := s.streamPubSub.Publish(ctx, s.pubSubChannelForExecutionID(taskID), base64.StdEncoding.EncodeToString(data)); err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: error publishing task %q on stream pubsub: %s", taskID, err)
 		return status.InternalErrorf("Error publishing task %q on stream pubsub: %s", taskID, err)
 	}
-	err = s.recordFailedExecution(ctx, taskID, rsp)
+	err = s.recordFailedExecution(ctx, taskID, rsp, auxMeta)
 	if err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: %s", err)
 		return err
@@ -1587,16 +1617,13 @@ func (s *ExecutionServer) MarkExecutionFailed(ctx context.Context, taskID string
 	return nil
 }
 
-func (s *ExecutionServer) recordFailedExecution(ctx context.Context, taskID string, executeRsp *repb.ExecuteResponse) error {
+func (s *ExecutionServer) recordFailedExecution(ctx context.Context, taskID string, executeRsp *repb.ExecuteResponse, auxMeta *espb.ExecutionAuxiliaryMetadata) error {
 	action, cmd, properties, err := s.metadataForClickhouse(ctx, taskID)
 	// Even if we can't get the additional metadata, update the data we have.
 	if err != nil {
 		log.CtxWarningf(ctx, "MarkExecutionFailed: get additional metadata for %q for clickhouse: %s", taskID, err)
 	}
-	// We don't have a response, so we don't have response metadata. It's
-	// not required.
-	var auxMetadata *espb.ExecutionAuxiliaryMetadata
-	if err := s.updateExecution(ctx, taskID, repb.ExecutionStage_COMPLETED, executeRsp, auxMetadata, properties, action, cmd); err != nil {
+	if err := s.updateExecution(ctx, taskID, repb.ExecutionStage_COMPLETED, executeRsp, auxMeta, properties, action, cmd); err != nil {
 		return err
 	}
 	if _, err := s.flushExecutionToOLAP(ctx, taskID); err != nil {
@@ -1678,6 +1705,8 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 		}
 	}(ctx) // pass in the ctx because the main loop will modify it and race against ctx.Done() otherwise.
 
+	// Not deferred: the stream can end while the execution is still pending,
+	// e.g. when the task is retried or the stream moves to another app.
 	deletePendingExecutionOnce := sync.OnceFunc(func() {
 		if taskID == "" {
 			return
@@ -1688,7 +1717,6 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 			log.CtxWarningf(ctx, "could not delete pending execution %q: %s", taskID, err)
 		}
 	})
-	defer deletePendingExecutionOnce()
 
 	flushExecutionsOnEOF := false
 	if *writeExecutionProgressStateToRedis {
@@ -2342,7 +2370,7 @@ func (s *ExecutionServer) Cancel(ctx context.Context, invocationID string) error
 		}
 
 		log.CtxInfof(ctx, "Cancelling execution %q due to user request for invocation %q", id, invocationID)
-		cancelled, err := s.env.GetSchedulerService().CancelTask(ctx, id)
+		cancelled, auxMeta, err := s.env.GetSchedulerService().CancelTask(ctx, id)
 		if cancelled {
 			numCancelled++
 		}
@@ -2350,7 +2378,7 @@ func (s *ExecutionServer) Cancel(ctx context.Context, invocationID string) error
 			log.CtxWarningf(ctx, "Failed to cancel task %q: %s", id, err)
 		}
 		if err == nil && cancelled {
-			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"))
+			err = s.MarkExecutionFailed(ctx, id, status.CanceledError("invocation cancelled"), auxMeta)
 			if err != nil {
 				log.CtxWarningf(ctx, "Could not mark execution %q as cancelled: %s", id, err)
 			}

@@ -17,6 +17,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/backends/redis_execution_collector"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/action_merger"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/execution_server"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/operation"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
@@ -1003,6 +1004,97 @@ func TestExecutorReEnqueue_MatchingLeaseID(t *testing.T) {
 	require.NoError(t, err)
 	// On a successful re-enqueue the executor should receive the task again.
 	fe.WaitForTask(taskID)
+}
+
+func TestLeaseTask_AttemptNumber(t *testing.T) {
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+
+	fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	fe.Register()
+
+	taskID := scheduleTask(ctx, t, env, map[string]string{})
+	fe.WaitForTask(taskID)
+	lease := fe.Claim(taskID)
+	require.EqualValues(t, 1, lease.task.GetAttemptNumber())
+
+	// The task that the next lease hands out should count the retry.
+	fe.ResetTasks()
+	require.NoError(t, lease.ReEnqueue())
+	fe.WaitForTask(taskID)
+	lease = fe.Claim(taskID)
+	require.EqualValues(t, 2, lease.task.GetAttemptNumber())
+	require.NoError(t, lease.Finalize())
+}
+
+func TestCancelTask_ReturnsTaskMetadata(t *testing.T) {
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+
+	fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	fe.Register()
+
+	taskID := scheduleTask(ctx, t, env, map[string]string{})
+	fe.WaitForTask(taskID)
+	fe.Claim(taskID)
+
+	// Cancelling reports the attempt that was running, along with the task's
+	// scheduling metadata.
+	cancelled, auxMeta, err := env.GetSchedulerService().CancelTask(ctx, taskID)
+	require.NoError(t, err)
+	require.True(t, cancelled)
+	require.EqualValues(t, 1, auxMeta.GetAttemptNumber())
+	require.Equal(t, defaultOS, auxMeta.GetSchedulingMetadata().GetOs())
+
+	// The task no longer exists.
+	cancelled, auxMeta, err = env.GetSchedulerService().CancelTask(ctx, taskID)
+	require.NoError(t, err)
+	require.False(t, cancelled)
+	require.Nil(t, auxMeta)
+}
+
+// A task that goes back to the queue has no lease to keep its action-merging
+// state alive, so that state must last as long as a queued task's, not just the
+// few lease periods that a claimed task gets.
+func TestExecutorReEnqueue_ExecutionStaysMergeable(t *testing.T) {
+	const claimedTTL = 5 * time.Second
+	env, ctx := getEnv(t, &schedulerOpts{options: Options{ActionMergingLeaseTTLOverride: claimedTTL}}, "user1")
+	s := env.GetSchedulerService().(*SchedulerServer)
+	ctx, err := prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+	require.NoError(t, err)
+
+	fe := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	fe.Register()
+
+	// Register an execution for an action and schedule it, like the execution
+	// server does.
+	d := &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 1}
+	action := digest.NewCASResourceName(d, "" /*=instanceName*/, repb.DigestFunction_SHA256)
+	taskID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s, action, false /*=doNotCache*/)
+	require.Equal(t, action_merger.New, op)
+	req := newScheduleRequest(ctx, t, env, scheduleOpts{})
+	req.TaskId = taskID
+	_, err = s.ScheduleTask(ctx, req)
+	require.NoError(t, err)
+
+	// An executor claims the task, then hands it back to be retried.
+	fe.WaitForTask(taskID)
+	lease := fe.Claim(taskID)
+	fe.ResetTasks()
+	require.NoError(t, lease.ReEnqueue())
+	fe.WaitForTask(taskID)
+
+	keys, err := s.rdb.Keys(ctx, "pendingExecution*").Result()
+	require.NoError(t, err)
+	require.Len(t, keys, 2, "expected the forward and reverse action-merging keys")
+	for _, key := range keys {
+		ttl, err := s.rdb.TTL(ctx, key).Result()
+		require.NoError(t, err)
+		require.Greater(t, ttl, claimedTTL, "key %q should outlive a claimed execution's state", key)
+	}
+
+	// An identical action is merged into the waiting task.
+	mergedID, op := action_merger.GetOrCreateExecutionID(ctx, s.rdb, s, action, false /*=doNotCache*/)
+	require.Equal(t, action_merger.Merge, op)
+	require.Equal(t, taskID, mergedID)
 }
 
 func TestExecutorReEnqueue_NonMatchingLeaseID(t *testing.T) {
@@ -2470,7 +2562,7 @@ func TestPublishOperation_TaskOwnership(t *testing.T) {
 				publishCtx = metadata.AppendToOutgoingContext(publishCtx, authutil.ClientIdentityHeaderName, header)
 			}
 			if tc.cancelTask {
-				_, err := env.GetSchedulerService().CancelTask(ctx, taskID)
+				_, _, err := env.GetSchedulerService().CancelTask(ctx, taskID)
 				require.NoError(t, err)
 			}
 
@@ -3312,6 +3404,53 @@ func TestGetExecutionNodes(t *testing.T) {
 			require.GreaterOrEqual(t, executor.GetNode().GetHost(), last.GetNode().GetHost())
 		}
 	}
+}
+
+func TestExecutorPoolSet(t *testing.T) {
+	clock := clockwork.NewFakeClock()
+	env, ctx := getEnv(t, &schedulerOpts{options: Options{Clock: clock}}, "user1")
+	s := env.GetSchedulerService().(*SchedulerServer)
+	rdb := env.GetRemoteExecutionRedisClient()
+	hsetCounter := testredis.NewCommandCounter("HSET")
+	saddCounter := testredis.NewCommandCounter("SADD")
+	rdb.AddHook(hsetCounter)
+	rdb.AddHook(saddCounter)
+
+	poolKey := nodePoolKey{os: defaultOS, arch: defaultArch}
+	setKey := s.redisKeyForExecutorPools(poolKey.groupID)
+	requirePoolInSet := func() {
+		require.Eventually(t, func() bool {
+			ok, err := rdb.SIsMember(ctx, setKey, poolKey.redisPoolKey()).Result()
+			return err == nil && ok
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+
+	// The pool is added to the set when its first executor connects.
+	executor := newFakeExecutor(ctx, t, env.GetSchedulerClient())
+	executor.Register()
+	requirePoolInSet()
+
+	// Check-ins update the pool hash but not the set.
+	hsetsBefore := hsetCounter.Count()
+	saddsBefore := saddCounter.Count()
+	for range 3 {
+		executor.Send(&scpb.RegisterAndStreamWorkRequest{
+			RegisterExecutorRequest: &scpb.RegisterExecutorRequest{Node: executor.node},
+		})
+	}
+	// The scheduler handles a stream's requests in order, so the check-ins
+	// are done once it answers this one.
+	executor.Send(&scpb.RegisterAndStreamWorkRequest{
+		AskForMoreWorkRequest: &scpb.AskForMoreWorkRequest{},
+	})
+	<-executor.schedulerMessages
+	require.GreaterOrEqual(t, hsetCounter.Count()-hsetsBefore, int64(3))
+	require.Equal(t, saddsBefore, saddCounter.Count())
+
+	// The periodic refresh rebuilds a lost set.
+	require.NoError(t, rdb.Del(ctx, setKey).Err())
+	clock.Advance(executorPoolSetRefreshInterval)
+	requirePoolInSet()
 }
 
 // testUpgradeDetector prompts an upgrade when an executor is more than 10

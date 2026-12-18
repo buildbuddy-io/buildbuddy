@@ -132,12 +132,6 @@ build --build_metadata=TEST_GROUPS=//foo/bar,//foo/baz
 
 The visibility metadata field determines who is allowed to view your build results. By default, unauthenticated builds are publicly visible to anyone with a link, while authenticated builds are only available to members of your organization.
 
-You can override these default settings and make authenticated builds visible to anyone with a link by adding the following line to your `.bazelrc`:
-
-```bash title=".bazelrc"
-build --build_metadata=VISIBILITY=PUBLIC
-```
-
 ## User
 
 By default a build's user is determined by the system on which Bazel is run.

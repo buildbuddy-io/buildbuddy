@@ -1,6 +1,7 @@
 package firecracker_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"flag"
@@ -179,10 +180,13 @@ func TestGuestAPIVersion(t *testing.T) {
 	//
 	// Note that if you go with option 1, ALL VM snapshots will be invalidated
 	// which will negatively affect customer experience. Be careful!
-	// Compatible change: only generic VMs (which are keyed by InitrdVersion)
-	// set InitializeRequest.dockerd or mount overlay container roots.
+	// Compatible change: MountWorkspaceRequest.mount_path is only sent when
+	// execroot-path is customized (not empty or /workspace), non-generic
+	// snapshots with a custom execroot-path use a distinct GuestApiVersion
+	// suffix so stale snapshots aren't resumed, and the host verifies
+	// MountWorkspaceResponse.mount_path matches.
 	const (
-		expectedHash    = "b230a4d06a2862d708b13a3a3e9401667a2eff1304caa3a2237e0c0ac7c70bfb"
+		expectedHash    = "56212fcde13ce02c8a9a1d5acb97253b2e9f418196ea1666f8ee7af6e44213d1"
 		expectedVersion = "20"
 	)
 	assert.Equal(t, expectedHash, firecracker.GuestAPIHash)
@@ -665,6 +669,9 @@ func TestFirecrackerRun_LazyInputs_ServesInputsAndCopiesOutputs(t *testing.T) {
 	require.NoError(t, res.Error)
 	require.Equal(t, 0, res.ExitCode)
 	require.Equal(t, inputContents, res.Stdout)
+	require.Equal(t, int64(1), res.VfsStats.GetFileDownloadCount())
+	require.Equal(t, int64(len(inputContents)), res.VfsStats.GetFileDownloadSizeBytes())
+	require.Positive(t, res.VfsStats.GetFileDownloadDurationUsec())
 	require.Equal(t, "result", testfs.ReadFileAsString(t, workDir, "out/result.txt"))
 	// The input never reaches the workspace directory, and only the declared
 	// outputs are copied back to it.
@@ -716,6 +723,106 @@ func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T
 	require.True(t, status.IsFailedPreconditionError(res.Error), "%v", res.Error)
 	require.Equal(t, commandutil.NoExitCode, res.ExitCode)
 	require.Contains(t, string(res.Stderr), "Input/output error")
+}
+
+func TestFirecrackerRun_LazyInputs_ReportsAccessedPaths(t *testing.T) {
+	// Set up a tree containing two files, a.txt and b.txt.
+	aResource, aContents := testdigest.RandomCASResourceBuf(t, 32)
+	bResource, bContents := testdigest.RandomCASResourceBuf(t, 32)
+	paddingResource, paddingContents := testdigest.RandomCASResourceBuf(t, 1<<20)
+	inputs := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{
+		{Name: "a.txt", Digest: aResource.GetDigest()},
+		// .padding adds extra data blocks between a.txt and b.txt to work
+		// around the host kernel's readahead, since otherwise the kernel would
+		// read past a.txt into the data blocks for b.txt.
+		// TODO(bduffany): investigate whether we should disable readahead.
+		// This can cause extra files to get reported in AccessedPaths which
+		// never actually get accessed.
+		{Name: ".padding", Digest: paddingResource.GetDigest()},
+		{Name: "b.txt", Digest: bResource.GetDigest()},
+	}}}
+
+	for _, tc := range []struct {
+		name         string
+		command      []string
+		wantAccessed []string
+	}{
+		{
+			name:         "ReadFile",
+			command:      []string{"cat", "a.txt"},
+			wantAccessed: []string{"a.txt"},
+		},
+		{
+			name:    "ListDirectory",
+			command: []string{"ls", "-la"},
+			// Listing a directory only reads metadata, so we should not report
+			// any accessed files.
+			wantAccessed: nil,
+		},
+		{
+			name:    "CreateFile",
+			command: []string{"touch", "c.txt"},
+			// c.txt isn't an input, and creating it doesn't read any inputs.
+			wantAccessed: nil,
+		},
+		{
+			name:    "HardLinkFile",
+			command: []string{"ln", "a.txt", "c.txt"},
+			// Hard-linking a.txt only changes metadata, so we should not report
+			// a.txt.
+			wantAccessed: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			env := getTestEnv(ctx, t, envOpts{})
+			authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+			env.SetAuthenticator(authenticator)
+			ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+			require.NoError(t, err)
+			ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+			require.NoError(t, err)
+			workDir := testfs.MakeTempDir(t)
+
+			err = env.GetCache().Set(ctx, aResource, aContents)
+			require.NoError(t, err)
+			err = env.GetCache().Set(ctx, paddingResource, paddingContents)
+			require.NoError(t, err)
+			err = env.GetCache().Set(ctx, bResource, bContents)
+			require.NoError(t, err)
+			cmd := &repb.Command{Arguments: tc.command}
+			opts := firecracker.ContainerOpts{
+				ContainerImage:         busyboxImage,
+				ActionWorkingDirectory: workDir,
+				VMConfiguration: &fcpb.VMConfiguration{
+					NumCpus:           1,
+					MemSizeMb:         2500,
+					NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+					ScratchDiskSizeMb: 100,
+				},
+				ExecutorConfig: getExecutorConfig(t),
+			}
+			c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{Command: cmd}, opts)
+			require.NoError(t, err)
+			c.SetTaskFileSystemLayout(&container.FileSystemLayout{
+				DigestFunction: repb.DigestFunction_SHA256,
+				Inputs:         inputs,
+			})
+
+			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+
+			err = c.Remove(context.Background())
+			require.NoError(t, err)
+			require.NoError(t, res.Error)
+			require.Equal(t, 0, res.ExitCode, "stderr: %s", res.Stderr)
+
+			// Ignore .padding, since the host may read ahead into it.
+			accessed := slices.DeleteFunc(slices.Clone(res.AccessedPaths), func(path string) bool {
+				return path == ".padding"
+			})
+			require.ElementsMatch(t, tc.wantAccessed, accessed)
+		})
+	}
 }
 
 func TestFirecrackerExec_LazyInputsExecCanceled_CopiesUnreadInputDeclaredAsOutput(t *testing.T) {
@@ -3419,7 +3526,7 @@ func TestFirecrackerComplexFileMapping(t *testing.T) {
 	}
 }
 
-func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
+func TestUnreclaimableHostMemoryBytesDuringExec(t *testing.T) {
 	ctx := context.Background()
 	env := getTestEnv(ctx, t, envOpts{})
 	workDir := testfs.MakeTempDir(t)
@@ -3445,8 +3552,8 @@ func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
 		require.NoError(t, err)
 	}()
 
-	// Start a command blocked on stdin so the host can read stats while the
-	// guest vmexec server is still streaming live usage samples.
+	// Start a command blocked on stdin so the host can read unreclaimable
+	// memory while the VM is actively running.
 	execCtx, cancel := context.WithCancel(ctx)
 	stdinReader, stdinWriter := io.Pipe()
 	done := make(chan struct{})
@@ -3465,22 +3572,22 @@ func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
 		}
 	}()
 
-	// Wait until the guest has reported a nonzero memory sample.
+	// Wait until the VM reports nonzero unreclaimable host memory.
 	require.Eventually(t, func() bool {
-		stats, err := c.Stats(ctx)
+		mem, err := c.UnreclaimableHostMemoryBytes(ctx)
 		if err != nil {
 			return false
 		}
-		return stats.GetMemoryBytes() > 0
+		return mem != nil && *mem > 0
 	}, 10*time.Second, 50*time.Millisecond)
 	select {
 	case <-done:
-		require.Failf(t, "exec completed before live stats were observed", "result: %v", res)
+		require.Failf(t, "exec completed before live memory was observed", "result: %v", res)
 	default:
 	}
 
-	// Finish the command and call `Stats` again to make sure it still reports
-	// nonzero memory, since we haven't yet torn down the VM.
+	// Finish the command and check again to make sure it still reports nonzero
+	// memory, since we haven't yet torn down the VM.
 	err = stdinWriter.Close()
 	require.NoError(t, err)
 	<-done
@@ -3488,17 +3595,126 @@ func TestStatsReturnsLatestGuestStatsDuringExec(t *testing.T) {
 	require.NoError(t, res.Error)
 	require.Equal(t, 0, res.ExitCode)
 
-	stats, err := c.Stats(ctx)
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
 	require.NoError(t, err)
-	require.Greater(t, stats.GetMemoryBytes(), int64(0))
+	require.NotNil(t, mem)
+	require.Greater(t, *mem, int64(0))
 
 	// After Pause tears down the VM, the container is no longer consuming live
-	// resources, so Stats should go back to an empty proto.
+	// resources, so UnreclaimableHostMemoryBytes should go back to 0.
 	err = c.Pause(ctx)
 	require.NoError(t, err)
-	stats, err = c.Stats(ctx)
+	mem, err = c.UnreclaimableHostMemoryBytes(ctx)
 	require.NoError(t, err)
-	require.Empty(t, cmp.Diff(&repb.UsageStats{}, stats, protocmp.Transform()))
+	require.NotNil(t, mem)
+	require.Zero(t, *mem)
+}
+
+func TestUnreclaimableHostMemoryBytesIncludesGuestPageCache(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	workDir := testfs.MakeTempDir(t)
+
+	// Stage a 96 MiB non-zero file in the workspace so reading it inside the
+	// guest populates clean guest page cache without using guest anon memory.
+	const fileSizeBytes = 96 << 20
+	bigFile, err := os.Create(filepath.Join(workDir, "bigfile"))
+	require.NoError(t, err)
+	chunk := bytes.Repeat([]byte("a"), 1<<20)
+	for range fileSizeBytes / len(chunk) {
+		_, err := bigFile.Write(chunk)
+		require.NoError(t, err)
+	}
+	require.NoError(t, bigFile.Close())
+
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         512,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 256,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, opts)
+	require.NoError(t, err)
+	err = container.PullImageIfNecessary(ctx, env, c, oci.Credentials{}, opts.ContainerImage, opts.UseOCIFetcher)
+	require.NoError(t, err)
+	err = c.Create(ctx, workDir)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, c.Remove(ctx))
+	}()
+
+	execCtx, cancel := context.WithCancel(ctx)
+	stdinReader, stdinWriter := io.Pipe()
+	stdoutReader, stdoutWriter := io.Pipe()
+	done := make(chan struct{})
+	var res *interfaces.CommandResult
+	go func() {
+		defer close(done)
+		defer stdoutWriter.Close()
+		cmd := &repb.Command{Arguments: []string{"sh", "-ec", "cat /workspace/bigfile > /dev/null && echo ready && exec cat"}}
+		res = c.Exec(execCtx, cmd, &interfaces.Stdio{Stdin: stdinReader, Stdout: stdoutWriter})
+	}()
+	defer func() {
+		cancel()
+		_ = stdinWriter.Close()
+		_ = stdoutReader.Close()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("timed out waiting for firecracker exec to stop")
+		}
+	}()
+
+	br := bufio.NewReader(stdoutReader)
+	readyCh := make(chan error, 1)
+	go func() {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			readyCh <- err
+			return
+		}
+		if line != "ready\n" {
+			readyCh <- fmt.Errorf("unexpected readiness line: %q", line)
+			return
+		}
+		readyCh <- nil
+		// Keep draining stdout so vmexec_client's io.Pipe writes (including empty
+		// writes on stats-only stream messages) never block shutdown.
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	select {
+	case err := <-readyCh:
+		require.NoError(t, err)
+	case <-done:
+		require.Failf(t, "exec exited before reporting ready", "result: %v", res)
+	case <-time.After(30 * time.Second):
+		require.Fail(t, "timed out waiting for guest command to report ready")
+	}
+
+	// Guest page cache is unreclaimable anonymous memory on the host, so
+	// UnreclaimableHostMemoryBytes must include it for executor OOM killer
+	// accounting.
+	mem, err := c.UnreclaimableHostMemoryBytes(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, mem)
+	require.GreaterOrEqual(t, *mem, int64(80<<20),
+		"UnreclaimableHostMemoryBytes should include the ~96 MiB guest page cache resident on the host")
+
+	require.NoError(t, stdinWriter.Close())
+	<-done
+	require.NotNil(t, res)
+	require.NoError(t, res.Error)
+	require.Equal(t, 0, res.ExitCode)
+	// Confirm that host UnreclaimableHostMemoryBytes captured the ~96 MiB guest
+	// page cache that guest ActualUsed (reported as task PeakMemoryBytes) excludes.
+	require.GreaterOrEqual(t, *mem-res.UsageStats.GetPeakMemoryBytes(), int64(64<<20),
+		"UnreclaimableHostMemoryBytes (%d) should exceed guest ActualUsed (%d) by at least 64 MiB for the 96 MiB guest page cache",
+		*mem, res.UsageStats.GetPeakMemoryBytes())
 }
 
 func TestFirecrackerRunWithNetwork(t *testing.T) {
@@ -6685,6 +6901,146 @@ func TestFirecrackerProviderDockerRunAsRoot(t *testing.T) {
 			require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
 			require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
 			require.Regexp(t, regexp.MustCompile(tc.wantUIDPattern), string(res.Stdout))
+			if tc.useGenericSnapshot {
+				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+			}
+		})
+	}
+}
+
+func TestFirecrackerProviderExecrootPath(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+	setExecutorSize(t, 1000, 64e9)
+	env := getTestEnv(ctx, t, envOpts{})
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	root := executorRootDir(t)
+	p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name               string
+		execrootPath       string
+		workingDir         string
+		enableVFS          bool
+		useGenericSnapshot bool
+		wantMountPath      string
+		wantPwd            string
+		wantGuestAPISuffix string
+		wantErr            bool
+	}{
+		{
+			name:          "default mount path",
+			wantMountPath: "/workspace",
+			wantPwd:       "/workspace",
+		},
+		{
+			name:               "custom execroot path",
+			execrootPath:       "/custom-execroot",
+			wantMountPath:      "/custom-execroot",
+			wantPwd:            "/custom-execroot",
+			wantGuestAPISuffix: "-execroot",
+		},
+		{
+			name:               "nested custom execroot path with working directory",
+			execrootPath:       "/a/b/execroot/",
+			workingDir:         "sub",
+			wantMountPath:      "/a/b/execroot",
+			wantPwd:            "/a/b/execroot/sub",
+			wantGuestAPISuffix: "-execroot",
+		},
+		{
+			name:               "generic snapshot with custom execroot path",
+			execrootPath:       "/custom-execroot",
+			useGenericSnapshot: true,
+			wantMountPath:      "/custom-execroot",
+			wantPwd:            "/custom-execroot",
+		},
+		{
+			name:         "rejects relative path",
+			execrootPath: "relative/path",
+			wantErr:      true,
+		},
+		{
+			name:         "rejects root path",
+			execrootPath: "/",
+			wantErr:      true,
+		},
+		{
+			name:         "rejects cleaned root path",
+			execrootPath: "/a/..",
+			wantErr:      true,
+		},
+		{
+			name:         "rejects custom execroot with VFS enabled",
+			execrootPath: "/custom-execroot",
+			enableVFS:    true,
+			wantErr:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := testfs.MakeTempDir(t)
+			inputRel := "input.txt"
+			outputRel := "output.txt"
+			if tc.workingDir != "" {
+				inputRel = filepath.Join(tc.workingDir, "input.txt")
+				outputRel = filepath.Join(tc.workingDir, "output.txt")
+			}
+			testfs.WriteFile(t, workDir, inputRel, "hello\n")
+
+			cmd := &repb.Command{
+				Arguments:        []string{"sh", "-c", "pwd && cat input.txt && printf out > output.txt"},
+				WorkingDirectory: tc.workingDir,
+				OutputFiles:      []string{outputRel},
+			}
+			props := &platform.Properties{
+				ContainerImage:     busyboxImage,
+				ExecrootPath:       tc.execrootPath,
+				EnableVFS:          tc.enableVFS,
+				Network:            "off",
+				UseGenericSnapshot: tc.useGenericSnapshot,
+			}
+			c, err := p.New(ctx, &container.Init{
+				WorkDir: workDir,
+				Task: &repb.ScheduledTask{
+					ExecutionTask: &repb.ExecutionTask{Command: cmd},
+					SchedulingMetadata: &scpb.SchedulingMetadata{
+						TaskSize: &scpb.TaskSize{
+							EstimatedMilliCpu:      1000,
+							EstimatedMemoryBytes:   1e9,
+							EstimatedFreeDiskBytes: 1e8,
+						},
+					},
+				},
+				Props: props,
+			})
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.True(t, status.IsInvalidArgumentError(err), "got err: %v", err)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+			assert.Equal(t, firecracker.GuestAPIVersion+tc.wantGuestAPISuffix, c.(*firecracker.FirecrackerContainer).VMConfig().GetGuestApiVersion())
+
+			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+			require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
+			require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
+			assert.Equal(t, tc.wantPwd+"\nhello\n", string(res.Stdout))
+
+			gotOut, err := os.ReadFile(filepath.Join(workDir, outputRel))
+			require.NoError(t, err)
+			assert.Equal(t, "out", string(gotOut))
+
+			var fsTargets []string
+			for _, fsu := range res.UsageStats.GetPeakFileSystemUsage() {
+				fsTargets = append(fsTargets, fsu.GetTarget())
+			}
+			assert.Contains(t, fsTargets, tc.wantMountPath)
+
 			if tc.useGenericSnapshot {
 				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
 			}

@@ -735,6 +735,11 @@ func executorPoolRow() *dashboard.RowBuilder {
   ${quantile},
   sum by (le) (rate(buildbuddy_remote_execution_buildroot_disk_usage_measurement_duration_usec_bucket{region="${region}", job="${pool}"}[${window}]))
 )`, "buildroot disk usage measurement").RefId("E"))).
+		WithPanel(ts("Tasks executing by stage", "").
+			Description("Stages come from the executor's task lifecycle.").
+			Min(0).
+			Tooltip(multiTooltip()).
+			WithTarget(dash.PromQuery(`sum by (stage) (buildbuddy_remote_execution_tasks_executing{region="${region}", job="${pool}"})`, "{{stage}}").RefId("A"))).
 		WithPanel(ts("Actions executed per second", dash.UnitOps).
 			Min(0).
 			FillOpacity(10).

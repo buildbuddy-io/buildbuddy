@@ -346,9 +346,8 @@ type ReferenceCache interface {
 	// r in shared storage, without writing r as an entry in this cache (so
 	// that the created reference can be claimed by another cache). The
 	// reference returned by Commit can be dereferenced with Dereference() or
-	// stored with WriteReference() by an identically-configured ReferenceCache;
-	// no cache owns the staged blob until a cache stores the reference, and at
-	// most one may do so without cloning.
+	// stored with WriteReference() by any number of identically-configured
+	// ReferenceCaches, which then share the staged blob.
 	//
 	// To release resources, callers *must* call Close() on the returned
 	// ReferenceWriter regardless of whether the commit succeeds or not.
@@ -370,10 +369,9 @@ type ReferenceCache interface {
 	Dereference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, offset, limit int64) (io.ReadCloser, error)
 
 	// Stores the resource named by r using the provided reference to a blob
-	// in shared storage instead of a byte stream. If mustClone is true, the
-	// cache first makes its own copy of the referenced blob and stores the
-	// copy; otherwise it takes ownership of the referenced blob directly.
-	WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, mustClone bool) error
+	// in shared storage instead of a byte stream. The referenced blob is not
+	// copied: other cache records may refer to the same blob.
+	WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName) error
 }
 
 type PooledByteStreamClient interface {
@@ -1028,7 +1026,12 @@ type RemoteExecutionService interface {
 	Execute(req *repb.ExecuteRequest, stream repb.Execution_ExecuteServer) error
 	WaitExecution(req *repb.WaitExecutionRequest, stream repb.Execution_WaitExecutionServer) error
 	PublishOperation(stream repb.Execution_PublishOperationServer) error
-	MarkExecutionFailed(ctx context.Context, taskID string, reason error) error
+	// MarkExecutionFailed completes the execution with the given error.
+	// auxMeta is recorded in place of the metadata an executor would have
+	// reported, and may be nil. If set, it must include the task's scheduling
+	// metadata: an execution reported without it is assumed to be
+	// self-hosted.
+	MarkExecutionFailed(ctx context.Context, taskID string, reason error, auxMeta *espb.ExecutionAuxiliaryMetadata) error
 	Cancel(ctx context.Context, invocationID string) error
 	RedisAvailabilityMonitoringEnabled() bool
 }
@@ -1097,7 +1100,10 @@ type SchedulerService interface {
 	RegisterAndStreamWork(stream scpb.Scheduler_RegisterAndStreamWorkServer) error
 	LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 	ScheduleTask(ctx context.Context, req *scpb.ScheduleTaskRequest) (*scpb.ScheduleTaskResponse, error)
-	CancelTask(ctx context.Context, taskID string) (bool, error)
+	// CancelTask deletes the task. It returns whether the task existed, and
+	// if it did, what the scheduler knew about it, to be recorded with
+	// MarkExecutionFailed.
+	CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error)
 	ExistsTask(ctx context.Context, taskID string) (bool, error)
 	// AuthorizeTaskWrites returns nil if the caller may write updates for the
 	// task, NotFound if the task does not exist, and PermissionDenied
@@ -1431,7 +1437,8 @@ type CommandResult struct {
 	// resource measurement is not implemented by the command's isolation type.
 	UsageStats *repb.UsageStats
 
-	// VfsStats holds VFS-specific stats if VFS workspaces are enabled.
+	// VfsStats holds VFS stats. Firecracker also uses it to report
+	// on-demand downloads for lazy inputs.
 	VfsStats *repb.VfsStats
 
 	// InputFetchMetadata describes which action inputs were fetched from
@@ -1857,6 +1864,7 @@ type OIDCTrustService interface {
 	CreateTrustRule(ctx context.Context, req *opb.CreateTrustRuleRequest) (*opb.CreateTrustRuleResponse, error)
 	UpdateTrustRule(ctx context.Context, req *opb.UpdateTrustRuleRequest) (*opb.UpdateTrustRuleResponse, error)
 	DeleteTrustRule(ctx context.Context, req *opb.DeleteTrustRuleRequest) (*opb.DeleteTrustRuleResponse, error)
+	ExchangeToken(ctx context.Context, req *opb.ExchangeTokenRequest) (*opb.ExchangeTokenResponse, error)
 }
 
 type ClientIdentity struct {

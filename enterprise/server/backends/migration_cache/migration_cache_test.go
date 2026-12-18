@@ -25,11 +25,12 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdigest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
+	"github.com/buildbuddy-io/buildbuddy/server/testutil/testport"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/open-feature/go-sdk/openfeature/memprovider"
 	"github.com/stretchr/testify/require"
@@ -1740,6 +1741,56 @@ func TestValidateCacheConfig(t *testing.T) {
 			err := migration_cache.ValidateCacheConfig(tc.config)
 			if tc.expectError {
 				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRegister_DistributedLookasideShards(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		shards  int
+		wantErr bool
+	}{
+		{name: "unset", shards: 0},
+		{name: "sharded", shards: 4},
+		// Only an invalid value shows the setting reaches the distributed cache.
+		{name: "invalid", shards: -1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := getTestEnv(t, emptyUserMap)
+			addr := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+			flags.Set(t, "cache.migration", cache_config.MigrationConfig{
+				Src: &cache_config.CacheConfig{
+					// Disk, not Pebble: the distributed cache doesn't stop
+					// its base cache, and Pebble's goroutines would leak.
+					DiskConfig: &cache_config.DiskCacheConfig{
+						RootDirectory: testfs.MakeTempDir(t),
+					},
+					DistributedConfig: &cache_config.DistributedCacheConfig{
+						ListenAddr:              addr,
+						Nodes:                   []string{addr},
+						ReplicationFactor:       1,
+						ClusterSize:             1,
+						LookasideCacheSizeBytes: 1_000_000,
+						LookasideCacheShards:    tc.shards,
+					},
+				},
+				Dest: &cache_config.CacheConfig{
+					PebbleConfig: &cache_config.PebbleCacheConfig{
+						RootDirectory: testfs.MakeTempDir(t),
+						MaxSizeBytes:  1_000_000_000,
+					},
+				},
+			})
+
+			err := migration_cache.Register(te)
+			te.GetHealthChecker().Shutdown()
+			te.GetHealthChecker().WaitForGracefulShutdown()
+			if tc.wantErr {
+				require.True(t, status.IsInvalidArgumentError(err), "got %v", err)
 			} else {
 				require.NoError(t, err)
 			}

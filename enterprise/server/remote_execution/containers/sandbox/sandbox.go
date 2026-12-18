@@ -349,6 +349,6 @@ func (c *sandbox) Start(ctx context.Context) error                            { 
 func (c *sandbox) Remove(ctx context.Context) error                           { return nil }
 func (c *sandbox) Pause(ctx context.Context) error                            { return nil }
 func (c *sandbox) Unpause(ctx context.Context) error                          { return nil }
-func (c *sandbox) Stats(ctx context.Context) (*repb.UsageStats, error) {
+func (c *sandbox) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
 	return nil, nil
 }

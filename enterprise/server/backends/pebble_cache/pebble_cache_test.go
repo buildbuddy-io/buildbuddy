@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,8 +46,8 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/docker/go-units"
 	"github.com/jonboulle/clockwork"
 	"github.com/open-feature/go-sdk/openfeature"
@@ -65,6 +64,7 @@ import (
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	sgpb "github.com/buildbuddy-io/buildbuddy/proto/storage"
+	pebblev1 "github.com/cockroachdb/pebble"
 )
 
 var (
@@ -3233,16 +3233,17 @@ func TestSampling(t *testing.T) {
 func TestRatchetDB(t *testing.T) {
 	rootDir := testfs.MakeTempDir(t)
 
-	// Init DB with default format
-	dbV1, err := pebble.Open(rootDir, &pebble.Options{})
+	// Init DB with default Pebble v1 format (FormatMostCompatible).
+	dbV1, err := pebblev1.Open(rootDir, &pebblev1.Options{})
 	require.NoError(t, err)
-	require.Equal(t, pebble.FormatMostCompatible, dbV1.FormatMajorVersion(), "expected new dbV1 to be at most compatible format")
-	err = dbV1.Set([]byte("key"), []byte("value"), &pebble.WriteOptions{Sync: true})
+	require.Equal(t, pebblev1.FormatMostCompatible, dbV1.FormatMajorVersion(), "expected new dbV1 to be at most compatible format")
+	err = dbV1.Set([]byte("key"), []byte("value"), &pebblev1.WriteOptions{Sync: true})
 	require.NoError(t, err)
 	err = dbV1.Close()
 	require.NoError(t, err)
 
-	// Create pebble_cache to upgrade the DB
+	// Create pebble_cache to upgrade the DB via the v1->013 bridge and v2
+	// auto-ratchet.
 	te := testenv.GetTestEnv(t)
 	maxSizeBytes := int64(1_000_000_000) // 1GB
 	pc, err := pebble_cache.NewPebbleCache(te, &pebble_cache.Options{RootDirectory: rootDir, MaxSizeBytes: maxSizeBytes, EnableAutoRatchet: true})
@@ -3254,6 +3255,220 @@ func TestRatchetDB(t *testing.T) {
 	desc, err := pebble.Peek(rootDir, vfs.Default)
 	require.NoError(t, err)
 	require.Equal(t, pebble.FormatVirtualSSTables, desc.FormatMajorVersion, "db should be ratcheted to the default auto-ratchet format")
+
+	// Verify the unflushed WAL entry survived and a Pebble v1 binary can still
+	// open the DB at FormatVirtualSSTables (016) for safe rollback.
+	reopenedV1, err := pebblev1.Open(rootDir, &pebblev1.Options{})
+	require.NoError(t, err)
+	defer reopenedV1.Close()
+	val, closer, err := reopenedV1.Get([]byte("key"))
+	require.NoError(t, err)
+	require.Equal(t, "value", string(val))
+	require.NoError(t, closer.Close())
+}
+
+func TestV1RatchetBridge(t *testing.T) {
+	const (
+		testKey   = "bridge-test-key"
+		testValue = "bridge-test-value"
+	)
+
+	initV1DB := func(t *testing.T, dir string, format pebblev1.FormatMajorVersion) {
+		t.Helper()
+		db, err := pebblev1.Open(dir, &pebblev1.Options{FormatMajorVersion: format})
+		require.NoError(t, err)
+		require.Equal(t, format, db.FormatMajorVersion())
+		require.NoError(t, db.Set([]byte(testKey), []byte(testValue), pebblev1.Sync))
+		require.NoError(t, db.Flush())
+		require.NoError(t, db.Close())
+	}
+
+	initV2DB := func(t *testing.T, dir string, format pebble.FormatMajorVersion) {
+		t.Helper()
+		db, err := pebble.Open(dir, &pebble.Options{FormatMajorVersion: format})
+		require.NoError(t, err)
+		require.Equal(t, format, db.FormatMajorVersion())
+		require.NoError(t, db.Set([]byte(testKey), []byte(testValue), pebble.Sync))
+		require.NoError(t, db.Flush())
+		require.NoError(t, db.Close())
+	}
+
+	for _, tc := range []struct {
+		name              string
+		setup             func(t *testing.T, dir string)
+		enableAutoRatchet bool
+		wantFormat        pebble.FormatMajorVersion
+		expectData        bool
+	}{
+		{
+			name:              "empty_dir_auto_ratchet_off",
+			enableAutoRatchet: false,
+			wantFormat:        pebble.FormatMinSupported,
+		},
+		{
+			name:              "empty_dir_auto_ratchet_on",
+			enableAutoRatchet: true,
+			wantFormat:        pebble.FormatVirtualSSTables,
+		},
+		{
+			name: "v1_format_001_auto_ratchet_off",
+			setup: func(t *testing.T, dir string) {
+				initV1DB(t, dir, pebblev1.FormatMostCompatible)
+			},
+			enableAutoRatchet: false,
+			wantFormat:        pebble.FormatFlushableIngest,
+			expectData:        true,
+		},
+		{
+			name: "v1_format_001_auto_ratchet_on",
+			setup: func(t *testing.T, dir string) {
+				initV1DB(t, dir, pebblev1.FormatMostCompatible)
+			},
+			enableAutoRatchet: true,
+			wantFormat:        pebble.FormatVirtualSSTables,
+			expectData:        true,
+		},
+		{
+			name: "v1_format_001_crashed_002_auto_ratchet_off",
+			setup: func(t *testing.T, dir string) {
+				initV1DB(t, dir, pebblev1.FormatMostCompatible)
+				// Simulate a crash mid-001->002 upgrade: marker.manifest.*
+				// exists alongside CURRENT, but marker.format-version.* has not
+				// been finalized yet. pebblev2.Peek reports Exists=true with
+				// FormatMajorVersion=0 in this state.
+				markerPath := filepath.Join(dir, "marker.manifest.000001.MANIFEST-000001")
+				require.NoError(t, os.WriteFile(markerPath, nil, 0644))
+			},
+			enableAutoRatchet: false,
+			wantFormat:        pebble.FormatFlushableIngest,
+			expectData:        true,
+		},
+		{
+			name: "v1_format_003_auto_ratchet_off",
+			setup: func(t *testing.T, dir string) {
+				initV1DB(t, dir, pebblev1.FormatVersioned)
+			},
+			enableAutoRatchet: false,
+			wantFormat:        pebble.FormatFlushableIngest,
+			expectData:        true,
+		},
+		{
+			name: "v1_format_003_auto_ratchet_on",
+			setup: func(t *testing.T, dir string) {
+				initV1DB(t, dir, pebblev1.FormatVersioned)
+			},
+			enableAutoRatchet: true,
+			wantFormat:        pebble.FormatVirtualSSTables,
+			expectData:        true,
+		},
+		{
+			name: "v1_format_013_auto_ratchet_off",
+			setup: func(t *testing.T, dir string) {
+				initV1DB(t, dir, pebblev1.FormatFlushableIngest)
+			},
+			enableAutoRatchet: false,
+			wantFormat:        pebble.FormatFlushableIngest,
+			expectData:        true,
+		},
+		{
+			name: "v1_format_013_auto_ratchet_on",
+			setup: func(t *testing.T, dir string) {
+				initV1DB(t, dir, pebblev1.FormatFlushableIngest)
+			},
+			enableAutoRatchet: true,
+			wantFormat:        pebble.FormatVirtualSSTables,
+			expectData:        true,
+		},
+		{
+			name: "v2_only_format_auto_ratchet_off",
+			setup: func(t *testing.T, dir string) {
+				initV2DB(t, dir, pebble.FormatNewest)
+			},
+			enableAutoRatchet: false,
+			wantFormat:        pebble.FormatNewest,
+			expectData:        true,
+		},
+		{
+			name: "v2_only_format_auto_ratchet_on",
+			setup: func(t *testing.T, dir string) {
+				initV2DB(t, dir, pebble.FormatNewest)
+			},
+			enableAutoRatchet: true,
+			wantFormat:        pebble.FormatNewest,
+			expectData:        true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := testfs.MakeTempDir(t)
+			if tc.setup != nil {
+				tc.setup(t, rootDir)
+			}
+
+			te := testenv.GetTestEnv(t)
+			pc, err := pebble_cache.NewPebbleCache(te, &pebble_cache.Options{
+				RootDirectory:     rootDir,
+				MaxSizeBytes:      1_000_000_000,
+				EnableAutoRatchet: tc.enableAutoRatchet,
+			})
+			require.NoError(t, err)
+			require.NoError(t, pc.Start())
+			require.NoError(t, pc.Stop())
+
+			desc, err := pebble.Peek(rootDir, vfs.Default)
+			require.NoError(t, err)
+			require.True(t, desc.Exists)
+			require.Equal(t, tc.wantFormat, desc.FormatMajorVersion)
+
+			if tc.expectData {
+				db, err := pebble.Open(rootDir, &pebble.Options{})
+				require.NoError(t, err)
+				defer db.Close()
+				val, closer, err := db.Get([]byte(testKey))
+				require.NoError(t, err)
+				require.Equal(t, testValue, string(val))
+				require.NoError(t, closer.Close())
+			}
+		})
+	}
+}
+
+func TestAutoRatchetFormatMajorVersionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		version    uint64
+		expectErr  bool
+		wantFormat pebble.FormatMajorVersion
+	}{
+		{name: "zero_invalid", version: 0, expectErr: true},
+		{name: "legacy_v1_min_clamped", version: uint64(pebblev1.FormatMostCompatible), wantFormat: pebble.FormatMinSupported},
+		{name: "legacy_v1_below_min_supported_clamped", version: uint64(pebble.FormatMinSupported) - 1, wantFormat: pebble.FormatMinSupported},
+		{name: "min_supported", version: uint64(pebble.FormatMinSupported), wantFormat: pebble.FormatMinSupported},
+		{name: "newest", version: uint64(pebble.FormatNewest), wantFormat: pebble.FormatNewest},
+		{name: "above_newest", version: uint64(pebble.FormatNewest) + 1, expectErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "cache.pebble.auto_ratchet_format_major_version", tc.version)
+			rootDir := testfs.MakeTempDir(t)
+			te := testenv.GetTestEnv(t)
+			pc, err := pebble_cache.NewPebbleCache(te, &pebble_cache.Options{
+				RootDirectory:     rootDir,
+				MaxSizeBytes:      1_000_000_000,
+				EnableAutoRatchet: true,
+			})
+			if tc.expectErr {
+				require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, pc.Start())
+			require.NoError(t, pc.Stop())
+
+			desc, err := pebble.Peek(rootDir, vfs.Default)
+			require.NoError(t, err)
+			require.True(t, desc.Exists)
+			require.Equal(t, tc.wantFormat, desc.FormatMajorVersion)
+		})
+	}
 }
 
 func TestGCSBlobStorage(t *testing.T) {
@@ -3350,7 +3565,6 @@ func requireReferenceFieldsMatchMetadata(t *testing.T, ref *refpb.Reference, buc
 	require.Equal(t, bucket, ref.GetGcs().GetBucket())
 	require.Equal(t, gcs.GetBlobName(), ref.GetGcs().GetBlobName())
 	require.Equal(t, gcs.GetLastCustomTimeUsec(), ref.GetGcs().GetLastCustomTimeUsec())
-	require.Equal(t, gcs.GetShared(), ref.GetGcs().GetShared())
 }
 
 func TestReadReference(t *testing.T) {
@@ -3487,7 +3701,7 @@ func TestCreateReference(t *testing.T) {
 
 	// A cache that stores the reference takes ownership of the staged blob,
 	// and the blob becomes readable from it.
-	require.NoError(t, pc.WriteReference(ctx, ref, gcsRN, false /*=mustClone*/))
+	require.NoError(t, pc.WriteReference(ctx, ref, gcsRN))
 	got, err = pc.Get(ctx, gcsRN)
 	require.NoError(t, err)
 	require.Equal(t, gcsBuf, got)
@@ -4517,8 +4731,7 @@ func TestWriteReference(t *testing.T) {
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
 
-		clonesBefore := pebbleGCSOps(t, "clone")
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 		got, err := dst.Get(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, buf, got)
@@ -4527,7 +4740,6 @@ func TestWriteReference(t *testing.T) {
 		dstRef, err := dst.ReadReference(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, blobName(ref), blobName(dstRef))
-		require.Equal(t, clonesBefore, pebbleGCSOps(t, "clone"))
 	})
 
 	t.Run("take ownership inherits the blob TTL", func(t *testing.T) {
@@ -4543,7 +4755,7 @@ func TestWriteReference(t *testing.T) {
 
 		// Accept the reference when the blob has burned most of its 24h TTL.
 		clock.Advance(20 * time.Hour)
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 
 		// Taking ownership does not touch the blob, so the record keeps the
 		// custom time it was written with.
@@ -4559,7 +4771,7 @@ func TestWriteReference(t *testing.T) {
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 	})
 
-	t.Run("unshared blob survives delete", func(t *testing.T) {
+	t.Run("blob survives delete", func(t *testing.T) {
 		te := testenv.GetTestEnv(t)
 		te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
 		ctx := getAnonContext(t, te)
@@ -4569,71 +4781,14 @@ func TestWriteReference(t *testing.T) {
 		require.NoError(t, src.Set(ctx, rn, buf))
 		ref, err := src.ReadReference(ctx, rn)
 		require.NoError(t, err)
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 
-		// Even though the accepting cache's record is not marked as shared,
-		// deleting it leaves the blob in place for the source cache.
+		// Deleting the accepting cache's record leaves the blob in place for
+		// the source cache.
 		require.NoError(t, dst.Delete(ctx, rn))
 		_, err = dst.Get(ctx, rn)
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 		got, err := src.Get(ctx, rn)
-		require.NoError(t, err)
-		require.Equal(t, buf, got)
-	})
-
-	t.Run("shared blob survives delete", func(t *testing.T) {
-		te := testenv.GetTestEnv(t)
-		te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
-		ctx := getAnonContext(t, te)
-		src, dst, _ := setup(t, te, minAutoZstd)
-
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
-		ref, err := src.ReadReference(ctx, rn)
-		require.NoError(t, err)
-		ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().Shared = true
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, false /*=mustClone*/))
-
-		// The shared bit is stored with the accepting cache's record.
-		dstRef, err := dst.ReadReference(ctx, rn)
-		require.NoError(t, err)
-		require.True(t, dstRef.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetShared())
-
-		// Deleting a record for a shared blob leaves the blob in place for
-		// the other records that refer to it.
-		require.NoError(t, dst.Delete(ctx, rn))
-		_, err = dst.Get(ctx, rn)
-		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
-		got, err := src.Get(ctx, rn)
-		require.NoError(t, err)
-		require.Equal(t, buf, got)
-	})
-
-	t.Run("clone", func(t *testing.T) {
-		te := testenv.GetTestEnv(t)
-		te.SetAuthenticator(testauth.NewTestAuthenticator(t, emptyUserMap))
-		ctx := getAnonContext(t, te)
-		src, dst, _ := setup(t, te, minAutoZstd)
-
-		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
-		require.NoError(t, src.Set(ctx, rn, buf))
-		ref, err := src.ReadReference(ctx, rn)
-		require.NoError(t, err)
-
-		clonesBefore := pebbleGCSOps(t, "clone")
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, true /*=mustClone*/))
-		require.Equal(t, clonesBefore+1, pebbleGCSOps(t, "clone"))
-		got, err := dst.Get(ctx, rn)
-		require.NoError(t, err)
-		require.Equal(t, buf, got)
-
-		// The accepting cache stored its own copy of the blob; the source
-		// cache's blob is untouched.
-		dstRef, err := dst.ReadReference(ctx, rn)
-		require.NoError(t, err)
-		require.NotEqual(t, blobName(ref), blobName(dstRef))
-		require.True(t, strings.HasPrefix(blobName(dstRef), "app-dst/"), "unexpected blob name %q", blobName(dstRef))
-		got, err = src.Get(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, buf, got)
 	})
@@ -4652,7 +4807,7 @@ func TestWriteReference(t *testing.T) {
 
 		// The stored compressor travels with the reference, so reads through
 		// the accepting cache decompress transparently.
-		require.NoError(t, dst.WriteReference(ctx, ref, rn, true /*=mustClone*/))
+		require.NoError(t, dst.WriteReference(ctx, ref, rn))
 		got, err := dst.Get(ctx, rn)
 		require.NoError(t, err)
 		require.Equal(t, buf, got)
@@ -4670,7 +4825,7 @@ func TestWriteReference(t *testing.T) {
 		require.NoError(t, err)
 
 		otherRN, _ := testdigest.RandomCASResourceBuf(t, 100)
-		err = dst.WriteReference(ctx, ref, otherRN, false /*=mustClone*/)
+		err = dst.WriteReference(ctx, ref, otherRN)
 		require.Error(t, err)
 		require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgumentError, got %s", err)
 	})
@@ -4682,7 +4837,7 @@ func TestWriteReference(t *testing.T) {
 		_, dst, _ := setup(t, te, minAutoZstd)
 
 		rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-		err := dst.WriteReference(ctx, &refpb.Reference{}, rn, false /*=mustClone*/)
+		err := dst.WriteReference(ctx, &refpb.Reference{}, rn)
 		require.Error(t, err)
 		require.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgumentError, got %s", err)
 	})
@@ -4701,7 +4856,7 @@ func TestWriteReference(t *testing.T) {
 		// Once the referenced blob is past its GCS lifecycle TTL, it may be
 		// deleted at any moment, so accepting the reference is not safe.
 		clock.Advance(25 * time.Hour)
-		err = dst.WriteReference(ctx, ref, rn, false /*=mustClone*/)
+		err = dst.WriteReference(ctx, ref, rn)
 		require.Error(t, err)
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 	})
@@ -4736,7 +4891,7 @@ func TestWriteReference(t *testing.T) {
 		// Accepting it under a context with active encryption would store a
 		// record whose encryption metadata cannot match the pebble key; it
 		// must be rejected before anything is stored.
-		err = dst.WriteReference(encCtx, ref, rn, false /*=mustClone*/)
+		err = dst.WriteReference(encCtx, ref, rn)
 		require.Error(t, err)
 		require.True(t, status.IsFailedPreconditionError(err), "expected FailedPreconditionError, got %s", err)
 		exists, err := dst.Contains(encCtx, rn)
@@ -4753,7 +4908,7 @@ func TestWriteReference(t *testing.T) {
 		})
 		require.NoError(t, err)
 		rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-		err = pc.WriteReference(context.Background(), &refpb.Reference{}, rn, false /*=mustClone*/)
+		err = pc.WriteReference(context.Background(), &refpb.Reference{}, rn)
 		require.Error(t, err)
 		require.True(t, status.IsFailedPreconditionError(err), "expected FailedPreconditionError, got %s", err)
 	})

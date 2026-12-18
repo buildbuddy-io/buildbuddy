@@ -105,6 +105,10 @@ const (
 	// stream.
 	artifactsDirEnvVarName = "BUILDBUDDY_ARTIFACTS_DIRECTORY"
 
+	// If this env var is set to "1", each line of the invocation log is
+	// prefixed with the time it was written.
+	logTimestampsEnvVarName = "BUILDBUDDY_LOG_TIMESTAMPS"
+
 	defaultGitRemoteName = "origin"
 	forkGitRemoteName    = "fork"
 
@@ -950,7 +954,7 @@ func (ws *workspace) prepareRunnerForNextInvocation(ctx context.Context, taskWor
 
 	log := ws.log
 
-	log.Printf("%s%s%s Starting cleanup", ansiGray, formatNowUTC(), ansiReset)
+	log.Printf("%sStarting cleanup", timestampPrefix())
 
 	// After the invocation is complete, ensure that the bazel lock is not
 	// still held. If it is, avoid recycling.
@@ -1050,8 +1054,101 @@ type invocationLog struct {
 
 func newInvocationLog(redactionValues []string) *invocationLog {
 	invLog := &invocationLog{writeListener: func(s string) {}, redactionValues: redactionValues}
-	invLog.writer = io.MultiWriter(&invLog.LockingBuffer, os.Stderr)
+	var buf io.Writer = &invLog.LockingBuffer
+	if logTimestampsEnabled() {
+		buf = &lineTimestamper{w: buf}
+	}
+	invLog.writer = io.MultiWriter(buf, os.Stderr)
 	return invLog
+}
+
+func logTimestampsEnabled() bool {
+	return os.Getenv(logTimestampsEnvVarName) == "1"
+}
+
+// lineTimestamper inserts a Buildkite timestamp tag (ESC _bk;t=<unix millis>
+// BEL) before the first visible byte written after each line start ('\n' or
+// '\r') to w. The tag is invisible, and the server's terminal emulator renders
+// it as a timestamp prefix on the row the cursor is on, where the last tag on a
+// row wins. Deferring the tag past carriage returns and cursor-movement escapes
+// (like Bazel's cursor-up-and-clear) makes redrawn rows show the time of their
+// latest redraw. Tags are only inserted before printable bytes outside escape
+// sequences, so they never split an escape sequence or a multi-byte character.
+//
+// We use this tag format because our server renders logs with a fork of
+// Buildkite's terminal library, which supports this format.
+type lineTimestamper struct {
+	w io.Writer
+
+	mu sync.Mutex
+	// tagged is set once the current line has been tagged.
+	tagged bool
+	// esc tracks progress through an escape sequence spanning writes.
+	esc escState
+}
+
+type escState int
+
+const (
+	escNone escState = iota
+	// escStart follows ESC, or ESC and intermediate bytes.
+	escStart
+	// escCSI is inside a control sequence (ESC [), ended by a final byte.
+	escCSI
+	// escString is inside a string sequence (OSC, APC, DCS, PM, SOS), ended by
+	// BEL or ESC \.
+	escString
+)
+
+func (t *lineTimestamper) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var tag []byte
+	out := make([]byte, 0, len(p))
+	for _, b := range p {
+		switch t.esc {
+		case escNone:
+			switch {
+			case b == 0x1b:
+				t.esc = escStart
+			case b == '\n' || b == '\r':
+				t.tagged = false
+			case b >= 0x20 && b != 0x7f && !t.tagged:
+				if tag == nil {
+					tag = fmt.Appendf(nil, "\x1b_bk;t=%d\x07", time.Now().UnixMilli())
+				}
+				out = append(out, tag...)
+				t.tagged = true
+			}
+		case escStart:
+			switch {
+			case b >= 0x20 && b <= 0x2f:
+				// Intermediate byte, e.g. ESC ( B: the sequence continues.
+			case b == '[':
+				t.esc = escCSI
+			case b == ']' || b == '_' || b == 'P' || b == '^' || b == 'X':
+				t.esc = escString
+			default:
+				t.esc = escNone
+			}
+		case escCSI:
+			if b >= 0x40 && b <= 0x7e {
+				t.esc = escNone
+			}
+		case escString:
+			if b == 0x07 {
+				t.esc = escNone
+			} else if b == 0x1b {
+				// Usually the start of the ST terminator (ESC \).
+				t.esc = escStart
+			}
+		}
+		out = append(out, b)
+	}
+	if _, err := t.w.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (invLog *invocationLog) Write(b []byte) (int, error) {
@@ -1263,7 +1360,7 @@ func (ar *actionRunner) Run(ctx context.Context, ws *workspace) error {
 		})
 
 		if exitCode != noExitCode {
-			ar.reporter.Printf("%s%s (command exited with code %d)%s\n", ansiGray, formatNowUTC(), exitCode, ansiReset)
+			ar.reporter.Printf("%s%s(command exited with code %d)%s\n", timestampPrefix(), ansiGray, exitCode, ansiReset)
 		}
 
 		// If this is a workflow, kill-signal the current process on certain
@@ -1802,7 +1899,7 @@ func printCommandLine(out io.Writer, command string, args ...string) error {
 	for _, arg := range args {
 		cmdLine.WriteString(" " + toShellToken(arg))
 	}
-	io.WriteString(out, ansiGray+formatNowUTC()+ansiReset+" ")
+	io.WriteString(out, timestampPrefix())
 	io.WriteString(out, aurora.Sprintf("%s %s\n", aurora.Green("$"), cmdLine.String()))
 	return nil
 }
@@ -2718,8 +2815,18 @@ func formatNowUTC() string {
 	return time.Now().UTC().Format("2006-01-02 15:04:05.000 UTC")
 }
 
+// timestampPrefix returns the current time followed by a space, for
+// prefixing runner log lines. It returns "" if log line timestamps are enabled,
+// since every line is already prefixed with its time.
+func timestampPrefix() string {
+	if logTimestampsEnabled() {
+		return ""
+	}
+	return ansiGray + formatNowUTC() + ansiReset + " "
+}
+
 func writeCommandSummary(out io.Writer, format string, args ...any) {
-	io.WriteString(out, ansiGray+formatNowUTC()+ansiReset+" ")
+	io.WriteString(out, timestampPrefix())
 	io.WriteString(out, fmt.Sprintf(format, args...))
 	io.WriteString(out, "\n")
 }
@@ -3297,7 +3404,7 @@ func (ws *workspace) checkBazelWorkspaceLock(ctx context.Context) error {
 		return fmt.Errorf("find bazel workspace file: %s", err)
 	}
 
-	ws.log.Printf("%s%s%s Checking Bazel workspace lock", ansiGray, formatNowUTC(), ansiReset)
+	ws.log.Printf("%sChecking Bazel workspace lock", timestampPrefix())
 
 	var buf bytes.Buffer
 	lastUsedStartupOptions, err := ws.getLastUsedStartupOptions()

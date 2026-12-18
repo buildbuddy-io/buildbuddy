@@ -133,9 +133,13 @@ func (s *schedulerServerMock) AuthorizeTaskWrites(ctx context.Context, taskID st
 	return nil
 }
 
-func (s *schedulerServerMock) CancelTask(ctx context.Context, taskID string) (bool, error) {
-	s.canceledCount++
+func (s *schedulerServerMock) ExistsTask(ctx context.Context, taskID string) (bool, error) {
 	return true, nil
+}
+
+func (s *schedulerServerMock) CancelTask(ctx context.Context, taskID string) (bool, *espb.ExecutionAuxiliaryMetadata, error) {
+	s.canceledCount++
+	return true, nil, nil
 }
 
 func (s *schedulerServerMock) WatchTaskLiveness(ctx context.Context, taskID string) <-chan struct{} {
@@ -2620,7 +2624,7 @@ func TestMarkFailed(t *testing.T) {
 
 	require.Equal(t, int64(repb.ExecutionStage_EXECUTING), ex.Stage)
 
-	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"))
+	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), nil /*=auxMeta*/)
 	require.NoError(t, err)
 
 	// Should exist in DB after marking failed
@@ -2634,51 +2638,104 @@ func TestMarkFailed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "It didn't work", executeResponse.GetStatus().GetMessage())
 
-	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"))
+	err = s.MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), nil /*=auxMeta*/)
 	require.NoError(t, err)
 
 	require.Equal(t, int64(repb.ExecutionStage_COMPLETED), ex.Stage)
 
-	err = s.MarkExecutionFailed(ctx, "uploads/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1", status.InternalError("It didn't work"))
+	err = s.MarkExecutionFailed(ctx, "uploads/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1", status.InternalError("It didn't work"), nil /*=auxMeta*/)
 	require.True(t, status.IsNotFoundError(err), "error should be NotFoundError, but was %s", err)
 }
 
 func TestMarkFailed_RecordsSchedulingMetadata(t *testing.T) {
-	flags.Set(t, "app.enable_write_executions_to_olap_db", true)
-	flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
-	env, _, _ := setupEnv(t)
-	ctx := context.Background()
-	s := env.GetRemoteExecutionService()
+	for _, selfHosted := range []bool{true, false} {
+		// When the scheduler fails an execution, it passes along what it
+		// knows about the task. Other callers pass nothing.
+		for _, failedByScheduler := range []bool{true, false} {
+			t.Run(fmt.Sprintf("selfHosted=%t/failedByScheduler=%t", selfHosted, failedByScheduler), func(t *testing.T) {
+				flags.Set(t, "app.enable_write_executions_to_olap_db", true)
+				flags.Set(t, "remote_execution.write_execution_progress_state_to_redis", true)
+				env, _, _ := setupEnv(t)
+				ctx := context.Background()
+				s := env.GetRemoteExecutionService()
 
-	const iid = "10243d8a-a329-4f46-abfb-bfbceed12baa"
-	ctx = withIncomingMetadata(t, ctx, &repb.RequestMetadata{ToolInvocationId: iid})
-	ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
-	require.NoError(t, err)
+				const iid = "10243d8a-a329-4f46-abfb-bfbceed12baa"
+				ctx = withIncomingMetadata(t, ctx, &repb.RequestMetadata{ToolInvocationId: iid})
+				ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(ctx, "US1")
+				require.NoError(t, err)
 
-	action := &repb.Action{
-		Platform: &repb.Platform{Properties: []*repb.Platform_Property{
-			{Name: "pool", Value: "test-pool"},
-			{Name: "use-self-hosted-executors", Value: "true"},
-		}},
+				action := &repb.Action{
+					Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+						{Name: "pool", Value: "test-pool"},
+						{Name: "use-self-hosted-executors", Value: fmt.Sprint(selfHosted)},
+					}},
+				}
+				arn := uploadAction(ctx, t, env, "" /*=instanceName*/, repb.DigestFunction_SHA256, action)
+
+				ctx, err = prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
+				require.NoError(t, err)
+				taskID := arn.NewUploadString()
+				err = s.Dispatch(ctx, &repb.ExecuteRequest{ActionDigest: arn.GetDigest()}, action, taskID)
+				require.NoError(t, err)
+
+				var auxMeta *espb.ExecutionAuxiliaryMetadata
+				if failedByScheduler {
+					scheduleReqs := env.GetSchedulerService().(*schedulerServerMock).getScheduleReqs()
+					require.Len(t, scheduleReqs, 1)
+					auxMeta = &espb.ExecutionAuxiliaryMetadata{
+						AttemptNumber:      3,
+						SchedulingMetadata: scheduleReqs[0].GetMetadata(),
+					}
+				}
+
+				// Fail the execution without an executor ever having reported on it.
+				err = s.MarkExecutionFailed(ctx, taskID, status.InternalError("It didn't work"), auxMeta)
+				require.NoError(t, err)
+
+				executions, err := env.GetExecutionCollector().GetExecutions(ctx, iid, 0, -1)
+				require.NoError(t, err)
+				require.Len(t, executions, 1)
+				assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), executions[0].GetStage())
+				assert.Equal(t, selfHosted, executions[0].GetSelfHosted())
+				assert.Equal(t, "test-pool", executions[0].GetEffectivePool())
+				assert.Equal(t, auxMeta.GetAttemptNumber(), executions[0].GetAttemptNumber())
+			})
+		}
 	}
-	arn := uploadAction(ctx, t, env, "" /*=instanceName*/, repb.DigestFunction_SHA256, action)
+}
 
+// Once an execution has failed, an identical action should start a new
+// execution instead of being merged into the failed one.
+func TestMarkFailed_StopsActionMerging(t *testing.T) {
+	env, conn, _ := setupEnv(t)
+	ta := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(ta)
+	ctx, err := ta.WithAuthenticatedUser(t.Context(), "US1")
+	require.NoError(t, err)
+	arn := uploadAction(ctx, t, env, "" /*=instanceName*/, repb.DigestFunction_SHA256, &repb.Action{})
 	ctx, err = prefix.AttachUserPrefixToContext(ctx, env.GetAuthenticator())
 	require.NoError(t, err)
-	taskID := arn.NewUploadString()
-	err = s.Dispatch(ctx, &repb.ExecuteRequest{ActionDigest: arn.GetDigest()}, action, taskID)
+
+	client := repb.NewExecutionClient(conn)
+	execute := func() string {
+		stream, err := client.Execute(ctx, &repb.ExecuteRequest{
+			InstanceName:   arn.GetInstanceName(),
+			ActionDigest:   arn.GetDigest(),
+			DigestFunction: arn.GetDigestFunction(),
+		})
+		require.NoError(t, err)
+		op, err := stream.Recv()
+		require.NoError(t, err)
+		return op.GetName()
+	}
+
+	executionID := execute()
+	require.Equal(t, executionID, execute(), "expected the action to be merged into the pending execution")
+
+	err = env.GetRemoteExecutionService().MarkExecutionFailed(ctx, executionID, status.InternalError("It didn't work"), nil /*=auxMeta*/)
 	require.NoError(t, err)
 
-	// Fail the execution without an executor ever having reported on it.
-	err = s.MarkExecutionFailed(ctx, taskID, status.InternalError("It didn't work"))
-	require.NoError(t, err)
-
-	executions, err := env.GetExecutionCollector().GetExecutions(ctx, iid, 0, -1)
-	require.NoError(t, err)
-	require.Len(t, executions, 1)
-	assert.Equal(t, int64(repb.ExecutionStage_COMPLETED), executions[0].GetStage())
-	assert.True(t, executions[0].GetSelfHosted())
-	assert.Equal(t, "test-pool", executions[0].GetEffectivePool())
+	require.NotEqual(t, executionID, execute(), "expected a new execution after the first one failed")
 }
 
 func TestDispatchFailure_MarksExecutionFailed(t *testing.T) {
@@ -4029,34 +4086,84 @@ func TestPublishOperation_RBECacheWrite(t *testing.T) {
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got: %v", err)
 	})
 
-	t.Run("RBE-only key rejects platform header overrides on cacheable actions", func(t *testing.T) {
+	t.Run("restricted keys allow pool routing platform header overrides", func(t *testing.T) {
 		env, conn, _ := setupEnv(t)
 		env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
 		client := repb.NewExecutionClient(conn)
 
-		taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), "rbe-key")
-		require.NoError(t, err)
-
-		// Cacheable action with platform override header must be rejected.
-		arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}})
-		overrideCtx := metadata.AppendToOutgoingContext(taskCtx, platform.OverrideHeader, "container-image=docker://evil")
-		execStream, err := client.Execute(overrideCtx, &repb.ExecuteRequest{
-			ActionDigest:   arn.GetDigest(),
-			DigestFunction: arn.GetDigestFunction(),
-		})
-		require.NoError(t, err)
-		_, err = execStream.Recv()
-		require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDeniedError, got: %v", err)
-
-		// Uncacheable action (DoNotCache) with platform override header is still allowed.
-		uncacheableARN := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, &repb.Action{DoNotCache: true}, &repb.Command{Arguments: []string{"test"}})
-		execStream, err = client.Execute(overrideCtx, &repb.ExecuteRequest{
-			ActionDigest:   uncacheableARN.GetDigest(),
-			DigestFunction: uncacheableARN.GetDigestFunction(),
-		})
-		require.NoError(t, err)
-		require.NoError(t, execStream.CloseSend())
-		_, err = execStream.Recv()
-		require.NoError(t, err)
+		for _, tc := range []struct {
+			name       string
+			taskKey    string
+			headers    []string
+			doNotCache bool
+			wantDenied bool
+		}{
+			{
+				name:    "RBE-only key allows any values using prefixed headers",
+				taskKey: "rbe-key",
+				headers: []string{
+					platform.DeprecatedOverrideHeaderPrefix + platform.UseSelfHostedExecutorsPropertyName, "any-value",
+					platform.DeprecatedOverrideHeaderPrefix + "Pool", "any-pool",
+				},
+			},
+			{
+				name:    "RBE-only key allows value-format headers",
+				taskKey: "rbe-key",
+				headers: []string{
+					platform.OverrideHeader, platform.UseSelfHostedExecutorsPropertyName + "=true",
+					platform.OverrideHeader, "Pool=selfhosted-pr",
+				},
+			},
+			{
+				name:    "CAS-only key allows pool routing overrides",
+				taskKey: "cas-key",
+				headers: []string{
+					platform.DeprecatedOverrideHeaderPrefix + platform.UseSelfHostedExecutorsPropertyName, "any-value",
+					platform.DeprecatedOverrideHeaderPrefix + "Pool", "any-pool",
+				},
+			},
+			{
+				name:       "RBE-only key rejects other overrides",
+				taskKey:    "rbe-key",
+				headers:    []string{platform.OverrideHeader, "container-image=docker://evil"},
+				wantDenied: true,
+			},
+			{
+				name:    "RBE-only key rejects other overrides alongside allowed overrides",
+				taskKey: "rbe-key",
+				headers: []string{
+					platform.OverrideHeader, "Pool=selfhosted-pr",
+					platform.OverrideHeader, "container-image=docker://evil",
+				},
+				wantDenied: true,
+			},
+			{
+				name:       "RBE-only key allows other overrides for uncacheable actions",
+				taskKey:    "rbe-key",
+				headers:    []string{platform.OverrideHeader, "container-image=docker://evil"},
+				doNotCache: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				taskCtx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(context.Background(), tc.taskKey)
+				require.NoError(t, err)
+				action := &repb.Action{DoNotCache: tc.doNotCache}
+				command := &repb.Command{Arguments: []string{"test", tc.name}}
+				arn := uploadActionWithCommand(taskCtx, t, env, "", repb.DigestFunction_SHA256, action, command)
+				overrideCtx := metadata.AppendToOutgoingContext(taskCtx, tc.headers...)
+				execStream, err := client.Execute(overrideCtx, &repb.ExecuteRequest{
+					ActionDigest:   arn.GetDigest(),
+					DigestFunction: arn.GetDigestFunction(),
+				})
+				require.NoError(t, err)
+				require.NoError(t, execStream.CloseSend())
+				_, err = execStream.Recv()
+				if tc.wantDenied {
+					require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDeniedError, got: %v", err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
 	})
 }

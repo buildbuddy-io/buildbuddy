@@ -133,6 +133,19 @@ func RecordClaimedExecution(ctx context.Context, rdb redis.UniversalClient, exec
 	return err
 }
 
+// RecordRequeuedExecution keeps an execution mergeable while it waits in the
+// queue to be claimed again, for example after an attempt failed and the
+// scheduler is retrying it.
+//
+// While an execution is claimed, each lease renewal resets its action-merging
+// data to a short TTL (see RecordClaimedExecution). Once it is back in the
+// queue there are no lease renewals, so the data would expire before the
+// execution is claimed again, and identical actions would stop merging into
+// it. This resets the data to the TTL that a newly queued execution gets.
+func RecordRequeuedExecution(ctx context.Context, rdb redis.UniversalClient, executionID string) error {
+	return RecordClaimedExecution(ctx, rdb, executionID, queuedExecutionTTL)
+}
+
 // This function records a hedged execution in Redis.
 func RecordHedgedExecution(ctx context.Context, rdb redis.UniversalClient, adResource *digest.CASResourceName, groupIdForMetrics string) error {
 	key, err := redisKeyForPendingExecutionID(ctx, adResource)

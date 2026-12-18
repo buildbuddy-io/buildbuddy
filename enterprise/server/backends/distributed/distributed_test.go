@@ -2471,6 +2471,45 @@ func TestAbandonedReadDoesntWriteToLookaside(t *testing.T) {
 	assert.Equal(t, 4, len(memoryCache.ops), "Ops were %v", memoryCache.ops)
 }
 
+func TestLookasideWithMultipleShards(t *testing.T) {
+	env, _, ctx := getEnvAuthAndCtx(t)
+	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	config := Options{
+		ReplicationFactor:       1,
+		Nodes:                   []string{peer},
+		DisableLocalLookup:      true,
+		LookasideCacheSizeBytes: 1_000_000,
+		LookasideCacheShards:    4,
+		ListenAddr:              peer,
+	}
+	memoryCache := traceCache(newMemoryCache(t, 1_000_000))
+	dc := startNewDCache(t, env, config, memoryCache)
+	waitForReady(t, config.ListenAddr)
+
+	var rns []*rspb.ResourceName
+	for range 100 {
+		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+		require.NoError(t, dc.Set(ctx, rn, buf))
+		readAndCompareDigest(t, ctx, dc, rn)
+		rns = append(rns, rn)
+	}
+
+	// Repeat reads are served from the lookaside cache.
+	opsBefore := len(memoryCache.ops)
+	for _, rn := range rns {
+		readAndCompareDigest(t, ctx, dc, rn)
+	}
+	require.Equal(t, opsBefore, len(memoryCache.ops))
+
+	require.NoError(t, dc.Delete(ctx, rns[0]))
+	deleted, ok := dc.lookasideKey(ctx, rns[0])
+	require.True(t, ok)
+	require.False(t, dc.lookaside.Contains(deleted))
+	kept, ok := dc.lookasideKey(ctx, rns[1])
+	require.True(t, ok)
+	require.True(t, dc.lookaside.Contains(kept))
+}
+
 func TestGetMultiLookaside(t *testing.T) {
 	env, _, ctx := getEnvAuthAndCtx(t)
 	singleCacheSizeBytes := int64(1000000)
@@ -2628,17 +2667,100 @@ func TestLookasideLimits(t *testing.T) {
 		peer3: len(memoryCache3.ops),
 	}
 
+	lookasideLookups := func(status string) float64 {
+		return testmetrics.CounterValueForLabels(t, metrics.LookasideCacheLookupCount, prometheus.Labels{metrics.LookasideCacheLookupStatus: status})
+	}
+	hitsBefore := lookasideLookups(metrics.HitStatusLabel)
+	missesBefore := lookasideLookups(metrics.MissStatusLabel)
+	tooLargeBefore := lookasideLookups(metrics.TooLargeStatusLabel)
+
 	// Now read all of the digests again -- none should be served
 	// from the lookaside cache because they were all large files.
 	for _, rn := range allResources {
 		for _, distributedCache := range distributedCaches {
 			readAndCompareDigest(t, ctx, distributedCache, rn)
+			_, err := distributedCache.Get(ctx, rn)
+			require.NoError(t, err)
+			exists, err := distributedCache.Contains(ctx, rn)
+			require.NoError(t, err)
+			require.True(t, exists)
 		}
 	}
+	for _, distributedCache := range distributedCaches {
+		got, err := distributedCache.GetMulti(ctx, allResources)
+		require.NoError(t, err)
+		require.Len(t, got, len(allResources))
+		missing, err := distributedCache.FindMissing(ctx, allResources)
+		require.NoError(t, err)
+		require.Empty(t, missing)
+	}
+	assert.Equal(t, hitsBefore, lookasideLookups(metrics.HitStatusLabel))
+	assert.Equal(t, missesBefore, lookasideLookups(metrics.MissStatusLabel))
+	// Reader, Get, Contains, GetMulti and FindMissing each look up every
+	// resource once per cache.
+	assert.Equal(t, tooLargeBefore+float64(5*len(allResources)*len(distributedCaches)), lookasideLookups(metrics.TooLargeStatusLabel))
 
 	assert.NotEqual(t, opCountBefore[peer1], len(memoryCache1.ops))
 	assert.NotEqual(t, opCountBefore[peer2], len(memoryCache2.ops))
 	assert.NotEqual(t, opCountBefore[peer3], len(memoryCache3.ops))
+}
+
+func startSingleNodeLookasideDCache(t *testing.T) (context.Context, *Cache, *tracedCache) {
+	env, _, ctx := getEnvAuthAndCtx(t)
+	peer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	config := Options{
+		ReplicationFactor:       1,
+		Nodes:                   []string{peer},
+		DisableLocalLookup:      true,
+		LookasideCacheSizeBytes: 100_000,
+		ListenAddr:              peer,
+	}
+	memoryCache := traceCache(newMemoryCache(t, 1_000_000))
+	dc := startNewDCache(t, env, config, memoryCache)
+	waitForReady(t, config.ListenAddr)
+	return ctx, dc, memoryCache
+}
+
+func TestLookasideMaxEntrySize(t *testing.T) {
+	flags.Set(t, "cache.distributed_cache.max_lookaside_entry_bytes", 1000)
+	ctx, dc, memoryCache := startSingleNodeLookasideDCache(t)
+
+	atLimitRN, atLimitBuf := testdigest.RandomCASResourceBuf(t, 1000)
+	overLimitRN, overLimitBuf := testdigest.RandomCASResourceBuf(t, 1001)
+	for _, rb := range []struct {
+		rn  *rspb.ResourceName
+		buf []byte
+	}{{atLimitRN, atLimitBuf}, {overLimitRN, overLimitBuf}} {
+		require.NoError(t, dc.Set(ctx, rb.rn, rb.buf))
+		// Populates the lookaside cache if the blob fits.
+		_, err := dc.Get(ctx, rb.rn)
+		require.NoError(t, err)
+	}
+
+	opsBefore := len(memoryCache.ops)
+	got, err := dc.Get(ctx, atLimitRN)
+	require.NoError(t, err)
+	require.Equal(t, atLimitBuf, got)
+	require.Equal(t, opsBefore, len(memoryCache.ops), "blob at the size limit should be served from the lookaside cache")
+
+	got, err = dc.Get(ctx, overLimitRN)
+	require.NoError(t, err)
+	require.Equal(t, overLimitBuf, got)
+	require.Greater(t, len(memoryCache.ops), opsBefore, "blob over the size limit should not be served from the lookaside cache")
+}
+
+func TestDeleteRemovesFromLookaside(t *testing.T) {
+	ctx, dc, _ := startSingleNodeLookasideDCache(t)
+
+	rn, buf := testdigest.RandomCASResourceBuf(t, 100)
+	require.NoError(t, dc.Set(ctx, rn, buf))
+	// Populates the lookaside cache.
+	_, err := dc.Get(ctx, rn)
+	require.NoError(t, err)
+
+	require.NoError(t, dc.Delete(ctx, rn))
+	_, err = dc.Get(ctx, rn)
+	require.True(t, status.IsNotFoundError(err), "Get after Delete should be NotFound, got %v", err)
 }
 
 func TestTreeCacheLookaside(t *testing.T) {
@@ -3699,40 +3821,23 @@ type referenceMemoryCache struct {
 	// size threshold: smaller blobs are not referenceable.
 	minReferenceableSizeBytes int64
 
-	mu              sync.Mutex
-	byteCommits     int
-	refWrites       int
-	refWritesCloned int
-	refWritesShared int
+	mu          sync.Mutex
+	byteCommits int
+	refWrites   int
 	// createRefs counts CreateReference calls: blobs this node (as the
 	// coordinator) set out to stage in shared storage.
 	createRefs int
 	// dedupeProbes counts the FindMissing calls a coordinator makes to decide
 	// whether a write needs staging at all.
 	dedupeProbes int
-	// shareReferences marks the references this node hands out as shared,
-	// standing in for a node whose records don't own their blobs.
-	shareReferences bool
 }
 
 var _ interfaces.ReferenceCache = (*referenceMemoryCache)(nil)
 
-func (c *referenceMemoryCache) setShareReferences(share bool) {
+func (c *referenceMemoryCache) counts() (byteCommits, refWrites int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.shareReferences = share
-}
-
-func (c *referenceMemoryCache) counts() (byteCommits, refWrites, refWritesCloned int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.byteCommits, c.refWrites, c.refWritesCloned
-}
-
-func (c *referenceMemoryCache) sharedRefWrites() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.refWritesShared
+	return c.byteCommits, c.refWrites
 }
 
 func (c *referenceMemoryCache) stagingCounts() (createRefs, dedupeProbes int) {
@@ -3784,12 +3889,7 @@ func (c *referenceMemoryCache) ReadReference(ctx context.Context, r *rspb.Resour
 	if !ok {
 		return nil, status.NotFoundError("not in shared storage")
 	}
-	ref := c.makeReference(r, name, int64(len(data)))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().Shared = c.shareReferences
-	ref.GetGcs().Shared = c.shareReferences
-	return ref, nil
+	return c.makeReference(r, name, int64(len(data))), nil
 }
 
 func (c *referenceMemoryCache) IsReferenceable(ctx context.Context, r *rspb.ResourceName) bool {
@@ -3848,28 +3948,19 @@ func (c *referenceMemoryCache) Dereference(ctx context.Context, ref *refpb.Refer
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
-func (c *referenceMemoryCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, mustClone bool) error {
-	if ref.GetGcs().GetShared() != ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetShared() {
-		return status.InternalError("reference has mismatched shared flags")
-	}
+func (c *referenceMemoryCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName) error {
 	data, ok := c.store.get(ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetBlobName())
 	if !ok {
 		return status.NotFoundError("blob not found")
 	}
-	// Stand in for cloning the shared-storage object: install the blob in
-	// the wrapped cache so this node can serve it.
+	// Stand in for referring to the shared-storage object: install the blob
+	// in the wrapped cache so this node can serve it.
 	if err := c.Cache.Set(ctx, r.CloneVT(), data); err != nil {
 		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.refWrites++
-	if mustClone {
-		c.refWritesCloned++
-	}
-	if ref.GetMetadata().GetStorageMetadata().GetGcsMetadata().GetShared() {
-		c.refWritesShared++
-	}
 	return nil
 }
 
@@ -3957,12 +4048,11 @@ func TestWriteByReference(t *testing.T) {
 		}
 		return peers, dcs, locals, store
 	}
-	totals := func(locals []*referenceMemoryCache) (byteCommits, refWrites, refWritesCloned int) {
+	totals := func(locals []*referenceMemoryCache) (byteCommits, refWrites int) {
 		for _, l := range locals {
-			b, r, rc := l.counts()
+			b, r := l.counts()
 			byteCommits += b
 			refWrites += r
-			refWritesCloned += rc
 		}
 		return
 	}
@@ -3985,25 +4075,20 @@ func TestWriteByReference(t *testing.T) {
 		}
 	}
 
-	t.Run("writes upload once and distribute shared references without cloning", func(t *testing.T) {
+	t.Run("writes upload once and distribute references", func(t *testing.T) {
 		_, dcs, locals, store := newCluster(t, 3)
 		rn, buf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
 
-		// The blob was staged once and every node refers to it as shared,
-		// so none of them cloned it.
+		// The blob was staged once and every node refers to it.
 		require.Equal(t, 1, store.uploadCount())
-		byteCommits, refWrites, refWritesCloned := totals(locals)
+		byteCommits, refWrites := totals(locals)
 		require.Equal(t, 0, byteCommits)
 		require.Equal(t, 3, refWrites)
-		require.Equal(t, 0, refWritesCloned)
-		for _, l := range locals {
-			require.Equal(t, 1, l.sharedRefWrites())
-		}
 		assertReplicated(t, locals, dcs, rn)
 	})
 
-	t.Run("shared references with local writes", func(t *testing.T) {
+	t.Run("references with local writes", func(t *testing.T) {
 		// With 3 nodes and a replication factor of 3, the coordinator is
 		// always a write peer, so its reference write goes through the local
 		// path instead of the peer protocol.
@@ -4012,13 +4097,9 @@ func TestWriteByReference(t *testing.T) {
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
 
 		require.Equal(t, 1, store.uploadCount())
-		byteCommits, refWrites, refWritesCloned := totals(locals)
+		byteCommits, refWrites := totals(locals)
 		require.Equal(t, 0, byteCommits)
 		require.Equal(t, 3, refWrites)
-		require.Equal(t, 0, refWritesCloned)
-		for _, l := range locals {
-			require.Equal(t, 1, l.sharedRefWrites())
-		}
 		assertReplicated(t, locals, dcs, rn)
 	})
 
@@ -4035,7 +4116,7 @@ func TestWriteByReference(t *testing.T) {
 		// fallback.
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
 		require.Equal(t, 1, store.uploadCount())
-		byteCommits, refWrites, _ := totals(locals)
+		byteCommits, refWrites := totals(locals)
 		require.Equal(t, 0, byteCommits)
 		require.Equal(t, 3, refWrites)
 		createRefsAfter, dedupeProbesAfter := stagingTotals(locals)
@@ -4082,7 +4163,7 @@ func TestWriteByReference(t *testing.T) {
 		// The blob was staged once and only referenced from the three write
 		// peers; the coordinator keeps no local copy.
 		require.Equal(t, 1, store.uploadCount())
-		byteCommits, refWrites, _ := totals(locals)
+		byteCommits, refWrites := totals(locals)
 		require.Equal(t, 0, byteCommits)
 		require.Equal(t, 3, refWrites)
 		coordinatorContains, err := locals[3].Contains(ctx, rn)
@@ -4102,7 +4183,7 @@ func TestWriteByReference(t *testing.T) {
 		require.NoError(t, dcs[0].Set(ctx, rn, buf))
 
 		// No reference could be created, so the peers got the bytes.
-		byteCommits, refWrites, _ := totals(locals)
+		byteCommits, refWrites := totals(locals)
 		require.Equal(t, 3, byteCommits)
 		require.Equal(t, 0, refWrites)
 		assertReplicated(t, locals, dcs, rn)
@@ -4118,7 +4199,7 @@ func TestWriteByReference(t *testing.T) {
 		// peers whether they already have it.
 		smallRN, smallBuf := testdigest.RandomCASResourceBuf(t, 50)
 		require.NoError(t, dcs[0].Set(ctx, smallRN, smallBuf))
-		byteCommits, refWrites, _ := totals(locals)
+		byteCommits, refWrites := totals(locals)
 		require.Equal(t, 3, byteCommits)
 		require.Equal(t, 0, refWrites)
 		createRefs, dedupeProbes := stagingTotals(locals)
@@ -4129,7 +4210,7 @@ func TestWriteByReference(t *testing.T) {
 		// A blob at the threshold is probed and staged as usual.
 		largeRN, largeBuf := testdigest.RandomCASResourceBuf(t, 100)
 		require.NoError(t, dcs[0].Set(ctx, largeRN, largeBuf))
-		byteCommits, refWrites, _ = totals(locals)
+		byteCommits, refWrites = totals(locals)
 		require.Equal(t, 3, byteCommits)
 		require.Equal(t, 3, refWrites)
 		createRefs, dedupeProbes = stagingTotals(locals)
@@ -4213,7 +4294,7 @@ func TestBackfillByReference(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, w.Commit())
 			require.NoError(t, w.Close())
-			byteCommits, refWrites, _ := local.counts()
+			byteCommits, refWrites := local.counts()
 			require.Equal(t, 1, byteCommits)
 			require.Equal(t, 0, refWrites)
 		}
@@ -4259,37 +4340,12 @@ func TestBackfillByReference(t *testing.T) {
 
 		backfill(t, peers, dcs, rn)
 
-		// Each destination cloned the source's blob from shared storage;
-		// nothing was re-uploaded and no bytes were written.
+		// Each destination took the source's reference to the blob in shared
+		// storage; nothing was re-uploaded and no bytes were written.
 		for _, local := range locals[1:] {
-			byteCommits, refWrites, refWritesCloned := local.counts()
+			byteCommits, refWrites := local.counts()
 			require.Equal(t, 1, byteCommits) // The initial Set.
 			require.Equal(t, 1, refWrites)
-			require.Equal(t, 1, refWritesCloned)
-		}
-		require.Equal(t, uploadsBefore, store.uploadCount())
-		assertBackfilled(t, locals, rn)
-		assertBackfillCounts(t, countsBefore, "reference", rn)
-	})
-
-	t.Run("forwards a shared reference without cloning", func(t *testing.T) {
-		peers, dcs, locals, store, rn := newCluster(t)
-		locals[0].setShareReferences(true)
-		require.NoError(t, locals[1].Delete(ctx, rn))
-		require.NoError(t, locals[2].Delete(ctx, rn))
-		uploadsBefore := store.uploadCount()
-		countsBefore := backfillCounts(t)
-
-		backfill(t, peers, dcs, rn)
-
-		// The source's blob is shared, so each destination took the
-		// reference as is instead of cloning the blob.
-		for _, local := range locals[1:] {
-			byteCommits, refWrites, refWritesCloned := local.counts()
-			require.Equal(t, 1, byteCommits) // The initial Set.
-			require.Equal(t, 1, refWrites)
-			require.Equal(t, 0, refWritesCloned)
-			require.Equal(t, 1, local.sharedRefWrites())
 		}
 		require.Equal(t, uploadsBefore, store.uploadCount())
 		assertBackfilled(t, locals, rn)
@@ -4308,7 +4364,7 @@ func TestBackfillByReference(t *testing.T) {
 		backfill(t, peers, dcs, rn)
 
 		for _, local := range locals[1:] {
-			byteCommits, refWrites, _ := local.counts()
+			byteCommits, refWrites := local.counts()
 			require.Equal(t, 2, byteCommits)
 			require.Equal(t, 0, refWrites)
 		}
@@ -4329,7 +4385,7 @@ func TestBackfillByReference(t *testing.T) {
 		backfill(t, peers, dcs, rn)
 
 		for _, local := range locals[1:] {
-			byteCommits, refWrites, _ := local.counts()
+			byteCommits, refWrites := local.counts()
 			require.Equal(t, 2, byteCommits)
 			require.Equal(t, 0, refWrites)
 		}

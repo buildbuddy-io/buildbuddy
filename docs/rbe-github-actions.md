@@ -91,11 +91,7 @@ To keep a Bazel invocation from publishing a BuildBuddy status, set `--build_met
 
 ### Visibility
 
-By default, authenticated builds are only visible to members of your BuildBuddy organization. If you'd like your BuildBuddy results pages to be visible to members outside of your organization, you can add the following line to your `.bazelrc`:
-
-```bash title=".bazelrc"
-build:ci --build_metadata=VISIBILITY=PUBLIC
-```
+By default, authenticated builds are only visible to members of your BuildBuddy organization.
 
 ### Remote build execution
 

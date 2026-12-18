@@ -86,22 +86,22 @@ func noLimitsCfg() *RunnerPoolOptions {
 }
 
 type fakeContainer struct {
-	container.CommandContainer // TODO: implement all methods
-	CreateError                error
-	PauseError                 error
-	UnpauseError               error
-	RemoveFunc                 func(context.Context)
-	RemoveError                error
-	Removed                    chan struct{}
-	Result                     *interfaces.CommandResult
-	ExecFunc                   func(context.Context) *interfaces.CommandResult
-	PauseFunc                  func() // Called when the container is paused, if set.
-	Isolation                  string // Fake isolation type name
-	ImageCached                bool   // Return value for IsImageCached
-	BlockPull                  bool   // PullImage blocks forever if true.
-	FakeStats                  *repb.UsageStats
-	Paused                     bool
-	WritesHostWorkspace        bool // Return value for ExecutionWritesHostWorkspace
+	container.CommandContainer       // TODO: implement all methods
+	CreateError                      error
+	PauseError                       error
+	UnpauseError                     error
+	RemoveFunc                       func(context.Context)
+	RemoveError                      error
+	Removed                          chan struct{}
+	Result                           *interfaces.CommandResult
+	ExecFunc                         func(context.Context) *interfaces.CommandResult
+	PauseFunc                        func() // Called when the container is paused, if set.
+	Isolation                        string // Fake isolation type name
+	ImageCached                      bool   // Return value for IsImageCached
+	BlockPull                        bool   // PullImage blocks forever if true.
+	FakeUnreclaimableHostMemoryBytes *int64
+	Paused                           bool
+	WritesHostWorkspace              bool // Return value for ExecutionWritesHostWorkspace
 }
 
 func NewFakeContainer() *fakeContainer {
@@ -149,8 +149,8 @@ func (c *fakeContainer) Exec(ctx context.Context, cmd *repb.Command, stdio *inte
 	return c.Result
 }
 
-func (c *fakeContainer) Stats(ctx context.Context) (*repb.UsageStats, error) {
-	return c.FakeStats, nil
+func (c *fakeContainer) UnreclaimableHostMemoryBytes(ctx context.Context) (*int64, error) {
+	return c.FakeUnreclaimableHostMemoryBytes, nil
 }
 
 func (c *fakeContainer) Remove(ctx context.Context) error {
@@ -196,8 +196,8 @@ func newFakeFirecrackerContainer() *fakeFirecrackerContainer {
 	return &fakeFirecrackerContainer{CommandContainer: bare.NewBareCommandContainer(&bare.Opts{})}
 }
 
-func (*fakeFirecrackerContainer) Stats(context.Context) (*repb.UsageStats, error) {
-	return &repb.UsageStats{}, nil
+func (*fakeFirecrackerContainer) UnreclaimableHostMemoryBytes(context.Context) (*int64, error) {
+	return new(int64(0)), nil
 }
 
 type fakeOOMKiller struct {
@@ -401,7 +401,7 @@ func TestRunnerOOMKiller_KillDuringTaskExecution_ReturnsOOMError(t *testing.T) {
 	cfg.OOMKiller = oomKiller
 	cfg.ContainerProvider = providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
 		ctr := NewFakeContainer()
-		ctr.FakeStats = &repb.UsageStats{MemoryBytes: 800}
+		ctr.FakeUnreclaimableHostMemoryBytes = new(int64(800))
 		ctr.ExecFunc = func(ctx context.Context) *interfaces.CommandResult {
 			state, err := oomKiller.task.State(ctx)
 			require.NoError(t, err)
@@ -741,6 +741,7 @@ func TestNewRunner_FirecrackerConfiguresGuestVFSWorkspace(t *testing.T) {
 	props := &platform.Properties{
 		EnableVFS:             true,
 		InputPrefetchMode:     platform.InputPrefetchModeAll,
+		InputPrefetchBlocking: new(false),
 		WorkloadIsolationType: string(platform.FirecrackerContainerType),
 	}
 	r, err := p.newRunner(t.Context(), &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, newTask())
@@ -863,6 +864,7 @@ func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) 
 	props := &platform.Properties{
 		EnableVFS:             true,
 		InputPrefetchMode:     platform.InputPrefetchModeAll,
+		InputPrefetchBlocking: new(true),
 		WorkloadIsolationType: string(platform.FirecrackerContainerType),
 	}
 	r, err := p.newRunner(ctx, &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, task)
@@ -878,16 +880,16 @@ func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) 
 
 	require.NoError(t, err)
 	require.False(t, props.EnableVFS)
+	require.True(t, r.Workspace.Opts.InputPrefetchBlocking)
 	require.NotNil(t, vm.fsLayout)
 	inputs := vm.fsLayout.Inputs.GetRoot().GetFiles()
 	require.Len(t, inputs, 1)
 	require.Equal(t, "input.txt", inputs[0].GetName())
-	// The workspace prefetches the input into the file cache, and doesn't
-	// write it to the workspace directory.
-	_, err = r.Workspace.TaskFinished()
-	require.NoError(t, err)
+	// The prefetch is blocking, so the input should already be in the file
+	// cache.
 	cached := fc.ContainsFile(ctx, inputs[0])
 	require.True(t, cached)
+	// The input should not be in the workspace directory.
 	_, err = os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
@@ -986,11 +988,11 @@ func TestRunnerPool_ExceedMaxRunnerPoolTotalMemoryUsage_OldestRunnerEvicted(t *t
 	r2 := mustGetNewRunner(t, ctxUser2, pool, newTask())
 
 	// Add c1 (should take up the entire 4GiB limit)
-	c1.FakeStats = &repb.UsageStats{MemoryBytes: 4 * 1024 * 1024 * 1024} // 4Gi
+	c1.FakeUnreclaimableHostMemoryBytes = new(int64(4 * 1024 * 1024 * 1024)) // 4Gi
 	mustAddWithoutEviction(t, ctxUser1, pool, r1)
 
 	// Add c2 (should evict c1 even though it only takes up 1 byte of memory)
-	c2.FakeStats = &repb.UsageStats{MemoryBytes: 1}
+	c2.FakeUnreclaimableHostMemoryBytes = new(int64(1))
 	mustAddWithEviction(t, ctxUser2, pool, r2)
 }
 

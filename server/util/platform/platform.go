@@ -118,6 +118,7 @@ const (
 	WorkflowIDPropertyName                   = "workflow-id"
 	WorkloadIsolationPropertyName            = "workload-isolation-type"
 	InputPrefetchModePropertyName            = "input-prefetch-mode"
+	InputPrefetchBlockingPropertyName        = "input-prefetch-blocking"
 	initDockerdPropertyName                  = "init-dockerd"
 	enableDockerdTCPPropertyName             = "enable-dockerd-tcp"
 	enableVFSPropertyName                    = "enable-vfs"
@@ -312,7 +313,14 @@ type Properties struct {
 
 	EnableVFS         bool
 	InputPrefetchMode string
-	IncludeSecrets    bool
+
+	// InputPrefetchBlocking is whether the executor waits for the input
+	// prefetch to finish before it starts the command. ParseProperties leaves
+	// it nil if the task doesn't set input-prefetch-blocking, and
+	// executorplatform.ApplyOverrides then sets the default.
+	InputPrefetchBlocking *bool
+
+	IncludeSecrets bool
 	// EnvSecrets is a list of specific secret names to inject as env vars.
 	// Takes precedence over IncludeSecrets for targeted injection.
 	EnvSecrets []string
@@ -486,11 +494,19 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 	isolationType := stringProp(m, WorkloadIsolationPropertyName, "")
 
 	vfsEnabled := boolProp(m, enableVFSPropertyName, false)
-	inputPrefetchMode := stringProp(m, InputPrefetchModePropertyName, InputPrefetchModeAll)
+	// Leave the mode unset so the executor can distinguish an explicit
+	// "all" from a task that should use the experiment's default.
+	inputPrefetchMode := stringProp(m, InputPrefetchModePropertyName, "")
 	switch inputPrefetchMode {
-	case InputPrefetchModeAll, InputPrefetchModeNone:
+	case "", InputPrefetchModeAll, InputPrefetchModeNone:
 	default:
 		return nil, status.InvalidArgumentErrorf("%s is not a valid value for the %q platform property", inputPrefetchMode, InputPrefetchModePropertyName)
+	}
+	// Leave input-prefetch-blocking unset too, so that the executor can apply
+	// the default.
+	var inputPrefetchBlocking *bool
+	if v := stringProp(m, InputPrefetchBlockingPropertyName, ""); v != "" {
+		inputPrefetchBlocking = new(strings.EqualFold(v, "true"))
 	}
 	envOverrides := stringListProp(m, EnvOverridesPropertyName)
 	for _, prop := range stringListProp(m, EnvOverridesBase64PropertyName) {
@@ -623,6 +639,7 @@ func ParseProperties(task *repb.ExecutionTask) (*Properties, error) {
 		RunnerRecyclingMaxWait:    runnerRecyclingMaxWait,
 		EnableVFS:                 vfsEnabled,
 		InputPrefetchMode:         inputPrefetchMode,
+		InputPrefetchBlocking:     inputPrefetchBlocking,
 		IncludeSecrets:            boolProp(m, IncludeSecretsPropertyName, false),
 		EnvSecrets:                stringListProp(m, EnvSecretsPropertyName),
 		PreserveWorkspace:         boolProp(m, PreserveWorkspacePropertyName, false),

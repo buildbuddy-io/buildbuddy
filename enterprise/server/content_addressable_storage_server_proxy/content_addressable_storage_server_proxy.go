@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_crypter"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/proxy_util"
@@ -21,12 +22,14 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/findmissing"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/lru"
+	"github.com/buildbuddy-io/buildbuddy/server/util/metricsutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rpcutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/tracing"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
@@ -37,7 +40,13 @@ var (
 	findMissingBlobsCacheTTL         = flag.Duration("cache_proxy.find_missing_blobs_cache_ttl", 0, "If greater than 0, the proxy caches digests reported by the backing cache as 'present' locally for FindMissingBlobs requests for this long.")
 	findMissingBlobsCacheSizeEntries = flag.Int64("cache_proxy.find_missing_blobs_cache_size_entries", 500*1000, "The number of digests to hold in each in-memory FindMissingBlobs digest cache. Only used if cache_proxy.find_missing_blobs_cache_ttl is greater than 0.")
 
+	shadowGetTree = expflag.Bool("cache_proxy.shadow_get_tree", false, "If true and cache_proxy.enable_get_tree_caching is false, walk GetTree requests over the local cache in the background, recording metrics without serving the result. Sample a fraction of requests with a fractional experiment rollout. Requests are still forwarded to the remote cache. Shadow walks read the proxy's local cache like a real GetTree, and can write tree cache entries to it.")
+
 	bypassFindMissingCache = expflag.Bool("cache_proxy.bypass_find_missing_cache", false, "If true, forward FindMissingBlobs requests to the remote cache without consulting the in-memory digest caches enabled by cache_proxy.find_missing_blobs_cache_ttl.")
+)
+
+const (
+	getTreeShadowWalkTimeout = 10 * time.Second
 )
 
 type CASServerProxy struct {
@@ -46,6 +55,8 @@ type CASServerProxy struct {
 	local              repb.ContentAddressableStorageServer
 	remote             repb.ContentAddressableStorageClient
 	localCache         interfaces.Cache
+
+	getTreeShadowDone func()
 
 	// Local, in-memory caches for digests served in response to FindMissingBlobs
 	// requests. It would be better if this could be in the backing "local"
@@ -68,6 +79,13 @@ type findMissingCacheCounters struct {
 	chunkCacheHits prometheus.Counter
 	misses         prometheus.Counter
 	uncacheable    prometheus.Counter
+}
+
+// SetGetTreeShadowDoneHook sets a function that is called each time a GetTree
+// shadow walk's metrics have been recorded. Exposed for tests. Must be called
+// before the server starts serving requests.
+func (s *CASServerProxy) SetGetTreeShadowDoneHook(done func()) {
+	s.getTreeShadowDone = done
 }
 
 func Register(env *real_environment.RealEnv) error {
@@ -339,7 +357,7 @@ func (s *CASServerProxy) BatchUpdateBlobs(ctx context.Context, req *repb.BatchUp
 
 	recordMetrics("BatchUpdateBlobs", metrics.MissStatusLabel, newCacheMetrics().addUpdateMetrics(req.Requests))
 
-	if authutil.EncryptionEnabled(ctx, s.authenticator) && !s.supportsEncryption {
+	if s.shouldBypassLocalCacheForEncryption(ctx) {
 		return s.remote.BatchUpdateBlobs(ctx, req)
 	}
 
@@ -391,7 +409,7 @@ func (s *CASServerProxy) BatchReadBlobs(ctx context.Context, req *repb.BatchRead
 	mergedResp := repb.BatchReadBlobsResponse{}
 	mergedDigests := []*repb.Digest{}
 	localResp := &repb.BatchReadBlobsResponse{}
-	remoteOnly := authutil.EncryptionEnabled(ctx, s.authenticator) && !s.supportsEncryption
+	remoteOnly := s.shouldBypassLocalCacheForEncryption(ctx)
 	if !remoteOnly {
 		resp, err := s.local.BatchReadBlobs(ctx, req)
 		if err != nil {
@@ -487,12 +505,16 @@ func (s *CASServerProxy) batchReadBlobsRemote(ctx context.Context, readReq *repb
 			Compressor: response.Compressor,
 		})
 	}
-	if !authutil.EncryptionEnabled(ctx, s.authenticator) || s.supportsEncryption {
+	if !s.shouldBypassLocalCacheForEncryption(ctx) {
 		if _, err := s.local.BatchUpdateBlobs(ctx, &updateReq); err != nil {
 			log.CtxWarningf(ctx, "Error locally updating blobs: %s", err)
 		}
 	}
 	return readResp, nil
+}
+
+func (s *CASServerProxy) shouldBypassLocalCacheForEncryption(ctx context.Context) bool {
+	return authutil.EncryptionEnabled(ctx, s.authenticator) && !s.supportsEncryption
 }
 
 func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer) error {
@@ -506,19 +528,104 @@ func (s *CASServerProxy) GetTree(req *repb.GetTreeRequest, stream repb.ContentAd
 	if *enableGetTreeCaching {
 		return s.getTree(req, stream)
 	}
-	return s.getTreeWithoutCaching(req, stream)
+	ctx := stream.Context()
+	var finishShadow func(int, error)
+	if shadowGetTree.Get(ctx) && !s.shouldBypassLocalCacheForEncryption(ctx) {
+		finishShadow = s.startShadowGetTree(ctx, req)
+	}
+	bytes, err := s.getTreeWithoutCaching(req, stream)
+	if finishShadow != nil {
+		finishShadow(bytes, err)
+	}
+	return err
 }
 
-func (s *CASServerProxy) getTreeWithoutCaching(req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer) error {
+type discardingGetTreeStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (d *discardingGetTreeStream) Context() context.Context { return d.ctx }
+
+func (d *discardingGetTreeStream) Send(*repb.GetTreeResponse) error {
+	return nil
+}
+
+// startShadowGetTree runs GetTree in the background against the local cluster
+// cache only, to gather data on how much GetTree load proxies could absorb.
+// The caller must call the returned function with the forward's response size
+// and error once the forward is done.
+func (s *CASServerProxy) startShadowGetTree(reqCtx context.Context, req *repb.GetTreeRequest) func(forwardedBytes int, forwardErr error) {
+	// The shadow walk must outlive the request, which is canceled when the
+	// forward returns.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), getTreeShadowWalkTimeout)
+	type forwardResult struct {
+		duration time.Duration
+		bytes    int
+		err      error
+	}
+	forwardDone := make(chan forwardResult, 1)
+	metrics.ProxyGetTreeShadowWalksInFlight.Inc()
+	go func() {
+		defer func() {
+			if s.getTreeShadowDone != nil {
+				s.getTreeShadowDone()
+			}
+		}()
+		defer metrics.ProxyGetTreeShadowWalksInFlight.Dec()
+		defer cancel()
+		local := &discardingGetTreeStream{ctx: ctx}
+		start := time.Now()
+		err := s.local.GetTree(req, local)
+		localDuration := time.Since(start)
+		outcome := getTreeShadowOutcome(ctx, req.GetRootDigest(), err)
+		fwd := <-forwardDone
+
+		groupID := ""
+		if user, err := s.authenticator.AuthenticatedUser(ctx); err == nil {
+			groupID = user.GetGroupID()
+		}
+		groupLabel := metricsutil.FilteredGroupIDLabel(groupID)
+		if fwd.err != nil {
+			metrics.ProxyGetTreeShadowOutcomes.WithLabelValues("forward_error", groupLabel).Inc()
+			return
+		}
+		metrics.ProxyGetTreeShadowOutcomes.WithLabelValues(outcome, groupLabel).Inc()
+		metrics.ProxyGetTreeShadowLocalDurationUsec.WithLabelValues(outcome).Observe(float64(localDuration.Microseconds()))
+		metrics.ProxyGetTreeShadowForwardDurationUsec.WithLabelValues(outcome).Observe(float64(fwd.duration.Microseconds()))
+		metrics.ProxyGetTreeShadowForwardedBytes.WithLabelValues(outcome, groupLabel).Add(float64(fwd.bytes))
+	}()
+	forwardStart := time.Now()
+	return func(forwardedBytes int, forwardErr error) {
+		forwardDone <- forwardResult{duration: time.Since(forwardStart), bytes: forwardedBytes, err: forwardErr}
+	}
+}
+
+func getTreeShadowOutcome(ctx context.Context, root *repb.Digest, err error) string {
+	if err == nil {
+		return "would_serve"
+	}
+	if ctx.Err() == context.DeadlineExceeded || status.IsDeadlineExceededError(err) {
+		return "timeout"
+	}
+	if digest.IsMissingDigestError(err, root) {
+		return "missing_root"
+	}
+	if status.IsNotFoundError(err) || status.IsFailedPreconditionError(err) {
+		return "missing_below_root"
+	}
+	return "other_error"
+}
+
+func (s *CASServerProxy) getTreeWithoutCaching(req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer) (bytes int, err error) {
 	digests := 0
-	bytes := 0
 	defer func() {
 		recordMetrics("GetTree", metrics.MissStatusLabel,
 			newCacheMetrics().addGetTreeMetrics(digests, bytes))
 	}()
 	remoteStream, err := s.remote.GetTree(stream.Context(), req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for {
 		rsp, err := remoteStream.Recv()
@@ -526,7 +633,7 @@ func (s *CASServerProxy) getTreeWithoutCaching(req *repb.GetTreeRequest, stream 
 			break
 		}
 		if err != nil {
-			return err
+			return bytes, err
 		}
 		for _, dir := range rsp.GetDirectories() {
 			digests += len(dir.GetFiles())
@@ -534,10 +641,10 @@ func (s *CASServerProxy) getTreeWithoutCaching(req *repb.GetTreeRequest, stream 
 		}
 		bytes += proto.Size(rsp)
 		if err = stream.Send(rsp); err != nil {
-			return err
+			return bytes, err
 		}
 	}
-	return nil
+	return bytes, nil
 }
 
 func (s *CASServerProxy) getTree(req *repb.GetTreeRequest, stream repb.ContentAddressableStorage_GetTreeServer) error {

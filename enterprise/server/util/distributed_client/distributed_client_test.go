@@ -1552,7 +1552,7 @@ func (c *fakeReferenceCache) Dereference(ctx context.Context, ref *refpb.Referen
 
 // WriteReference is unused on the read path, but the client only dereferences
 // if its cache implements the full interfaces.ReferenceCache.
-func (c *fakeReferenceCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, mustClone bool) error {
+func (c *fakeReferenceCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName) error {
 	return status.UnimplementedError("not implemented")
 }
 
@@ -2021,11 +2021,10 @@ type serverReferenceCache struct {
 	interfaces.Cache
 	refs map[string]*refpb.Reference
 
-	mu            sync.Mutex
-	writtenRef    *refpb.Reference
-	writtenRN     *rspb.ResourceName
-	writtenCloned bool
-	writeRefErr   error
+	mu          sync.Mutex
+	writtenRef  *refpb.Reference
+	writtenRN   *rspb.ResourceName
+	writeRefErr error
 }
 
 var _ interfaces.ReferenceCache = (*serverReferenceCache)(nil)
@@ -2049,7 +2048,7 @@ func (c *serverReferenceCache) Dereference(ctx context.Context, ref *refpb.Refer
 	return nil, status.UnimplementedError("not implemented")
 }
 
-func (c *serverReferenceCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName, mustClone bool) error {
+func (c *serverReferenceCache) WriteReference(ctx context.Context, ref *refpb.Reference, r *rspb.ResourceName) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.writeRefErr != nil {
@@ -2058,14 +2057,13 @@ func (c *serverReferenceCache) WriteReference(ctx context.Context, ref *refpb.Re
 	// The server pools WriteRequest protos, so clone anything retained.
 	c.writtenRef = ref.CloneVT()
 	c.writtenRN = r.CloneVT()
-	c.writtenCloned = mustClone
 	return nil
 }
 
-func (c *serverReferenceCache) lastWriteReference() (*refpb.Reference, *rspb.ResourceName, bool) {
+func (c *serverReferenceCache) lastWriteReference() (*refpb.Reference, *rspb.ResourceName) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.writtenRef, c.writtenRN, c.writtenCloned
+	return c.writtenRef, c.writtenRN
 }
 
 // readRawResponses reads rn from peer with a raw gRPC client, returning any
@@ -2286,22 +2284,9 @@ func TestWriteReferenceAccept(t *testing.T) {
 		}})
 		require.NoError(t, err)
 		require.Equal(t, int64(42), rsp.GetCommittedSize())
-		gotRef, gotRN, gotCloned := cache.lastWriteReference()
+		gotRef, gotRN := cache.lastWriteReference()
 		require.Empty(t, cmp.Diff(ref, gotRef, protocmp.Transform()))
 		require.Empty(t, cmp.Diff(rn, gotRN, protocmp.Transform()))
-		require.False(t, gotCloned)
-	})
-
-	t.Run("must-be-cloned bit is passed through", func(t *testing.T) {
-		_, err := writeRawRequests(t, peer, []*dcpb.WriteRequest{{
-			Resource:              rn,
-			Reference:             ref,
-			ReferenceMustBeCloned: true,
-			FinishWrite:           true,
-		}})
-		require.NoError(t, err)
-		_, _, gotCloned := cache.lastWriteReference()
-		require.True(t, gotCloned)
 	})
 
 	t.Run("hinted handoff callback fires", func(t *testing.T) {
@@ -2359,7 +2344,7 @@ func TestWriteReferenceAccept(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, earlyBuf, got)
 		// The early reference is not installed.
-		_, gotRN, _ := cache.lastWriteReference()
+		_, gotRN := cache.lastWriteReference()
 		require.NotEqual(t, earlyRN.GetDigest().GetHash(), gotRN.GetDigest().GetHash())
 	})
 
@@ -2378,7 +2363,7 @@ func TestWriteReferenceAccept(t *testing.T) {
 		got, err := te.GetCache().Get(ctx, shadowRN)
 		require.NoError(t, err)
 		require.Equal(t, shadowBuf, got)
-		_, gotRN, _ := cache.lastWriteReference()
+		_, gotRN := cache.lastWriteReference()
 		require.NotEqual(t, shadowRN.GetDigest().GetHash(), gotRN.GetDigest().GetHash())
 	})
 
@@ -2394,7 +2379,7 @@ func TestWriteReferenceAccept(t *testing.T) {
 		got, err := te.GetCache().Get(ctx, lateRN)
 		require.NoError(t, err)
 		require.Equal(t, lateBuf, got)
-		_, gotRN, _ := cache.lastWriteReference()
+		_, gotRN := cache.lastWriteReference()
 		require.NotEqual(t, lateRN.GetDigest().GetHash(), gotRN.GetDigest().GetHash())
 	})
 
@@ -2458,9 +2443,9 @@ func TestRemoteReferenceWriter(t *testing.T) {
 	require.NoError(t, client.StartListening())
 	waitUntilServerIsAlive(clientAddr)
 
-	writeRef := func(t *testing.T, peer, handoffPeer string, rn *rspb.ResourceName, ref *refpb.Reference, mustClone bool) error {
+	writeRef := func(t *testing.T, peer, handoffPeer string, rn *rspb.ResourceName, ref *refpb.Reference) error {
 		t.Helper()
-		wc, err := client.RemoteReferenceWriter(ctx, peer, handoffPeer, rn, ref, mustClone)
+		wc, err := client.RemoteReferenceWriter(ctx, peer, handoffPeer, rn, ref)
 		if err != nil {
 			return err
 		}
@@ -2473,25 +2458,14 @@ func TestRemoteReferenceWriter(t *testing.T) {
 		ref := makeReference(rn, "blobs/rpc-blob", repb.Compressor_IDENTITY)
 		peer, cache, _ := newPeer(t)
 		beforeCounts, beforeSizes := writeRequestCounts(t)
-		require.NoError(t, writeRef(t, peer, "", rn, ref, false /*=mustClone*/))
-		gotRef, gotRN, gotCloned := cache.lastWriteReference()
+		require.NoError(t, writeRef(t, peer, "", rn, ref))
+		gotRef, gotRN := cache.lastWriteReference()
 		require.Empty(t, cmp.Diff(ref, gotRef, protocmp.Transform()))
 		require.Empty(t, cmp.Diff(rn, gotRN, protocmp.Transform()))
-		// mustClone=false lets the peer take ownership of the blob.
-		require.False(t, gotCloned)
 		afterCounts, afterSizes := writeRequestCounts(t)
 		require.Equal(t, beforeCounts["reference"]+1, afterCounts["reference"])
 		require.Equal(t, beforeSizes["reference"]+float64(rn.GetDigest().GetSizeBytes()), afterSizes["reference"])
 		require.Equal(t, beforeCounts["bytes"], afterCounts["bytes"])
-	})
-
-	t.Run("must-be-cloned is passed through", func(t *testing.T) {
-		rn, _ := testdigest.RandomCASResourceBuf(t, 100)
-		ref := makeReference(rn, "blobs/rpc-blob", repb.Compressor_IDENTITY)
-		peer, cache, _ := newPeer(t)
-		require.NoError(t, writeRef(t, peer, "", rn, ref, true /*=mustClone*/))
-		_, _, gotCloned := cache.lastWriteReference()
-		require.True(t, gotCloned)
 	})
 
 	t.Run("existing digests are deduped without error", func(t *testing.T) {
@@ -2509,8 +2483,8 @@ func TestRemoteReferenceWriter(t *testing.T) {
 		}
 		beforeDeduped := testmetrics.CounterValueForLabels(t, metrics.DistributedCacheWriteRequestCount, dedupedLabels)
 		beforeOK := testmetrics.CounterValueForLabels(t, metrics.DistributedCacheWriteRequestCount, okLabels)
-		require.NoError(t, writeRef(t, peer, "", rn, ref, false))
-		_, gotRN, _ := cache.lastWriteReference()
+		require.NoError(t, writeRef(t, peer, "", rn, ref))
+		_, gotRN := cache.lastWriteReference()
 		require.Nil(t, gotRN)
 		// The deduped commit succeeds but is recorded under AlreadyExists,
 		// not OK.
@@ -2529,7 +2503,7 @@ func TestRemoteReferenceWriter(t *testing.T) {
 			defer mu.Unlock()
 			handoffPeer = peer
 		})
-		require.NoError(t, writeRef(t, peer, "handoff-peer", rn, ref, false))
+		require.NoError(t, writeRef(t, peer, "handoff-peer", rn, ref))
 		mu.Lock()
 		defer mu.Unlock()
 		require.Equal(t, "handoff-peer", handoffPeer)
@@ -2547,7 +2521,7 @@ func TestRemoteReferenceWriter(t *testing.T) {
 			metrics.StatusHumanReadableLabel:         "NotFound",
 		}
 		before := testmetrics.CounterValueForLabels(t, metrics.DistributedCacheWriteRequestCount, notFoundLabels)
-		err := writeRef(t, peer, "", rn, ref, false)
+		err := writeRef(t, peer, "", rn, ref)
 		require.Error(t, err)
 		require.True(t, status.IsNotFoundError(err), "expected NotFoundError, got %s", err)
 		// The failed commit is counted under its status code.

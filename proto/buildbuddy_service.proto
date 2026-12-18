@@ -322,6 +322,10 @@ service BuildBuddyService {
       returns (oidc.UpdateTrustRuleResponse);
   rpc DeleteOidcTrustRule(oidc.DeleteTrustRuleRequest)
       returns (oidc.DeleteTrustRuleResponse);
+  // Exchanges an OIDC token from an external issuer for a short-lived
+  // BuildBuddy credential. Callers authenticate with the OIDC token itself.
+  rpc ExchangeOidcToken(oidc.ExchangeTokenRequest)
+      returns (oidc.ExchangeTokenResponse);
 
   // Repo API.
   rpc CreateRepo(repo.CreateRepoRequest) returns (repo.CreateRepoResponse);

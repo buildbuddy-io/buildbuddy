@@ -794,6 +794,8 @@ proto_library(
     deps = [
         ":capability_proto",
         ":context_proto",
+        "@com_google_protobuf//:duration_proto",
+        "@com_google_protobuf//:timestamp_proto",
     ],
 )
 
@@ -2421,6 +2423,8 @@ ts_proto_library(
     deps = [
         ":capability_ts_proto",
         ":context_ts_proto",
+        ":duration_ts_proto",
+        ":timestamp_ts_proto",
     ],
 )
 

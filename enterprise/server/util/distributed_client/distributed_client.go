@@ -122,7 +122,9 @@ func (c *Proxy) StartListening() error {
 	grpcOptions = append(grpcOptions, grpc.StaticConnWindowSize(int32(*connWindowSize)))
 	grpcOptions = append(grpcOptions, grpc.StaticStreamWindowSize(int32(*streamWindowSize)))
 	grpcServer := grpc.NewServer(grpcOptions...)
-	reflection.Register(grpcServer)
+	if grpc_server.ReflectionEnabled() {
+		reflection.Register(grpcServer)
+	}
 	dcpb.RegisterDistributedCacheServer(grpcServer, c)
 	c.server = grpcServer
 	c.listener = lis
@@ -528,7 +530,7 @@ func (c *Proxy) writeReference(ctx context.Context, stream dcpb.DistributedCache
 	if !ok {
 		return status.UnimplementedErrorf("the local cache (%T) cannot accept references", c.cache)
 	}
-	if err := refCache.WriteReference(ctx, req.GetReference(), rn, req.GetReferenceMustBeCloned()); err != nil {
+	if err := refCache.WriteReference(ctx, req.GetReference(), rn); err != nil {
 		c.log.Warningf("Write(%q) by reference failed (user prefix: %s), err: %s", ResourceIsolationString(rn), userPrefix, err)
 		return err
 	}
@@ -1055,14 +1057,13 @@ func (r *distributedCacheReader) Close() error {
 }
 
 type streamWriteCloser struct {
-	cancelFunc      context.CancelFunc
-	sender          *rpcutil.Sender[*dcpb.WriteRequest, *dcpb.WriteResponse]
-	r               *rspb.ResourceName
-	ref             *refpb.Reference
-	refMustBeCloned bool
-	peer            string
-	handoffPeer     string
-	alreadyExists   bool
+	cancelFunc    context.CancelFunc
+	sender        *rpcutil.Sender[*dcpb.WriteRequest, *dcpb.WriteResponse]
+	r             *rspb.ResourceName
+	ref           *refpb.Reference
+	peer          string
+	handoffPeer   string
+	alreadyExists bool
 	// requestType records how this write's payload is sent, for metrics:
 	// "reference" for a reference-only write, "bytes" otherwise.
 	requestType string
@@ -1131,12 +1132,11 @@ func (wc *streamWriteCloser) commit() error {
 	}
 
 	req := &dcpb.WriteRequest{
-		FinishWrite:           true,
-		CheckAlreadyExists:    true,
-		HandoffPeer:           wc.handoffPeer,
-		Resource:              wc.r,
-		Reference:             wc.ref,
-		ReferenceMustBeCloned: wc.refMustBeCloned,
+		FinishWrite:        true,
+		CheckAlreadyExists: true,
+		HandoffPeer:        wc.handoffPeer,
+		Resource:           wc.r,
+		Reference:          wc.ref,
 	}
 	sendErr := wc.send(req)
 	if sendErr != nil && sendErr != io.EOF {
@@ -1168,7 +1168,7 @@ func (wc *streamWriteCloser) Close() error {
 // for; the receiving peer records a hinted handoff so the data can be
 // forwarded once that peer returns.
 func (c *Proxy) RemoteWriter(ctx context.Context, peer, handoffPeer string, r *rspb.ResourceName) (interfaces.CommittedWriteCloser, error) {
-	w, err := c.newRemoteWriter(ctx, peer, handoffPeer, r, nil, false /*=refMustBeCloned*/)
+	w, err := c.newRemoteWriter(ctx, peer, handoffPeer, r, nil /*=ref*/)
 	if err != nil {
 		return nil, err
 	}
@@ -1177,18 +1177,17 @@ func (c *Proxy) RemoteWriter(ctx context.Context, peer, handoffPeer string, r *r
 
 // RemoteReferenceWriter opens a write stream that writes r to the peer by
 // reference alone: no bytes are streamed, and committing it sends a single
-// message carrying ref. The caller is responsible for determining the
-// referenced blob's ownership semantics via mustClone. Like the byte path, a
-// peer that already has r is not an error.
-func (c *Proxy) RemoteReferenceWriter(ctx context.Context, peer, handoffPeer string, r *rspb.ResourceName, ref *refpb.Reference, mustClone bool) (interfaces.CommittedWriteCloser, error) {
-	w, err := c.newRemoteWriter(ctx, peer, handoffPeer, r, ref, mustClone)
+// message carrying ref. Like the byte path, a peer that already has r is not
+// an error.
+func (c *Proxy) RemoteReferenceWriter(ctx context.Context, peer, handoffPeer string, r *rspb.ResourceName, ref *refpb.Reference) (interfaces.CommittedWriteCloser, error) {
+	w, err := c.newRemoteWriter(ctx, peer, handoffPeer, r, ref)
 	if err != nil {
 		return nil, err
 	}
 	return w, nil
 }
 
-func (c *Proxy) newRemoteWriter(ctx context.Context, peer, handoffPeer string, r *rspb.ResourceName, ref *refpb.Reference, refMustBeCloned bool) (*streamWriteCloser, error) {
+func (c *Proxy) newRemoteWriter(ctx context.Context, peer, handoffPeer string, r *rspb.ResourceName, ref *refpb.Reference) (*streamWriteCloser, error) {
 	client, err := c.getClient(ctx, peer)
 	if err != nil {
 		return nil, err
@@ -1206,14 +1205,13 @@ func (c *Proxy) newRemoteWriter(ctx context.Context, peer, handoffPeer string, r
 		requestType = "reference"
 	}
 	wc := &streamWriteCloser{
-		cancelFunc:      cancel,
-		sender:          rpcutil.NewSender(cancel, stream),
-		peer:            peer,
-		handoffPeer:     handoffPeer,
-		r:               r,
-		ref:             ref,
-		refMustBeCloned: refMustBeCloned,
-		requestType:     requestType,
+		cancelFunc:  cancel,
+		sender:      rpcutil.NewSender(cancel, stream),
+		peer:        peer,
+		handoffPeer: handoffPeer,
+		r:           r,
+		ref:         ref,
+		requestType: requestType,
 	}
 	return wc, nil
 }

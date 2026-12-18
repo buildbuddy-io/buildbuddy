@@ -98,6 +98,10 @@ var (
 		// Sending notifications requires the SEND_NOTIFICATION capability.
 		// It's checked by the RPC handler.
 		buildBuddyServicePrefix + "SendNotification",
+
+		// Callers authenticate with an external OIDC token, which the RPC
+		// checks against trust rules, so they have no BuildBuddy credential.
+		buildBuddyServicePrefix + "ExchangeOidcToken",
 	}
 
 	// groupMemberRPCs can only be called when logged in as a member of

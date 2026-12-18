@@ -1,0 +1,36 @@
+From 4f2318805f8e34ae1ce7c1809b183ebe8d715ee5 Mon Sep 17 00:00:00 2001
+From: Zoey Greer <zoey@buildbuddy.io>
+Date: Tue, 15 Dec 2026 11:24:12 -0800
+Subject: [PATCH] prevent /var/run and /var/lock symlinks from being clobbered
+
+---
+ apt/private/deb_postfix.bzl | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/apt/private/deb_postfix.bzl b/apt/private/deb_postfix.bzl
+index 172bfff..ffc9550 100644
+--- a/apt/private/deb_postfix.bzl
++++ b/apt/private/deb_postfix.bzl
+@@ -44,6 +44,8 @@ def deb_postfix(name, srcs, outs, mergedusr = False, **kwargs):
+             -s "#^\\./lib32/\\(.\\)#./usr/lib32/\\1#" \
+             -s "#^\\./lib64/\\(.\\)#./usr/lib64/\\1#" \
+             -s "#^\\./libx32/\\(.\\)#./usr/libx32/\\1#" \
++            -s "#^\\./var/run/\\(.\\)#./run/\\1#" \
++            -s "#^\\./var/lock/\\(.\\)#./run/lock/\\1#" \
+             "@$$data_file" 2< <(
+                 $(BSDTAR_BIN) -tvf "$$data_file" | $(location @ape//ape:awk) '{
+                     ORS=""
+@@ -54,7 +56,9 @@ def deb_postfix(name, srcs, outs, mergedusr = False, **kwargs):
+                             $$9 == "./lib/" ||\\
+                             $$9 == "./lib32/" ||\\
+                             $$9 == "./lib64/" ||\\
+-                            $$9 == "./libx32/" \\
++                            $$9 == "./libx32/" || \\
++                            $$9 == "./var/run/" || \\
++                            $$9 == "./var/lock/" \\
+                         )) {
+                         keep="n"
+                     }
+-- 
+2.47.3
+
