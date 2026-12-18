@@ -529,7 +529,7 @@ export default class HistoryComponent extends React.Component<Props, State> {
                 {this.props.username && (
                   <span>
                     <span className="history-title">{pageTitle}</span>
-                    <Link className="history-button" href={`/trends/?user=${this.props.username}`}>
+                    <Link className="history-button" href={`/trends/?user=${encodeURIComponent(this.props.username)}`}>
                       <BarChart2 /> View trends
                     </Link>
                   </span>
@@ -537,7 +537,7 @@ export default class HistoryComponent extends React.Component<Props, State> {
                 {this.props.hostname && (
                   <span>
                     <span className="history-title">{pageTitle}</span>
-                    <Link className="history-button" href={`/trends/?host=${this.props.hostname}`}>
+                    <Link className="history-button" href={`/trends/?host=${encodeURIComponent(this.props.hostname)}`}>
                       <BarChart2 /> View trends
                     </Link>
                   </span>
@@ -550,7 +550,7 @@ export default class HistoryComponent extends React.Component<Props, State> {
                         <Github /> View repo
                       </a>
                     )}
-                    <Link className="history-button" href={`/trends/?repo=${this.props.repo}`}>
+                    <Link className="history-button" href={`/trends/?repo=${encodeURIComponent(this.props.repo)}`}>
                       <BarChart2 /> View trends
                     </Link>
                   </>
@@ -573,7 +573,7 @@ export default class HistoryComponent extends React.Component<Props, State> {
                         <GitBranch /> View branch
                       </a>
                     )}
-                    <Link className="history-button" href={`/trends/?branch=${this.props.branch}`}>
+                    <Link className="history-button" href={`/trends/?branch=${encodeURIComponent(this.props.branch)}`}>
                       <BarChart2 /> View trends
                     </Link>
                   </>
@@ -586,7 +586,7 @@ export default class HistoryComponent extends React.Component<Props, State> {
                         <GitCommit /> View commit
                       </a>
                     )}
-                    <Link className="history-button" href={`/trends/?commit=${this.props.commit}`}>
+                    <Link className="history-button" href={`/trends/?commit=${encodeURIComponent(this.props.commit)}`}>
                       <BarChart2 /> View trends
                     </Link>
                   </span>
