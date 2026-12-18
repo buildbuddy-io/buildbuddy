@@ -167,22 +167,44 @@ func NewSizer(env environment.Env) (*taskSizer, error) {
 	return ts, nil
 }
 
+// UsesDynamicSizing reports whether a task can use measured or predicted task
+// sizing instead of only its default or explicitly requested size.
+func UsesDynamicSizing(props *platform.Properties) bool {
+	if props == nil {
+		return true
+	}
+	if props.EstimatedComputeUnits != 0 || props.WorkflowID != "" {
+		return false
+	}
+	if props.WorkloadIsolationType == string(platform.FirecrackerContainerType) {
+		// Only generic snapshot Firecracker VMs use dynamic sizing; non-generic
+		// VMs size their guest RAM and snapshot keys directly from the estimate.
+		if !props.UseGenericSnapshot || props.EstimatedMemoryBytes != 0 || props.EstimatedMilliCPU != 0 ||
+			props.RecycleRunner || props.OverrideSnapshotKey != nil ||
+			props.EnableVFS || props.NetworkEnableIPv6 {
+			return false
+		}
+	}
+	return true
+}
+
+// OOMResizeEnabled reports whether a guest or executor OOM error for a task
+// will cause the task sizer to increase its recorded memory estimate.
+func OOMResizeEnabled(props *platform.Properties) bool {
+	return *useMeasuredSizes && *oomResizeMultiplier > 0 && UsesDynamicSizing(props) &&
+		(props == nil || !props.DisableMeasuredTaskSize)
+}
+
 func (s *taskSizer) Get(ctx context.Context, cmd *repb.Command, props *platform.Properties) *scpb.TaskSize {
 	if !*useMeasuredSizes {
 		return nil
 	}
-	// If a task size is explicitly requested, measured task size is not used.
-	if props.EstimatedComputeUnits != 0 {
+	if !UsesDynamicSizing(props) {
 		return nil
 	}
 	// TODO(bduffany): Remove or hide behind a dev-only flag once measured task sizing
 	// is battle-tested.
 	if props.DisableMeasuredTaskSize {
-		return nil
-	}
-	// Don't use measured task sizes for Firecracker tasks for now, since task
-	// sizes are used as hard limits on allowed resources.
-	if props.WorkloadIsolationType == string(platform.FirecrackerContainerType) {
 		return nil
 	}
 	statusLabel := "hit"
@@ -215,7 +237,7 @@ func (s *taskSizer) Get(ctx context.Context, cmd *repb.Command, props *platform.
 }
 
 func (s *taskSizer) Predict(ctx context.Context, action *repb.Action, cmd *repb.Command, props *platform.Properties) *scpb.TaskSize {
-	if s.model == nil {
+	if s.model == nil || !UsesDynamicSizing(props) {
 		return nil
 	}
 	return ApplyLimits(ctx, s.env.GetExperimentFlagProvider(), cmd, props, s.model.Predict(ctx, action, cmd, props))

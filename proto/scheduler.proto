@@ -400,6 +400,10 @@ message SchedulingMetadata {
   //
   // Ex. "firecracker"
   string requested_isolation_type = 18;
+
+  // Whether the execution server will update the task's recorded memory
+  // estimate if an executor reports an OOM error for this task.
+  bool oom_resize_enabled = 19;
 }
 
 message RoutingConfig {

@@ -36,6 +36,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/containers/firecracker"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/copy_on_write"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/filecache"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaploader"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/snaputil"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
@@ -68,6 +69,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/networking"
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
+	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/random"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
@@ -7043,6 +7045,262 @@ func TestFirecrackerProviderExecrootPath(t *testing.T) {
 
 			if tc.useGenericSnapshot {
 				require.NotEmpty(t, res.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+			}
+		})
+	}
+}
+
+func TestFirecrackerProviderGenericSnapshotSizing(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+	// Build only the 1-CPU (2386 MiB) and 2-CPU (4770 MiB) shapes.
+	setExecutorSize(t, 2000, 64e9)
+	env := getTestEnv(ctx, t, envOpts{})
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	root := executorRootDir(t)
+	p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name               string
+		useGenericSnapshot bool
+		initDockerd        bool
+		oomResizeEnabled   bool
+		taskSize           *scpb.TaskSize
+		cgroupMemLimit     int64
+		wantMemSizeMB      int64
+		wantGuestMemMax    int64
+		verifyGuestLimit   bool
+	}{
+		{
+			name:               "small estimate fits 1-vCPU shape with bounded /task memory.max",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400 * mib, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      2386,
+			wantGuestMemMax:    (400*3/2 + 512) * mib,
+			verifyGuestLimit:   true,
+		},
+		{
+			name:               "1000 mCPU stays on 1-vCPU shape since vcpuCount already overprovisions",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 1000, EstimatedMemoryBytes: 400 * mib, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      2386,
+		},
+		{
+			name:               "memory near 1-vCPU shape is buffered up to 2-vCPU shape",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 2e9, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      4770,
+		},
+		{
+			name:               "CPU-heavy low-RAM task on 2-vCPU shape still bounds /task memory.max by estimate",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 2000, EstimatedMemoryBytes: 200 * mib, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      4770,
+			wantGuestMemMax:    (200*3/2 + 512) * mib,
+			verifyGuestLimit:   true,
+		},
+		{
+			name:               "buffer exceeding max executor shape falls back to unbuffered fit with kernel reserve",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 2000, EstimatedMemoryBytes: 4000 * mib, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:      4770,
+			wantGuestMemMax:    (4770 - 256) * mib,
+			verifyGuestLimit:   true,
+		},
+		{
+			name:               "lower cgroup memory limit clamps guest /task memory.max",
+			useGenericSnapshot: true,
+			taskSize:           &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 400 * mib, EstimatedFreeDiskBytes: 1e8},
+			cgroupMemLimit:     512 * mib,
+			wantMemSizeMB:      2386,
+			wantGuestMemMax:    512 * mib,
+			verifyGuestLimit:   true,
+		},
+		{
+			name:             "non-generic fallback adds buffer and Firecracker overhead",
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 500e6, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:    800,
+		},
+		{
+			name:             "non-generic fallback with dockerd adds dockerd overhead",
+			initDockerd:      true,
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 500e6, EstimatedFreeDiskBytes: 1e8},
+			wantMemSizeMB:    1600,
+		},
+		{
+			name:             "non-generic fallback caps VM RAM at cgroup limit without starving boot",
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 500e6, EstimatedFreeDiskBytes: 1e8},
+			cgroupMemLimit:   600e6,
+			wantMemSizeMB:    600,
+		},
+		{
+			name:             "non-generic fallback keeps boot overhead when cgroup limit is smaller",
+			oomResizeEnabled: true,
+			taskSize:         &scpb.TaskSize{EstimatedMilliCpu: 600, EstimatedMemoryBytes: 20e6, EstimatedFreeDiskBytes: 1e8},
+			cgroupMemLimit:   24e6,
+			wantMemSizeMB:    200,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := testfs.MakeTempDir(t)
+			cmd := &repb.Command{Arguments: []string{"sh", "-ec", `cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max`}}
+			meta := &scpb.SchedulingMetadata{TaskSize: tc.taskSize, OomResizeEnabled: tc.oomResizeEnabled}
+			if tc.cgroupMemLimit > 0 {
+				meta.CgroupSettings = &scpb.CgroupSettings{MemoryLimitBytes: proto.Int64(tc.cgroupMemLimit)}
+			}
+			c, err := p.New(ctx, &container.Init{
+				WorkDir: workDir,
+				Task: &repb.ScheduledTask{
+					ExecutionTask:      &repb.ExecutionTask{Command: cmd},
+					SchedulingMetadata: meta,
+				},
+				Props: &platform.Properties{
+					ContainerImage:        busyboxImage,
+					WorkloadIsolationType: string(platform.FirecrackerContainerType),
+					Network:               "off",
+					InitDockerd:           tc.initDockerd,
+					UseGenericSnapshot:    tc.useGenericSnapshot,
+				},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+
+			fc := c.(*firecracker.FirecrackerContainer)
+			assert.Equal(t, tc.wantMemSizeMB, fc.VMConfig().GetMemSizeMb())
+			if tc.verifyGuestLimit {
+				res := fc.Run(ctx, cmd, workDir, oci.Credentials{})
+				require.NoError(t, res.Error, "%s", res.AuxiliaryLogs)
+				require.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
+				assert.Equal(t, fmt.Sprintf("%d\n", tc.wantGuestMemMax), string(res.Stdout))
+			}
+		})
+	}
+}
+
+func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
+	ctx := context.Background()
+	flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+	setExecutorSize(t, 1000, 64e9)
+	env := getTestEnv(ctx, t, envOpts{})
+	auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(auth)
+	ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	root := executorRootDir(t)
+	p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+	require.NoError(t, err)
+
+	const estMem = 32 << 20
+	const expectedGuestLimit = (32*3/2 + 512) << 20 // 560 MiB
+	const allocCmd = `dd if=/dev/zero of=/dev/null bs=768M count=1`
+	const subCgroupAllocCmd = `mkdir -p /sys/fs/cgroup/sub && echo 33554432 > /sys/fs/cgroup/sub/memory.max && sh -c 'echo $$ > /sys/fs/cgroup/sub/cgroup.procs && exec dd if=/dev/zero of=/dev/null bs=64M count=1'; rc=$?; exit $rc`
+
+	for _, tc := range []struct {
+		name              string
+		shellCmd          string
+		oomResizeEnabled  bool
+		cgroupMemLimit    int64
+		wantOOMError      bool
+		wantNonZeroExit   bool
+		wantExitCode      int
+		wantZeroExitNoErr bool
+	}{
+		{
+			name:             "oom resize enabled top-level oom returns retryable oom error",
+			shellCmd:         allocCmd,
+			oomResizeEnabled: true,
+			wantOOMError:     true,
+		},
+		{
+			name:             "oom resize enabled child oom returns retryable oom error",
+			shellCmd:         allocCmd + "; rc=$?; exit $rc",
+			oomResizeEnabled: true,
+			wantOOMError:     true,
+		},
+		{
+			name:             "oom resize disabled preserves non-zero exit without retryable oom error",
+			shellCmd:         allocCmd + "; rc=$?; exit $rc",
+			oomResizeEnabled: false,
+			wantNonZeroExit:  true,
+			wantExitCode:     137,
+		},
+		{
+			name:             "cgroup memory limit clamp disables retryable oom error",
+			shellCmd:         `dd if=/dev/zero of=/dev/null bs=128M count=1 2>/dev/null; rc=$?; exit $rc`,
+			oomResizeEnabled: true,
+			cgroupMemLimit:   64 << 20,
+			wantNonZeroExit:  true,
+			wantExitCode:     137,
+		},
+		{
+			name:             "sibling sub-cgroup oom does not return retryable oom error",
+			shellCmd:         subCgroupAllocCmd,
+			oomResizeEnabled: true,
+			wantNonZeroExit:  true,
+			wantExitCode:     137,
+		},
+		{
+			name:              "child oom with exit code 0 succeeds",
+			shellCmd:          allocCmd + " || true",
+			oomResizeEnabled:  true,
+			wantZeroExitNoErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := testfs.MakeTempDir(t)
+			props := &platform.Properties{
+				ContainerImage:        busyboxImage,
+				WorkloadIsolationType: string(platform.FirecrackerContainerType),
+				Network:               "off",
+				UseGenericSnapshot:    true,
+			}
+			cmd := &repb.Command{Arguments: []string{"sh", "-c", tc.shellCmd}}
+			meta := &scpb.SchedulingMetadata{
+				TaskSize: &scpb.TaskSize{
+					EstimatedMilliCpu:      600,
+					EstimatedMemoryBytes:   estMem,
+					EstimatedFreeDiskBytes: 1e8,
+				},
+				OomResizeEnabled: tc.oomResizeEnabled,
+			}
+			if tc.cgroupMemLimit > 0 {
+				meta.CgroupSettings = &scpb.CgroupSettings{
+					MemoryLimitBytes: proto.Int64(tc.cgroupMemLimit),
+				}
+			}
+			c, err := p.New(ctx, &container.Init{
+				WorkDir: workDir,
+				Task: &repb.ScheduledTask{
+					ExecutionTask:      &repb.ExecutionTask{Command: cmd},
+					SchedulingMetadata: meta,
+				},
+				Props: props,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+
+			res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+			switch {
+			case tc.wantOOMError:
+				require.True(t, oom.IsError(res.Error), "expected oom.Error, got err=%v exit=%d logs=%s", res.Error, res.ExitCode, res.AuxiliaryLogs["vm_log_tail.txt"])
+				assert.Equal(t, commandutil.NoExitCode, res.ExitCode)
+				details, ok := oom.DetailsFromError(res.Error)
+				require.True(t, ok)
+				assert.Equal(t, int64(estMem), details.EstimatedMemoryBytes)
+				assert.Greater(t, details.ObservedMemoryBytes, int64(expectedGuestLimit))
+			case tc.wantNonZeroExit:
+				require.NoError(t, res.Error)
+				assert.Equal(t, tc.wantExitCode, res.ExitCode, "stderr=%s", res.Stderr)
+			case tc.wantZeroExitNoErr:
+				require.NoError(t, res.Error)
+				assert.Equal(t, 0, res.ExitCode)
 			}
 		})
 	}

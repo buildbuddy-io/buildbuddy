@@ -28,6 +28,13 @@ type ContainerOpts struct {
 	// This value is used to configure the cgroup memory.max value if set.
 	GuestMemoryLimitBytes int64
 
+	// EstimatedMemoryBytes is the task's scheduled memory estimate.
+	EstimatedMemoryBytes int64
+
+	// RetryOnGuestOOM reports guest OOM kills as retryable OOM errors so the
+	// task sizer can increase the estimate before the next attempt.
+	RetryOnGuestOOM bool
+
 	// OverrideSnapshotKey is an optional snapshot key to resume from, which
 	// overrides the snapshot key that is normally computed from task platform
 	// properties. If it is not found in cache, then an error will be returned
