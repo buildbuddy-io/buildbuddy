@@ -16,6 +16,8 @@ go_library(
         "@com_github_cockroachdb_pebble_v2//:pebble",
         "@com_github_cockroachdb_pebble_v2//batchrepr",
         "@com_github_cockroachdb_pebble_v2//bloom",
+        "@com_github_cockroachdb_pebble_v2//objstorage/objstorageprovider",
+        "@com_github_cockroachdb_pebble_v2//sstable",
         "@com_github_cockroachdb_pebble_v2//vfs",
         "@com_github_prometheus_client_golang//prometheus",
     ],
