@@ -28,6 +28,40 @@ If people outside of your organization have access to your source code (open sou
 
 Alternatively, you can store your API key in an environment variable / secret and pass these flags in manually or with a wrapper script.
 
+## Credential helper
+
+The [BuildBuddy CLI](/docs/cli) can act as a Bazel
+[credential helper](https://bazel.build/reference/command-line-reference#param-credential-helper), which
+keeps your API key out of `.bazelrc` files and Bazel command lines. This also
+works if you run Bazel directly rather than through `bb`. Install `bb` on your
+`PATH`, run `bb login` in your repository, and add this line to your
+`.bazelrc`, which can be checked in:
+
+```bash title=".bazelrc"
+common --credential_helper=*.buildbuddy.io=bb
+```
+
+Bazel then gets the API key from `bb` for remote cache, remote execution and
+BES requests alike. `bb` returns the API key from the `BUILDBUDDY_API_KEY`
+environment variable or, if that is not set, the one that `bb login` saved in
+`.git/config`. `bb` only returns the API key for HTTPS requests to
+`buildbuddy.io` and its subdomains, or to the host of `BUILDBUDDY_API_TARGET` if
+that environment variable is set.
+
+If no API key is set, builds that use BuildBuddy fail with a message to run
+`bb login`. Don't check in this line if people also build without an API key,
+for example in an open source project.
+
+On Windows, the helper has to be specified as `bb.exe`. If your `.bazelrc` is
+also used on Windows, add these lines instead:
+
+```bash title=".bazelrc"
+common --enable_platform_specific_config
+common:linux --credential_helper=*.buildbuddy.io=bb
+common:macos --credential_helper=*.buildbuddy.io=bb
+common:windows --credential_helper=*.buildbuddy.io=bb.exe
+```
+
 ## Separate auth file
 
 Using the `try-import` directive in your `.bazelrc` - you can direct bazel to pull in additional bazel configuration flags from a different file if the file exists (if the file does not exist, this directive will be ignored).
