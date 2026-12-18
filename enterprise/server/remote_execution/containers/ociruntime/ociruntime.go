@@ -1352,6 +1352,17 @@ func (c *ociContainer) createRootfs(ctx context.Context) error {
 	return nil
 }
 
+// A root-mapped, single-ID namespace has no tty group (GID 5). Detect
+// this once in the executor, not in the action's image.
+var onlyRootGroupMapped = sync.OnceValue(func() bool {
+	data, err := os.ReadFile("/proc/self/gid_map")
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(string(data))
+	return len(fields) == 3 && fields[0] == "0" && fields[2] == "1"
+})
+
 func (c *ociContainer) createSpec(ctx context.Context, cmd *repb.Command) (*specs.Spec, error) {
 	env := append(baseEnv, commandutil.EnvStringList(cmd)...)
 	user, err := getUser(ctx, c.lockedImage.Image, c.rootfsPath(), c.user, c.forceRoot)
@@ -1366,6 +1377,17 @@ func (c *ociContainer) createSpec(ctx context.Context, cmd *repb.Command) (*spec
 	if !*executorplatform.OCIOffline {
 		networkPath = c.network.NamespacePath()
 	}
+	devptsGroup := "gid=5"
+	nproc := uint64(4194304)
+	if onlyRootGroupMapped() {
+		devptsGroup = "gid=0"
+		// Nested root cannot raise the inherited hard limit.
+		var limit unix.Rlimit
+		if err := unix.Getrlimit(unix.RLIMIT_NPROC, &limit); err != nil {
+			return nil, fmt.Errorf("get RLIMIT_NPROC: %w", err)
+		}
+		nproc = min(nproc, limit.Max)
+	}
 	spec := specs.Spec{
 		Version: ociVersion,
 		Process: &specs.Process{
@@ -1375,7 +1397,7 @@ func (c *ociContainer) createSpec(ctx context.Context, cmd *repb.Command) (*spec
 			Cwd:      filepath.Join(c.execrootPath, cmd.GetWorkingDirectory()),
 			Env:      env,
 			Rlimits: []specs.POSIXRlimit{
-				{Type: "RLIMIT_NPROC", Hard: 4194304, Soft: 4194304},
+				{Type: "RLIMIT_NPROC", Hard: nproc, Soft: nproc},
 			},
 			Capabilities: &specs.LinuxCapabilities{
 				Bounding:  caps,
@@ -1415,9 +1437,7 @@ func (c *ociContainer) createSpec(ctx context.Context, cmd *repb.Command) (*spec
 				Source:      "devpts",
 				Options: []string{
 					"nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620",
-					// TODO: gid=5 doesn't work in some circumstances.
-					// See https://github.com/containers/podman/blob/b8d95a5893572b37c8257407e964ad06ba87ade6/pkg/specgen/generate/oci_linux.go#L141-L173
-					"gid=5",
+					devptsGroup,
 				},
 			},
 			{
