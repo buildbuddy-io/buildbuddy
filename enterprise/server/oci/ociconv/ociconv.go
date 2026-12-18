@@ -579,6 +579,20 @@ func addTarEntry(tr *tar.Reader, w *erofs.Writer, name string, hdr *tar.Header) 
 	return nil
 }
 
+// IsOverlayfsOpaque reports whether a directory in a userxattr layer hides
+// all entries in the corresponding lower directories.
+func IsOverlayfsOpaque(path string) (bool, error) {
+	var buf [4]byte
+	n, err := unix.Getxattr(path, "user.overlay.opaque", buf[:])
+	if err == unix.ENODATA || err == unix.ENOTSUP {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read overlay opacity for %s: %w", path, err)
+	}
+	return string(buf[:n]) == "y", nil
+}
+
 // OverlayfsLayerToTarball converts an extracted overlayfs layer to an
 // uncompressed OCI image layer tarball, writing the tarball content to the
 // given writer.
@@ -624,9 +638,11 @@ func OverlayfsLayerToTarball(ctx context.Context, w io.Writer, layerDir string) 
 			if err := tw.WriteHeader(header); err != nil {
 				return fmt.Errorf("write header for %s: %w", relpath, err)
 			}
-			rawXattr := make([]byte, 4)
-			sz, err := unix.Getxattr(path, "user.overlay.opaque", rawXattr)
-			if err == nil && string(rawXattr[:sz]) == "y" {
+			opaque, err := IsOverlayfsOpaque(path)
+			if err != nil {
+				return err
+			}
+			if opaque {
 				return tw.WriteHeader(&tar.Header{
 					Name: filepath.Join(relpath, dirWhiteoutChildFileName),
 					Mode: 0644,

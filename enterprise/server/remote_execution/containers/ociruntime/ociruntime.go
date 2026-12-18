@@ -1277,7 +1277,7 @@ func (c *ociContainer) createRootfs(ctx context.Context) error {
 	optionsTpl := "lowerdir=%s,upperdir=%s,workdir=%s,userxattr,volatile"
 	tplLen := len(optionsTpl) - 3*len("%s")
 	var lowerDirs []string
-	for _, layer := range c.lockedImage.Layers {
+	for _, layer := range c.lockedImage.Layers[c.lockedImage.firstVisibleLayer:] {
 		path := layerPath(c.imageCacheRoot, layer.DiffID)
 		// Skip empty dirs - these can cause conflicts since they will always
 		// have the same digest, and also just add more overhead.
@@ -1888,6 +1888,10 @@ type Image struct {
 	// Layers holds the image layers from lowermost to uppermost.
 	Layers []*ImageLayer
 
+	// Layers below an opaque root are still needed for cache tracking and
+	// export but must not be used as overlay lowerdirs.
+	firstVisibleLayer int
+
 	// ConfigFile holds various image settings such as user and environment
 	// directives.
 	ConfigFile ctr.ConfigFile
@@ -2180,6 +2184,19 @@ func (s *ImageStore) pull(ctx context.Context, imageName string, creds oci.Crede
 	})
 	if err := eg.Wait(); err != nil {
 		return nil, err
+	}
+	// OverlayFS merges mount roots even if the directory has an opaque
+	// xattr. Resolve the last root whiteout once per pull, before skipping
+	// empty layers or splitting a large image across multiple mounts.
+	for i := len(resolvedImage.Layers) - 1; i > 0; i-- {
+		opaque, err := ociconv.IsOverlayfsOpaque(resolvedImage.Layers[i].Path)
+		if err != nil {
+			return nil, status.UnavailableErrorf("check layer root: %s", err)
+		}
+		if opaque {
+			resolvedImage.firstVisibleLayer = i
+			break
+		}
 	}
 	return resolvedImage, nil
 }

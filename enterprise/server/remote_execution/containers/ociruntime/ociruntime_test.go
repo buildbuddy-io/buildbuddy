@@ -1479,7 +1479,16 @@ func TestOfflineOCI(t *testing.T) {
 		{Header: &tar.Header{Name: "bin/busybox", Mode: 0755, Typeflag: tar.TypeReg}, Data: bin},
 		{Header: &tar.Header{Name: "bin/sleep", Linkname: "busybox", Typeflag: tar.TypeSymlink}},
 	}))
-	image := pushSingleLayerImage(t, "offline:latest", layer)
+	// A root whiteout can be the only entry in its layer. It must hide
+	// earlier files without hiding the executable in the next layer.
+	lower, err := crane.Layer(map[string][]byte{"old": []byte("hidden")})
+	require.NoError(t, err)
+	clearRoot, err := crane.Layer(map[string][]byte{".wh..wh..opq": nil})
+	require.NoError(t, err)
+	img, err := mutate.AppendLayers(empty.Image, lower, clearRoot, layer)
+	require.NoError(t, err)
+	reg := testregistry.Run(t, testregistry.Opts{})
+	image := reg.Push(t, img, "offline:latest", nil)
 	parentNet, err := os.Readlink("/proc/self/ns/net")
 	require.NoError(t, err)
 	parentPID, err := os.Readlink("/proc/self/ns/pid")
@@ -1517,6 +1526,7 @@ func TestOfflineOCI(t *testing.T) {
 				$b awk -F: 'NR > 2 {print $1}' /proc/net/dev
 				$b grep -q 127.0.0.1 /proc/net/fib_trie
 				$b cat /sys/fs/cgroup/pids.max
+				test ! -e /old
 				$b cat input > output
 				# Allow the executor to sample the live action cgroup.
 				$b sleep 0.2
