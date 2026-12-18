@@ -2889,7 +2889,7 @@ message OriginMetadata {
   string invocation_id = 1;
 }
 
-// Next tag: 14
+// Next tag: 16
 message ExecutionTask {
   ExecuteRequest execute_request = 1;
   Action action = 4;
@@ -2909,14 +2909,21 @@ message ExecutionTask {
   // same values. See server/util/expflag.
   repeated experiments.EvaluatedFlag experiment_flags = 12;
 
-  // The digest of the TreeMask representing input paths used by a previous
-  // execution of this action.
-  Digest used_inputs_digest = 13;
+  reserved 13;
+  reserved "used_inputs_digest";
 
   // Which attempt at running this task this is, starting from 1. The
   // scheduler sets it when an executor leases the task; an attempt after the
   // first means that the scheduler retried the task.
   int64 attempt_number = 14;
+
+  // Action cache resource name for the used inputs mask. For SHA-256, the
+  // format is "<instance>/blobs/ac/<hash>/<size>". If an entry exists, the
+  // ActionResult lists one output file named "used_inputs" with the CAS digest
+  // of a serialized TreeMask. The mask lists input paths used in an earlier
+  // successful run with a matching first output path. The app only sets this
+  // field when the command has outputs.
+  string used_inputs_resource_name = 15;
 }
 
 // ScheduledTask encapsulates a task based on a client's ExecuteRequest as well
