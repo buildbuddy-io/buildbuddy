@@ -1150,15 +1150,6 @@ type ExecutionService interface {
 	WriteExecutionProfile(ctx context.Context, w io.Writer, executionID string) error
 }
 
-// An ExecutionNode that has been ranked for scheduling.
-type RankedExecutionNode interface {
-	GetExecutionNode() ExecutionNode
-
-	// Returns whether or not this node is "preferred" in ranking for the
-	// provided execution.
-	IsPreferred() bool
-}
-
 type ExecutionNode interface {
 	// GetExecutorId returns the ID for this execution node that uniquely
 	// identifies it within a node pool.
@@ -1196,8 +1187,11 @@ type TaskRouter interface {
 	// their suitability for executing the given command. Nodes with equal
 	// suitability are returned in random order (for load balancing purposes).
 	//
+	// preferredCount is the number of nodes at the front of the returned slice
+	// that are "preferred" in ranking for the provided execution.
+	//
 	// If an error occurs, the input nodes should be returned in random order.
-	RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []ExecutionNode) []RankedExecutionNode
+	RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []ExecutionNode) (ranked []ExecutionNode, preferredCount int)
 
 	// MarkSucceeded notifies the task router that the provided command
 	// completed successfully on the given executor instance. Subsequent calls

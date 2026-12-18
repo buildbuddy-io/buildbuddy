@@ -1527,18 +1527,6 @@ func TestWaitExecution(t *testing.T) {
 	}
 }
 
-type fakeRankedNode struct {
-	node interfaces.ExecutionNode
-}
-
-func (n fakeRankedNode) GetExecutionNode() interfaces.ExecutionNode {
-	return n.node
-}
-
-func (_ fakeRankedNode) IsPreferred() bool {
-	return false
-}
-
 type fixedNodeTaskRouter struct {
 	mu          sync.Mutex
 	executorIDs map[string]struct{}
@@ -1555,7 +1543,7 @@ func newFixedNodeTaskRouter(executorIDs []string) *fixedNodeTaskRouter {
 	return &fixedNodeTaskRouter{executorIDs: idSet}
 }
 
-func (f *fixedNodeTaskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) []interfaces.RankedExecutionNode {
+func (f *fixedNodeTaskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) ([]interfaces.ExecutionNode, int) {
 	f.mu.Lock()
 	blockChan := f.blockChan
 	f.mu.Unlock()
@@ -1567,13 +1555,13 @@ func (f *fixedNodeTaskRouter) RankNodes(ctx context.Context, action *repb.Action
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []interfaces.RankedExecutionNode
+	var out []interfaces.ExecutionNode
 	for _, n := range nodes {
 		if _, ok := f.executorIDs[n.GetExecutorId()]; ok {
-			out = append(out, fakeRankedNode{node: n})
+			out = append(out, n)
 		}
 	}
-	return out
+	return out, 0
 }
 
 func (f *fixedNodeTaskRouter) MarkSucceeded(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName, executorHostID string) {
