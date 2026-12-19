@@ -62,6 +62,52 @@ func TestBazelChildProcessResult_StartError(t *testing.T) {
 	require.False(t, errors.As(err, &result))
 }
 
+func TestDiskFullDetector(t *testing.T) {
+	var d diskFullDetector
+	_, err := io.WriteString(&d, "write: No space left on")
+	require.NoError(t, err)
+	require.False(t, d.matched)
+	_, err = io.WriteString(&d, " device")
+	require.NoError(t, err)
+	require.True(t, d.matched)
+}
+
+func TestWorkflowDiskFull(t *testing.T) {
+	log := newInvocationLog(nil)
+	log.writer = io.Discard
+	ws := &workspace{
+		rootDir:          t.TempDir(),
+		taskWorkspaceDir: t.TempDir(),
+		log:              &buildEventReporter{log: log},
+	}
+	marker := filepath.Join(ws.taskWorkspaceDir, platform.InvalidateSnapshotMarkerFile)
+	flags.Set(t, "workflow_id", "wf")
+	flags.Set(t, "disk_full_policy", "retry")
+	full, err := runBashCommand(t.Context(), "echo 'no space left on device' >&2; exit 1", nil, "", io.Discard)
+	require.Error(t, err)
+	require.True(t, full)
+	require.True(t, ws.shouldRetryStep(getExitCode(err), full))
+	require.FileExists(t, marker)
+	require.NoError(t, os.Remove(marker))
+
+	// A later step should ignore both earlier output and its own echoed command line.
+	full, err = runBashCommand(t.Context(), ": 'no space left on device'; exit 1", nil, "", io.Discard)
+	require.Error(t, err)
+	require.False(t, full)
+
+	require.False(t, ws.shouldRetryStep(getExitCode(err), full))
+	require.True(t, ws.shouldRetryStep(bazelLocalEnvironmentalErrorExitCode, false))
+	flags.Set(t, "disk_full_policy", "fail")
+	require.False(t, ws.shouldRetryStep(bazelLocalEnvironmentalErrorExitCode, true))
+	flags.Set(t, "disk_full_policy", "")
+	require.False(t, ws.shouldRetryStep(1, true))
+	require.NoFileExists(t, marker)
+
+	flags.Set(t, "disk_full_policy", "retry")
+	ws.taskWorkspaceDir = filepath.Join(ws.rootDir, "missing")
+	require.False(t, ws.shouldRetryStep(1, true))
+}
+
 func TestParseRunScript_TrailingNewline(t *testing.T) {
 	wsRoot := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(wsRoot, "MODULE.bazel"), nil, 0644))
