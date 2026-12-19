@@ -474,9 +474,6 @@ func redisRow() *dashboard.RowBuilder {
 			Height(9).
 			AxisSoftMax(1).
 			WithTarget(dash.PromQuery(`sum by(pod_name) (redis_memory_used_bytes{region="${region}"} / redis_memory_max_bytes{region="${region}"})`, "{{pod_name}}"))).
-		WithPanel(ts("CPU Usage", dash.UnitPercentUnit).
-			Height(9).
-			WithTarget(dash.PromQuery(`sum by (pod_name) (rate(redis_cpu_user_seconds_total{region="${region}"}[${window}]) + rate(redis_cpu_sys_seconds_total{region="${region}"}[${window}]))`, "{{pod_name}}"))).
 		WithPanel(ts("Memory usage (bytes)", dash.UnitBytes).
 			Height(9).
 			AxisSoftMin(0).
@@ -492,6 +489,14 @@ func redisRow() *dashboard.RowBuilder {
 			WithTarget(dash.PromQuery(`sum by(pod_name) (redis_memory_used_bytes{region="${region}"})`, "{{pod_name}}").RefId("A")).
 			WithTarget(dash.PromQuery(`max(redis_memory_max_bytes{region="${region}"})`, "maxmemory").RefId("B")).
 			WithTarget(dash.PromQuery(`max(kube_pod_container_resource_limits{region="${region}", pod=~"redis-sharded-[0-9]+", container="redis", resource="memory"})`, "pod memory limit").RefId("C"))).
+		WithPanel(ts("CPU usage: main thread", dash.UnitPercentUnit).
+			Height(9).
+			Description("Redis executes every command on its main thread, so a shard is saturated when this reaches 100% (one core), however many I/O threads it runs.").
+			WithTarget(dash.PromQuery(`sum by (pod_name) (rate(redis_cpu_user_main_thread_seconds_total{region="${region}"}[${window}]) + rate(redis_cpu_sys_main_thread_seconds_total{region="${region}"}[${window}]))`, "{{pod_name}}"))).
+		WithPanel(ts("CPU usage: all threads", dash.UnitPercentUnit).
+			Height(9).
+			Description("CPU used by the whole Redis process, where 100% is one core. With io-threads above 1, moving reads and writes to I/O threads lowers the main thread's CPU but raises this, so compare it with the container CPU limit rather than with one core.").
+			WithTarget(dash.PromQuery(`sum by (pod_name) (rate(redis_cpu_user_seconds_total{region="${region}"}[${window}]) + rate(redis_cpu_sys_seconds_total{region="${region}"}[${window}]))`, "{{pod_name}}"))).
 		WithPanel(ts("Total items", dash.UnitShort).
 			Height(9).
 			AxisSoftMin(0).
