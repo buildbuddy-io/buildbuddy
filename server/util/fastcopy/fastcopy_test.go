@@ -192,3 +192,31 @@ func TestFastCopyXFSReflink(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte{}, b)
 }
+
+func TestReflink_Tmpfs_FailsWithoutLinking(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skipf("test requires mount() privileges")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skipf("test runs on linux only")
+	}
+
+	// tmpfs doesn't support reflinks.
+	root := testfs.MakeTempDir(t)
+	mnt := filepath.Join(root, "mnt")
+	testshell.Run(t, root, `
+		mkdir `+mnt+`
+		mount -t tmpfs tmpfs `+mnt+`
+	`)
+	t.Cleanup(func() {
+		testshell.Run(t, root, `umount `+mnt)
+	})
+	source := filepath.Join(mnt, "source")
+	require.NoError(t, os.WriteFile(source, []byte("source"), 0644))
+	destination := filepath.Join(mnt, "destination")
+
+	err := fastcopy.Reflink(source, destination)
+
+	require.Error(t, err)
+	require.NoFileExists(t, destination)
+}

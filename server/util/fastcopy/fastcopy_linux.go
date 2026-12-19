@@ -10,7 +10,7 @@ import (
 
 func Clone(source, destination string) error {
 	if *enableFastcopyReflinking {
-		return reflink(source, destination)
+		return Reflink(source, destination)
 	}
 	return FastCopy(source, destination)
 }
@@ -35,7 +35,11 @@ func FastCopyHardLinks() bool {
 	return true
 }
 
-func reflink(source, destination string) error {
+// Reflink makes destination a copy-on-write clone of source, so that writing
+// to either file doesn't change the other. Unlike Clone, it never falls back
+// to a hard link, and returns an error if the filesystem doesn't support
+// reflinks.
+func Reflink(source, destination string) error {
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return err
