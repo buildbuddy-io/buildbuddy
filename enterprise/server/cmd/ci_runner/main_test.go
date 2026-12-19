@@ -235,6 +235,53 @@ func TestPrepareRunnerForNextInvocationRejectsInvalidBazelStartupOptions(t *test
 	require.FileExists(t, filepath.Join(rootDir, ".BUILDBUDDY_DO_NOT_RECYCLE"))
 }
 
+func TestGitMaintenanceOnlyTouchesRunnerPacks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires directory symlinks")
+	}
+	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	testshell.Run(t, repoDir, "git config --unset gc.auto && git pack-refs --all")
+	objectsDir := filepath.Join(repoDir, ".git", "objects")
+	require.NoError(t, os.MkdirAll(filepath.Join(objectsDir, "ab"), 0755))
+	for _, name := range []string{"objects/pack", "refs", "logs", "packed-refs", "objects/ab"} {
+		t.Run("redirected "+name, func(t *testing.T) {
+			local := filepath.Join(repoDir, ".git", name)
+			shared := filepath.Join(ws.rootDir, "shared")
+			require.NoError(t, os.Rename(local, shared))
+			require.NoError(t, os.Symlink(shared, local))
+			t.Cleanup(func() {
+				require.NoError(t, os.Remove(local))
+				require.NoError(t, os.Rename(shared, local))
+			})
+
+			require.NoError(t, ws.runGitMaintenance(t.Context()))
+			requireGitPackCount(t, repoDir, 2)
+		})
+	}
+
+	t.Run("redirected common Git directory with private packs", func(t *testing.T) {
+		otherRepo, _ := testgit.MakeTempRepo(t, map[string]string{"README.md": "other"})
+		t.Setenv("GIT_COMMON_DIR", filepath.Join(otherRepo, ".git"))
+		t.Setenv("GIT_OBJECT_DIRECTORY", objectsDir)
+		var output bytes.Buffer
+		ws.log.log.writer = &output
+		t.Cleanup(func() { ws.log.log.writer = io.Discard })
+
+		require.NoError(t, ws.runGitMaintenance(t.Context()))
+		require.Contains(t, output.String(), "Git directories are redirected")
+		requireGitPackCount(t, repoDir, 2)
+	})
+
+	// The same private store can be spelled as an absolute path, even if
+	// the runner entered its workspace through a symlink.
+	alias := filepath.Join(t.TempDir(), "runner")
+	require.NoError(t, os.Symlink(ws.rootDir, alias))
+	ws.rootDir = alias
+	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(alias, repoDirName, ".git", "objects"))
+	require.NoError(t, ws.runGitMaintenance(t.Context()))
+	requireGitPackCount(t, repoDir, 1)
+}
+
 func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
 	ws, repoDir := newGitMaintenanceTestWorkspace(t)
 	testshell.Run(t, repoDir, "git gc --auto && git config gc.autoDetach true")
