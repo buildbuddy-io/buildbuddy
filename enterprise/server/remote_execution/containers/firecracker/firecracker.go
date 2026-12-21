@@ -3840,9 +3840,11 @@ func (c *FirecrackerContainer) sendExecRequestToGuest(ctx context.Context, conn 
 	// host. Some stats such as disk capacity are better tracked in the guest;
 	// other stats such as CPU pressure stalling are better tracked on the
 	// host. Sample the host cgroup before starting the command so pre-exec VM
-	// boot/restore CPU, PSI, and IO aren't attributed to the task.
+	// boot/restore CPU and PSI aren't attributed to the task.
 	hostCgroupStats := &container.UsageStats{}
-	if initial, err := cgroup.Stats(ctx, c.cgroupPath(), nil /*=blockDevice*/); err == nil {
+	if initial, err := cgroup.Stats(ctx, c.cgroupPath(), nil /*=blockDevice*/); err != nil {
+		log.CtxWarningf(ctx, "Failed to read initial host cgroup stats: %s", err)
+	} else {
 		hostCgroupStats.Update(initial)
 	}
 	cancelCgroupPoll := hostCgroupStats.TrackExecution(ctx, func(ctx context.Context) (*repb.UsageStats, error) {
