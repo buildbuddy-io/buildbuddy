@@ -627,6 +627,11 @@ func TestFileCacheEvictionAfterStartupScan(t *testing.T) {
 	// Initialize it with a file that takes up 1 block, containing 1 byte.
 	filecacheRoot := testfs.MakeTempDir(t)
 	writeFileContent(t, filecacheRoot, "ANON/"+hash.String("A"), "A", false)
+	if runtime.GOOS != "windows" {
+		// A dangling entry sorts first and makes the scan's stat return ENOENT.
+		missingEntry := filepath.Join(filecacheRoot, "ANON", fmt.Sprintf("%064x", 0))
+		require.NoError(t, os.Symlink("missing", missingEntry))
+	}
 	fc, err := filecache.NewFileCache(filecacheRoot, fsBlockSize+1, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { fc.Close() })
