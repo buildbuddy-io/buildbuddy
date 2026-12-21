@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +42,7 @@ import (
 	elpb "github.com/buildbuddy-io/buildbuddy/proto/eventlog"
 	inpb "github.com/buildbuddy-io/buildbuddy/proto/invocation"
 	inspb "github.com/buildbuddy-io/buildbuddy/proto/invocation_status"
+	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	uidpb "github.com/buildbuddy-io/buildbuddy/proto/user_id"
 	wfpb "github.com/buildbuddy-io/buildbuddy/proto/workflow"
 )
@@ -186,6 +188,10 @@ func checkoutBranch(t testing.TB, repoPath, branch string) {
 }
 
 func setup(t *testing.T, gp interfaces.GitProvider) (*rbetest.Env, interfaces.WorkflowService) {
+	return setupWithExecutors(t, gp, 10)
+}
+
+func setupWithExecutors(t *testing.T, gp interfaces.GitProvider, count int) (*rbetest.Env, interfaces.WorkflowService) {
 	// Avoid uploading embedded CI runner binaries to the in-memory cache in
 	// each test because it's very slow. The executor will add these binaries locally instead.
 	flags.Set(t, "remote_execution.init_ci_runner_from_cache", false)
@@ -229,7 +235,7 @@ func setup(t *testing.T, gp interfaces.GitProvider) (*rbetest.Env, interfaces.Wo
 	// workflow will not be printed
 	//flags.Set(t, "debug_stream_command_outputs", true)
 
-	env.AddExecutors(t, 10)
+	env.AddExecutors(t, count)
 	return env, workflowService
 }
 
@@ -600,6 +606,110 @@ func TestCancel(t *testing.T) {
 		if !found {
 			require.FailNowf(t, "timeout", "Timed out waiting for child to either complete or be disconeccted")
 		}
+	}
+}
+
+// Hold the first webhook's config fetch so a later delivery can enqueue first.
+type delayedConfigProvider struct {
+	*testgit.FakeProvider
+	started atomic.Bool
+	blocked chan struct{}
+	resume  chan struct{}
+}
+
+func (p *delayedConfigProvider) GetFileContents(ctx context.Context, token, repoURL, path, ref string) ([]byte, error) {
+	if !p.started.Swap(true) {
+		close(p.blocked)
+		select {
+		case <-p.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return p.FakeProvider.GetFileContents(ctx, token, repoURL, path, ref)
+}
+
+func TestCancelQueuedRunOnSameBranch(t *testing.T) {
+	gp := &delayedConfigProvider{
+		FakeProvider: testgit.NewFakeProvider(),
+		blocked:      make(chan struct{}),
+		resume:       make(chan struct{}),
+	}
+	env, ws := setupWithExecutors(t, gp, 1)
+	ctx := env.WithUserID(context.Background(), env.UserID1)
+	contents := simpleRepo()
+	contents["buildbuddy.yaml"] = strings.Replace(contents["buildbuddy.yaml"], "[ master ]", "[ feature, other ]", 1)
+	path, sha := makeRepo(t, contents)
+	checkoutBranch(t, path, "other")
+	checkoutBranch(t, path, "feature")
+	repoURL := "file://" + path
+	repo := createWorkflow(t, env, repoURL)
+
+	// Leave too little memory for a workflow on the only executor. No
+	// runner can publish build events until we release the blocker.
+	blocker := env.ExecuteControlledCommand("blocker", &rbetest.ExecuteControlledOpts{
+		Properties: []*repb.Platform_Property{{Name: "EstimatedMemory", Value: "5GB"}},
+	})
+	blocker.WaitStarted()
+	defer func() {
+		if blocker != nil {
+			blocker.Exit(0)
+		}
+	}()
+
+	// Let more webhooks run while the oldest is still fetching config.
+	// Once resumed, it must cancel itself, not the latest run.
+	triggerWebhookOnBranch(t, ctx, gp.FakeProvider, ws, repo, contents, repoURL, "feature", sha)
+	select {
+	case <-gp.blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first webhook did not request config")
+	}
+	enqueue := func(branch string) string {
+		triggerWebhookOnBranch(t, ctx, gp.FakeProvider, ws, repo, contents, repoURL, branch, sha)
+		select {
+		case s := <-gp.Statuses:
+			payload := s.Payload.(*github.GithubStatusPayload)
+			u, err := url.Parse(payload.GetTargetURL())
+			require.NoError(t, err)
+			require.Equal(t, "true", u.Query().Get("queued"))
+			return strings.TrimPrefix(u.Path, "/invocation/")
+		case <-time.After(10 * time.Second):
+			t.Fatal("workflow was not queued")
+			return ""
+		}
+	}
+	older := enqueue("feature")
+	other := enqueue("other")
+	latest := enqueue("feature")
+	require.NotEqual(t, older, latest)
+	close(gp.resume)
+
+	// Verify cancellation before any runner can start, not just eventual
+	// cancellation once a partial invocation becomes searchable.
+	require.Eventually(t, func() bool {
+		var cancelled int
+		err := env.GetDBHandle().NewQuery(ctx, "count_cancelled_workflows").Raw(`
+			SELECT COUNT(*) FROM Executions
+			WHERE invocation_id NOT IN (?, ?) AND stage = ? AND status_code = ? AND worker_start_timestamp_usec = 0`,
+			latest, other, repb.ExecutionStage_COMPLETED, codes.Canceled).Take(&cancelled)
+		return err == nil && cancelled == 2
+	}, 10*time.Second, 20*time.Millisecond)
+	require.Empty(t, gp.Statuses, "late webhook should not overwrite the latest queued status")
+
+	blocker.Exit(0)
+	result := blocker.Wait()
+	blocker = nil
+	require.Equal(t, 0, result.ExitCode)
+	bb := env.GetBuildBuddyServiceClient()
+	req := &ctxpb.RequestContext{GroupId: env.GroupID1}
+	// The newest request and the same action on another branch both run.
+	first := waitForAnyWorkflowInvocationCreated(t, ctx, bb, req)
+	second := waitForAnyWorkflowInvocationCreated(t, ctx, bb, req, first)
+	require.ElementsMatch(t, []string{latest, other}, []string{first, second})
+	for _, id := range []string{latest, other} {
+		inv := waitForInvocationStatus(t, ctx, bb, req, id, inspb.InvocationStatus_COMPLETE_INVOCATION_STATUS)
+		require.True(t, inv.GetSuccess())
 	}
 }
 
