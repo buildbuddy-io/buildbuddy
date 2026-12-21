@@ -93,6 +93,9 @@ genrule(
         rm "$$TMPDIR/etc/containers/registries.conf"
         cp "$$REGISTRIES_CONF" "$$TMPDIR/etc/containers/registries.conf"
 
+        # The archive's ./ entry is applied to / when extracted there (image
+        # layer, testpodman), so it must not carry mktemp's 0700.
+        chmod 0755 "$$TMPDIR"
         tar --create --gzip --file="$@" --directory="$$TMPDIR" --mtime='1970-01-01 00:00:00' \\
             --sort=name --owner=0 --group=0 --numeric-owner .
     """,
