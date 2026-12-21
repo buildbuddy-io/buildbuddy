@@ -74,37 +74,27 @@ type fakeTaskRouter struct {
 	preferredExecutors []string
 }
 
-type fakeRankedNode struct {
-	node      interfaces.ExecutionNode
-	preferred bool
-}
-
-func (n fakeRankedNode) GetExecutionNode() interfaces.ExecutionNode {
-	return n.node
-}
-
-func (n fakeRankedNode) IsPreferred() bool {
-	return n.preferred
-}
-
-func (f *fakeTaskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) []interfaces.RankedExecutionNode {
-	rankedNodes := make([]interfaces.RankedExecutionNode, len(nodes))
-	for i, node := range nodes {
-		preferred := slices.Contains(f.preferredExecutors, node.GetExecutorId())
-		rankedNodes[i] = fakeRankedNode{node: node, preferred: preferred}
+func (f *fakeTaskRouter) RankNodes(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName string, nodes []interfaces.ExecutionNode) ([]interfaces.ExecutionNode, int) {
+	isPreferred := func(node interfaces.ExecutionNode) bool {
+		return slices.Contains(f.preferredExecutors, node.GetExecutorId())
 	}
 
 	// Return the preferred nodes first, then non-preferred nodes, both sections
 	// sorted deterministically by executor ID.
+	rankedNodes := slices.Clone(nodes)
 	sort.Slice(rankedNodes, func(i, j int) bool {
-		if rankedNodes[i].IsPreferred() && !rankedNodes[j].IsPreferred() {
-			return true
-		} else if !rankedNodes[i].IsPreferred() && rankedNodes[j].IsPreferred() {
-			return false
+		if pi, pj := isPreferred(rankedNodes[i]), isPreferred(rankedNodes[j]); pi != pj {
+			return pi
 		}
-		return nodes[i].GetExecutorId() < nodes[j].GetExecutorId()
+		return rankedNodes[i].GetExecutorId() < rankedNodes[j].GetExecutorId()
 	})
-	return rankedNodes
+	preferredCount := 0
+	for _, node := range rankedNodes {
+		if isPreferred(node) {
+			preferredCount++
+		}
+	}
+	return rankedNodes, preferredCount
 }
 
 func (f *fakeTaskRouter) MarkSucceeded(ctx context.Context, action *repb.Action, cmd *repb.Command, remoteInstanceName, executorInstanceID string) {
