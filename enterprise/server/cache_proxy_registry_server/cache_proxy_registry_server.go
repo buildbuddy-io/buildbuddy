@@ -488,6 +488,7 @@ func (s *CacheProxyRegistryServer) GetCacheProxies(ctx context.Context, req *cpp
 
 // Proxies before v2.331.0 send statistics at the top level of each
 // registration message, even when the caller doesn't request details statistics.
+// TODO(sluongng): check if we can drop this fallback on 2027-03-31.
 func backfillSummaryStatistics(summary *cppb.CacheProxySummary, stats *cppb.Statistics) {
 	if summary != nil && summary.Statistics == nil {
 		summary.Statistics = stats
