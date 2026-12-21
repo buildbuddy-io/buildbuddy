@@ -242,6 +242,52 @@ func TestFileCacheGroupIsolation(t *testing.T) {
 	}
 }
 
+func TestFileCache_WithReflinks_DoesNotShareFilesWithCache(t *testing.T) {
+	ctx := claims.AuthContextWithJWT(t.Context(), &claims.Claims{GroupID: "GR12345"}, nil)
+	reflinksCtx := filecache.WithReflinks(ctx)
+	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 100_000, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fc.Close() })
+	fc.WaitForDirectoryScanToComplete()
+	baseDir := testfs.MakeTempDir(t)
+
+	// Link a file that was added to the cache without reflinks.
+	cachedPath := writeFileContent(t, baseDir, "cached", "cached", false)
+	cachedNode := nodeFromString("cached", false)
+	require.NoError(t, fc.AddFile(ctx, cachedNode, cachedPath))
+	linkedPath := filepath.Join(baseDir, "linked")
+	linked := fc.FastLinkFile(reflinksCtx, cachedNode, linkedPath)
+
+	// Add a file to the cache with reflinks.
+	addedPath := writeFileContent(t, baseDir, "added", "added", false)
+	addedNode := nodeFromString("added", false)
+	addErr := fc.AddFile(reflinksCtx, addedNode, addedPath)
+
+	// Whether the test's filesystem supports reflinks depends on where the
+	// test runs, but either way the cache must not share an inode with the
+	// linked or added file.
+	if !fc.SupportsReflink() {
+		require.False(t, linked)
+		require.NoFileExists(t, linkedPath)
+		require.Error(t, addErr)
+		contains := fc.ContainsFile(ctx, addedNode)
+		require.False(t, contains)
+		return
+	}
+	require.True(t, linked)
+	require.NoError(t, addErr)
+	// Overwrite both files in place. The cache's copies must keep their
+	// original contents.
+	require.NoError(t, os.WriteFile(linkedPath, []byte("modified"), 0644))
+	require.NoError(t, os.WriteFile(addedPath, []byte("modified"), 0644))
+	cachedContent, err := fc.Read(ctx, cachedNode)
+	require.NoError(t, err)
+	require.Equal(t, "cached", string(cachedContent))
+	addedContent, err := fc.Read(ctx, addedNode)
+	require.NoError(t, err)
+	require.Equal(t, "added", string(addedContent))
+}
+
 func TestFileCacheSharedDirectoryAcrossGroups(t *testing.T) {
 	ctx := context.Background()
 	fcDir := testfs.MakeTempDir(t)

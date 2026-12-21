@@ -1060,6 +1060,10 @@ type FileCache interface {
 	Stat(ctx context.Context, f *repb.FileNode) (os.FileInfo, error)
 	WaitForDirectoryScanToComplete()
 
+	// SupportsReflink returns whether the file cache's filesystem supports
+	// reflinks (copy-on-write clones).
+	SupportsReflink() bool
+
 	Read(ctx context.Context, node *repb.FileNode) ([]byte, error)
 	Write(ctx context.Context, node *repb.FileNode, b []byte) (n int, err error)
 
