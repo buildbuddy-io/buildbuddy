@@ -54,6 +54,7 @@ nogo(
     config = ":nogo_config.json",
     visibility = ["//visibility:public"],
     deps = [
+        "//rules/go/analyzer/asyncassert",
         "@org_golang_x_tools//go/analysis/passes/appends",
         "@org_golang_x_tools//go/analysis/passes/asmdecl",
         "@org_golang_x_tools//go/analysis/passes/assign",
