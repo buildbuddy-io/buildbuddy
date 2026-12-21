@@ -69,16 +69,14 @@ message CacheProxySummary {
 // is contained in and always returned with the details, but other fields are
 // optional and only returned when requested.
 message CacheProxyDetails {
+  reserved 3;
+
   CacheProxySummary summary = 1;
 
   // The flags this cache proxy was configured with (via the command line or
   // config file), in "--name=value" form. Only flags set to non-default
   // values are included, and the values of secret flags are redacted.
   repeated string configured_flags = 2;
-
-  // Statistics about this cache proxy's performance.
-  // TODO(go/b/8433): remove, (use statistics "summary" instead)
-  Statistics statistics = 3;
 
   // The profile requested via GetCacheProxyRequest.get_profile.
   profile.Profile profile = 4;
@@ -147,30 +145,6 @@ message RegisterCacheProxyResponse {
   string request_id = 2;
 }
 
-// TODO(go/b/8433): remove
-message GetCacheProxiesRequest {
-  context.RequestContext request_context = 1;
-}
-
-// TODO(go/b/8433): remove
-message GetCacheProxiesResponse {
-  context.ResponseContext response_context = 1;
-
-  repeated CacheProxy cache_proxy = 2;
-
-  message CacheProxy {
-    CacheProxySummary summary = 1;
-
-    // Last time this cache proxy checked in with the server.
-    google.protobuf.Timestamp last_check_in_time = 2;
-
-    // Statistics about this cache proxy's performance.
-    Statistics statistics = 3;
-  }
-
-  upgrade.Prompt upgrade_prompt = 3;
-}
-
 // ListCacheProxiesRequest and ListCacheProxiesResponse are used to list all
 // cache proxies running under a provided RequestContext.
 message ListCacheProxiesRequest {
@@ -196,6 +170,8 @@ message CacheProxySelector {
 // GetCacheProxyRequest and GetCacheProxyResponse are used to fetch details
 // about a single cache proxy.
 message GetCacheProxyRequest {
+  reserved 5;
+
   context.RequestContext request_context = 1;
 
   CacheProxySelector selector = 2;
@@ -210,10 +186,6 @@ message GetCacheProxyRequest {
 
   // Whether to include the cache proxy's configured flags in the response.
   bool include_configured_flags = 4;
-
-  // Whether to include the cache proxy's statistics in the response.
-  // TODO(go/b/8433): remove this field.
-  bool include_statistics = 5;
 
   // If set, the cache proxy collects the requested profile and returns it in
   // details.profile. Requires org admin permissions.

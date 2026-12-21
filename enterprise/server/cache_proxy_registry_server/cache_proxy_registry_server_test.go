@@ -561,7 +561,6 @@ func getCacheProxyRequest(proxyID string) *cppb.GetCacheProxyRequest {
 		RequestContext:         &ctxpb.RequestContext{GroupId: testGroupID},
 		Selector:               &cppb.CacheProxySelector{ProxyId: proxyID},
 		IncludeConfiguredFlags: true,
-		IncludeStatistics:      true,
 	}
 }
 
@@ -581,7 +580,7 @@ func TestGetCacheProxy_ReturnsDetails(t *testing.T) {
 			proxyErr <- err
 			return
 		}
-		summary := &cppb.CacheProxySummary{Host: "host", ProxyId: "id-1"}
+		summary := &cppb.CacheProxySummary{Host: "host", ProxyId: "id-1", Statistics: &cppb.Statistics{AcReadHits: 42}}
 		if err := stream.Send(&cppb.RegisterCacheProxyRequest{Summary: summary}); err != nil {
 			proxyErr <- err
 			return
@@ -589,9 +588,6 @@ func TestGetCacheProxy_ReturnsDetails(t *testing.T) {
 		details := &cppb.CacheProxyDetails{Summary: summary}
 		if rsp.GetDetailsRequest().GetIncludeConfiguredFlags() {
 			details.ConfiguredFlags = []string{"--foo=bar"}
-		}
-		if rsp.GetDetailsRequest().GetIncludeStatistics() {
-			details.Statistics = &cppb.Statistics{AcReadHits: 42}
 		}
 		proxyErr <- stream.Send(&cppb.RegisterCacheProxyRequest{
 			Summary:   summary,
@@ -607,7 +603,7 @@ func TestGetCacheProxy_ReturnsDetails(t *testing.T) {
 	assert.Equal(t, "id-1", rsp.GetDetails().GetSummary().GetProxyId())
 	assert.NotNil(t, rsp.GetDetails().GetSummary().GetLastCheckInTime())
 	assert.Equal(t, []string{"--foo=bar"}, rsp.GetDetails().GetConfiguredFlags())
-	assert.Equal(t, int64(42), rsp.GetDetails().GetStatistics().GetAcReadHits())
+	assert.Equal(t, int64(42), rsp.GetDetails().GetSummary().GetStatistics().GetAcReadHits())
 }
 
 func TestGetCacheProxy_NotConnected(t *testing.T) {
@@ -793,14 +789,10 @@ func answerDetailsRequest(stream cppb.CacheProxyRegistry_RegisterAndStreamHeartb
 			errCh <- err
 			return
 		}
-		details := &cppb.CacheProxyDetails{Summary: summary}
-		if rsp.GetDetailsRequest().GetIncludeStatistics() {
-			details.Statistics = stats
-		}
 		errCh <- stream.Send(&cppb.RegisterCacheProxyRequest{
 			Summary:    summary,
 			Statistics: stats,
-			Details:    details,
+			Details:    &cppb.CacheProxyDetails{Summary: summary},
 			RequestId:  rsp.GetRequestId(),
 		})
 	}()
@@ -815,14 +807,10 @@ func TestGetCacheProxy_LegacyStatistics(t *testing.T) {
 	summary := &cppb.CacheProxySummary{Host: "host", ProxyId: "id-1"}
 	proxyErr := answerDetailsRequest(stream, summary, &cppb.Statistics{CasReadHits: 42})
 
-	// The UI reads summary statistics without requesting the legacy details field.
 	ctx := claims.AuthContextWithJWT(context.Background(), readerUser.(*claims.Claims), nil)
-	req := getCacheProxyRequest("id-1")
-	req.IncludeStatistics = false
-	rsp, err := s.GetCacheProxy(ctx, req)
+	rsp, err := s.GetCacheProxy(ctx, getCacheProxyRequest("id-1"))
 	require.NoError(t, err)
 	require.NoError(t, <-proxyErr)
-	assert.Nil(t, rsp.GetDetails().GetStatistics())
 	assert.Equal(t, int64(42), rsp.GetDetails().GetSummary().GetStatistics().GetCasReadHits())
 }
 
@@ -844,12 +832,12 @@ func TestGetCacheProxy_ForwardsToPeer(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, <-proxyErr)
 	assert.Equal(t, "id-1", rsp.GetDetails().GetSummary().GetProxyId())
-	assert.Equal(t, int64(42), rsp.GetDetails().GetStatistics().GetAcReadHits())
+	assert.Equal(t, int64(42), rsp.GetDetails().GetSummary().GetStatistics().GetAcReadHits())
 
 	fwd := <-peer.forwarded
 	assert.True(t, fwd.GetDoNotForward())
 	assert.Equal(t, "id-1", fwd.GetSelector().GetProxyId())
-	assert.True(t, fwd.GetIncludeStatistics())
+	assert.True(t, fwd.GetIncludeConfiguredFlags())
 }
 
 func TestGetCacheProxy_ForwardedProxyDoesNotRespond(t *testing.T) {
