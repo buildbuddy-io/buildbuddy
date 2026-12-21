@@ -299,6 +299,13 @@ func (r *taskRunner) PrepareForTask(ctx context.Context) error {
 		r.PlatformProperties.UseOCIFetcher,
 	)
 	if err != nil {
+		// Pull failures that only the caller can fix (the registry denied
+		// access, the image doesn't exist, the image ref is invalid) won't
+		// succeed on retry. Report them as InvalidArgument so that clients
+		// don't retry them and they aren't counted as executor failures.
+		if !container.ShouldCountImagePullError(err) {
+			return status.InvalidArgumentErrorf("Error pulling container: %s", err)
+		}
 		return status.UnavailableErrorf("Error pulling container: %s", err)
 	}
 
