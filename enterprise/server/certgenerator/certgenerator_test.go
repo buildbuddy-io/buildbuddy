@@ -395,6 +395,7 @@ func TestValidateUser_ServiceAccounts(t *testing.T) {
 	}{
 		{"azp is the email", &claims{Subject: saID, Email: sa, AuthorizedPresenter: sa}, true},
 		{"azp is the subject", &claims{Subject: saID, Email: sa, AuthorizedPresenter: saID}, true},
+		{"empty sub and azp", &claims{Email: sa}, false},
 		{"azp is another client", &claims{Subject: saID, Email: sa, AuthorizedPresenter: "123.apps.googleusercontent.com"}, false},
 		{"not an allowed service account", &claims{Subject: "1", Email: "other@project.iam.gserviceaccount.com", AuthorizedPresenter: "1"}, false},
 		{"user in the domain", &claims{Subject: "2", Domain: "example.com", Email: "a@example.com", AuthorizedPresenter: "123.apps.googleusercontent.com"}, true},

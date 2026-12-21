@@ -173,7 +173,7 @@ func validateUser(c *claims) error {
 	// Google sets azp to the service account's email on tokens minted from a
 	// key, and to its numeric ID (the subject) on tokens minted through the IAM
 	// Credentials API, e.g. via workload identity federation.
-	if c.Domain == "" && slices.Contains(*serviceAccounts, c.Email) && (c.AuthorizedPresenter == c.Email || c.AuthorizedPresenter == c.Subject) {
+	if c.Domain == "" && slices.Contains(*serviceAccounts, c.Email) && (c.AuthorizedPresenter == c.Email || (c.Subject != "" && c.AuthorizedPresenter == c.Subject)) {
 		return nil
 	}
 	if c.Domain != *domain {
