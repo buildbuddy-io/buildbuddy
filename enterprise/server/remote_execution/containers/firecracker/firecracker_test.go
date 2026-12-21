@@ -7305,3 +7305,198 @@ func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
 		})
 	}
 }
+
+func TestFirecrackerGenericSnapshotLiveRecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		poolSize  int
+		enableTHP bool
+	}{
+		{
+			name: "direct restore",
+		},
+		{
+			name:      "skips generic pool with THP",
+			poolSize:  1,
+			enableTHP: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			flags.Set(t, "executor.firecracker_enable_generic_snapshots", true)
+			flags.Set(t, "executor.firecracker_generic_vm_pool_max_size", tc.poolSize)
+			flags.Set(t, "executor.firecracker_transparent_huge_pages", tc.enableTHP)
+			setExecutorSize(t, 1000, 64e9)
+			env := getTestEnv(ctx, t, envOpts{})
+			auth := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+			env.SetAuthenticator(auth)
+			ctx, err := auth.WithAuthenticatedUser(ctx, "US1")
+			require.NoError(t, err)
+			root := executorRootDir(t)
+
+			poolRestores := func() uint64 {
+				m := &dto.Metric{}
+				require.NoError(t, metrics.FirecrackerGenericVMPoolRestoreDurationUsec.Write(m))
+				return m.GetHistogram().GetSampleCount()
+			}
+			poolTakes := func() float64 {
+				return testmetrics.CounterValueForLabels(t, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: metrics.HitStatusLabel}) +
+					testmetrics.CounterValueForLabels(t, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: metrics.MissStatusLabel})
+			}
+			restoresBefore := poolRestores()
+			p, err := firecracker.NewProvider(ctx, env, filepath.Join(root, "build"), filepath.Join(root, "cache"), "")
+			require.NoError(t, err)
+			if tc.poolSize > 0 {
+				require.Eventually(t, func() bool { return poolRestores() > restoresBefore }, 30*time.Second, 10*time.Millisecond)
+			}
+
+			workDir := testfs.MakeTempDir(t)
+			testfs.WriteFile(t, workDir, "in1.txt", "first-input\n")
+
+			const mem1Bytes int64 = 512 << 20
+			const mem2Bytes int64 = 1024 << 20
+			const wantLimit1 int64 = (512*3/2 + 512) << 20
+			const wantLimit2 int64 = (1024*3/2 + 512) << 20
+
+			cmd1 := &repb.Command{
+				Arguments: []string{"sh", "-c", `
+					set -e
+					echo persisted-state > /tmp/marker
+					cat in1.txt
+					cat /sys/fs/cgroup/task/memory.max
+					printf out1 > out1.txt
+				`},
+				OutputFiles: []string{"out1.txt"},
+				Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+					{Name: platform.UseGenericSnapshotPropertyName, Value: "true"},
+					{Name: "recycle-runner", Value: "true"},
+				}},
+			}
+			task1 := &repb.ScheduledTask{
+				ExecutionTask: &repb.ExecutionTask{Command: cmd1},
+				SchedulingMetadata: &scpb.SchedulingMetadata{
+					TaskSize: &scpb.TaskSize{
+						EstimatedMilliCpu:      1000,
+						EstimatedMemoryBytes:   mem1Bytes,
+						EstimatedFreeDiskBytes: 1e8,
+					},
+				},
+			}
+			props := &platform.Properties{
+				ContainerImage:     busyboxImage,
+				Network:            "off",
+				UseGenericSnapshot: true,
+				RecycleRunner:      true,
+			}
+
+			ctr, err := p.New(ctx, &container.Init{
+				WorkDir: workDir,
+				Task:    task1,
+				Props:   props,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, ctr.Remove(context.Background())) })
+
+			fc := ctr.(*firecracker.FirecrackerContainer)
+			require.True(t, fc.LiveRecyclable())
+
+			takesBefore := poolTakes()
+			require.NoError(t, container.PullImageIfNecessary(ctx, env, fc, oci.Credentials{}, props.ContainerImage, props.UseOCIFetcher))
+			require.NoError(t, fc.Create(ctx, workDir))
+			require.True(t, fc.Alive())
+			assert.Equal(t, takesBefore, poolTakes(), "live-recyclable VMs must not pull from the generic VM pool")
+
+			res1 := fc.Exec(ctx, cmd1, nil /*=stdio*/)
+			require.NoError(t, res1.Error, "%s", res1.AuxiliaryLogs)
+			require.Equal(t, 0, res1.ExitCode, "%s", res1.Stderr)
+			require.False(t, res1.DoNotRecycle)
+			require.NotEmpty(t, res1.VMMetadata.GetLastExecutedTask().GetSnapshotId())
+			assert.Equal(t, fmt.Sprintf("first-input\n%d\n", wantLimit1), string(res1.Stdout))
+			gotOut1, err := os.ReadFile(filepath.Join(workDir, "out1.txt"))
+			require.NoError(t, err)
+			assert.Equal(t, "out1", string(gotOut1))
+
+			// Live-pause the VM and confirm it stays alive with host memory accounting.
+			require.NoError(t, fc.Pause(ctx))
+			require.True(t, fc.Alive())
+			memBytes, err := fc.UnreclaimableHostMemoryBytes(ctx)
+			require.NoError(t, err)
+			require.NotNil(t, memBytes)
+			assert.Greater(t, *memBytes, int64(0))
+
+			// Swap workspace contents and rebind the VM to a second task with
+			// a different output file and guest memory limit.
+			require.NoError(t, os.Remove(filepath.Join(workDir, "in1.txt")))
+			require.NoError(t, os.Remove(filepath.Join(workDir, "out1.txt")))
+			testfs.WriteFile(t, workDir, "in2.txt", "second-input\n")
+
+			cmd2 := &repb.Command{
+				Arguments: []string{"sh", "-c", `
+					set -e
+					cat /tmp/marker
+					test ! -e in1.txt
+					cat in2.txt
+					cat /sys/fs/cgroup/task/memory.max
+					printf out2 > out2.txt
+				`},
+				OutputFiles: []string{"out2.txt"},
+				Platform:    cmd1.Platform,
+			}
+			task2 := &repb.ScheduledTask{
+				ExecutionTask: &repb.ExecutionTask{Command: cmd2},
+				SchedulingMetadata: &scpb.SchedulingMetadata{
+					TaskSize: &scpb.TaskSize{
+						EstimatedMilliCpu:      1000,
+						EstimatedMemoryBytes:   mem2Bytes,
+						EstimatedFreeDiskBytes: 1e8,
+					},
+				},
+			}
+			fc.SetTask(task2)
+			require.NoError(t, fc.Unpause(ctx))
+
+			res2 := fc.Exec(ctx, cmd2, nil /*=stdio*/)
+			require.NoError(t, res2.Error, "%s", res2.AuxiliaryLogs)
+			require.Equal(t, 0, res2.ExitCode, "%s", res2.Stderr)
+			require.False(t, res2.DoNotRecycle)
+			assert.Equal(t, fmt.Sprintf("persisted-state\nsecond-input\n%d\n", wantLimit2), string(res2.Stdout))
+			gotOut2, err := os.ReadFile(filepath.Join(workDir, "out2.txt"))
+			require.NoError(t, err)
+			assert.Equal(t, "out2", string(gotOut2))
+
+			// Verify remoteable and workflow tasks stay on snapshot-based recycling.
+			for _, wfCmd := range []*repb.Command{
+				{
+					Arguments: []string{"true"},
+					Platform: &repb.Platform{Properties: []*repb.Platform_Property{
+						{Name: platform.UseGenericSnapshotPropertyName, Value: "true"},
+						{Name: "recycle-runner", Value: "true"},
+						{Name: platform.AllowRemoteSnapshotsPropertyName, Value: "true"},
+					}},
+				},
+				{
+					Arguments: []string{"./" + platform.CIRunnerExecutableBaseName},
+					Platform:  cmd1.Platform,
+				},
+			} {
+				wfCtr, err := p.New(ctx, &container.Init{
+					WorkDir: testfs.MakeTempDir(t),
+					Task: &repb.ScheduledTask{
+						ExecutionTask: &repb.ExecutionTask{Command: wfCmd},
+						SchedulingMetadata: &scpb.SchedulingMetadata{
+							TaskSize: &scpb.TaskSize{
+								EstimatedMilliCpu:      1000,
+								EstimatedMemoryBytes:   mem1Bytes,
+								EstimatedFreeDiskBytes: 1e8,
+							},
+						},
+					},
+					Props: props,
+				})
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, wfCtr.Remove(context.Background())) })
+				assert.False(t, wfCtr.(*firecracker.FirecrackerContainer).LiveRecyclable())
+			}
+		})
+	}
+}

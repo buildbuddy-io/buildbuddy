@@ -24,6 +24,10 @@ type ContainerOpts struct {
 	// so it isn't saved in snapshots.
 	GenericSnapshot bool
 
+	// LiveRecycle keeps a generic-snapshot VM alive and paused in runner.pool
+	// between tasks rather than saving/restoring Firecracker snapshots.
+	LiveRecycle bool
+
 	// GuestMemoryLimitBytes limits the memory of commands run inside the VM.
 	// This value is used to configure the cgroup memory.max value if set.
 	GuestMemoryLimitBytes int64

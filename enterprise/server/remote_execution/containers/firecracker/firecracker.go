@@ -787,6 +787,39 @@ func bufferedGenericSnapshotSize(size *scpb.TaskSize) *scpb.TaskSize {
 	return res
 }
 
+// GenericSnapshotShapeForTask returns the generic snapshot shape used for
+// sizeEstimate, applying the growth buffer when it fits on the executor.
+func GenericSnapshotShapeForTask(sizeEstimate *scpb.TaskSize) *scpb.TaskSize {
+	shape := GenericSnapshotShape(bufferedGenericSnapshotSize(sizeEstimate))
+	if shape == nil {
+		// If the buffer pushed the task past the largest shape, fall back to
+		// the unbuffered estimate so it still uses a generic snapshot when it fits.
+		shape = GenericSnapshotShape(sizeEstimate)
+	}
+	return shape
+}
+
+// genericGuestMemoryLimit computes the guest /task cgroup memory limit,
+// retryOnGuestOOM flag, and host cgroup settings (with MemoryLimitBytes
+// cleared so the host doesn't enforce a limit below the guest's VM RAM).
+func genericGuestMemoryLimit(shapeMemBytes int64, md *scpb.SchedulingMetadata) (int64, bool, *scpb.CgroupSettings) {
+	cgroupSettings := md.GetCgroupSettings().CloneVT()
+	guestMemLimit := shapeMemBytes - genericGuestKernelReserveBytes
+	if estMem := md.GetTaskSize().GetEstimatedMemoryBytes(); estMem > 0 {
+		estCap := int64(float64(estMem)*genericGuestMemLimitMultiplier) + genericGuestMemLimitAddBytes
+		guestMemLimit = min(guestMemLimit, estCap)
+	}
+	retryOnGuestOOM := md.GetOomResizeEnabled()
+	if cgroupSettings != nil {
+		if cgroupLimit := cgroupSettings.GetMemoryLimitBytes(); cgroupLimit > 0 && cgroupLimit < guestMemLimit {
+			guestMemLimit = cgroupLimit
+			retryOnGuestOOM = false
+		}
+		cgroupSettings.MemoryLimitBytes = nil
+	}
+	return guestMemLimit, retryOnGuestOOM, cgroupSettings
+}
+
 // genericVMConfig returns the configuration for generic snapshot VMs with the given shape.
 func genericVMConfig(ctx context.Context, shape *scpb.TaskSize, networkMode fcpb.NetworkMode) *fcpb.VMConfiguration {
 	// Generic VMs always have a network interface, so one snapshot serves
@@ -964,22 +997,23 @@ func (p *Provider) New(ctx context.Context, args *container.Init) (container.Com
 // executor's generic snapshots, or an error if the task can't use one.
 func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.Init) (*FirecrackerContainer, error) {
 	props := args.Props
-	enableLogging := platform.IsTrue(platform.FindEffectiveValue(args.Task.GetExecutionTask(), "debug-enable-vm-logs"))
+	task := args.Task.GetExecutionTask()
+	enableLogging := platform.IsTrue(platform.FindEffectiveValue(task, "debug-enable-vm-logs"))
+	taskPlatform := platform.GetProto(task.GetAction(), task.GetCommand())
+	allowsRemoteSnapshots := platform.AllowsRemoteSnapshots(task.GetCommand(), taskPlatform, task.GetPlatformOverrides())
 	// Generic VMs use userspace networking, which doesn't support IPv6.
 	// Snapshots are built without logging, so VMs with logging never match one.
-	if !props.UseGenericSnapshot || props.RecycleRunner || props.EnableVFS ||
-		props.NetworkEnableIPv6 || props.OverrideSnapshotKey != nil || enableLogging || *debugTerminal {
+	// Recycled tasks needing remote snapshots stay on snapshot-based recycling,
+	// and persistent workers require live workspace sync (not yet implemented).
+	if !props.UseGenericSnapshot || props.EnableVFS ||
+		props.NetworkEnableIPv6 || props.OverrideSnapshotKey != nil || enableLogging || *debugTerminal ||
+		(props.RecycleRunner && (allowsRemoteSnapshots || *forceRemoteSnapshotting || props.PersistentWorkerKey != "" || props.PersistentWorker)) {
 		return nil, status.FailedPreconditionError("task can't use a generic snapshot")
 	}
 	sizeEstimate := args.Task.GetSchedulingMetadata().GetTaskSize()
 	// The VM gets the rounded shape, but the scheduler only reserves the
 	// scheduled size. This is fine because CPU and memory are lazily allocated.
-	shape := GenericSnapshotShape(bufferedGenericSnapshotSize(sizeEstimate))
-	if shape == nil {
-		// If the buffer pushed the task past the largest shape, fall back to
-		// the unbuffered estimate so it still uses a generic snapshot when it fits.
-		shape = GenericSnapshotShape(sizeEstimate)
-	}
+	shape := GenericSnapshotShapeForTask(sizeEstimate)
 	if shape == nil {
 		return nil, status.FailedPreconditionError("no generic snapshot shape fits the task")
 	}
@@ -996,23 +1030,11 @@ func (p *Provider) newFromGenericSnapshot(ctx context.Context, args *container.I
 	// guest's memory exceeds, so the guest enforces a limit inside /task that
 	// gives room for growth while bounding guest page cache and keeping 256 MiB
 	// below VM RAM so the guest kernel doesn't panic.
-	cgroupSettings := args.Task.GetSchedulingMetadata().GetCgroupSettings().CloneVT()
-	guestMemLimit := shape.GetEstimatedMemoryBytes() - genericGuestKernelReserveBytes
-	if estMem := sizeEstimate.GetEstimatedMemoryBytes(); estMem > 0 {
-		estCap := int64(float64(estMem)*genericGuestMemLimitMultiplier) + genericGuestMemLimitAddBytes
-		guestMemLimit = min(guestMemLimit, estCap)
-	}
-	retryOnGuestOOM := args.Task.GetSchedulingMetadata().GetOomResizeEnabled()
-	if cgroupSettings != nil {
-		if cgroupLimit := cgroupSettings.GetMemoryLimitBytes(); cgroupLimit > 0 && cgroupLimit < guestMemLimit {
-			guestMemLimit = cgroupLimit
-			retryOnGuestOOM = false
-		}
-		cgroupSettings.MemoryLimitBytes = nil
-	}
+	guestMemLimit, retryOnGuestOOM, cgroupSettings := genericGuestMemoryLimit(shape.GetEstimatedMemoryBytes(), args.Task.GetSchedulingMetadata())
 	c, err := NewContainer(ctx, p.env, args.Task.GetExecutionTask(), ContainerOpts{
 		VMConfiguration:        vmConfig,
 		GenericSnapshot:        true,
+		LiveRecycle:            props.RecycleRunner,
 		GuestMemoryLimitBytes:  guestMemLimit,
 		EstimatedMemoryBytes:   sizeEstimate.GetEstimatedMemoryBytes(),
 		RetryOnGuestOOM:        retryOnGuestOOM,
@@ -1099,6 +1121,9 @@ type FirecrackerContainer struct {
 	// attachContainerRoot adds later. This lets one snapshot of the booted VM
 	// serve any container image.
 	genericSnapshot         bool
+	liveRecycle             bool
+	livePaused              bool
+	chunksFetched           bool
 	buildingGenericSnapshot bool
 	guestMemoryLimitBytes   int64
 	estimatedMemoryBytes    int64
@@ -1147,7 +1172,8 @@ type FirecrackerContainer struct {
 	// lazyInputOpener opens the input files that the workspace image serves,
 	// when the current task has lazy inputs.
 	// TODO: move InputFileOpener somewhere more generic.
-	lazyInputOpener *vfs_server.InputFileOpener
+	lazyInputOpener      *vfs_server.InputFileOpener
+	cancelWorkspaceFetch func()
 
 	uffdHandler *uffd.Handler
 	memoryStore *copy_on_write.COWStore
@@ -1194,7 +1220,10 @@ type FirecrackerContainer struct {
 	postCompletionStats *espb.PostCompletionStats
 }
 
-var _ container.VM = (*FirecrackerContainer)(nil)
+var (
+	_ container.VM             = (*FirecrackerContainer)(nil)
+	_ container.LiveRecyclable = (*FirecrackerContainer)(nil)
+)
 
 // newMachineMu serializes fcclient.NewMachine, which writes a global logger in
 // go-openapi.
@@ -1212,6 +1241,9 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 
 	if opts.VMConfiguration == nil {
 		return nil, status.InvalidArgumentError("missing VMConfiguration")
+	}
+	if opts.LiveRecycle && !opts.GenericSnapshot {
+		return nil, status.InvalidArgumentError("LiveRecycle requires GenericSnapshot")
 	}
 	if opts.VMConfiguration.InitDockerd && !networkingEnabled(opts.VMConfiguration.NetworkMode) {
 		return nil, status.FailedPreconditionError("InitDockerd set to true but NetworkMode set to OFF. Networking must be enabled to pass dockerd configuration over MMDS.")
@@ -1260,6 +1292,7 @@ func NewContainer(ctx context.Context, env environment.Env, task *repb.Execution
 	c := &FirecrackerContainer{
 		vmConfig:               opts.VMConfiguration.CloneVT(),
 		genericSnapshot:        opts.GenericSnapshot,
+		liveRecycle:            opts.LiveRecycle,
 		guestMemoryLimitBytes:  opts.GuestMemoryLimitBytes,
 		estimatedMemoryBytes:   opts.EstimatedMemoryBytes,
 		retryOnGuestOOM:        opts.RetryOnGuestOOM,
@@ -2251,14 +2284,21 @@ func (c *FirecrackerContainer) inputTreeToImage(ctx context.Context, imagePath s
 		dirs = append(dirs, filepath.Join(layout.WorkingDirectory, outputDirectory))
 	}
 	opener := vfs_server.NewInputFileOpener(c.env, layout.RemoteInstanceName, layout.DigestFunction, layout.InputFetcher)
-	// Use vmCtx for fetching inputs since IO may be done outside of the task
-	// ctx, for example when Exec copies an output that the command never read.
-	vmCtx := c.vmCtx
+	// Use a task-authenticated context that outlives the task deadline (for
+	// copying outputs after Exec finishes) while stopping if the VM exits.
+	fetchCtx, cancelFetch := context.WithCancelCause(context.WithoutCancel(ctx))
+	stopWatch := context.AfterFunc(c.vmCtx, func() { cancelFetch(context.Cause(c.vmCtx)) })
+	c.cancelWorkspaceFetch = func() {
+		stopWatch()
+		cancelFetch(nil)
+	}
 	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
-		return opener.OpenForTask(vmCtx, path, node)
+		return opener.OpenForTask(fetchCtx, path, node)
 	}
 	store, err := vext4.InputTreeToImage(ctx, layout.Inputs, layout.DigestFunction, dirs, openFile, imagePath, *workspaceDiskSlackSpaceMB*1e6)
 	if err != nil {
+		c.cancelWorkspaceFetch()
+		c.cancelWorkspaceFetch = nil
 		return nil, nil, err
 	}
 	return store, opener, nil
@@ -2292,6 +2332,10 @@ func (c *FirecrackerContainer) detachVEXT4Workspace(ctx context.Context) error {
 //
 // The VM must not have the image open.
 func (c *FirecrackerContainer) removeVEXT4Workspace(ctx context.Context) {
+	if c.cancelWorkspaceFetch != nil {
+		c.cancelWorkspaceFetch()
+		c.cancelWorkspaceFetch = nil
+	}
 	if c.workspaceStore == nil {
 		return
 	}
@@ -3149,9 +3193,15 @@ func (c *FirecrackerContainer) createFromGenericSnapshot(ctx context.Context) (r
 			}
 		}
 	}()
-	restored, err := c.adoptPooledVM(ctx)
-	if err != nil {
-		return err
+	var restored bool
+	// Live-recyclable VMs restore directly (with UFFD) rather than pulling from
+	// the generic VM pool, keeping the pool decoupled for non-recycled VMs.
+	if !c.liveRecycle {
+		var err error
+		restored, err = c.adoptPooledVM(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	if !restored && c.hasGenericSnapshot() {
 		if err := c.restoreGenericSnapshot(ctx); err != nil {
@@ -4080,7 +4130,7 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 	defer cancel()
 
 	stage := "init"
-	result := &interfaces.CommandResult{ExitCode: commandutil.NoExitCode, DoNotRecycle: c.genericSnapshot}
+	result := &interfaces.CommandResult{ExitCode: commandutil.NoExitCode, DoNotRecycle: c.genericSnapshot && !c.liveRecycle}
 	if c.vfsLayout != nil {
 		// Recycling is not supported for firecracker + fuse yet.
 		result.DoNotRecycle = true
@@ -4243,8 +4293,8 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 
 	stage = "exec"
 	result, vmHealthy := c.sendExecRequestToGuest(ctx, conn, cmd, filepath.Join(guestWorkspaceMountDir, cmd.GetWorkingDirectory()), stdio)
-	// Recycling is not supported for firecracker + fuse or generic snapshots yet.
-	if c.vfsLayout != nil || c.genericSnapshot {
+	// Recycling is not supported for firecracker + fuse or non-live-recycled generic snapshots.
+	if c.vfsLayout != nil || (c.genericSnapshot && !c.liveRecycle) {
 		result.DoNotRecycle = true
 	}
 
@@ -4326,6 +4376,7 @@ func (c *FirecrackerContainer) resetGuestState(ctx context.Context) error {
 	_, err = execClient.Initialize(ctx, &vmxpb.InitializeRequest{
 		UnixTimestampNanoseconds: time.Now().UnixNano(),
 		ClearArpCache:            true,
+		MemoryLimitBytes:         c.guestMemoryLimitBytes,
 	})
 	if err != nil {
 		return err
@@ -4617,7 +4668,37 @@ func (c *FirecrackerContainer) stopMachine(ctx context.Context) error {
 // Resuming the VM may change the disk state, causing the original VM state to
 // become invalid (e.g., the kernel's page cache may no longer be in sync with
 // the disk, which can cause all sorts of issues).
+func (c *FirecrackerContainer) LiveRecyclable() bool {
+	return c.liveRecycle
+}
+
+func (c *FirecrackerContainer) Alive() bool {
+	return c.machine != nil && c.vmCtx != nil && c.vmCtx.Err() == nil
+}
+
+func (c *FirecrackerContainer) SetTask(st *repb.ScheduledTask) {
+	c.task = st.GetExecutionTask()
+	shapeMemBytes := c.vmConfig.GetMemSizeMb() * mib
+	guestMemLimit, retryOnGuestOOM, cgroupSettings := genericGuestMemoryLimit(shapeMemBytes, st.GetSchedulingMetadata())
+	c.guestMemoryLimitBytes = guestMemLimit
+	c.estimatedMemoryBytes = st.GetSchedulingMetadata().GetTaskSize().GetEstimatedMemoryBytes()
+	c.retryOnGuestOOM = retryOnGuestOOM
+	if cgroupSettings == nil {
+		cgroupSettings = &scpb.CgroupSettings{}
+	}
+	// Preserve the VM's NUMA node so Unpause re-leases CPUs on the same node.
+	if c.cgroupSettings != nil && c.cgroupSettings.NumaNode != nil {
+		cgroupSettings.NumaNode = new(c.cgroupSettings.GetNumaNode())
+	}
+	c.cgroupSettings = cgroupSettings
+	c.vext4Layout = nil
+	c.lazyInputOpener = nil
+}
+
 func (c *FirecrackerContainer) Pause(ctx context.Context) error {
+	if c.liveRecycle {
+		return c.livePause(ctx)
+	}
 	if c.genericSnapshot {
 		return status.FailedPreconditionError("generic snapshot VMs cannot be recycled")
 	}
@@ -5124,13 +5205,137 @@ func (c *FirecrackerContainer) setupCgroup(ctx context.Context) error {
 	return nil
 }
 
+func (c *FirecrackerContainer) livePause(ctx context.Context) error {
+	ctx, span := tracing.StartSpan(ctx)
+	defer span.End()
+
+	if c.livePaused {
+		return nil
+	}
+	if c.machine == nil {
+		return status.FailedPreconditionError("cannot pause VM that is not started")
+	}
+	if err := c.vmCtx.Err(); err != nil {
+		return status.UnavailableErrorf("VM is not healthy: %s", context.Cause(c.vmCtx))
+	}
+
+	start := time.Now()
+	defer func() {
+		pauseTime := time.Since(start)
+		log.CtxDebugf(ctx, "Live pause took %s", pauseTime)
+		c.observeStageDuration("pause", pauseTime)
+	}()
+
+	// Detach the task's workspace drive so its files can be cleaned up while
+	// the VM sits paused in the runner pool.
+	if c.workspaceStore != nil {
+		if err := c.detachVEXT4Workspace(ctx); err != nil {
+			return status.WrapError(err, "detach workspace")
+		}
+	} else if !*disableWorkspaceSync {
+		if err := c.updateWorkspaceDriveToEmptyFile(ctx); err != nil {
+			return status.WrapError(err, "update workspace drive to empty file")
+		}
+		if err := os.Remove(filepath.Join(c.getChroot(), workspaceFSName)); err != nil && !os.IsNotExist(err) {
+			log.CtxWarningf(ctx, "Failed to remove workspace disk image: %s", err)
+		}
+	}
+
+	if err := c.pauseVM(ctx); err != nil {
+		return err
+	}
+	c.livePaused = true
+
+	// Pin all backing chunks once so the VM survives file cache eviction while
+	// idle in the runner pool.
+	if !c.chunksFetched {
+		for _, s := range []*copy_on_write.COWStore{c.memoryStore, c.rootStore, c.scratchStore} {
+			if s == nil {
+				continue
+			}
+			if err := s.FetchAll(); err != nil {
+				return status.WrapError(err, "fetch VM snapshot chunks")
+			}
+		}
+		c.chunksFetched = true
+	}
+
+	// Paused VMs consume no CPU; liveUnpause re-leases CPUs on the same NUMA node.
+	if c.releaseCPUs != nil {
+		c.releaseCPUs()
+		c.releaseCPUs = nil
+	}
+	return nil
+}
+
+func (c *FirecrackerContainer) liveUnpause(ctx context.Context) error {
+	ctx, span := tracing.StartSpan(ctx)
+	defer span.End()
+
+	if c.machine == nil {
+		return status.FailedPreconditionError("cannot unpause VM that is not started")
+	}
+	if err := c.vmCtx.Err(); err != nil {
+		return status.UnavailableErrorf("VM is not healthy: %s", context.Cause(c.vmCtx))
+	}
+
+	c.recycled = true
+	c.currentTaskInitTime = time.Now()
+	c.postCompletionStats = nil
+	c.vmLog.Reset()
+	c.vmExec.dialDuration = 0
+	c.vmExec.transportDialDuration = 0
+	c.vmExec.dialAttempts = 0
+
+	acquireOpts := []any{cpuset.WithNoOverhead()}
+	if c.cgroupSettings != nil && c.cgroupSettings.NumaNode != nil {
+		acquireOpts = append(acquireOpts, cpuset.WithNumaNode(int(c.cgroupSettings.GetNumaNode())))
+	}
+	numaNode, leasedCPUs, release := c.env.GetCPULeaser().Acquire(c.vmConfig.NumCpus*1000, uuid.New(), acquireOpts...)
+	c.releaseCPUs = release
+	if c.cgroupSettings == nil {
+		c.cgroupSettings = &scpb.CgroupSettings{}
+	}
+	c.cgroupSettings.CpusetCpus = toInt32s(leasedCPUs)
+	c.cgroupSettings.NumaNode = new(int32(numaNode))
+
+	if !*debugDisableCgroup {
+		settings := c.cgroupSettings.CloneVT()
+		settings.NumaNode = nil
+		if err := cgroup.Setup(ctx, c.cgroupPath(), settings, c.blockDevice); err != nil {
+			return status.UnavailableErrorf("setup cgroup on unpause: %s", err)
+		}
+	}
+
+	ctx, cancel := c.monitorVMContext(ctx)
+	defer cancel()
+
+	if err := c.machine.ResumeVM(ctx); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return status.UnavailableErrorf("resume VM: %s", err)
+	}
+	c.livePaused = false
+
+	if err := c.resetGuestState(ctx); err != nil {
+		return status.WrapError(err, "reset guest state")
+	}
+	return nil
+}
+
 // Unpause un-freezes a container so that it can be used to execute commands.
 func (c *FirecrackerContainer) Unpause(ctx context.Context) error {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.End()
 
 	start := time.Now()
-	err := c.unpause(ctx)
+	var err error
+	if c.liveRecycle {
+		err = c.liveUnpause(ctx)
+	} else {
+		err = c.unpause(ctx)
+	}
 
 	unpauseTime := time.Since(start)
 	log.CtxDebugf(ctx, "Unpause took %s", unpauseTime)
@@ -5484,6 +5689,13 @@ func (log *VMLog) Tail() []byte {
 	out := make([]byte, len(b))
 	copy(out, b)
 	return out
+}
+
+// Reset clears the buffered VM log tail between recycled tasks.
+func (log *VMLog) Reset() {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	log.buf.Reset()
 }
 
 func getCPUID() *fcpb.CPUID {

@@ -1352,16 +1352,19 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 		key.OciSeccompDisableNewUserns = execution_experiments.SeccompDisableNewUserNS.Get(ctx)
 	}
 
-	// A firecracker VM can be cloned from a snapshot in the
-	// cache and does not rely on previous state set on the runner, so we can
-	// circumvent the runner pool. In fact we *should* circumvent the runner pool
-	// and create a new runner with data from the incoming task, which can be used
-	// to find a better snapshot match than a runner created for a stale task
-	// (Ex. If runner A was created for branch `feature_one` and an incoming
-	// workload is for branch `feature_two`, we should create a new runner intended
-	// for `feature_two`, rather than reuse the runner for branch `feature_one`, which would be more stale
-	snapshotEnabledRunner := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType
-	if props.RecycleRunner && !snapshotEnabledRunner {
+	isFirecracker := platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType
+	if isFirecracker && props.UseGenericSnapshot {
+		key.FirecrackerGenericCpus = genericVMShapeCPUs(st.GetSchedulingMetadata().GetTaskSize())
+	}
+
+	// Snapshot-based Firecracker VMs circumvent the live runner pool and resume
+	// from snapshots instead. Live-recyclable generic-snapshot Firecracker VMs
+	// stay alive and paused in the runner pool like OCI containers.
+	allowsRemoteSnapshots := platform.AllowsRemoteSnapshots(task.GetCommand(), key.Platform, task.GetPlatformOverrides())
+	useRunnerPool := !isFirecracker || (props.UseGenericSnapshot && key.FirecrackerGenericCpus > 0 &&
+		!allowsRemoteSnapshots && props.OverrideSnapshotKey == nil &&
+		props.PersistentWorkerKey == "" && !props.PersistentWorker)
+	if props.RecycleRunner && useRunnerPool {
 		r := p.take(ctx, key)
 		if r != nil {
 			p.mu.Lock()
@@ -1376,6 +1379,9 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 				r.Workspace.Opts.InputPrefetchBlocking = *props.InputPrefetchBlocking
 			}
 			p.mu.Unlock()
+			if lr, ok := r.Container.Delegate.(container.LiveRecyclable); ok {
+				lr.SetTask(st)
+			}
 			log.CtxInfof(ctx, "Reusing existing runner %s for task", r)
 			metrics.RecycleRunnerRequests.With(prometheus.Labels{
 				metrics.RecycleRunnerRequestStatusLabel: metrics.HitStatusLabel,
@@ -1384,17 +1390,17 @@ func (p *pool) Get(ctx context.Context, st *repb.ScheduledTask) (interfaces.Runn
 		}
 	}
 
-	if !snapshotEnabledRunner {
-		// For snapshot enabled runners, the RecycleRunnerRequests metric
-		// is emitted in snaploader.go
-		metrics.RecycleRunnerRequests.With(prometheus.Labels{
-			metrics.RecycleRunnerRequestStatusLabel: metrics.MissStatusLabel,
-		}).Inc()
-	}
-
 	r, err := p.newRunner(ctx, key, props, st)
 	if err != nil {
 		return nil, err
+	}
+
+	if !isSnapshotRecycledRunner(r) {
+		// For snapshot-recycled Firecracker runners, RecycleRunnerRequests is
+		// emitted in firecracker.NewContainer.
+		metrics.RecycleRunnerRequests.With(prometheus.Labels{
+			metrics.RecycleRunnerRequestStatusLabel: metrics.MissStatusLabel,
+		}).Inc()
 	}
 
 	return r, nil
@@ -1617,7 +1623,7 @@ func (p *pool) take(ctx context.Context, key *rnpb.RunnerKey) *taskRunner {
 		return nil
 	}
 
-	for _, r := range slices.Backward(p.runners) {
+	for i, r := range slices.Backward(p.runners) {
 		if key.GroupId != r.key.GroupId || r.getState() != paused {
 			continue
 		}
@@ -1628,6 +1634,15 @@ func (p *pool) take(ctx context.Context, key *rnpb.RunnerKey) *taskRunner {
 			continue
 		}
 		if !bytes.Equal(taskKeyBytes, runnerKeyBytes) {
+			continue
+		}
+		if lr, ok := r.Container.Delegate.(container.LiveRecyclable); ok && !lr.Alive() {
+			log.CtxWarningf(ctx, "Removing unhealthy pooled runner %s", r)
+			p.runners = slices.Delete(p.runners, i, i+1)
+			metrics.RunnerPoolCount.Dec()
+			metrics.RunnerPoolDiskUsageBytes.Sub(float64(r.diskUsageBytes))
+			metrics.RunnerPoolMemoryUsageBytes.Sub(float64(r.memoryUsageBytes))
+			r.RemoveInBackground(ctx)
 			continue
 		}
 
@@ -1804,11 +1819,10 @@ func (p *pool) TryRecycle(ctx context.Context, r interfaces.Runner, finishedClea
 		return
 	}
 
-	// Don't add snapshot enabled runners back to the pool because we don't need
+	// Don't add snapshot-recycled runners back to the pool because we don't need
 	// the pool logic for them. Just save the snapshot with `Container.Pause`,
 	// which also removes the container.
-	snapshotEnabledRunner := platform.ContainerType(cr.PlatformProperties.WorkloadIsolationType) == platform.FirecrackerContainerType
-	if snapshotEnabledRunner {
+	if isSnapshotRecycledRunner(cr) {
 		if err := cr.Container.Pause(ctx); err != nil {
 			// TODO(vanja) maybe recycled should be set to true here?
 			log.CtxErrorf(ctx, "Failed to save snapshot for runner %s: %s", cr, err)
@@ -1831,6 +1845,16 @@ func (p *pool) TryRecycle(ctx context.Context, r interfaces.Runner, finishedClea
 
 	log.CtxInfof(ctx, "Successfully recycled runner %s", cr)
 	recycled = true
+}
+
+func isSnapshotRecycledRunner(r *taskRunner) bool {
+	if platform.ContainerType(r.PlatformProperties.WorkloadIsolationType) != platform.FirecrackerContainerType {
+		return false
+	}
+	if lr, ok := r.Container.Delegate.(container.LiveRecyclable); ok && lr.LiveRecyclable() {
+		return false
+	}
+	return true
 }
 
 func (p *pool) setLimits() {

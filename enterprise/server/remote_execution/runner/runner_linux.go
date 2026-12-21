@@ -21,7 +21,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
+	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
 )
+
+func genericVMShapeCPUs(size *scpb.TaskSize) int64 {
+	if shape := firecracker.GenericSnapshotShapeForTask(size); shape != nil {
+		return shape.GetEstimatedMilliCpu() / 1000
+	}
+	return 0
+}
 
 func (p *pool) registerContainerProviders(ctx context.Context, providers map[platform.ContainerType]container.Provider, executor *executorplatform.ExecutorProperties) error {
 	if executor.SupportsIsolation(platform.DockerContainerType) {

@@ -629,6 +629,22 @@ type VM interface {
 	VMConfig() *fcpb.VMConfiguration
 }
 
+// LiveRecyclable is an optional interface implemented by containers that
+// normally recycle via external snapshots (e.g. Firecracker) when an instance
+// should instead stay alive and paused in runner.pool between tasks.
+type LiveRecyclable interface {
+	// LiveRecyclable reports whether this container should be pooled live in
+	// runner.pool rather than recycled via snapshots.
+	LiveRecyclable() bool
+
+	// Alive reports whether the underlying live container is still healthy
+	// enough to be reused from the pool.
+	Alive() bool
+
+	// SetTask updates per-task state before reusing a pooled container.
+	SetTask(task *repb.ScheduledTask)
+}
+
 // RecordImageFetchMetrics records the image fetch duration histogram.
 // Counts are available via the histogram's _count suffix.
 func RecordImageFetchMetrics(isolation, registry, trigger string, onDisk, hasCreds, useOCIFetcher bool, err error, duration time.Duration) {

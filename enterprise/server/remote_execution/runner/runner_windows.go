@@ -11,7 +11,12 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
 
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
+	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
 )
+
+func genericVMShapeCPUs(*scpb.TaskSize) int64 {
+	return 0
+}
 
 func (p *pool) registerContainerProviders(ctx context.Context, providers map[platform.ContainerType]container.Provider, executor *executorplatform.ExecutorProperties) error {
 	if executor.SupportsIsolation(platform.BareContainerType) {

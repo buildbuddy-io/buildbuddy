@@ -29,6 +29,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
+	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testcache"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
@@ -2098,4 +2099,123 @@ func TestRunnerCleanupLifecycle(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeLiveRecyclableContainer struct {
+	*fakeContainer
+	liveRecyclable bool
+	alive          bool
+	tasks          []*repb.ScheduledTask
+}
+
+func (c *fakeLiveRecyclableContainer) LiveRecyclable() bool {
+	return c.liveRecyclable
+}
+
+func (c *fakeLiveRecyclableContainer) Alive() bool {
+	return c.alive
+}
+
+func (c *fakeLiveRecyclableContainer) SetTask(st *repb.ScheduledTask) {
+	c.tasks = append(c.tasks, st)
+}
+
+func TestRunnerPool_LiveRecyclableVM(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("firecracker generic snapshot shapes are linux-only")
+	}
+	t.Cleanup(func() { require.NoError(t, resources.Configure(true /*=snapshotSharingEnabled*/)) })
+	flags.Set(t, "executor.millicpu", int64(4000))
+	flags.Set(t, "executor.memory_bytes", int64(16e9))
+	require.NoError(t, resources.Configure(false /*=snapshotSharingEnabled*/))
+	flags.Set(t, "executor.enable_firecracker", true)
+
+	env := newTestEnv(t)
+	cfg := noLimitsCfg()
+	var created []*fakeLiveRecyclableContainer
+	cfg.ContainerProvider = providerFunc(func(context.Context, *container.Init) (container.CommandContainer, error) {
+		fc := NewFakeContainer()
+		fc.Isolation = "firecracker"
+		fc.ExecFunc = func(context.Context) *interfaces.CommandResult {
+			return &interfaces.CommandResult{}
+		}
+		ctr := &fakeLiveRecyclableContainer{
+			fakeContainer:  fc,
+			liveRecyclable: true,
+			alive:          true,
+		}
+		created = append(created, ctr)
+		return ctr, nil
+	})
+	pool := newRunnerPool(t, env, cfg)
+	ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+
+	makeTask := func(execID string, milliCPU, memBytes int64) *repb.ScheduledTask {
+		st := newTask()
+		st.ExecutionTask.ExecutionId = execID
+		st.ExecutionTask.Command.Platform.Properties = []*repb.Platform_Property{
+			{Name: "workload-isolation-type", Value: "firecracker"},
+			{Name: platform.UseGenericSnapshotPropertyName, Value: "true"},
+			{Name: recycleRunnerPropertyName, Value: "true"},
+		}
+		st.SchedulingMetadata = &scpb.SchedulingMetadata{
+			TaskSize: &scpb.TaskSize{
+				EstimatedMilliCpu:    milliCPU,
+				EstimatedMemoryBytes: memBytes,
+			},
+		}
+		return st
+	}
+
+	// Task 1: misses pool, runs, and stays paused in the runner pool.
+	r1, err := pool.Get(ctx, makeTask("exec-1", 1000, 512<<20))
+	require.NoError(t, err)
+	require.NoError(t, r1.Run(ctx, &repb.IOStats{}).Error)
+	pool.TryRecycle(ctx, r1, true)
+	require.Equal(t, 1, pool.PausedRunnerCount())
+	require.Len(t, created, 1)
+	require.True(t, created[0].Paused)
+
+	// Task 2 (same 1-vCPU shape): reuses r1, updates task via SetTask, and unpauses.
+	task2 := makeTask("exec-2", 1000, 512<<20)
+	r2, err := pool.Get(ctx, task2)
+	require.NoError(t, err)
+	require.Same(t, r1, r2)
+	require.Len(t, created[0].tasks, 1)
+	require.Equal(t, "exec-2", created[0].tasks[0].GetExecutionTask().GetExecutionId())
+	require.NoError(t, r2.Run(ctx, &repb.IOStats{}).Error)
+	require.False(t, created[0].Paused)
+	pool.TryRecycle(ctx, r2, true)
+	require.Equal(t, 1, pool.PausedRunnerCount())
+
+	// Task 3 (memory buffered up to 2-vCPU shape): must not reuse the 1-vCPU VM.
+	r3, err := pool.Get(ctx, makeTask("exec-3", 1000, 2e9))
+	require.NoError(t, err)
+	require.NotSame(t, r1, r3)
+	require.Len(t, created, 2)
+	require.NoError(t, r3.Run(ctx, &repb.IOStats{}).Error)
+	pool.TryRecycle(ctx, r3, true)
+	require.Equal(t, 2, pool.PausedRunnerCount())
+
+	// Task 4 (2-vCPU by CPU): reuses r3's 2-vCPU VM.
+	r4, err := pool.Get(ctx, makeTask("exec-4", 2000, 512<<20))
+	require.NoError(t, err)
+	require.Same(t, r3, r4)
+	require.NoError(t, r4.Run(ctx, &repb.IOStats{}).Error)
+	pool.TryRecycle(ctx, r4, true)
+	require.Equal(t, 2, pool.PausedRunnerCount())
+
+	// Unhealthy pooled VM is skipped and cleaned up instead of reused.
+	created[0].alive = false
+	r5, err := pool.Get(ctx, makeTask("exec-5", 1000, 512<<20))
+	require.NoError(t, err)
+	require.NotSame(t, r1, r5)
+	require.Len(t, created, 3)
+	select {
+	case <-created[0].Removed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dead pooled VM was not removed")
+	}
+	require.NoError(t, r5.Run(ctx, &repb.IOStats{}).Error)
+	pool.TryRecycle(ctx, r5, false)
 }

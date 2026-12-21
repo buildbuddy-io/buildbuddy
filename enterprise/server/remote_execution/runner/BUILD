@@ -105,6 +105,7 @@ go_test(
         "//server/metrics",
         "//server/real_environment",
         "//server/remote_cache/cachetools",
+        "//server/resources",
         "//server/testutil/testauth",
         "//server/testutil/testcache",
         "//server/testutil/testenv",
