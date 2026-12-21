@@ -3120,6 +3120,18 @@ func TestImageEvictionWhileInUse(t *testing.T) {
 	require.NoError(t, res.Error)
 	assert.Equal(t, 0, res.ExitCode)
 	assert.Equal(t, "still works!\n", string(res.Stdout))
+
+	// Pull the image again, as we do for recycled runners in order to
+	// revalidate credentials with the upstream registry.
+	require.NoError(t, c.PullImage(ctx, oci.Credentials{}))
+
+	// Execute another command that we haven't run yet to ensure that
+	// overlayfs hasn't already cached the lookup. This tests that
+	// re-pulling the image did not cause files to be deleted from
+	// the overlayfs.
+	res = c.Exec(ctx, &repb.Command{Arguments: []string{"true"}}, &interfaces.Stdio{})
+	require.NoError(t, res.Error)
+	assert.Equal(t, 0, res.ExitCode, "%s", res.Stderr)
 }
 
 func TestImageEvictionAfterContainerRemoval(t *testing.T) {

@@ -776,13 +776,16 @@ func (c *ociContainer) IsImageCached(ctx context.Context) (bool, error) {
 }
 
 func (c *ociContainer) PullImage(ctx context.Context, creds oci.Credentials) error {
-	if c.lockedImage != nil {
-		c.lockedImage.Unlock()
-		c.lockedImage = nil
-	}
+	// If this is a recycled runner, we already hold a lock on the image.
+	// We intentionally acquire a second lock here and then release the old
+	// one so the image stays locked continuously. Otherwise, the filecache
+	// could delete files from layers still mounted in the container.
 	lockedImage, err := c.imageStore.PullAndLockImage(ctx, c.imageRef, creds, c.useOCIFetcher)
 	if err != nil {
 		return status.WrapError(err, "pull OCI image")
+	}
+	if c.lockedImage != nil {
+		c.lockedImage.Unlock()
 	}
 	c.lockedImage = lockedImage
 	return nil
