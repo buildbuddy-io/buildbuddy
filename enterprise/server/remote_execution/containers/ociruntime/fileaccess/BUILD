@@ -6,7 +6,9 @@ genrule(
     name = "fileaccess_bpf",
     srcs = ["fileaccess.bpf.c"],
     outs = ["fileaccess.bpf.o"],
-    cmd = "$(CC) -O2 -g -Wall -target bpf -c $< -o $@",
+    # The prefix map keeps the sandbox path out of the debug info, so the
+    # object (and the executor binary that embeds it) is reproducible.
+    cmd = "$(CC) -O2 -g -Wall -target bpf -ffile-prefix-map=$$PWD=. -c $< -o $@",
     target_compatible_with = ["@platforms//os:linux"],
     toolchains = ["@bazel_tools//tools/cpp:toolchain_type"],
 )
