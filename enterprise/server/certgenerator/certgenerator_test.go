@@ -381,3 +381,33 @@ func TestLoadTunnelCA_RejectsMisconfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateUser_ServiceAccounts(t *testing.T) {
+	const sa = "ci@project.iam.gserviceaccount.com"
+	const saID = "108939132390323007265"
+	flags.Set(t, "certgenerator.token.domain", "example.com")
+	flags.Set(t, "certgenerator.token.service_accounts", []string{sa})
+
+	for _, tc := range []struct {
+		name string
+		c    *claims
+		ok   bool
+	}{
+		{"azp is the email", &claims{Subject: saID, Email: sa, AuthorizedPresenter: sa}, true},
+		{"azp is the subject", &claims{Subject: saID, Email: sa, AuthorizedPresenter: saID}, true},
+		{"empty sub and azp", &claims{Email: sa}, false},
+		{"azp is another client", &claims{Subject: saID, Email: sa, AuthorizedPresenter: "123.apps.googleusercontent.com"}, false},
+		{"not an allowed service account", &claims{Subject: "1", Email: "other@project.iam.gserviceaccount.com", AuthorizedPresenter: "1"}, false},
+		{"user in the domain", &claims{Subject: "2", Domain: "example.com", Email: "a@example.com", AuthorizedPresenter: "123.apps.googleusercontent.com"}, true},
+		{"user outside the domain", &claims{Subject: "3", Domain: "other.com", Email: "a@other.com", AuthorizedPresenter: "123.apps.googleusercontent.com"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateUser(tc.c)
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.True(t, status.IsPermissionDeniedError(err), "got %v", err)
+			}
+		})
+	}
+}
