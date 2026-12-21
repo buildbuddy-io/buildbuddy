@@ -300,11 +300,6 @@ const (
 	// progress toward its target size for this long. Gives the balloon a
 	// second chance in case resource contention temporarily stalls it.
 	balloonStallTimeout = 5 * time.Second
-
-	// Special file that actions can create in the workspace directory to
-	// invalidate the snapshot the action was run in. This can be written
-	// if the action detects that the snapshot was corrupted upon startup.
-	invalidateSnapshotMarkerFile = ".BUILDBUDDY_INVALIDATE_SNAPSHOT"
 )
 
 var (
@@ -4241,6 +4236,16 @@ func (c *FirecrackerContainer) Exec(ctx context.Context, cmd *repb.Command, stdi
 		c.emitCOWAndUFFDMetrics(stage)
 	}
 
+	if isWorkflowTask(c.task) && !c.genericSnapshot {
+		// Only a restored first attempt can benefit from a clean retry.
+		// Leave the task's original command intact for snapshot keying.
+		cmd = cmd.CloneVT()
+		policy := "fail"
+		if c.createFromSnapshot && c.task.GetAttemptNumber() == 1 && platform.Retryable(c.task) {
+			policy = "retry"
+		}
+		cmd.Arguments = append(cmd.Arguments, "--disk_full_policy="+policy)
+	}
 	stage = "exec"
 	result, vmHealthy := c.sendExecRequestToGuest(ctx, conn, cmd, filepath.Join(guestWorkspaceMountDir, cmd.GetWorkingDirectory()), stdio)
 	// Recycling is not supported for firecracker + fuse or generic snapshots yet.
@@ -4495,14 +4500,14 @@ func (c *FirecrackerContainer) remove(ctx context.Context) error {
 
 	// Generic snapshots are shared, so actions can't invalidate them.
 	if !c.genericSnapshot {
-		exists, err := disk.FileExists(ctx, filepath.Join(c.actionWorkingDir, invalidateSnapshotMarkerFile))
+		exists, err := disk.FileExists(ctx, filepath.Join(c.actionWorkingDir, platform.InvalidateSnapshotMarkerFile))
 		if err != nil {
-			log.CtxWarningf(ctx, "Failed to check existence of %s: %s", invalidateSnapshotMarkerFile, err)
+			log.CtxWarningf(ctx, "Failed to check existence of %s: %s", platform.InvalidateSnapshotMarkerFile, err)
 		} else if exists {
-			log.CtxInfof(ctx, "Action created %s file in workspace root; invalidating snapshot for key %v", invalidateSnapshotMarkerFile, c.SnapshotKeySet().GetBranchKey())
+			log.CtxInfof(ctx, "Action created %s file in workspace root; invalidating snapshot for key %v", platform.InvalidateSnapshotMarkerFile, c.SnapshotKeySet().GetBranchKey())
 			_, err = snaploader.NewSnapshotService(c.env).InvalidateSnapshot(ctx, c.SnapshotKeySet().GetBranchKey())
 			if err != nil {
-				log.CtxWarningf(ctx, "Failed to invalidate snapshot despite existence of %s: %s", invalidateSnapshotMarkerFile, err)
+				log.CtxWarningf(ctx, "Failed to invalidate snapshot despite existence of %s: %s", platform.InvalidateSnapshotMarkerFile, err)
 			}
 		}
 	}
@@ -5561,7 +5566,7 @@ func workspacePathsToExtract(task *repb.ExecutionTask) []string {
 	// TODO: declare this list as a constant somewhere?
 	paths := []string{
 		".BUILDBUDDY_DO_NOT_RECYCLE",
-		".BUILDBUDDY_INVALIDATE_SNAPSHOT",
+		platform.InvalidateSnapshotMarkerFile,
 	}
 
 	// Declared paths
@@ -5582,6 +5587,10 @@ func (c *FirecrackerContainer) defaultGuestKernelVersion() string {
 
 func (c *FirecrackerContainer) shouldUpgradeGuestKernel() bool {
 	return c.executorConfig.GuestKernelImagePath6_18 != "" && slices.Contains(c.task.Experiments, "upgrade-fc-guest-kernel")
+}
+
+func isWorkflowTask(task *repb.ExecutionTask) bool {
+	return platform.IsCIRunnerCommand(task.GetCommand()) && platform.FindEffectiveValue(task, platform.WorkflowIDPropertyName) != ""
 }
 
 func snapshotReadPolicy(task *repb.ExecutionTask) (string, error) {

@@ -30,6 +30,11 @@ const (
 	// CIRunnerExecutableBaseName is the platform-independent CI runner binary name.
 	CIRunnerExecutableBaseName = "buildbuddy_ci_runner"
 
+	// Special file that actions can create in the workspace directory to
+	// invalidate the snapshot the action was run in. This can be written
+	// if the action detects that the snapshot was corrupted upon startup.
+	InvalidateSnapshotMarkerFile = ".BUILDBUDDY_INVALIDATE_SNAPSHOT"
+
 	// BuildBuddy ubuntu images. When adding images here, also update
 	// the image aliases in enterprise/server/workflow/service/service.go
 	Ubuntu16_04Image = "gcr.io/flame-public/executor-docker-default:enterprise-v1.6.0"
