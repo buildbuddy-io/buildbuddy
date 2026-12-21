@@ -114,6 +114,7 @@ go_test(
         "//server/util/expflag",
         "//server/util/platform",
         "//server/util/proto",
+        "//server/util/rexec",
         "//server/util/status",
         "//server/util/testing/flags",
         "@com_github_google_uuid//:uuid",

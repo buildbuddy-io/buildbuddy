@@ -38,6 +38,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/expflag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rexec"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/testing/flags"
 	"github.com/google/uuid"
@@ -99,6 +100,7 @@ type fakeContainer struct {
 	Isolation                        string // Fake isolation type name
 	ImageCached                      bool   // Return value for IsImageCached
 	BlockPull                        bool   // PullImage blocks forever if true.
+	PullError                        error  // Returned by PullImage, if set.
 	FakeUnreclaimableHostMemoryBytes *int64
 	Paused                           bool
 	WritesHostWorkspace              bool // Return value for ExecutionWritesHostWorkspace
@@ -135,7 +137,7 @@ func (c *fakeContainer) PullImage(ctx context.Context, creds oci.Credentials) er
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return nil
+	return c.PullError
 }
 
 func (c *fakeContainer) Create(ctx context.Context, workdir string) error {
@@ -1386,6 +1388,76 @@ func TestImagePullTimeout(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, status.IsUnavailableError(err), "expected Unavailable, got %T", err)
 	assert.Contains(t, err.Error(), "deadline exceeded")
+}
+
+func TestImagePullError(t *testing.T) {
+	// Enable OCI isolation so we can pull images.
+	flags.Set(t, "executor.enable_oci", true)
+
+	for _, tc := range []struct {
+		name          string
+		pullErr       error
+		wantRetryable bool
+	}{
+		{
+			name:          "registry denied access",
+			pullErr:       status.UnauthenticatedError("remote registry HTTP status 401"),
+			wantRetryable: false,
+		},
+		{
+			name:          "registry forbade access",
+			pullErr:       status.PermissionDeniedError("remote registry HTTP status 403"),
+			wantRetryable: false,
+		},
+		{
+			name:          "image not found",
+			pullErr:       status.NotFoundError("remote registry HTTP status 404"),
+			wantRetryable: false,
+		},
+		{
+			name:          "registry rate limited",
+			pullErr:       status.ResourceExhaustedError("remote registry HTTP status 429"),
+			wantRetryable: true,
+		},
+		{
+			name:          "registry unavailable",
+			pullErr:       status.UnavailableError("remote registry HTTP status 503"),
+			wantRetryable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			cfg := noLimitsCfg()
+			cfg.ContainerProvider = providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+				ctr := NewFakeContainer()
+				ctr.PullError = tc.pullErr
+				ctr.Isolation = "oci"
+				return ctr, nil
+			})
+			pool := newRunnerPool(t, env, cfg)
+			ctx := withAuthenticatedUser(t, context.Background(), env, "US1")
+			task := newTask()
+			plat := task.ExecutionTask.Command.Platform
+			plat.Properties = append(plat.Properties, []*repb.Platform_Property{
+				{Name: "container-image", Value: "docker://busybox"},
+				{Name: "workload-isolation-type", Value: "oci"},
+			}...)
+			r, err := pool.Get(ctx, task)
+			require.NoError(t, err)
+
+			err = r.PrepareForTask(ctx)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "Error pulling container")
+			assert.Contains(t, err.Error(), status.Message(tc.pullErr))
+			if tc.wantRetryable {
+				assert.True(t, status.IsUnavailableError(err), "expected Unavailable, got %s", err)
+			} else {
+				assert.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %s", err)
+			}
+			assert.Equal(t, tc.wantRetryable, rexec.Retryable(err))
+		})
+	}
 }
 
 func TestCreateThenRecycleWithoutRun(t *testing.T) {
