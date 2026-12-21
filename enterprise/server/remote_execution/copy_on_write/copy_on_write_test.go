@@ -1339,13 +1339,13 @@ func TestCOW_SharedReadOnlyMmap_SharesAcrossStores(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, chunkData, buf)
 
-	// Only one shared mapping should exist, while each store links the chunk
-	// into its dataDir on first access.
+	// Only one shared mapping should exist, and neither store should hardlink
+	// the read-only chunk into its dataDir.
 	require.Equal(t, float64(chunkSize), h.mappedBytes("rootfs.ext4"))
 	_, err = os.Stat(filepath.Join(dir1, copy_on_write.ChunkName(0, false)))
-	require.NoError(t, err)
+	require.True(t, os.IsNotExist(err))
 	_, err = os.Stat(filepath.Join(dir2, copy_on_write.ChunkName(0, false)))
-	require.NoError(t, err)
+	require.True(t, os.IsNotExist(err))
 }
 
 func TestCOW_SharedReadOnlyMmap_NamespaceAccessCheck(t *testing.T) {
@@ -1460,15 +1460,24 @@ func TestCOW_SharedReadOnlyMmap_SurvivesEviction(t *testing.T) {
 
 	// Both a touched non-pooled store (mTouched) and a FetchAll store with
 	// remoteEnabled=true (mPooled, nil ByteStreamClient) must survive eviction
-	// from both filecache and the shared MmapLRU without hitting remote cache.
+	// from both filecache and the shared MmapLRU without hardlinks or remote
+	// cache access, and unlink the evicted cache file once both stores close.
+	var pinnedPath string
+	t.Cleanup(func() {
+		require.NotEmpty(t, pinnedPath)
+		require.NoFileExists(t, pinnedPath)
+	})
 	flags.Set(t, "executor.enable_remote_snapshot_sharing", true)
-	mTouched, _ := h.newStore(nsA, snaputil.MemoryFileName, []*repb.Digest{d}, false)
+	mTouched, dirT := h.newStore(nsA, snaputil.MemoryFileName, []*repb.Digest{d}, false)
 	_, _, relT, err := mTouched.AcquireUFFDChunk(0)
 	require.NoError(t, err)
 	relT()
 
-	mPooled, _ := h.newStore(nsA, snaputil.MemoryFileName, []*repb.Digest{d}, true)
+	mPooled, dirP := h.newStore(nsA, snaputil.MemoryFileName, []*repb.Digest{d}, true)
 	require.NoError(t, mPooled.FetchAll())
+	pinnedPath = mTouched.SortedChunks()[0].Path()
+	require.NoFileExists(t, filepath.Join(dirT, copy_on_write.ChunkName(0, false)))
+	require.NoFileExists(t, filepath.Join(dirP, copy_on_write.ChunkName(0, false)))
 
 	require.True(t, h.fc.DeleteFile(nsA, &repb.FileNode{Digest: d}))
 
