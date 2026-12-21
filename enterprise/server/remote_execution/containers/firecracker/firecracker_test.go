@@ -7305,3 +7305,37 @@ func TestFirecrackerGenericSnapshotGuestOOM(t *testing.T) {
 		})
 	}
 }
+
+func TestFirecrackerExecCPUExcludesPreExecUsage(t *testing.T) {
+	ctx := context.Background()
+	env := getTestEnv(ctx, t, envOpts{})
+	workDir := testfs.MakeTempDir(t)
+	c, err := firecracker.NewContainer(ctx, env, &repb.ExecutionTask{}, firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: workDir,
+		ExecutorConfig:         getExecutorConfig(t),
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         minMemSizeMB,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, c.Remove(context.Background())) })
+
+	require.NoError(t, c.PullImage(ctx, oci.Credentials{}))
+	require.NoError(t, c.Create(ctx, workDir))
+
+	burnCmd := &repb.Command{Arguments: []string{"sh", "-ec", `dd if=/dev/zero bs=1M count=64 2>/dev/null | sha256sum >/dev/null`}}
+	burnRes := c.Exec(ctx, burnCmd, nil /*=stdio*/)
+	require.NoError(t, burnRes.Error)
+	require.Equal(t, 0, burnRes.ExitCode)
+	require.Greater(t, burnRes.UsageStats.GetCpuNanos(), int64(50*time.Millisecond))
+
+	nopCmd := &repb.Command{Arguments: []string{"true"}}
+	nopRes := c.Exec(ctx, nopCmd, nil /*=stdio*/)
+	require.NoError(t, nopRes.Error)
+	require.Equal(t, 0, nopRes.ExitCode)
+	assert.Less(t, nopRes.UsageStats.GetCpuNanos(), burnRes.UsageStats.GetCpuNanos()/2)
+}

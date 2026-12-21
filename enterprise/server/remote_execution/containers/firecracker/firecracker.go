@@ -3836,6 +3836,21 @@ func (c *FirecrackerContainer) sendExecRequestToGuest(ctx context.Context, conn 
 	healthCheckErrCh := make(chan error, 1)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// While we're executing the task in the VM, also track cgroup stats on the
+	// host. Some stats such as disk capacity are better tracked in the guest;
+	// other stats such as CPU pressure stalling are better tracked on the
+	// host. Sample the host cgroup before starting the command so pre-exec VM
+	// boot/restore CPU and PSI aren't attributed to the task.
+	hostCgroupStats := &container.UsageStats{}
+	if initial, err := cgroup.Stats(ctx, c.cgroupPath(), nil /*=blockDevice*/); err != nil {
+		log.CtxWarningf(ctx, "Failed to read initial host cgroup stats: %s", err)
+	} else {
+		hostCgroupStats.Update(initial)
+	}
+	cancelCgroupPoll := hostCgroupStats.TrackExecution(ctx, func(ctx context.Context) (*repb.UsageStats, error) {
+		return cgroup.Stats(ctx, c.cgroupPath(), nil /*=blockDevice*/)
+	})
+
 	go func() {
 		log.CtxDebug(ctx, "Starting Execute stream.")
 		statsListener := func(stats *repb.UsageStats) {
@@ -3844,14 +3859,6 @@ func (c *FirecrackerContainer) sendExecRequestToGuest(ctx context.Context, conn 
 		res := vmexec_client.Execute(ctx, client, cmd, workDir, c.user, statsListener, stdio)
 		resultCh <- res
 	}()
-	// While we're executing the task in the VM, also track cgroup stats on the
-	// host. Some stats such as disk capacity are better tracked in the guest;
-	// other stats such as CPU pressure stalling are better tracked on the
-	// host.
-	hostCgroupStats := &container.UsageStats{}
-	cancelCgroupPoll := hostCgroupStats.TrackExecution(ctx, func(ctx context.Context) (*repb.UsageStats, error) {
-		return cgroup.Stats(ctx, c.cgroupPath(), nil /*=blockDevice*/)
-	})
 
 	go func() {
 		for {
