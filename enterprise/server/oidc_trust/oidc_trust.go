@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -562,18 +563,20 @@ func (s *Service) ExchangeToken(ctx context.Context, req *opb.ExchangeTokenReque
 	if len(candidates) == 0 {
 		return nil, errTokenNotAccepted
 	}
-	claims, verified, err := s.verifySignature(ctx, req.GetOidcToken(), issuerURL, candidates)
+	claims, verifiedRules, err := s.verifySignature(ctx, req.GetOidcToken(), issuerURL, candidates)
 	if err != nil {
 		log.CtxWarningf(ctx, "The signature on an OIDC token from %q was not accepted: %s", issuerURL, err)
 		return nil, errTokenNotAccepted
 	}
-
+	matchedRules := matchingRules(claims, verifiedRules)
+	if len(matchedRules) == 0 {
+		return nil, errTokenNotAccepted
+	}
+	granted := grantedCapabilities(matchedRules)
 	// TODO: Finish the exchange:
-	// - Keep only the verified rules whose conditions the claims satisfy.
-	// - Check that those rules grant every requested capability.
 	// - Choose the TTL: default it when unset, and cap it.
 	// - Mint a credential with the requested capabilities.
-	_, _ = claims, verified
+	_ = granted
 	return nil, status.UnimplementedError("OIDC token exchange is not implemented")
 }
 
@@ -765,4 +768,128 @@ func (s *Service) verifierConfig() *oidc.Config {
 		ClientID: build_buddy_url.String(),
 		Now:      s.env.GetClock().Now,
 	}
+}
+
+// matchingRules returns the rules whose conditions a token's verified claims
+// satisfy.
+func matchingRules(claims map[string]any, rules []*opb.TrustRule) []*opb.TrustRule {
+	var matched []*opb.TrustRule
+	for _, rule := range rules {
+		if matchesConditions(claims, rule.GetConditions()) {
+			matched = append(matched, rule)
+		}
+	}
+	return matched
+}
+
+// grantedCapabilities returns the capabilities that any of the rules grant,
+// sorted. A token that matches several rules gets all of their capabilities:
+// for example, one rule may grant a capability to every branch of a repo, and
+// another rule a different capability to its main branch only.
+func grantedCapabilities(rules []*opb.TrustRule) []cappb.Capability {
+	var mask int32
+	for _, rule := range rules {
+		mask |= capabilities.ToInt(rule.GetCapabilities())
+	}
+	caps := capabilities.FromInt(mask)
+	slices.Sort(caps)
+	return caps
+}
+
+// matchesConditions reports whether a token's claims satisfy every condition.
+// It fails closed: no conditions, an unknown operator, or a claim that's
+// missing or isn't a string, number or bool never match.
+func matchesConditions(claims map[string]any, conditions []*opb.Condition) bool {
+	// Trust rules must always specify at least one condition, to avoid accidentally
+	// granting access to all tokens from an issuer.
+	if len(conditions) == 0 {
+		return false
+	}
+	for _, c := range conditions {
+		if !matchesCondition(claims, c) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesCondition(claims map[string]any, c *opb.Condition) bool {
+	value, ok := lookupClaim(claims, c.GetClaim())
+	if !ok {
+		return false
+	}
+	switch c.GetOperator() {
+	case opb.ConditionOperator_IN:
+		return slices.Contains(c.GetValues(), value)
+	case opb.ConditionOperator_NOT_IN:
+		return !slices.Contains(c.GetValues(), value)
+	case opb.ConditionOperator_MATCHES_ANY:
+		return slices.ContainsFunc(c.GetValues(), func(pattern string) bool {
+			return matchesGlob(pattern, value)
+		})
+	default:
+		return false
+	}
+}
+
+// lookupClaim follows path through nested claim objects and returns the claim
+// as a string. Lists, objects and null aren't supported, so they're reported
+// as missing.
+func lookupClaim(claims map[string]any, path []string) (string, bool) {
+	if len(path) == 0 {
+		return "", false
+	}
+	var v any = claims
+	for _, key := range path {
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		v, ok = obj[key]
+		if !ok {
+			return "", false
+		}
+	}
+	return claimString(v)
+}
+
+// claimString returns a claim as text, so it can be compared with condition
+// values. Numbers must be json.Number, from decoding with UseNumber: float64
+// would round large IDs.
+func claimString(v any) (string, bool) {
+	switch v := v.(type) {
+	case string:
+		return v, true
+	case bool:
+		return strconv.FormatBool(v), true
+	case json.Number:
+		return v.String(), true
+	default:
+		return "", false
+	}
+}
+
+// matchesGlob reports whether s matches pattern, where "*" matches any
+// sequence of characters and every other character matches only itself.
+func matchesGlob(pattern, s string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == s
+	}
+	first, last := parts[0], parts[len(parts)-1]
+	if len(s) < len(first)+len(last) || !strings.HasPrefix(s, first) || !strings.HasSuffix(s, last) {
+		return false
+	}
+	// Match the middle parts in order, each as early as possible. Taking the
+	// earliest match leaves the most room for the parts after it, so this
+	// never misses a match.
+	s = s[len(first) : len(s)-len(last)]
+	for _, part := range parts[1 : len(parts)-1] {
+		i := strings.Index(s, part)
+		if i < 0 {
+			return false
+		}
+		s = s[i+len(part):]
+	}
+	return true
 }
