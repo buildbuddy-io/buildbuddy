@@ -143,8 +143,6 @@ type entry struct {
 	directoryHandle *directoryHandle
 
 	// pinCount tracks active PinFile references for regular files.
-	// Incremented under fileCache.lock; unpin decrements atomically and only
-	// takes fileCache.lock when evicted is true.
 	pinCount atomic.Int32
 	evicted  atomic.Bool
 }
@@ -748,6 +746,7 @@ func (c *fileCache) PinFile(ctx context.Context, node *repb.FileNode) (path stri
 
 	c.lock.Lock()
 	if e, ok := c.l.Get(k); ok {
+		// Increment under c.lock so evict cannot concurrently unlink the entry.
 		e.pinCount.Add(1)
 		c.lock.Unlock()
 		return fp, c.unpinFunc(fp, e), nil
@@ -795,6 +794,8 @@ func (c *fileCache) unpinFunc(fp string, e *entry) func() {
 		if done.Swap(true) {
 			return
 		}
+		// Decrement without holding c.lock; only take c.lock if the entry was
+		// evicted so the common unpin path stays lock-free.
 		if e.pinCount.Add(-1) == 0 && e.evicted.Load() {
 			c.unlinkIfAwaitingDeletion(fp, e)
 		}

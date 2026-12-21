@@ -121,10 +121,9 @@ func GetArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient 
 	return fetchRemoteArtifact(ctx, localCache, bsClient, remoteEnabled, d, instanceName, outputPath)
 }
 
-// PinArtifact pins a snapshot artifact in the local filecache without linking
-// it into fallbackPath. On a local cache miss with remote fetching enabled, it
-// downloads the artifact to fallbackPath (and caches it locally) and returns a
-// nil unpin function.
+// PinArtifact pins a snapshot artifact in the local filecache. On a local
+// cache miss with remote fetching enabled, it downloads the artifact to
+// fallbackPath (and caches it locally) and returns a nil unpin function.
 func PinArtifact(ctx context.Context, localCache interfaces.FileCache, bsClient bspb.ByteStreamClient, remoteEnabled bool, d *repb.Digest, instanceName string, fallbackPath string) (string, func(), ChunkSource, error) {
 	if err := digest.Validate(d, repb.DigestFunction_BLAKE3); err != nil {
 		return "", nil, 0, err
