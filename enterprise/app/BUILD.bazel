@@ -37,6 +37,7 @@ genrule(
         "//enterprise/app/encryption:encryption.css",
         "//enterprise/app/history:history.css",
         "//enterprise/app/iprules:iprules.css",
+        "//enterprise/app/oidc_trust:oidc_trust.css",
         "//enterprise/app/org:org.css",
         "//enterprise/app/org:org_user_lists.css",
         "//enterprise/app/org_picker:org_picker.css",
