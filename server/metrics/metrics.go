@@ -210,9 +210,6 @@ const (
 	// Outcome of a cache proxy fast path attempt.
 	FastPathOutcomeLabel = "outcome"
 
-	// Outcome of a cache proxy GetTree shadow walk.
-	GetTreeShadowOutcomeLabel = "outcome"
-
 	// The name of the table in Clickhouse
 	ClickhouseTableName = "clickhouse_table_name"
 
@@ -4843,53 +4840,6 @@ var (
 		CASOperation,
 		CacheHitMissStatus,
 		CompressionType,
-	})
-
-	ProxyGetTreeShadowOutcomes = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: bbNamespace,
-		Subsystem: "proxy",
-		Name:      "get_tree_shadow_outcomes",
-		Help:      "Number of sampled GetTree requests the Cache Proxy also walked over its local cache without serving, by outcome.",
-	}, []string{
-		GetTreeShadowOutcomeLabel,
-		GroupID,
-	})
-
-	ProxyGetTreeShadowWalksInFlight = promauto.NewGauge(prometheus.GaugeOpts{
-		Namespace: bbNamespace,
-		Subsystem: "proxy",
-		Name:      "get_tree_shadow_walks_in_flight",
-		Help:      "Number of GetTree shadow walks currently running in the Cache Proxy, including those waiting for the forwarded request.",
-	})
-
-	ProxyGetTreeShadowLocalDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: bbNamespace,
-		Subsystem: "proxy",
-		Name:      "get_tree_shadow_local_duration_usec",
-		Buckets:   durationUsecBuckets(1*time.Millisecond, 10*time.Second, 1.3),
-		Help:      "Duration of the local GetTree shadow walk, in **microseconds**.",
-	}, []string{
-		GetTreeShadowOutcomeLabel,
-	})
-
-	ProxyGetTreeShadowForwardDurationUsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: bbNamespace,
-		Subsystem: "proxy",
-		Name:      "get_tree_shadow_forward_duration_usec",
-		Buckets:   durationUsecBuckets(1*time.Millisecond, 1*time.Minute, 1.3),
-		Help:      "Duration of the forwarded GetTree for requests that were also shadow-walked, in **microseconds**.",
-	}, []string{
-		GetTreeShadowOutcomeLabel,
-	})
-
-	ProxyGetTreeShadowForwardedBytes = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: bbNamespace,
-		Subsystem: "proxy",
-		Name:      "get_tree_shadow_forwarded_bytes",
-		Help:      "Response bytes of forwarded GetTree requests that were also shadow-walked, by shadow outcome. Serving locally would remove this egress.",
-	}, []string{
-		GetTreeShadowOutcomeLabel,
-		GroupID,
 	})
 
 	FindMissingBlobsCacheLookups = promauto.NewCounterVec(prometheus.CounterOpts{
