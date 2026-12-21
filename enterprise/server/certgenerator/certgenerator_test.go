@@ -80,6 +80,40 @@ func pkcs8PEM(t *testing.T, priv any) []byte {
 
 var employee = &claims{Email: "vadim@buildbuddy.io", Domain: "buildbuddy.io", EmailVerified: true}
 
+func TestGenerateKubernetesCerts_NameTheCaller(t *testing.T) {
+	caPEM, caKeyPEM := newTestCA(t, true /*=isCA*/)
+	ca, err := parseCertificate([]byte(caPEM))
+	require.NoError(t, err)
+	block, _ := pem.Decode([]byte(caKeyPEM))
+	require.NotNil(t, block)
+	caKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	require.NoError(t, err)
+	g := &generator{kubernetesClusters: []*parsedKubernetesCluster{{
+		KubernetesCluster: &KubernetesCluster{Name: "test", Server: "https://cluster.test:6443"},
+		parsedClientCA:    ca,
+		parsedClientCAKey: caKey.(*ecdsa.PrivateKey),
+	}}}
+	sa := &claims{Email: "ci@project.iam.gserviceaccount.com", AuthorizedPresenter: "ci@project.iam.gserviceaccount.com", EmailVerified: true}
+
+	for _, c := range []*claims{employee, sa} {
+		t.Run(c.Email, func(t *testing.T) {
+			rsp := &cgpb.GenerateResponse{}
+			require.NoError(t, g.generateKubernetesCerts(c, &cgpb.GenerateRequest{}, rsp))
+			require.Len(t, rsp.GetKubernetesCredentials(), 1)
+
+			// The apiserver maps the common name to the username and the
+			// organization to the groups.
+			block, _ := pem.Decode([]byte(rsp.GetKubernetesCredentials()[0].GetClientCert()))
+			require.NotNil(t, block)
+			cert, err := x509.ParseCertificate(block.Bytes)
+			require.NoError(t, err)
+			require.NoError(t, cert.CheckSignatureFrom(ca))
+			require.Equal(t, c.Email, cert.Subject.CommonName)
+			require.Equal(t, []string{"system:masters"}, cert.Subject.Organization)
+		})
+	}
+}
+
 func TestGenerateTunnelCert_RoundTripsThroughTheGatewayVerifier(t *testing.T) {
 	g, caPEM := newTunnelGenerator(t)
 	pubPEM, keyPEM := clientKey(t)
