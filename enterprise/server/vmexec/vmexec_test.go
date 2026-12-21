@@ -152,13 +152,15 @@ func TestExecStreamed_Cancel(t *testing.T) {
 		`},
 	}
 
+	waitErr := make(chan error, 1)
 	go func() {
-		err := disk.WaitUntilExists(ctx, path.Join(wd, "cancel"), disk.WaitOpts{})
-		require.NoError(t, err)
-		cancel()
+		defer cancel()
+		waitErr <- disk.WaitUntilExists(ctx, path.Join(wd, "cancel"), disk.WaitOpts{})
 	}()
 
 	res := vmexec_client.Execute(ctx, client, cmd, wd, "" /*=user*/, nil /*=statsListener*/, nil /*=stdio*/)
+	cancel() // Stop waiting if Execute returned before writing the marker.
+	require.NoError(t, <-waitErr, "wait for cancellation marker: %v", res.Error)
 
 	assert.Error(t, res.Error)
 

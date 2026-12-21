@@ -1945,14 +1945,26 @@ actions:
 	require.Equal(t, int64(0), scheduled2.LeaseExpiresUsec)
 }
 
-func listScheduledRuns(t *testing.T, te *testenv.TestEnv, groupID, repoURL string) []*tables.ScheduledRun {
-	runs, err := db.ScanAll(
-		te.GetDBHandle().NewQuery(context.Background(), "list_scheduled_runs_for_test").Raw(`
+func listScheduledRuns(ctx context.Context, te *testenv.TestEnv, groupID, repoURL string) ([]*tables.ScheduledRun, error) {
+	return db.ScanAll(
+		te.GetDBHandle().NewQuery(ctx, "list_scheduled_runs_for_test").Raw(`
 			SELECT * FROM "ScheduledRuns" WHERE group_id = ? AND repo_url = ? ORDER BY next_run_usec ASC
 		`, groupID, repoURL),
 		&tables.ScheduledRun{},
 	)
-	require.NoError(t, err)
+}
+
+func waitForScheduledRuns(t *testing.T, te *testenv.TestEnv, groupID, repoURL string, count int) []*tables.ScheduledRun {
+	t.Helper()
+	ctx := t.Context()
+	var runs []*tables.ScheduledRun
+	var queryErr error
+	require.Eventually(t, func() bool {
+		runs, queryErr = listScheduledRuns(ctx, te, groupID, repoURL)
+		// Stop on query errors so the test goroutine can report the failure.
+		return queryErr != nil || len(runs) == count
+	}, time.Second, 100*time.Millisecond, "waiting for %d scheduled runs", count)
+	require.NoError(t, queryErr)
 	return runs
 }
 
@@ -1994,11 +2006,7 @@ actions:
 
 	time.Sleep(1 * time.Second)
 
-	var runs []*tables.ScheduledRun
-	require.Eventually(t, func() bool {
-		runs = listScheduledRuns(t, te, gid, repoURL)
-		return len(runs) == 1
-	}, 1*time.Second, 100*time.Millisecond)
+	runs := waitForScheduledRuns(t, te, gid, repoURL, 1)
 	require.Equal(t, "Hourly", runs[0].ActionName)
 	require.Equal(t, "0 * * * *", runs[0].CronExpr)
 	require.Equal(t, threePM.Add(1*time.Hour).UnixMicro(), runs[0].NextRunUsec)
@@ -2031,11 +2039,7 @@ actions:
 `)
 
 	// These runs should be sorted by next run time.
-	var runs []*tables.ScheduledRun
-	require.Eventually(t, func() bool {
-		runs = listScheduledRuns(t, te, gid, repoURL)
-		return len(runs) == 4
-	}, 1*time.Second, 100*time.Millisecond)
+	runs := waitForScheduledRuns(t, te, gid, repoURL, 4)
 
 	// Should be triggered daily at 4PM.
 	run1 := runs[0]
@@ -2120,11 +2124,7 @@ actions:
 	}
 
 	// Despite the concurrent pushes, exactly one schedule should exist.
-	var runs []*tables.ScheduledRun
-	require.Eventually(t, func() bool {
-		runs = listScheduledRuns(t, te, gid, repoURL)
-		return len(runs) == 1
-	}, 1*time.Second, 100*time.Millisecond)
+	runs := waitForScheduledRuns(t, te, gid, repoURL, 1)
 	require.Equal(t, "Nightly", runs[0].ActionName)
 	require.Equal(t, "0 0 * * *", runs[0].CronExpr)
 }
@@ -2185,11 +2185,7 @@ actions:
 `)
 
 	// These runs should be sorted by next run time.
-	var runs []*tables.ScheduledRun
-	require.Eventually(t, func() bool {
-		runs = listScheduledRuns(t, te, gid, repoURL)
-		return len(runs) == 2
-	}, 1*time.Second, 100*time.Millisecond)
+	runs := waitForScheduledRuns(t, te, gid, repoURL, 2)
 
 	// Based on the most recent config push, there should be a scheduled run at 4PM.
 	run1 := runs[0]
@@ -2253,11 +2249,7 @@ actions:
 	err := te.GetWorkflowService().HandleRepositoryEvent(ctx, repo, provider.WebhookData, "faketoken")
 	require.NoError(t, err)
 
-	var runs []*tables.ScheduledRun
-	require.Eventually(t, func() bool {
-		runs = listScheduledRuns(t, te, gid, repoURL)
-		return len(runs) == 1
-	}, 1*time.Second, 100*time.Millisecond)
+	runs := waitForScheduledRuns(t, te, gid, repoURL, 1)
 
 	run := runs[0]
 	require.Equal(t, "Schedule", run.ActionName)
@@ -2315,11 +2307,7 @@ actions:
 	require.NoError(t, err)
 
 	// The pre-existing schedule should be untouched.
-	var runs []*tables.ScheduledRun
-	require.Eventually(t, func() bool {
-		runs = listScheduledRuns(t, te, gid, repoURL)
-		return len(runs) == 1
-	}, 1*time.Second, 100*time.Millisecond)
+	runs := waitForScheduledRuns(t, te, gid, repoURL, 1)
 
 	run := runs[0]
 	require.Equal(t, "Schedule", run.ActionName)
@@ -2347,9 +2335,7 @@ actions:
 `)
 
 	// Wait for scheduled runs to be created.
-	require.Eventually(t, func() bool {
-		return len(listScheduledRuns(t, te, gid, repoURL)) == 1
-	}, 1*time.Second, 100*time.Millisecond)
+	waitForScheduledRuns(t, te, gid, repoURL, 1)
 
 	// Simulate the user deleting their buildbuddy.yaml file.
 	provider.FileContents = map[string]string{}
@@ -2368,9 +2354,7 @@ actions:
 	require.NoError(t, err)
 
 	// The previously created scheduled run should be deleted.
-	require.Eventually(t, func() bool {
-		return len(listScheduledRuns(t, te, gid, repoURL)) == 0
-	}, 1*time.Second, 100*time.Millisecond)
+	waitForScheduledRuns(t, te, gid, repoURL, 0)
 }
 func TestScheduledWorkflows_ConfigValidation_InvalidCron(t *testing.T) {
 	ctx := context.Background()
@@ -2677,7 +2661,8 @@ actions:
 			require.Zero(t, len(te.GetRemoteExecutionClient().(*fakeExecutionClient).executeRequests))
 
 			// The stale schedule should have been deleted.
-			runs := listScheduledRuns(t, te, gid, repoURL)
+			runs, err := listScheduledRuns(t.Context(), te, gid, repoURL)
+			require.NoError(t, err)
 			require.Empty(t, runs)
 		})
 	}

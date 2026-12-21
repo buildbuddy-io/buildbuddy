@@ -375,24 +375,33 @@ func TestMeterProviderGRPCViews(t *testing.T) {
 	// ("rpc.client.call.duration_seconds"); scrapers see the escaped form
 	// ("rpc_client_call_duration_seconds"). Normalize before comparing.
 	normalize := func(name string) string { return strings.ReplaceAll(name, ".", "_") }
-	gather := func() map[string]*dto.MetricFamily {
+	gather := func() (map[string]*dto.MetricFamily, error) {
 		metricFamilies, err := prometheus.DefaultGatherer.Gather()
-		require.NoError(t, err)
-		families := map[string]*dto.MetricFamily{}
+		if err != nil {
+			return nil, err
+		}
+		families := make(map[string]*dto.MetricFamily, len(metricFamilies))
 		for _, f := range metricFamilies {
 			families[normalize(f.GetName())] = f
 		}
-		return families
+		return families, nil
 	}
 	// The server emits its stats.End event after the client call returns, so
 	// the server family may lag the Gather by a moment.
+	var pollErr error
 	require.Eventually(t, func() bool {
-		families := gather()
+		families, err := gather()
+		if err != nil {
+			pollErr = err
+			return true // Stop polling and report the error on the test goroutine.
+		}
 		return families["rpc_client_call_duration_seconds"] != nil &&
 			families["rpc_server_call_duration_seconds"] != nil
 	}, 5*time.Second, 10*time.Millisecond,
 		"rpc.{client,server}.call.duration were not exported; if otelgrpc renamed its instruments, update the Views in rpcutil.MeterProvider to match")
-	families := gather()
+	require.NoError(t, pollErr)
+	families, err := gather()
+	require.NoError(t, err)
 
 	// The Views only cover the call-duration instruments. Any other RPC
 	// family here (e.g. the retired *.size / *_per_rpc instruments coming
@@ -482,10 +491,14 @@ func TestSizeMetrics(t *testing.T) {
 		"grpc_server_call_rcvd_total_compressed_message_size_bytes",
 	}
 	var families map[string]*dto.MetricFamily
+	var pollErr error
 	require.Eventually(t, func() bool {
 		metricFamilies, err := prometheus.DefaultGatherer.Gather()
-		require.NoError(t, err)
-		families = map[string]*dto.MetricFamily{}
+		if err != nil {
+			pollErr = err
+			return true
+		}
+		families = make(map[string]*dto.MetricFamily, len(metricFamilies))
 		for _, f := range metricFamilies {
 			families[normalize(f.GetName())] = f
 		}
@@ -496,6 +509,7 @@ func TestSizeMetrics(t *testing.T) {
 		}
 		return true
 	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, pollErr)
 
 	for name := range families {
 		if strings.HasPrefix(name, "grpc_") {

@@ -16,9 +16,11 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testclickhouse"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testfs"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/webtester"
+	"github.com/buildbuddy-io/buildbuddy/server/util/bazel"
 	"github.com/buildbuddy-io/buildbuddy/server/util/shlex"
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/tebeka/selenium"
 	"golang.org/x/sync/errgroup"
 
 	capb "github.com/buildbuddy-io/buildbuddy/proto/api/v1/common"
@@ -57,7 +59,8 @@ func testInvocationWithRemoteExecutionWithClickHouse(t *testing.T, tc executions
 	// running on the same filesystem as the executor to coordinate action
 	// execution via fifo pipes.
 	buildbuddy_enterprise.MarkTestLocalOnly(t)
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	clickhouseDSN := testclickhouse.Start(t).DSN()
 	bbFlags := append([]string{
 		"--olap_database.data_source=" + clickhouseDSN,
@@ -94,18 +97,26 @@ common --incompatible_strict_action_env=true
 	iid1 := uuid.New()
 	buildArgs := []string{"//...", "--invocation_id=" + iid1}
 
-	// Start the invocation in the background. It won't complete until we
-	// signal the genrule to exit.
-	var eg errgroup.Group
+	// Preparing the Bazel launcher can fail the test, so do it before
+	// launching either worker.
+	bazelPath := testbazel.BinaryPath(t)
+	eg, ctx := errgroup.WithContext(ctx)
 	defer func() {
 		// Wait for bazel invocations to finish running (in defer rather than
-		// cleanup, so that ctx is still valid).
+		// cleanup, so that ctx is still valid). If the test failed before
+		// signaling the genrule, cancel the invocations before waiting.
+		if t.Failed() {
+			cancel()
+		}
 		err := eg.Wait()
 		require.NoError(t, err)
 	}()
+
+	// Start the invocation in the background. It won't complete until we
+	// signal the genrule to exit.
 	eg.Go(func() error {
 		t.Log("Starting invocation " + iid1)
-		return testbazel.Invoke(ctx, t, workspace1Path, "build", buildArgs...).Error
+		return bazel.Invoke(ctx, bazelPath, workspace1Path, "build", buildArgs...).Error
 	})
 
 	err := genrule.WaitStarted(ctx)
@@ -118,16 +129,16 @@ common --incompatible_strict_action_env=true
 	buildArgs2 := []string{"//...", "--invocation_id=" + iid2}
 	eg.Go(func() error {
 		t.Log("Starting invocation " + iid2)
-		return testbazel.Invoke(ctx, t, workspace2Path, "build", buildArgs2...).Error
+		return bazel.Invoke(ctx, bazelPath, workspace2Path, "build", buildArgs2...).Error
 	})
 
 	// Now we've got two invocations running in parallel, each waiting on
 	// the same action to complete.
 
-	goToInvocationPage(t, wt, target.HTTPURL(), iid1)
+	goToInvocationPage(wt, target.HTTPURL(), iid1)
 	// Go to executions tab.
 	wt.Find(`[href="#execution"]`).Click()
-	waitForExecutionsToAppear(t, wt)
+	waitForExecutionsToAppear(wt)
 
 	// There should be one execution in in-progress state, and it should show
 	// the target label (if the new redis implementation is enabled).
@@ -141,10 +152,10 @@ common --incompatible_strict_action_env=true
 
 	// Go to the second invocation page and load its executions.
 	// We should see the original execution, still in progress.
-	goToInvocationPage(t, wt, target.HTTPURL(), iid2)
+	goToInvocationPage(wt, target.HTTPURL(), iid2)
 	wt.Find(`[href="#execution"]`).Click()
 	t.Log("Clicked executions tab; waiting for executions to appear")
-	waitForExecutionsToAppear(t, wt)
+	waitForExecutionsToAppear(wt)
 	execution = wt.Find(".invocation-execution-row")
 	require.Regexp(t, "(Executing|Starting)", execution.Text())
 
@@ -153,7 +164,7 @@ common --incompatible_strict_action_env=true
 
 	// Still in the second invocation page, wait until we can see the successful
 	// execution.
-	waitForExecutionToSucceed(t, wt)
+	waitForExecutionToSucceed(wt)
 
 	// Make sure the execution shows the completed execution details.
 	execution = wt.Find(".invocation-execution-row")
@@ -171,9 +182,9 @@ common --incompatible_strict_action_env=true
 	}
 
 	// Go to the target page and verify executions appear there too.
-	goToTargetPage(t, wt, target.HTTPURL(), iid2, "//:target1", capb.Status_BUILT)
+	goToTargetPage(wt, target.HTTPURL(), iid2, "//:target1", capb.Status_BUILT)
 	wt.Find(`[debug-id="target-section-tab-executions"]`).Click()
-	waitForExecutionsToAppear(t, wt)
+	waitForExecutionsToAppear(wt)
 	execution = wt.Find(".invocation-execution-row")
 	require.Contains(t, execution.Text(), "Succeeded", "target page should show execution stage")
 	require.Contains(t, execution.Text(), "genrule-setup.sh", "target page should show command_snippet")
@@ -185,7 +196,7 @@ common --incompatible_strict_action_env=true
 	wt.Find(`[debug-id="heatmap-cells"] > *`).Click()
 	// Selected examples include both invocation links, even though the heatmap
 	// counts only the original execution.
-	waitForExecutionsToAppear(t, wt)
+	waitForExecutionsToAppear(wt)
 	require.Contains(t, wt.Find(`body`).Text(), "Selected executions (2)")
 	executions := wt.FindAll(".invocation-execution-row")
 	require.Len(t, executions, 2)
@@ -194,42 +205,60 @@ common --incompatible_strict_action_env=true
 	require.Contains(t, executions[0].Text(), "genrule-setup.sh")
 }
 
-func goToInvocationPage(t *testing.T, wt *webtester.WebTester, baseURL, iid string) {
-	require.Eventually(t, func() bool {
-		wt.Get(baseURL + "/invocation/" + iid)
-		// Wait for either the invocation view or the empty state page to
-		// appear. If it was the empty state page that appeared, keep retrying.
-		wt.Find(`.invocation, .state-page, [debug-id="invocation-loading"]`)
-		return len(wt.FindAll(`.invocation`)) > 0
-	}, 1*time.Minute, 500*time.Millisecond, "go to invocation page")
+func goToInvocationPage(wt *webtester.WebTester, baseURL, iid string) {
+	goToPage(wt, baseURL+"/invocation/"+iid, ".invocation", `.state-page, [debug-id="invocation-loading"]`)
 }
 
-func goToTargetPage(t *testing.T, wt *webtester.WebTester, baseURL, iid, targetLabel string, targetStatus capb.Status) {
+func goToTargetPage(wt *webtester.WebTester, baseURL, iid, targetLabel string, targetStatus capb.Status) {
 	url := fmt.Sprintf("%s/invocation/%s?target=%s&targetStatus=%d", baseURL, iid, targetLabel, int(targetStatus))
-	require.Eventually(t, func() bool {
-		wt.Get(url)
-		wt.Find(`.target-page, .state-page`)
-		return len(wt.FindAll(`.target-page`)) > 0
-	}, 1*time.Minute, 500*time.Millisecond, "go to target page")
+	goToPage(wt, url, ".target-page", ".state-page")
 }
 
-func waitForExecutionsToAppear(t *testing.T, wt *webtester.WebTester) {
-	require.Eventually(t, func() bool {
-		executions := wt.FindAll(".invocation-execution-row")
-		return len(executions) > 0
-	}, 1*time.Minute, 500*time.Millisecond, "wait for executions to appear")
-}
-
-func waitForExecutionToSucceed(t *testing.T, wt *webtester.WebTester) {
-	require.Eventually(t, func() bool {
-		executions := wt.Find(".invocation-execution-table").FindAll(".invocation-execution-row")
-		require.Len(t, executions, 1)
-		if strings.Contains(executions[0].Text(), "Succeeded") {
-			return true
+func goToPage(wt *webtester.WebTester, url, page, loading string) {
+	wt.WaitFor(func(driver selenium.WebDriver) (bool, error) {
+		if err := driver.Get(url); err != nil {
+			return false, err
 		}
-		wt.Refresh()
-		return false
-	}, 1*time.Minute, 500*time.Millisecond, "wait for execution to succeed")
+		// Wait for the page or a loading/empty state. In the latter case,
+		// reload if the page still hasn't appeared.
+		if _, err := driver.FindElement(selenium.ByCSSSelector, page+", "+loading); err != nil {
+			return false, err
+		}
+		els, err := driver.FindElements(selenium.ByCSSSelector, page)
+		return len(els) > 0, err
+	}, time.Minute, 500*time.Millisecond, "go to "+page)
+}
+
+func waitForExecutionsToAppear(wt *webtester.WebTester) {
+	wt.WaitFor(func(driver selenium.WebDriver) (bool, error) {
+		executions, err := driver.FindElements(selenium.ByCSSSelector, ".invocation-execution-row")
+		return len(executions) > 0, err
+	}, time.Minute, 500*time.Millisecond, "wait for executions to appear")
+}
+
+func waitForExecutionToSucceed(wt *webtester.WebTester) {
+	wt.WaitFor(func(driver selenium.WebDriver) (bool, error) {
+		table, err := driver.FindElement(selenium.ByCSSSelector, ".invocation-execution-table")
+		if err != nil {
+			return false, err
+		}
+		executions, err := table.FindElements(selenium.ByCSSSelector, ".invocation-execution-row")
+		if err != nil {
+			return false, err
+		}
+		if len(executions) != 1 {
+			return false, fmt.Errorf("expected one execution, got %d", len(executions))
+		}
+		text, err := executions[0].Text()
+		if err != nil || strings.Contains(text, "Succeeded") {
+			return true, err
+		}
+		url, err := driver.CurrentURL()
+		if err != nil {
+			return false, err
+		}
+		return false, driver.Get(url)
+	}, time.Minute, 500*time.Millisecond, "wait for execution to succeed")
 }
 
 // ControlledGenrule represents a genrule action whose execution can be
@@ -241,6 +270,7 @@ type ControlledGenrule struct {
 	t            *testing.T
 	evalPipePath string
 	started      chan struct{}
+	startErr     error // Read only after started is closed.
 	buildRule    string
 }
 
@@ -270,25 +300,22 @@ while true; do eval "$(cat ` + evalPipePath + `)"; done
 		started:      make(chan struct{}),
 		buildRule:    ruleContents,
 	}
-	waiterDone := make(chan struct{})
 	startedPipe, err := os.OpenFile(startedPipePath, os.O_RDWR, 0)
 	require.NoError(t, err)
 	go func() {
-		defer close(waiterDone)
+		defer close(c.started)
 		defer startedPipe.Close()
 		// Read started process PID from the started pipe.
 		var pid int
-		_, err = fmt.Fscanf(startedPipe, "%d", &pid)
-		if t.Context().Err() != nil { // Test is exiting.
-			return
+		_, err := fmt.Fscanf(startedPipe, "%d", &pid)
+		if err != nil {
+			c.startErr = fmt.Errorf("read PID of started action: %w", err)
 		}
-		require.NoError(t, err, "read PID of started action")
-		close(c.started)
 	}()
 	// Ensure the goroutine stops execution before returning from the test.
 	t.Cleanup(func() {
 		_ = startedPipe.Close()
-		<-waiterDone
+		<-c.started
 	})
 	return c
 }
@@ -305,7 +332,7 @@ func (c *ControlledGenrule) WaitStarted(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.started:
-		return nil
+		return c.startErr
 	}
 }
 

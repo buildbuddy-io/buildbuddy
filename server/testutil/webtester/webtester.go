@@ -175,17 +175,33 @@ func (wt *WebTester) Find(cssSelector string) *Element {
 	return &Element{wt.t, el}
 }
 
+// WaitFor retries condition until it succeeds or the timeout expires. Use
+// the supplied driver directly: WebTester methods can call FailNow, which
+// is not safe on the goroutine Testify uses for each attempt. A driver
+// error stops polling and fails the test on the calling goroutine.
+func (wt *WebTester) WaitFor(condition selenium.Condition, timeout, interval time.Duration, description string) {
+	wt.t.Helper()
+	var err error
+	require.Eventually(wt.t, func() bool {
+		var done bool
+		done, err = condition(wt.driver)
+		return done || err != nil
+	}, timeout, interval, "%s", description)
+	require.NoError(wt.t, err, "%s", description)
+}
+
 // FindWithTimeout is like Find but polls for the element with the given
 // timeout. Use this in cases where the page may still be transitioning and
 // the default --webdriver_implicit_wait_timeout may not be long enough.
 func (wt *WebTester) FindWithTimeout(cssSelector string, timeout time.Duration) *Element {
-	var els []*Element
-	require.Eventually(wt.t, func() bool {
-		els = wt.FindAll(cssSelector)
-		return len(els) > 0
-	}, timeout, 50*time.Millisecond)
+	var els []selenium.WebElement
+	wt.WaitFor(func(driver selenium.WebDriver) (bool, error) {
+		var err error
+		els, err = driver.FindElements(selenium.ByCSSSelector, cssSelector)
+		return len(els) > 0, err
+	}, timeout, 50*time.Millisecond, fmt.Sprintf("find selector %q", cssSelector))
 	require.Len(wt.t, els, 1, "selector %q matched more than one element", cssSelector)
-	return els[0]
+	return &Element{wt.t, els[0]}
 }
 
 // FindAll returns all elements matching the given CSS selector.

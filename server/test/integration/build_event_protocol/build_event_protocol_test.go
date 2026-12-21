@@ -198,13 +198,18 @@ func StartBEPProxy(t *testing.T, backend pepb.PublishBuildEventClient) *BEPProxy
 
 	server := grpc.NewServer()
 	pepb.RegisterPublishBuildEventServer(server, proxy)
+	serveErr := make(chan error, 1)
 	go func() {
 		log.Infof("Proxy: Listening on 0.0.0.0:%d", port)
-		err := server.Serve(lis)
-		require.NoError(t, err)
+		serveErr <- server.Serve(lis)
 	}()
 	t.Cleanup(func() {
 		server.GracefulStop()
+		err := <-serveErr
+		// If cleanup wins the startup race, Serve finds an already stopped server.
+		if err != grpc.ErrServerStopped {
+			require.NoError(t, err)
+		}
 	})
 
 	proxy.port = port

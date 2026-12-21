@@ -17,7 +17,6 @@ go_library(
         "//server/testutil/testport",
         "//server/util/log",
         "@com_github_go_redis_redis_v8//:redis",
-        "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@io_bazel_rules_go//go/runfiles",
     ],

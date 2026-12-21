@@ -283,6 +283,13 @@ func (bi *blockingInterceptor) intercept(w http.ResponseWriter, r *http.Request)
 	return true
 }
 
+func (bi *blockingInterceptor) waitForRequest(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return bi.requestCount.Load() >= 1
+	}, 5*time.Second, 10*time.Millisecond, "expected at least one upstream HTTP request")
+}
+
 func (bi *blockingInterceptor) release() {
 	close(bi.blockUntil)
 }
@@ -2107,20 +2114,22 @@ func TestServerCacheAccessProof(t *testing.T) {
 	})
 }
 
-// runConcurrentFetchBlob runs numRequests concurrent FetchBlob calls and returns results.
+// runConcurrentFetchBlob runs numRequests concurrent FetchBlob calls and returns
+// results. If set, beforeWait runs on the test goroutine after launching the
+// requests, so it can perform blocking assertions before releasing the workers.
 func runConcurrentFetchBlob(
-	t *testing.T,
 	server ofpb.OCIFetcherServer,
 	req *ofpb.FetchBlobRequest,
 	numRequests int,
+	beforeWait func(),
 	streamFactory func(idx int) *concurrentMockFetchBlobServer,
 ) []*fetchResult {
 	results := make([]*fetchResult, numRequests)
 	var wg sync.WaitGroup
+	defer wg.Wait()
 
 	for i := range numRequests {
 		wg.Go(func() {
-
 			stream := streamFactory(i)
 			err := server.FetchBlob(req, stream)
 
@@ -2132,7 +2141,9 @@ func runConcurrentFetchBlob(
 		})
 	}
 
-	wg.Wait()
+	if beforeWait != nil {
+		beforeWait()
+	}
 	return results
 }
 
@@ -2162,15 +2173,12 @@ func TestFetchBlobSingleflightHappyPath(t *testing.T) {
 	}
 
 	blocker.enable()
-	go func() {
-		require.Eventually(t, func() bool {
-			return blocker.requestCount.Load() >= 1
-		}, 5*time.Second, 10*time.Millisecond, "expected at least 1 HTTP request to arrive")
-		time.Sleep(50 * time.Millisecond)
-		blocker.release()
-	}()
-
-	results := runConcurrentFetchBlob(t, server, req, numRequests,
+	results := runConcurrentFetchBlob(server, req, numRequests,
+		func() {
+			defer blocker.release()
+			blocker.waitForRequest(t)
+			time.Sleep(50 * time.Millisecond)
+		},
 		func(idx int) *concurrentMockFetchBlobServer {
 			return &concurrentMockFetchBlobServer{ctx: context.Background()}
 		},
@@ -2214,7 +2222,7 @@ func TestFetchBlobSingleflightCacheHit(t *testing.T) {
 	require.NoError(t, err)
 	counter.Reset()
 
-	results := runConcurrentFetchBlob(t, server, req, numRequests,
+	results := runConcurrentFetchBlob(server, req, numRequests, nil,
 		func(idx int) *concurrentMockFetchBlobServer {
 			return &concurrentMockFetchBlobServer{ctx: context.Background()}
 		},
@@ -2254,14 +2262,11 @@ func TestFetchBlobSingleflightLeaderFailsUpstream(t *testing.T) {
 	}
 
 	blocker.enable()
-	go func() {
-		require.Eventually(t, func() bool {
-			return blocker.requestCount.Load() >= 1
-		}, 5*time.Second, 10*time.Millisecond)
-		blocker.release()
-	}()
-
-	results := runConcurrentFetchBlob(t, server, req, numRequests,
+	results := runConcurrentFetchBlob(server, req, numRequests,
+		func() {
+			defer blocker.release()
+			blocker.waitForRequest(t)
+		},
 		func(idx int) *concurrentMockFetchBlobServer {
 			return &concurrentMockFetchBlobServer{ctx: context.Background()}
 		},
@@ -2305,14 +2310,11 @@ func TestFetchBlobSingleflightLeaderSendFails(t *testing.T) {
 	streams := make([]*concurrentMockFetchBlobServer, numRequests)
 
 	blocker.enable()
-	go func() {
-		require.Eventually(t, func() bool {
-			return blocker.requestCount.Load() >= 1
-		}, 5*time.Second, 10*time.Millisecond)
-		blocker.release()
-	}()
-
-	results := runConcurrentFetchBlob(t, server, req, numRequests,
+	results := runConcurrentFetchBlob(server, req, numRequests,
+		func() {
+			defer blocker.release()
+			blocker.waitForRequest(t)
+		},
 		func(idx int) *concurrentMockFetchBlobServer {
 			stream := &concurrentMockFetchBlobServer{
 				ctx:             context.Background(),
@@ -2364,7 +2366,7 @@ func TestFetchBlobSingleflightCacheSetupFailure(t *testing.T) {
 	}
 
 	const numRequests = 4
-	results := runConcurrentFetchBlob(t, server, req, numRequests,
+	results := runConcurrentFetchBlob(server, req, numRequests, nil,
 		func(idx int) *concurrentMockFetchBlobServer {
 			return &concurrentMockFetchBlobServer{ctx: context.Background()}
 		},

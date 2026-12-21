@@ -27,5 +27,6 @@ go_test(
         "//server/testutil/testdata",
         "//server/util/ioutil",
         "@com_github_stretchr_testify//require",
+        "@org_golang_x_sync//errgroup",
     ],
 )
