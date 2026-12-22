@@ -358,25 +358,25 @@ func (s *UsageStats) updateTimeline(now time.Time) {
 	}
 
 	// Update disk rbytes samples with cumulative bytes read.
-	diskRbytes := s.last.GetCgroupIoStats().GetRbytes()
+	diskRbytes := s.last.GetCgroupIoStats().GetRbytes() - s.baselineIOStats.GetRbytes()
 	diskRbytesDelta := diskRbytes - s.timelineState.lastDiskRbytes
 	s.timeline.RbytesTotalSamples = append(s.timeline.RbytesTotalSamples, diskRbytesDelta)
 	s.timelineState.lastDiskRbytes = diskRbytes
 
 	// Update disk wbytes samples with cumulative bytes written.
-	diskWbytes := s.last.GetCgroupIoStats().GetWbytes()
+	diskWbytes := s.last.GetCgroupIoStats().GetWbytes() - s.baselineIOStats.GetWbytes()
 	diskWbytesDelta := diskWbytes - s.timelineState.lastWbytes
 	s.timeline.WbytesTotalSamples = append(s.timeline.WbytesTotalSamples, diskWbytesDelta)
 	s.timelineState.lastWbytes = diskWbytes
 
 	// Update disk rios samples with cumulative read operations.
-	diskRios := s.last.GetCgroupIoStats().GetRios()
+	diskRios := s.last.GetCgroupIoStats().GetRios() - s.baselineIOStats.GetRios()
 	diskRiosDelta := diskRios - s.timelineState.lastDiskRios
 	s.timeline.RiosTotalSamples = append(s.timeline.RiosTotalSamples, diskRiosDelta)
 	s.timelineState.lastDiskRios = diskRios
 
 	// Update disk wios samples with cumulative write operations.
-	diskWios := s.last.GetCgroupIoStats().GetWios()
+	diskWios := s.last.GetCgroupIoStats().GetWios() - s.baselineIOStats.GetWios()
 	diskWiosDelta := diskWios - s.timelineState.lastDiskWios
 	s.timeline.WiosTotalSamples = append(s.timeline.WiosTotalSamples, diskWiosDelta)
 	s.timelineState.lastDiskWios = diskWios

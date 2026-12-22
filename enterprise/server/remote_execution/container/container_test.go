@@ -573,19 +573,27 @@ func TestUsageStats_Timeseries(t *testing.T) {
 
 	start := time.Unix(100, 0)
 	clock := clockwork.NewFakeClockAt(start)
-	lifetimeStats := &repb.UsageStats{}
+	lifetimeStats := &repb.UsageStats{CgroupIoStats: &repb.CgroupIOStats{}}
 	stats := &container.UsageStats{Clock: clock}
 
 	stats.Reset()
 	clock.Advance(100 * time.Millisecond)
 	lifetimeStats.CpuNanos += 3e9
 	lifetimeStats.MemoryBytes = 500_000
+	lifetimeStats.CgroupIoStats.Rbytes += 1000
+	lifetimeStats.CgroupIoStats.Wbytes += 2000
+	lifetimeStats.CgroupIoStats.Rios += 10
+	lifetimeStats.CgroupIoStats.Wios += 20
 	stats.Update(lifetimeStats)
 	timeline := stats.TaskStats().GetTimeline()
 
 	timestamps := timeseries.DeltaDecode(timeline.GetTimestamps())
 	cpuSamples := timeseries.DeltaDecode(timeline.GetCpuSamples())
 	memKBSamples := timeseries.DeltaDecode(timeline.GetMemoryKbSamples())
+	rbytesSamples := timeseries.DeltaDecode(timeline.GetRbytesTotalSamples())
+	wbytesSamples := timeseries.DeltaDecode(timeline.GetWbytesTotalSamples())
+	riosSamples := timeseries.DeltaDecode(timeline.GetRiosTotalSamples())
+	wiosSamples := timeseries.DeltaDecode(timeline.GetWiosTotalSamples())
 	assert.Equal(t, start.UnixNano(), timeline.GetStartTime().AsTime().UnixNano())
 	assert.Equal(t, []int64{
 		start.UnixMilli(),
@@ -593,22 +601,38 @@ func TestUsageStats_Timeseries(t *testing.T) {
 	}, timestamps, "timestamps")
 	assert.Equal(t, []int64{0, 3000}, cpuSamples, "cpu samples")
 	assert.Equal(t, []int64{0, 500}, memKBSamples, "memory kb samples")
+	assert.Equal(t, []int64{0, 1000}, rbytesSamples, "rbytes samples")
+	assert.Equal(t, []int64{0, 2000}, wbytesSamples, "wbytes samples")
+	assert.Equal(t, []int64{0, 10}, riosSamples, "rios samples")
+	assert.Equal(t, []int64{0, 20}, wiosSamples, "wios samples")
 
 	clock.Advance(250 * time.Millisecond)
 	start = clock.Now()
 	stats.Reset()
 	clock.Advance(500 * time.Millisecond)
 	lifetimeStats.CpuNanos += 7e9
+	lifetimeStats.CgroupIoStats.Rbytes += 500
+	lifetimeStats.CgroupIoStats.Wbytes += 300
+	lifetimeStats.CgroupIoStats.Rios += 5
+	lifetimeStats.CgroupIoStats.Wios += 3
 	stats.Update(lifetimeStats)
 	clock.Advance(500 * time.Millisecond)
 	lifetimeStats.CpuNanos += 2.5e9
 	lifetimeStats.MemoryBytes = 400_000
+	lifetimeStats.CgroupIoStats.Rbytes += 250
+	lifetimeStats.CgroupIoStats.Wbytes += 150
+	lifetimeStats.CgroupIoStats.Rios += 2
+	lifetimeStats.CgroupIoStats.Wios += 1
 	stats.Update(lifetimeStats)
 	timeline = stats.TaskStats().GetTimeline()
 
 	timestamps = timeseries.DeltaDecode(timeline.GetTimestamps())
 	cpuSamples = timeseries.DeltaDecode(timeline.GetCpuSamples())
 	memKBSamples = timeseries.DeltaDecode(timeline.GetMemoryKbSamples())
+	rbytesSamples = timeseries.DeltaDecode(timeline.GetRbytesTotalSamples())
+	wbytesSamples = timeseries.DeltaDecode(timeline.GetWbytesTotalSamples())
+	riosSamples = timeseries.DeltaDecode(timeline.GetRiosTotalSamples())
+	wiosSamples = timeseries.DeltaDecode(timeline.GetWiosTotalSamples())
 	assert.Equal(t, start.UnixNano(), timeline.GetStartTime().AsTime().UnixNano())
 	assert.Equal(t, []int64{
 		start.UnixMilli(),
@@ -617,6 +641,10 @@ func TestUsageStats_Timeseries(t *testing.T) {
 	}, timestamps, "timestamps")
 	assert.Equal(t, []int64{0, 7000, 9500}, cpuSamples, "cpu samples")
 	assert.Equal(t, []int64{0, 500, 400}, memKBSamples, "memory kb samples")
+	assert.Equal(t, []int64{0, 500, 750}, rbytesSamples, "rbytes samples")
+	assert.Equal(t, []int64{0, 300, 450}, wbytesSamples, "wbytes samples")
+	assert.Equal(t, []int64{0, 5, 7}, riosSamples, "rios samples")
+	assert.Equal(t, []int64{0, 3, 4}, wiosSamples, "wios samples")
 }
 
 func TestUsageStats_ZeroGPUUsageOmitted(t *testing.T) {
