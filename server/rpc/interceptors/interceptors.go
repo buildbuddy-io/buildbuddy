@@ -33,6 +33,7 @@ import (
 	apipb "github.com/buildbuddy-io/buildbuddy/proto/api/v1"
 	bbspb "github.com/buildbuddy-io/buildbuddy/proto/buildbuddy_service"
 	requestcontext "github.com/buildbuddy-io/buildbuddy/server/util/request_context"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcaudit"
 	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 )
 
@@ -477,6 +478,20 @@ func logRequestStreamServerInterceptor() grpc.StreamServerInterceptor {
 	}
 }
 
+// rpcAuditUnaryServerInterceptor runs after auth so that it sees the caller's
+// claims, and before the group, quota, IP and role checks so that their
+// denials are logged.
+func rpcAuditUnaryServerInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if !rpcaudit.IsAudited(info.FullMethod) {
+			return handler(ctx, req)
+		}
+		return rpcaudit.Call(ctx, info.FullMethod, req, func(ctx context.Context) (any, error) {
+			return handler(ctx, req)
+		})
+	}
+}
+
 func groupStatusUnaryServerInterceptor(env environment.Env) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if gs := env.GetGroupStatusChecker(); gs != nil {
@@ -739,6 +754,7 @@ func GetUnaryInterceptor(env environment.Env, extraInterceptors ...grpc.UnarySer
 		interceptors = append(interceptors, extraInterceptors...)
 	}
 	interceptors = append(interceptors, authUnaryServerInterceptor(env),
+		rpcAuditUnaryServerInterceptor(),
 		groupStatusUnaryServerInterceptor(env),
 		quotaUnaryServerInterceptor(env),
 		ipAuthUnaryServerInterceptor(env),

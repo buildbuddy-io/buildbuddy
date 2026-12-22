@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/encoding/prototext"
 
 	requestcontext "github.com/buildbuddy-io/buildbuddy/server/util/request_context"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcaudit"
 )
 
 const (
@@ -229,16 +230,21 @@ func GenerateHTTPHandlers(servicePrefix, serviceName string, server any, grpcSer
 		}
 
 		reqVal := reflect.ValueOf(ctx.Value(contextProtoMessageKey).(proto.Message))
-		args := []reflect.Value{reflect.ValueOf(server), reflect.ValueOf(ctx), reqVal}
-		rspArr := method.Call(args)
-		if rspArr[1].Interface() != nil {
-			err, _ := reflect.TypeAssert[error](rspArr[1])
+		rspAny, err := rpcaudit.Call(ctx, r.URL.Path, reqVal.Interface(), func(ctx context.Context) (any, error) {
+			args := []reflect.Value{reflect.ValueOf(server), reflect.ValueOf(ctx), reqVal}
+			rspArr := method.Call(args)
+			if rspArr[1].Interface() != nil {
+				err, _ := reflect.TypeAssert[error](rspArr[1])
+				return rspArr[0].Interface(), err
+			}
+			return rspArr[0].Interface(), nil
+		})
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		rspVal := rspArr[0]
-		rsp := rspVal.Interface().(proto.Message)
+		rsp := rspAny.(proto.Message)
 		if err := WriteProtoToResponse(rsp, w, r); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

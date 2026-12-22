@@ -30,6 +30,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
 	"github.com/buildbuddy-io/buildbuddy/server/util/prefix"
 	"github.com/buildbuddy-io/buildbuddy/server/util/rexec"
+	"github.com/buildbuddy-io/buildbuddy/server/util/rpcaudit"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/metadata"
@@ -448,6 +449,7 @@ func (r *runnerService) Run(ctx context.Context, req *rnpb.RunRequest) (*rnpb.Ru
 		return nil, status.WrapError(err, "uuid")
 	}
 	invocationID := guid.String()
+	rpcaudit.SetInvocationID(ctx, invocationID)
 	actionDigest, err := r.createAction(ctx, req, invocationID)
 	if err != nil {
 		return nil, status.WrapError(err, "create action")

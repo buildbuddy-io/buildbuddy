@@ -19,6 +19,7 @@ go_library(
         "//server/util/log",
         "//server/util/proto",
         "//server/util/request_context",
+        "//server/util/rpcaudit",
         "//server/util/status",
         "//server/util/subdomain",
         "//server/util/tracing",

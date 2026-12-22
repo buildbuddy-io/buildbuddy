@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//server/util/proto",
         "//server/util/request_context",
+        "//server/util/rpcaudit",
         "@io_opentelemetry_go_otel_trace//:trace",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",

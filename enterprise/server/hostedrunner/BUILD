@@ -30,6 +30,7 @@ go_library(
         "//server/util/platform",
         "//server/util/prefix",
         "//server/util/rexec",
+        "//server/util/rpcaudit",
         "//server/util/status",
         "@com_github_google_uuid//:uuid",
         "@com_google_cloud_go_longrunning//autogen/longrunningpb",
