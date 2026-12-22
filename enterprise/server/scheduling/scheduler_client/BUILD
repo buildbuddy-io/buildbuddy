@@ -10,6 +10,7 @@ go_library(
         "//enterprise/server/remote_execution/executor_auth",
         "//enterprise/server/remote_execution/executorplatform",
         "//enterprise/server/scheduling/priority_task_scheduler",
+        "//enterprise/server/util/simruntime",
         "//proto:scheduler_go_proto",
         "//server/environment",
         "//server/interfaces",
