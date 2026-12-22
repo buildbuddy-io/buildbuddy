@@ -681,6 +681,7 @@ func TestCancelQueuedRunOnSameBranch(t *testing.T) {
 	}
 	older := enqueue("feature")
 	other := enqueue("other")
+	sha = testgit.CommitFiles(t, path, map[string]string{"new.txt": "new commit"})
 	latest := enqueue("feature")
 	require.NotEqual(t, older, latest)
 	close(gp.resume)
@@ -695,7 +696,9 @@ func TestCancelQueuedRunOnSameBranch(t *testing.T) {
 			latest, other, repb.ExecutionStage_COMPLETED, codes.Canceled).Take(&cancelled)
 		return err == nil && cancelled == 2
 	}, 10*time.Second, 20*time.Millisecond)
-	require.Empty(t, gp.Statuses, "late webhook should not overwrite the latest queued status")
+	// The other branch still owns the original commit's status. Neither
+	// cancellation should post a failure or another queued status.
+	require.Empty(t, gp.Statuses)
 
 	blocker.Exit(0)
 	result := blocker.Wait()
@@ -739,6 +742,17 @@ func TestCancelOlderRunsOnSameBranch(t *testing.T) {
 			firstOuterIID := waitForAnyWorkflowInvocationCreated(t, ctx, bb, reqCtx)
 			waitForInvocationStatus(t, ctx, bb, reqCtx, firstOuterIID, inspb.InvocationStatus_PARTIAL_INVOCATION_STATUS)
 
+			// A run that allowed concurrency isn't in the queue tracker.
+			// A later non-concurrent run should still find it via invocation search.
+			var untracked string
+			if branch == "test-branch" {
+				concurrent := repoWithSlowScript()
+				concurrent["buildbuddy.yaml"] = strings.Replace(concurrent["buildbuddy.yaml"], "allow_concurrent_runs: false", "allow_concurrent_runs: true", 1)
+				triggerWebhookOnBranch(t, ctx, fakeGitProvider, workflowService, repo, concurrent, repoURL, branch, commitSHA)
+				untracked = waitForAnyWorkflowInvocationCreated(t, ctx, bb, reqCtx, firstOuterIID)
+				waitForInvocationStatus(t, ctx, bb, reqCtx, untracked, inspb.InvocationStatus_PARTIAL_INVOCATION_STATUS)
+			}
+
 			if newCommit {
 				// Make sure that a second workflow on a different commit but same branch still cancels the first workflow.
 				commitSHA = testgit.CommitFiles(t, repoPath, map[string]string{
@@ -748,10 +762,11 @@ func TestCancelOlderRunsOnSameBranch(t *testing.T) {
 
 			// Trigger a second workflow on the same branch.
 			triggerWebhookOnBranch(t, ctx, fakeGitProvider, workflowService, repo, repoContentsMap, repoURL, branch, commitSHA)
-			secondOuterIID := waitForAnyWorkflowInvocationCreated(t, ctx, bb, reqCtx, firstOuterIID)
+			secondOuterIID := waitForAnyWorkflowInvocationCreated(t, ctx, bb, reqCtx, firstOuterIID, untracked)
 			// On feature branches, we expect the second workflow to cancel the first workflow.
 			if branch == "test-branch" {
 				waitForInvocationStatus(t, ctx, bb, reqCtx, firstOuterIID, inspb.InvocationStatus_DISCONNECTED_INVOCATION_STATUS)
+				waitForInvocationStatus(t, ctx, bb, reqCtx, untracked, inspb.InvocationStatus_DISCONNECTED_INVOCATION_STATUS)
 			}
 
 			// Make sure the second workflow was not accidentally cancelled too.

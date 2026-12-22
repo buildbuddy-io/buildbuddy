@@ -1741,20 +1741,27 @@ func (ws *workflowService) handleWorkflowQueued(ctx context.Context, action *con
 		emitCancellationMetric(wf.GroupID, action, "duplicate_cancel")
 		log.CtxInfof(ctx, "Cancelled superseded workflow %s on branch %q", id, wd.PushedBranch)
 	}
+	if supersededID == invocationID {
+		cancel(invocationID)
+		return
+	}
 	if supersededID != "" {
-		// A previous run may already have finished. A missing invocation
-		// means the runner may still be queued.
+		// A missing invocation means the runner may still be queued.
+		// Don't post a terminal status on its behalf: another branch can
+		// own the same commit and action, and Cancel is best effort.
 		inv, err := ws.env.GetInvocationDB().LookupInvocation(ctx, supersededID)
 		if db.IsRecordNotFound(err) || (err == nil && inv.InvocationStatus == int64(inspb.InvocationStatus_PARTIAL_INVOCATION_STATUS)) {
 			cancel(supersededID)
 		} else if err != nil {
 			log.CtxWarningf(ctx, "Failed to look up superseded workflow %s: %s", supersededID, err)
+			// Let the search below try this invocation too.
+			supersededID = ""
 		}
-		return
 	}
 
-	// Fall back to the original search after expiry, Redis errors, or a
-	// rolling upgrade. Only consider runners that predate this request.
+	// Keep searching for older runs that weren't registered, such as
+	// those that allowed concurrency. Without their request times we can
+	// only safely cancel runners already visible when this request arrived.
 	if ws.env.GetInvocationSearchService() == nil {
 		return
 	}
@@ -1772,8 +1779,9 @@ func (ws *workflowService) handleWorkflowQueued(ctx context.Context, action *con
 		return
 	}
 	for _, inv := range searchResp.GetInvocation() {
-		if inv.GetInvocationId() != invocationID && inv.GetCreatedAtUsec() < requestedAt.UnixMicro() {
-			cancel(inv.GetInvocationId())
+		id := inv.GetInvocationId()
+		if id != invocationID && id != supersededID && inv.GetCreatedAtUsec() < requestedAt.UnixMicro() {
+			cancel(id)
 		}
 	}
 }
