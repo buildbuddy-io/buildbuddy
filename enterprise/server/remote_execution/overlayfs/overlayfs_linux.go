@@ -170,14 +170,16 @@ func (o *Overlay) Apply(ctx context.Context, opts ApplyOpts) error {
 }
 
 func forceMkdir(path string, perm fs.FileMode) error {
-	err := os.MkdirAll(path, perm)
-	if err == nil {
-		return nil
-	}
-	// If we failed to create the dir because the existing path is not a dir
-	// (i.e. file or symlink), remove the existing path and retry.
-	if !errors.Is(err, syscall.ENOTDIR) {
+	err := os.Mkdir(path, perm)
+	if !errors.Is(err, fs.ErrExist) {
 		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return nil
 	}
 	if err := os.Remove(path); err != nil {
 		return err
