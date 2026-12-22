@@ -19,6 +19,7 @@ go_library(
             "//proto:remote_execution_go_proto",
             "//server/cache/dirtools",
             "//server/remote_cache/digest",
+            "@org_golang_x_sync//errgroup",
         ],
         "//conditions:default": [],
     }),
