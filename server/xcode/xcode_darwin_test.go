@@ -316,7 +316,7 @@ func TestFindMissingSimulatorRuntimes(t *testing.T) {
 	}
 }
 
-func TestWaitForSimulatorRuntimes_RuntimeInstalledLater_WaitsForIt(t *testing.T) {
+func TestWaitForSimulatorRuntimes_RuntimeInstalledLater_Succeeds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		list := func(ctx context.Context) ([]byte, error) {
