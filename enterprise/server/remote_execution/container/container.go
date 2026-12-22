@@ -512,6 +512,8 @@ type FileSystemLayout struct {
 }
 
 // InputFetcher ensures that an input file is available in the local file cache.
+// Files excluded via the workspace's InputFetchMask are skipped, and the caller
+// should instead download those files on-demand.
 type InputFetcher interface {
 	Fetch(ctx context.Context, node *repb.FileNode) error
 }

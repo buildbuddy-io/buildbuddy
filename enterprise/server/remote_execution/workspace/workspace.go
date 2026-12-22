@@ -33,12 +33,14 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
+	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
 	"github.com/buildbuddy-io/buildbuddy/server/util/disk"
 	"github.com/buildbuddy-io/buildbuddy/server/util/flag"
 	"github.com/buildbuddy-io/buildbuddy/server/util/fspath"
 	"github.com/buildbuddy-io/buildbuddy/server/util/gds"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/platform"
+	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/tracing"
 	"github.com/gobwas/glob"
@@ -48,6 +50,13 @@ import (
 	ci_runner_bundle "github.com/buildbuddy-io/buildbuddy/enterprise/server/cmd/ci_runner/bundle"
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	cli_bundle "github.com/buildbuddy-io/buildbuddy/server/util/bb"
+)
+
+const (
+	// usedInputsOutputFile names the output file entry for the mask in the
+	// ActionResult. The digest identifies the mask in CAS, and the action cache
+	// can inline the serialized mask as the file contents.
+	usedInputsOutputFile = "used_inputs"
 )
 
 var (
@@ -104,6 +113,10 @@ type Workspace struct {
 	// to make sure this map accurately reflects the filesystem.
 	Inputs map[fspath.Key]*repb.FileNode
 
+	// In used-only mode, DownloadInputs prefetches the paths in InputFetchMask.
+	// A nil mask means prefetch all inputs. An empty mask means skip prefetch.
+	InputFetchMask *repb.TreeMask
+
 	mu          sync.Mutex // protects(removing, treeFetcher)
 	removing    bool
 	treeFetcher *dirtools.TreeFetcher
@@ -144,8 +157,9 @@ type dirFingerprint struct {
 type InputPrefetchMode string
 
 const (
-	InputPrefetchModeAll  InputPrefetchMode = platform.InputPrefetchModeAll
-	InputPrefetchModeNone InputPrefetchMode = platform.InputPrefetchModeNone
+	InputPrefetchModeAll      InputPrefetchMode = platform.InputPrefetchModeAll
+	InputPrefetchModeNone     InputPrefetchMode = platform.InputPrefetchModeNone
+	InputPrefetchModeUsedOnly InputPrefetchMode = platform.InputPrefetchModeUsedOnly
 )
 
 type Opts struct {
@@ -162,7 +176,10 @@ type Opts struct {
 	// UseVFS specifies whether the workspace should use a FUSE virtual file
 	// system to serve CAS artifacts and scratch files.
 	UseVFS bool
-	// InputPrefetchMode controls whether VFS inputs are prefetched.
+	// InputPrefetchMode controls prefetch into the file cache for VFS and
+	// Firecracker lazy inputs. Setting InputPrefetchMode stops DownloadInputs
+	// from populating the workspace directory, so only set this field for
+	// workspaces that serve inputs from the file cache.
 	InputPrefetchMode InputPrefetchMode
 	// InputPrefetchBlocking specifies whether DownloadInputs waits for the
 	// input prefetch to finish. It only applies to workspaces that use VFS or
@@ -178,7 +195,7 @@ type Opts struct {
 
 // New creates a new workspace directly under the given parent directory.
 func New(env environment.Env, parentDir string, opts *Opts) (*Workspace, error) {
-	if opts.InputPrefetchMode != "" && opts.InputPrefetchMode != InputPrefetchModeAll && opts.InputPrefetchMode != InputPrefetchModeNone {
+	if opts.InputPrefetchMode != "" && !platform.IsValidInputPrefetchMode(string(opts.InputPrefetchMode)) {
 		return nil, status.InvalidArgumentErrorf("invalid input prefetch mode %q", opts.InputPrefetchMode)
 	}
 	dirPerms := fs.FileMode(0777)
@@ -368,6 +385,12 @@ func validateWorkingDirectoryInTree(tree *repb.Tree, digestFunction repb.DigestF
 	return nil
 }
 
+// SupportsInputPrefetch reports whether the workspace uses VFS or Firecracker
+// lazy inputs. InputPrefetchMode only applies to these workspaces.
+func (ws *Workspace) SupportsInputPrefetch() bool {
+	return ws.vfs != nil || ws.Opts.InputPrefetchMode != ""
+}
+
 // DownloadInputs downloads any missing inputs for the current action.
 func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileSystemLayout) error {
 	ws.mu.Lock()
@@ -390,7 +413,7 @@ func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileS
 	}
 
 	inputPrefetchMode := ws.Opts.InputPrefetchMode
-	usesVFS := ws.vfs != nil || inputPrefetchMode != ""
+	usesVFS := ws.SupportsInputPrefetch()
 	if inputPrefetchMode == InputPrefetchModeNone {
 		layout.InputFetcher = nil
 		ws.treeFetcher = nil
@@ -405,6 +428,12 @@ func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileS
 	opts := &dirtools.DownloadTreeOpts{CaseInsensitive: ws.Opts.CaseInsensitive}
 	if !usesVFS {
 		opts.RootDir = ws.inputRoot()
+	} else if inputPrefetchMode == InputPrefetchModeUsedOnly && ws.InputFetchMask != nil {
+		paths := ws.InputFetchMask.GetIncludedPaths()
+		opts.PrefetchPaths = make(map[fspath.Key]struct{}, len(paths))
+		for _, path := range paths {
+			opts.PrefetchPaths[fspath.NewKey(filepath.FromSlash(path), ws.Opts.CaseInsensitive)] = struct{}{}
+		}
 	}
 	opts.ChunkedInputFiles = slices.Contains(ws.task.GetExperiments(), "executor.download_inputs_chunked")
 	opts.RecordInputFetchMetadata = execution_experiments.RecordInputFetchMetadata.Get(ctx)
@@ -876,6 +905,58 @@ func removeChildren(dirPath string) error {
 		}
 	}
 	return nil
+}
+
+// FetchUsedInputs reads the used inputs mask referenced by the action cache
+// entry at resourceName. It returns nil on any error, including a missing
+// entry. If the mask is missing or unreadable, all files are prefetched. If
+// FetchUsedInputs returns an empty mask, DownloadInputs prefetches nothing.
+func FetchUsedInputs(ctx context.Context, env environment.Env, resourceName string) *repb.TreeMask {
+	ctx, span := tracing.StartSpan(ctx)
+	defer span.End()
+	mask, err := readUsedInputs(ctx, env, resourceName)
+	if err != nil {
+		if ctx.Err() == nil && !status.IsNotFoundError(err) {
+			log.CtxWarningf(ctx, "Could not read used inputs mask, prefetching all inputs: %s", err)
+		}
+		return nil
+	}
+	return mask
+}
+
+func readUsedInputs(ctx context.Context, env environment.Env, resourceName string) (*repb.TreeMask, error) {
+	// Unset invocation ID metadata so that this request doesn't affect
+	// invocation-level cache stats.
+	ctx = bazel_request.WithoutInvocationID(ctx)
+	acRN, err := digest.ParseActionCacheResourceName(resourceName)
+	if err != nil {
+		return nil, err
+	}
+	// Ask the action cache to inline the mask to save a CAS request when the
+	// mask fits in the response.
+	ar, err := cachetools.GetActionResult(ctx, env.GetActionCacheClient(), acRN, usedInputsOutputFile)
+	if err != nil {
+		return nil, err
+	}
+	if len(ar.GetOutputFiles()) != 1 {
+		return nil, status.InvalidArgumentErrorf("action cache entry has %d output files, want 1", len(ar.GetOutputFiles()))
+	}
+	file := ar.GetOutputFiles()[0]
+	rn := digest.NewCASResourceName(file.GetDigest(), acRN.GetInstanceName(), acRN.GetDigestFunction())
+	if err := rn.Validate(); err != nil {
+		return nil, err
+	}
+	mask := &repb.TreeMask{}
+	if len(file.GetContents()) > 0 || file.GetDigest().GetSizeBytes() == 0 {
+		if err := proto.Unmarshal(file.GetContents(), mask); err != nil {
+			return nil, err
+		}
+		return mask, nil
+	}
+	if err := cachetools.GetBlobAsProto(ctx, env.GetByteStreamClient(), rn, mask); err != nil {
+		return nil, err
+	}
+	return mask, nil
 }
 
 // Pool holds the workspaces of finished tasks, so that a later task with

@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -29,6 +28,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/cachetools"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testcache"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testenv"
@@ -838,39 +838,63 @@ func (c *fakeVM) VMConfig() *fcpb.VMConfiguration {
 }
 
 func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) {
+	for _, mode := range []string{platform.InputPrefetchModeAll, platform.InputPrefetchModeUsedOnly} {
+		for _, enableVFS := range []string{"false", "true"} {
+			t.Run(mode+"/enable-vfs="+enableVFS, func(t *testing.T) {
+				testLazyInputPrefetch(t, mode, enableVFS)
+			})
+		}
+	}
+}
+
+func testLazyInputPrefetch(t *testing.T, mode, enableVFS string) {
 	flags.Set(t, "executor.firecracker_vext4_lazy_inputs_enabled", true)
+	flags.Set(t, "executor.enable_firecracker", true)
+	flags.Set(t, "executor.enable_vfs", true)
 	env := newTestEnv(t)
 	_, runServer, lis := testenv.RegisterLocalGRPCServer(t, env)
 	testcache.Setup(t, env, lis)
 	go runServer()
+	ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
+	vm := &fakeVM{CommandContainer: bare.NewBareCommandContainer(&bare.Opts{})}
+	cfg := noLimitsCfg()
+	cfg.ContainerProvider = providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+		return vm, nil
+	})
+	pool := newRunnerPool(t, env, cfg)
+	inputDir := testfs.MakeTempDir(t)
+	testfs.WriteFile(t, inputDir, "input.txt", "input")
+	testfs.WriteFile(t, inputDir, "unused.txt", "unused")
+	// Upload inputs only to the remote cache, by using an env with filecache
+	// unset.
+	inputRootDigest, _, err := cachetools.UploadDirectoryToCAS(ctx, env, "", repb.DigestFunction_SHA256, inputDir)
+	require.NoError(t, err)
 	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1e9, false)
 	require.NoError(t, err)
 	fc.WaitForDirectoryScanToComplete()
 	env.SetFileCache(fc)
-	ctx := withAuthenticatedUser(t, t.Context(), env, "US1")
-	vm := &fakeVM{CommandContainer: bare.NewBareCommandContainer(&bare.Opts{})}
-	p := &pool{
-		env:       env,
-		buildRoot: testfs.MakeTempDir(t),
-		overrideProvider: providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
-			return vm, nil
-		}),
-	}
-	inputDir := testfs.MakeTempDir(t)
-	testfs.WriteFile(t, inputDir, "input.txt", "input")
-	inputRootDigest, _, err := cachetools.UploadDirectoryToCAS(ctx, env, "", repb.DigestFunction_SHA256, inputDir)
-	require.NoError(t, err)
 	task := newTask()
 	task.ExecutionTask.Action = &repb.Action{InputRootDigest: inputRootDigest}
-	// The task asks for VFS, which lazy inputs replace.
-	props := &platform.Properties{
-		EnableVFS:             true,
-		InputPrefetchMode:     platform.InputPrefetchModeAll,
-		InputPrefetchBlocking: new(true),
-		WorkloadIsolationType: string(platform.FirecrackerContainerType),
+	task.ExecutionTask.Command.Platform.Properties = []*repb.Platform_Property{
+		{Name: "workload-isolation-type", Value: "firecracker"},
+		{Name: recycleRunnerPropertyName, Value: "false"},
+		{Name: "enable-vfs", Value: enableVFS},
+		{Name: "input-prefetch-mode", Value: mode},
+		{Name: "input-prefetch-blocking", Value: "true"},
 	}
-	r, err := p.newRunner(ctx, &rnpb.RunnerKey{Platform: &repb.Platform{}}, props, task)
+	// Upload a used inputs mask to the CAS and then simulate the app writing
+	// the AC reference for it.
+	mask := &repb.TreeMask{IncludedPaths: []string{"input.txt"}}
+	maskDigest, err := cachetools.UploadProto(ctx, env.GetByteStreamClient(), "", repb.DigestFunction_SHA256, mask)
 	require.NoError(t, err)
+	usedInputsKey, err := digest.Compute(strings.NewReader("used inputs"), repb.DigestFunction_SHA256)
+	require.NoError(t, err)
+	usedInputsRN := digest.NewACResourceName(usedInputsKey, "", repb.DigestFunction_SHA256)
+	ar := &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "used_inputs", Digest: maskDigest}}}
+	err = cachetools.UploadActionResult(ctx, env.GetActionCacheClient(), usedInputsRN, ar)
+	require.NoError(t, err)
+	task.ExecutionTask.UsedInputsResourceName = usedInputsRN.ActionCacheString()
+	r := mustGet(t, ctx, pool, task)
 	t.Cleanup(func() {
 		err := r.Remove(context.Background())
 		require.NoError(t, err)
@@ -881,19 +905,20 @@ func TestRunner_LazyInputs_PrefetchesInputsAndPassesInputTreeToVM(t *testing.T) 
 	err = r.DownloadInputs(ctx)
 
 	require.NoError(t, err)
-	require.False(t, props.EnableVFS)
+	require.False(t, r.PlatformProperties.EnableVFS)
 	require.True(t, r.Workspace.Opts.InputPrefetchBlocking)
 	require.NotNil(t, vm.fsLayout)
 	inputs := vm.fsLayout.Inputs.GetRoot().GetFiles()
-	require.Len(t, inputs, 1)
+	require.Len(t, inputs, 2)
 	require.Equal(t, "input.txt", inputs[0].GetName())
-	// The prefetch is blocking, so the input should already be in the file
-	// cache.
-	cached := fc.ContainsFile(ctx, inputs[0])
-	require.True(t, cached)
-	// The input should not be in the workspace directory.
-	_, err = os.Stat(filepath.Join(r.Workspace.Path(), "input.txt"))
-	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, "unused.txt", inputs[1].GetName())
+	usedCached := fc.ContainsFile(ctx, inputs[0])
+	require.True(t, usedCached)
+	unusedCached := fc.ContainsFile(ctx, inputs[1])
+	require.Equal(t, mode == platform.InputPrefetchModeAll, unusedCached)
+	entries, err := os.ReadDir(r.Workspace.Path())
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 // Returns containers that only consume disk resources when paused (like firecracker).

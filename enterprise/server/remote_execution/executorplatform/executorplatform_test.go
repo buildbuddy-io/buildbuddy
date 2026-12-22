@@ -451,8 +451,9 @@ func TestApplyOverrides_DefaultInputPrefetchMode(t *testing.T) {
 		name, defaultMode, property, override, want string
 	}{
 		{name: "default", want: "all"},
-		{name: "experiment", defaultMode: "none", want: "none"},
-		{name: "explicit all", defaultMode: "none", property: "all", want: "all"},
+		{name: "used-only", defaultMode: "used-only", want: "used-only"},
+		{name: "explicit all", defaultMode: "used-only", property: "all", want: "all"},
+		{name: "explicit none", defaultMode: "used-only", property: "none", want: "none"},
 		{name: "header override", defaultMode: "none", property: "none", override: "all", want: "all"},
 		{name: "invalid default", defaultMode: "invalid", want: "all"},
 	} {
