@@ -140,6 +140,40 @@ func TestOverlayWorkspace(t *testing.T) {
 	require.Equal(t, "A-MODIFIED", string(b))
 }
 
+func TestApply_SymlinkReplacedWithDirectory(t *testing.T) {
+	for _, allowRename := range []bool{false, true} {
+		t.Run(fmt.Sprintf("AllowRename=%t", allowRename), func(t *testing.T) {
+			ctx := t.Context()
+			tmp := testfs.MakeTempDir(t)
+			outside := testfs.MakeDirAll(t, tmp, "outside")
+			testfs.WriteAllFileContents(t, outside, map[string]string{"file.txt": "outside"})
+			ws := testfs.MakeDirAll(t, tmp, "workspace")
+			require.NoError(t, os.Symlink(outside, filepath.Join(ws, "dir")))
+
+			o, err := overlayfs.Convert(ctx, ws, overlayfs.Opts{DirPerms: 0755})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				err := o.Remove(context.Background())
+				require.NoError(t, err)
+			})
+
+			// Simulate an action that replaces the symlink with a directory
+			// containing a file that also exists in the symlink's target.
+			require.NoError(t, os.Remove(filepath.Join(ws, "dir")))
+			testfs.WriteAllFileContents(t, ws, map[string]string{"dir/file.txt": "workspace"})
+
+			err = o.Apply(ctx, overlayfs.ApplyOpts{AllowRename: allowRename})
+			require.NoError(t, err)
+
+			testfs.AssertExactFileContents(t, outside, map[string]string{"file.txt": "outside"})
+			info, err := os.Lstat(filepath.Join(o.LowerDir, "dir"))
+			require.NoError(t, err)
+			require.True(t, info.IsDir(), "symlink should be replaced with a directory")
+			testfs.AssertExactFileContents(t, o.LowerDir, map[string]string{"dir/file.txt": "workspace"})
+		})
+	}
+}
+
 func BenchmarkOverlayfsIO(b *testing.B) {
 	type testCase struct {
 		OverlayEnabled bool
