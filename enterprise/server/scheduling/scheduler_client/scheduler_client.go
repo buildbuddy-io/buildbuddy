@@ -15,7 +15,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executor_auth"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/executorplatform"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/scheduling/priority_task_scheduler"
-	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/simruntime"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
@@ -27,6 +26,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/statusz"
 	"github.com/buildbuddy-io/buildbuddy/server/version"
+	"github.com/buildbuddy-io/buildbuddy/server/xcode"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -38,7 +38,7 @@ var (
 	pool                         = flag.String("executor.pool", "", "Executor pool name. Only one of this config option or the MY_POOL environment variable should be specified.")
 	labels                       = flag.Map[string, string]("executor.labels", map[string]string{}, "Optional labels identifying this executor, similar to Kubernetes labels (e.g. 'canary=true,experiment-ramfs=control,region=us-east1'). Reported to the scheduler at registration and used for server-side debug routing via the 'debug-executor-labels' platform property.")
 	xcodeSimulatorRuntimes       = flag.Slice("executor.xcode_simulator_runtimes", []string{}, "Optional Xcode Simulator Runtime strings to report in executor metadata.")
-	waitForSimulatorRuntimes     = flag.Bool("executor.wait_for_xcode_simulator_runtimes", false, "If true, don't register with the scheduler until simctl reports all runtimes in executor.xcode_simulator_runtimes as ready. Runtimes must be formatted like 'iOS 27.0 (24A434)', or like 'iOS 27.0' to accept any build.")
+	waitForSimulatorRuntimes     = flag.Bool("executor.wait_for_xcode_simulator_runtimes", false, "If true, don't register with the scheduler until simctl reports all runtimes in executor.xcode_simulator_runtimes as ready. Runtimes must be formatted like 'iOS 27.0 (24A434)', where the build number is optional.")
 	proactiveCancellationEnabled = flag.Bool("executor.proactive_cancellation_enabled", true, "Whether the executor supports proactive task cancellation.", flag.Internal)
 )
 
@@ -414,17 +414,14 @@ func (r *Registration) Start(ctx context.Context) {
 		r.watchRunState(ctx)
 	}()
 
-	// If macOS loses a simulator runtime, for example during a reboot, tests that
-	// need it would fail here. Stay unregistered so that the scheduler sends them
-	// to other executors. This also keeps the executor from reporting ready.
 	if *waitForSimulatorRuntimes {
-		if err := simruntime.WaitUntilReady(ctx, *xcodeSimulatorRuntimes); err != nil {
+		if err := xcode.WaitForSimulatorRuntimes(ctx, *xcodeSimulatorRuntimes); err != nil {
 			log.CtxWarningf(ctx, "Not registering executor: %s", err)
 			return
 		}
 	}
 
-	r.updateRunState <- true
+	r.updateRunState <- !r.paused.Load()
 }
 
 func (r *Registration) watchRunState(rootContext context.Context) {

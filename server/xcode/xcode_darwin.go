@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -34,10 +35,26 @@ import (
 	"github.com/groob/plist"
 )
 
-const xcodeBundleID = "com.apple.dt.Xcode"
-const versionPlistPath = "Contents/version.plist"
-const developerDirectoryPath = "Contents/Developer"
-const defaultXcodeVersion = "default-xcode-version"
+const (
+	xcodeBundleID          = "com.apple.dt.Xcode"
+	versionPlistPath       = "Contents/version.plist"
+	developerDirectoryPath = "Contents/Developer"
+	defaultXcodeVersion    = "default-xcode-version"
+
+	simulatorRuntimePollInterval = 10 * time.Second
+	simulatorRuntimeListTimeout  = 1 * time.Minute
+)
+
+var (
+	// Map from simctl platform identifier => platform name used in the
+	// executor.xcode_simulator_runtimes flag, e.g. "iOS" in "iOS 27.0".
+	simulatorPlatformNames = map[string]string{
+		"com.apple.platform.appletvsimulator": "tvOS",
+		"com.apple.platform.iphonesimulator":  "iOS",
+		"com.apple.platform.watchsimulator":   "watchOS",
+		"com.apple.platform.xrsimulator":      "visionOS",
+	}
+)
 
 var desiredXcodeVersions = flag.Slice("executor.desired_xcode_versions", []string{}, "List of Xcode versions desired on the host system. If any of the provided Xcode versions cannot be found on the host, the executor will log a warning message.")
 
@@ -85,6 +102,14 @@ type xcodeVersion struct {
 type xcodePlist struct {
 	CFBundleShortVersionString string `plist:"CFBundleShortVersionString"`
 	ProductBuildVersion        string `plist:"ProductBuildVersion"`
+}
+
+// simulatorRuntime is an entry in the output of "simctl runtime list -j".
+type simulatorRuntime struct {
+	PlatformIdentifier string `json:"platformIdentifier"`
+	Version            string `json:"version"`
+	Build              string `json:"build"`
+	State              string `json:"state"`
 }
 
 func NewXcodeLocator() *xcodeLocator {
@@ -451,4 +476,73 @@ func versionsString(versions map[string]*xcodeVersion) string {
 	}
 	sort.Strings(availableVersions)
 	return strings.Join(availableVersions, ", ")
+}
+
+// WaitForSimulatorRuntimes waits until simctl reports that the given runtimes
+// are all ready, or until ctx is done. Runtimes are formatted like
+// "iOS 27.0 (24A434)", where the build number is optional.
+func WaitForSimulatorRuntimes(ctx context.Context, want []string) error {
+	return waitForSimulatorRuntimes(ctx, want, listSimulatorRuntimes)
+}
+
+func waitForSimulatorRuntimes(ctx context.Context, want []string, list func(ctx context.Context) ([]byte, error)) error {
+	// Avoid running simctl if no runtimes are configured.
+	if len(want) == 0 {
+		return nil
+	}
+	for {
+		missing, err := findMissingSimulatorRuntimes(ctx, want, list)
+		if err != nil {
+			log.CtxWarningf(ctx, "Could not check simulator runtimes, will retry: %s", err)
+		} else if len(missing) == 0 {
+			return nil
+		} else {
+			log.CtxWarningf(ctx, "Waiting for simulator runtimes to be installed and ready: %s", strings.Join(missing, ", "))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(simulatorRuntimePollInterval):
+		}
+	}
+}
+
+// findMissingSimulatorRuntimes returns the runtimes in want that are not
+// installed and ready.
+func findMissingSimulatorRuntimes(ctx context.Context, want []string, list func(ctx context.Context) ([]byte, error)) ([]string, error) {
+	out, err := list(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list simulator runtimes: %w", err)
+	}
+	var installed map[string]simulatorRuntime
+	if err := json.Unmarshal(out, &installed); err != nil {
+		return nil, fmt.Errorf("parse simulator runtimes: %w", err)
+	}
+	// Filter the installed runtimes to the ones that are actually usable (in
+	// state "Ready").
+	var ready []string
+	for _, r := range installed {
+		if r.State != "Ready" {
+			continue
+		}
+		name := simulatorPlatformNames[r.PlatformIdentifier] + " " + r.Version
+		ready = append(ready, name, name+" ("+r.Build+")")
+	}
+	return slices.DeleteFunc(slices.Clone(want), func(w string) bool {
+		return slices.Contains(ready, w)
+	}), nil
+}
+
+func listSimulatorRuntimes(ctx context.Context) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, simulatorRuntimeListTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/xcrun", "simctl", "runtime", "list", "-j")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 1 * time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
 }
