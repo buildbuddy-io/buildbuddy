@@ -37,8 +37,8 @@ import (
 var (
 	pool                         = flag.String("executor.pool", "", "Executor pool name. Only one of this config option or the MY_POOL environment variable should be specified.")
 	labels                       = flag.Map[string, string]("executor.labels", map[string]string{}, "Optional labels identifying this executor, similar to Kubernetes labels (e.g. 'canary=true,experiment-ramfs=control,region=us-east1'). Reported to the scheduler at registration and used for server-side debug routing via the 'debug-executor-labels' platform property.")
-	xcodeSimulatorRuntimes       = flag.Slice("executor.xcode_simulator_runtimes", []string{}, "Optional Xcode Simulator Runtime strings to report in executor metadata.")
-	waitForSimulatorRuntimes     = flag.Bool("executor.wait_for_xcode_simulator_runtimes", true, "If true, don't register with the scheduler until simctl reports all runtimes in executor.xcode_simulator_runtimes as ready. Runtimes must be formatted like 'iOS 27.0 (24A434)', where the build number is optional.")
+	xcodeSimulatorRuntimes       = flag.Slice("executor.xcode_simulator_runtimes", []string{}, "Optional Xcode Simulator Runtime strings to report in executor metadata, formatted like 'iOS 27.0 (24A434)'. The build number is optional.")
+	waitForSimulatorRuntimes     = flag.Bool("executor.wait_for_xcode_simulator_runtimes", true, "If true, don't register with the scheduler until simctl reports all runtimes in executor.xcode_simulator_runtimes as ready.")
 	proactiveCancellationEnabled = flag.Bool("executor.proactive_cancellation_enabled", true, "Whether the executor supports proactive task cancellation.", flag.Internal)
 )
 
