@@ -48,6 +48,8 @@ const (
 	accessProofCacheTTL        = 15 * time.Minute
 	accessProofCacheMaxEntries = 1000
 
+	accessDenialCacheMaxEntries = 1000
+
 	// public.ecr.aws rejects all blob HEAD requests with 401; see blobHeadFallbackRegistries.
 	ecrPublicRegistry = "public.ecr.aws"
 	// A single-byte range keeps the blob HEAD fallback GET cheap while still exposing
@@ -65,6 +67,8 @@ var (
 	// Restricting the fallback to hosts known to reject blob HEADs keeps genuine 401s
 	// (e.g. expired credentials) from spawning an extra doomed GET per HEAD everywhere else.
 	blobHeadFallbackRegistries = flag.Slice("ocifetcher.blob_head_fallback_registries", []string{ecrPublicRegistry}, "Registry hosts whose rejected blob HEAD requests are retried as single-byte ranged GETs.")
+
+	accessDenialCacheTTL = flag.Duration("ocifetcher.access_denial_cache_ttl", 1*time.Minute, "How long to remember that a registry denied a set of credentials access to a repository. Until then, manifest requests for that repository and credentials fail without asking the registry again. 0 disables this.")
 
 	blobBufPool = bytebufferpool.VariableSize(blobChunkSize)
 
@@ -88,6 +92,12 @@ type ociFetcherServer struct {
 	// repository-scoped, so one success lets every manifest and blob in the
 	// repo skip the registry for those credentials until the entry expires.
 	accessProofCache lru.LRU[struct{}]
+
+	// accessDenialCache records repository+credentials pairs that a registry
+	// recently denied on a manifest request, so that a build whose image
+	// can't be pulled doesn't repeat the same doomed registry round trips for
+	// every action. Nil if disabled.
+	accessDenialCache lru.LRU[accessDenial]
 
 	// blobFetchGroup deduplicates concurrent blob fetch requests.
 	// Only one request fetches from upstream and writes to cache;
@@ -131,6 +141,18 @@ func NewServer(bsClient bspb.ByteStreamClient, acClient repb.ActionCacheClient) 
 	if err != nil {
 		return nil, status.InternalErrorf("error initializing access proof cache: %s", err)
 	}
+	var accessDenialCache lru.LRU[accessDenial]
+	if *accessDenialCacheTTL > 0 {
+		accessDenialCache, err = lru.New(&lru.Config[accessDenial]{
+			SizeFn:     func(_ accessDenial) int64 { return 1 },
+			MaxSize:    int64(accessDenialCacheMaxEntries),
+			TTL:        *accessDenialCacheTTL,
+			ThreadSafe: true,
+		})
+		if err != nil {
+			return nil, status.InternalErrorf("error initializing access denial cache: %s", err)
+		}
+	}
 	return &ociFetcherServer{
 		allowedPrivateIPs: allowedPrivateIPs,
 		mirrors:           Mirrors(),
@@ -138,6 +160,7 @@ func NewServer(bsClient bspb.ByteStreamClient, acClient repb.ActionCacheClient) 
 		acClient:          acClient,
 		pullerLRU:         pullerLRU,
 		accessProofCache:  accessProofCache,
+		accessDenialCache: accessDenialCache,
 	}, nil
 }
 
@@ -531,7 +554,7 @@ func (s *ociFetcherServer) proveManifestAccess(ctx context.Context, imageRef ctr
 	if s.accessProofCache.Contains(repoAccessKey(repo, creds)) {
 		return nil
 	}
-	if _, err := withPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*ctr.Descriptor, error) {
+	if _, err := withManifestPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*ctr.Descriptor, error) {
 		return puller.Head(ctx, imageRef)
 	}); err != nil {
 		return err
@@ -555,7 +578,7 @@ func (s *ociFetcherServer) proveBlobAccess(ctx context.Context, digestRef ctrnam
 }
 
 func (s *ociFetcherServer) resolveTagToDigest(ctx context.Context, imageRef ctrname.Reference, creds *rgpb.Credentials) (ctr.Hash, error) {
-	desc, err := withPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*ctr.Descriptor, error) {
+	desc, err := withManifestPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*ctr.Descriptor, error) {
 		return puller.Head(ctx, imageRef)
 	})
 	if err != nil {
@@ -583,7 +606,7 @@ func (s *ociFetcherServer) fetchManifestFromCache(ctx context.Context, imageRef 
 }
 
 func (s *ociFetcherServer) fetchManifestFromRemoteWriteToCache(ctx context.Context, imageRef ctrname.Reference, hash ctr.Hash, creds *rgpb.Credentials) (*ofpb.FetchManifestResponse, error) {
-	remoteDesc, err := withPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*remote.Descriptor, error) {
+	remoteDesc, err := withManifestPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*remote.Descriptor, error) {
 		return puller.Get(ctx, imageRef)
 	})
 	if err != nil {
@@ -613,7 +636,7 @@ func validateUnsupportedBypassRegistry(ctx context.Context, bypassRegistry bool)
 }
 
 func (s *ociFetcherServer) fetchManifestMetadataFromRemote(ctx context.Context, imageRef ctrname.Reference, creds *rgpb.Credentials) (*ofpb.FetchManifestMetadataResponse, error) {
-	desc, err := withPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*ctr.Descriptor, error) {
+	desc, err := withManifestPullerRetry(ctx, s, imageRef, creds, func(puller *remote.Puller) (*ctr.Descriptor, error) {
 		return puller.Head(ctx, imageRef)
 	})
 	if err != nil {
@@ -701,6 +724,57 @@ func pullerKey(ref ctrname.Reference, creds *rgpb.Credentials) string {
 		creds.GetUsername(),
 		creds.GetPassword(),
 	)
+}
+
+// accessDenial is a registry's refusal (HTTP 401 or 403) of a manifest request.
+type accessDenial struct {
+	forbidden bool // HTTP 403 rather than 401.
+	msg       string
+}
+
+// err builds a new error on every call. The cached denial must not be handed
+// out as one shared error value: status.WrapError modifies the error it is
+// given, so a caller wrapping it would change what every later caller gets.
+func (d accessDenial) err() error {
+	if d.forbidden {
+		return status.PermissionDeniedError(d.msg)
+	}
+	return status.UnauthenticatedError(d.msg)
+}
+
+// withManifestPullerRetry is withPullerRetry for manifest requests. If the
+// registry recently denied these credentials access to the repository, it
+// returns that denial without asking the registry again, and it remembers new
+// denials.
+//
+// Blob requests don't use this: some registries reject blob HEAD requests with
+// a 401 that says nothing about access to the repository (see
+// blobHeadFallbackRegistries).
+func withManifestPullerRetry[T any](
+	ctx context.Context,
+	s *ociFetcherServer,
+	ref ctrname.Reference,
+	creds *rgpb.Credentials,
+	op func(puller *remote.Puller) (T, error),
+) (T, error) {
+	if s.accessDenialCache == nil {
+		return withPullerRetry(ctx, s, ref, creds, op)
+	}
+	key := repoAccessKey(ref.Context(), creds)
+	if denial, ok := s.accessDenialCache.Get(key); ok {
+		var zero T
+		return zero, denial.err()
+	}
+	result, err := withPullerRetry(ctx, s, ref, creds, op)
+	// withPullerRetry has already retried with a fresh puller, so this is the
+	// registry's answer for these credentials and not an expired token.
+	if status.IsUnauthenticatedError(err) || status.IsPermissionDeniedError(err) {
+		s.accessDenialCache.Add(key, accessDenial{
+			forbidden: status.IsPermissionDeniedError(err),
+			msg:       status.Message(err),
+		})
+	}
+	return result, err
 }
 
 // withPullerRetry handles the common pattern of executing an operation with a puller,
