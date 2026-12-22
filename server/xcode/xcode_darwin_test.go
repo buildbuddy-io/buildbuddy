@@ -16,6 +16,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	// Trimmed output of "xcrun simctl runtime list -j" from a Mac that has two
+	// copies of iOS 27.1.
+	simulatorRuntimesJSON = `{
+  "6E1C165A-4312-480A-BF21-DEF7637F1162": {
+    "build": "24C64",
+    "platformIdentifier": "com.apple.platform.iphonesimulator",
+    "state": "Ready",
+    "version": "27.3"
+  },
+  "7447EAB7-81CB-4D0C-B2F8-116D7E7113DE": {
+    "build": "24A94401",
+    "platformIdentifier": "com.apple.platform.iphonesimulator",
+    "state": "Unusable",
+    "unusableErrorMessage": "Cryptex Mount Preferred",
+    "version": "27.1"
+  },
+  "5583702C-3A23-45E7-AD16-0084030AD0B1": {
+    "build": "24A94401",
+    "platformIdentifier": "com.apple.platform.iphonesimulator",
+    "state": "Ready",
+    "version": "27.1"
+  },
+  "0A2B1C3D-0000-4000-8000-000000000000": {
+    "build": "24J360",
+    "platformIdentifier": "com.apple.platform.appletvsimulator",
+    "state": "Unusable",
+    "version": "27.0"
+  }
+}`
+)
+
 func TestXcodeDiscoveryAndSDKLookup(t *testing.T) {
 	root := t.TempDir()
 	xcode := filepath.Join(root, "Xcode.app")
@@ -257,4 +289,49 @@ func TestVersions(t *testing.T) {
 	require.Equal(t,
 		[]string{xcode154Version, xcode160Version, xcode164Version},
 		xl.Versions())
+}
+
+func TestWaitForSimulatorRuntimes(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		want []string
+		// failedPolls are the results of the first polls, before simctl starts
+		// returning simulatorRuntimesJSON. Empty strings are simctl errors.
+		failedPolls []string
+		wantPolls   int
+		wantErr     error
+	}{
+		{name: "nothing configured", wantPolls: 0},
+		{name: "ready", want: []string{"iOS 27.3 (24C64)"}, wantPolls: 1},
+		{name: "ready without a build", want: []string{"iOS 27.3"}, wantPolls: 1},
+		{name: "one of two copies is ready", want: []string{"iOS 27.1 (24A94401)"}, wantPolls: 1},
+		{name: "ready after simctl error", want: []string{"iOS 27.3 (24C64)"}, failedPolls: []string{""}, wantPolls: 2},
+		{name: "installed later", want: []string{"iOS 27.3 (24C64)"}, failedPolls: []string{"{}"}, wantPolls: 2},
+		{name: "one of two not installed", want: []string{"iOS 27.3 (24C64)", "iOS 27.0 (24A434)"}, wantPolls: 2, wantErr: context.DeadlineExceeded},
+		{name: "different build", want: []string{"iOS 27.3 (24C99)"}, wantPolls: 2, wantErr: context.DeadlineExceeded},
+		{name: "different platform", want: []string{"watchOS 27.3"}, wantPolls: 2, wantErr: context.DeadlineExceeded},
+		{name: "installed but unusable", want: []string{"tvOS 27.0 (24J360)"}, wantPolls: 2, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Allow enough time for exactly two polls.
+				ctx, cancel := context.WithTimeout(t.Context(), simulatorRuntimePollInterval*3/2)
+				defer cancel()
+				polls := 0
+				list := func(ctx context.Context) ([]byte, error) {
+					polls++
+					if polls > len(testCase.failedPolls) {
+						return []byte(simulatorRuntimesJSON), nil
+					}
+					if out := testCase.failedPolls[polls-1]; out != "" {
+						return []byte(out), nil
+					}
+					return nil, errors.New("simctl is not available yet")
+				}
+				err := waitForSimulatorRuntimes(ctx, testCase.want, list)
+				require.ErrorIs(t, err, testCase.wantErr)
+				require.Equal(t, testCase.wantPolls, polls)
+			})
+		})
+	}
 }

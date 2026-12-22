@@ -22,6 +22,7 @@ go_library(
         "//server/util/status",
         "//server/util/statusz",
         "//server/version",
+        "//server/xcode",
         "@org_golang_google_grpc//metadata",
         "@org_golang_google_protobuf//encoding/prototext",
         "@org_golang_google_protobuf//types/known/timestamppb",
