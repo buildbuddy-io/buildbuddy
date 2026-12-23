@@ -26,6 +26,9 @@ import (
 	units "github.com/docker/go-units"
 )
 
+// IMPORTANT: If adding any non-hermetic platform properties, update
+// validateRBEOnlyKeyTask in execution_server.go
+
 const (
 	// CIRunnerExecutableBaseName is the platform-independent CI runner binary name.
 	CIRunnerExecutableBaseName = "buildbuddy_ci_runner"
