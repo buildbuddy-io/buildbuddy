@@ -211,7 +211,6 @@ var (
 		buildBuddyServicePrefix + "GetExecutionNodes",
 		buildBuddyServicePrefix + "GetExecutor",
 		// Cache proxy APIs
-		buildBuddyServicePrefix + "GetCacheProxies", // TODO(go/b/8433): remove
 		buildBuddyServicePrefix + "ListCacheProxies",
 		buildBuddyServicePrefix + "GetCacheProxy",
 		// BuildBuddy usage data

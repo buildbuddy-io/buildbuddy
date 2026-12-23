@@ -116,14 +116,14 @@ func TestStreamHeartbeats_RegistersProxy(t *testing.T) {
 		done <- streamHeartbeats(streamCtx, make(chan struct{}), client, summary)
 	}()
 
-	// The initial heartbeat should make the proxy visible to GetCacheProxies
+	// The initial heartbeat should make the proxy visible to ListCacheProxies
 	// almost immediately.
 	authedCtx := claims.AuthContextWithJWT(context.Background(), readerUser.(*claims.Claims), nil)
 	require.Eventually(t, func() bool {
-		resp, err := registry.GetCacheProxies(authedCtx, &cppb.GetCacheProxiesRequest{
+		resp, err := registry.ListCacheProxies(authedCtx, &cppb.ListCacheProxiesRequest{
 			RequestContext: groupReqContext(testGroupID),
 		})
-		return err == nil && len(resp.GetCacheProxy()) == 1 && resp.GetCacheProxy()[0].GetSummary().GetProxyId() == "proxy-1"
+		return err == nil && len(resp.GetSummary()) == 1 && resp.GetSummary()[0].GetProxyId() == "proxy-1"
 	}, 2*time.Second, 25*time.Millisecond, "proxy should have registered")
 
 	cancel()
@@ -160,10 +160,10 @@ func TestStreamHeartbeats_ShutdownRemovesProxy(t *testing.T) {
 
 	authedCtx := claims.AuthContextWithJWT(context.Background(), readerUser.(*claims.Claims), nil)
 	require.Eventually(t, func() bool {
-		resp, err := registry.GetCacheProxies(authedCtx, &cppb.GetCacheProxiesRequest{
+		resp, err := registry.ListCacheProxies(authedCtx, &cppb.ListCacheProxiesRequest{
 			RequestContext: groupReqContext(testGroupID),
 		})
-		return err == nil && len(resp.GetCacheProxy()) == 1
+		return err == nil && len(resp.GetSummary()) == 1
 	}, 2*time.Second, 25*time.Millisecond, "proxy should have registered")
 
 	close(shutdownCh)
@@ -177,11 +177,11 @@ func TestStreamHeartbeats_ShutdownRemovesProxy(t *testing.T) {
 
 	// The shutdown message should have removed the proxy from the registry
 	// immediately — we shouldn't have to wait the staleness TTL.
-	resp, err := registry.GetCacheProxies(authedCtx, &cppb.GetCacheProxiesRequest{
+	resp, err := registry.ListCacheProxies(authedCtx, &cppb.ListCacheProxiesRequest{
 		RequestContext: groupReqContext(testGroupID),
 	})
 	require.NoError(t, err)
-	assert.Empty(t, resp.GetCacheProxy(), "shutting-down proxy should have been removed from registry")
+	assert.Empty(t, resp.GetSummary(), "shutting-down proxy should have been removed from registry")
 }
 
 func TestStreamHeartbeats_UnauthorizedReturnsError(t *testing.T) {
@@ -329,7 +329,7 @@ func (r *detailsRequestingRegistry) RegisterAndStreamHeartbeat(stream cppb.Cache
 func TestStreamHeartbeats_AnswersDetailsRequestWithRequestID(t *testing.T) {
 	registry := &detailsRequestingRegistry{
 		request: &cppb.RegisterCacheProxyResponse{
-			DetailsRequest: &cppb.GetCacheProxyRequest{IncludeConfiguredFlags: true, IncludeStatistics: true},
+			DetailsRequest: &cppb.GetCacheProxyRequest{IncludeConfiguredFlags: true},
 			RequestId:      "req-1",
 		},
 		received: make(chan *cppb.RegisterCacheProxyRequest, 10),
@@ -362,7 +362,6 @@ func TestStreamHeartbeats_AnswersDetailsRequestWithRequestID(t *testing.T) {
 		assert.Equal(t, "req-1", reply.GetRequestId())
 		assert.Equal(t, "id", reply.GetDetails().GetSummary().GetProxyId())
 		assert.NotNil(t, reply.GetDetails().GetSummary().GetStatistics())
-		assert.NotNil(t, reply.GetDetails().GetStatistics())
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "proxy did not answer the details request")
 	}

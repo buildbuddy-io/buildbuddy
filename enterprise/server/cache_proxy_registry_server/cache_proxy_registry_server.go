@@ -13,7 +13,7 @@
 // revoked or downgraded API key terminates the stream rather than
 // continuing to write registrations.
 //
-// The companion GetCacheProxies RPC reads that hash, drops entries that
+// The companion ListCacheProxies RPC reads that hash, drops entries that
 // haven't checked in for a while, applies ACL filtering, and returns the
 // survivors.
 //
@@ -80,14 +80,14 @@ const (
 	unusedPeerConnExpiration    = 10 * time.Minute
 	unusedPeerConnCheckInterval = 1 * time.Minute
 
-	// Messages attached to upgrade prompts returned by GetCacheProx(y/ies).
+	// Messages attached to upgrade prompts returned by ListCacheProxies and GetCacheProxy.
 	pluralUpgradePromptMessage   = "One or more of your cache proxies are running an outdated version. The newest available version is %s."
 	singularUpgradePromptMessage = "This cache proxy is running an outdated version. The newest available version is %s."
 )
 
 var (
-	upgradePromptMaxLags     = flag.Map("cache_proxy.upgrade_prompt_max_lags", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the maximum version lag (a semver-shaped diff, e.g. \"0.10.0\" tolerates at most 10 minor versions) a cache proxy may fall behind the latest public release before GetCacheProxies prompts an upgrade at that urgency.")
-	upgradePromptMinVersions = flag.Map("cache_proxy.upgrade_prompt_min_versions", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the minimum version (semver) below which GetCacheProxies prompts an upgrade at that urgency.")
+	upgradePromptMaxLags     = flag.Map("cache_proxy.upgrade_prompt_max_lags", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the maximum version lag (a semver-shaped diff, e.g. \"0.10.0\" tolerates at most 10 minor versions) a cache proxy may fall behind the latest public release before ListCacheProxies prompts an upgrade at that urgency.")
+	upgradePromptMinVersions = flag.Map("cache_proxy.upgrade_prompt_min_versions", map[string]string{}, "Map from upgrade prompt urgency (LOW, MEDIUM, HIGH, or CRITICAL) to the minimum version (semver) below which ListCacheProxies prompts an upgrade at that urgency.")
 )
 
 type CacheProxyRegistryServer struct {
@@ -410,15 +410,15 @@ func (s *CacheProxyRegistryServer) removeProxy(ctx context.Context, groupID, pro
 // the given proxies meets one of the configured upgrade triggers (see the
 // --cache_proxy.upgrade_prompt_* flags), and nil otherwise. The urgency
 // reflects the most-outdated proxy in the list.
-func (s *CacheProxyRegistryServer) upgradePrompt(proxies []*cppb.GetCacheProxiesResponse_CacheProxy, messageTemplate string) *uppb.Prompt {
+func (s *CacheProxyRegistryServer) upgradePrompt(proxies []*cppb.CacheProxySummary, messageTemplate string) *uppb.Prompt {
 	versions := make([]string, 0, len(proxies))
 	for _, p := range proxies {
-		versions = append(versions, p.GetSummary().GetVersion())
+		versions = append(versions, p.GetVersion())
 	}
 	return s.detector.Detect(versions, messageTemplate)
 }
 
-func (s *CacheProxyRegistryServer) GetCacheProxies(ctx context.Context, req *cppb.GetCacheProxiesRequest) (*cppb.GetCacheProxiesResponse, error) {
+func (s *CacheProxyRegistryServer) ListCacheProxies(ctx context.Context, req *cppb.ListCacheProxiesRequest) (*cppb.ListCacheProxiesResponse, error) {
 	// The group ID comes from the request context (the UI's "selected
 	// group") rather than the authenticated user, because a user can
 	// belong to several groups. perms.AuthorizeRead below still verifies
@@ -441,7 +441,7 @@ func (s *CacheProxyRegistryServer) GetCacheProxies(ctx context.Context, req *cpp
 		return nil, err
 	}
 
-	proxies := make([]*cppb.GetCacheProxiesResponse_CacheProxy, 0, len(entries))
+	summaries := make([]*cppb.CacheProxySummary, 0, len(entries))
 	for id, data := range entries {
 		reg := &cppb.RegisteredCacheProxy{}
 		if err := proto.Unmarshal([]byte(data), reg); err != nil {
@@ -466,28 +466,25 @@ func (s *CacheProxyRegistryServer) GetCacheProxies(ctx context.Context, req *cpp
 			continue
 		}
 		summary.LastCheckInTime = reg.GetLastPingTime()
-		proxies = append(proxies, &cppb.GetCacheProxiesResponse_CacheProxy{
-			Summary:         summary,
-			LastCheckInTime: reg.GetLastPingTime(),
-			Statistics:      reg.GetStatistics(),
-		})
+		backfillSummaryStatistics(summary, reg.GetStatistics())
+		summaries = append(summaries, summary)
 	}
 
-	slices.SortFunc(proxies, func(a, b *cppb.GetCacheProxiesResponse_CacheProxy) int {
-		if c := strings.Compare(a.GetSummary().GetHost(), b.GetSummary().GetHost()); c != 0 {
+	slices.SortFunc(summaries, func(a, b *cppb.CacheProxySummary) int {
+		if c := strings.Compare(a.GetHost(), b.GetHost()); c != 0 {
 			return c
 		}
-		return strings.Compare(a.GetSummary().GetProxyId(), b.GetSummary().GetProxyId())
+		return strings.Compare(a.GetProxyId(), b.GetProxyId())
 	})
 
-	return &cppb.GetCacheProxiesResponse{
-		CacheProxy:    proxies,
-		UpgradePrompt: s.upgradePrompt(proxies, pluralUpgradePromptMessage),
+	return &cppb.ListCacheProxiesResponse{
+		Summary:       summaries,
+		UpgradePrompt: s.upgradePrompt(summaries, pluralUpgradePromptMessage),
 	}, nil
 }
 
 // Proxies before v2.331.0 send statistics at the top level of each
-// registration message, even when the caller doesn't request details statistics.
+// registration message instead of in the summary.
 // TODO(sluongng): check if we can drop this fallback on 2027-03-31.
 func backfillSummaryStatistics(summary *cppb.CacheProxySummary, stats *cppb.Statistics) {
 	if summary != nil && summary.Statistics == nil {
@@ -495,26 +492,8 @@ func backfillSummaryStatistics(summary *cppb.CacheProxySummary, stats *cppb.Stat
 	}
 }
 
-func (s *CacheProxyRegistryServer) ListCacheProxies(ctx context.Context, req *cppb.ListCacheProxiesRequest) (*cppb.ListCacheProxiesResponse, error) {
-	getReq := cppb.GetCacheProxiesRequest{RequestContext: req.GetRequestContext()}
-	getResp, err := s.GetCacheProxies(ctx, &getReq)
-	if err != nil {
-		return nil, err
-	}
-	resp := cppb.ListCacheProxiesResponse{
-		UpgradePrompt: getResp.GetUpgradePrompt(),
-	}
-	summaries := []*cppb.CacheProxySummary{}
-	for _, proxy := range getResp.GetCacheProxy() {
-		backfillSummaryStatistics(proxy.GetSummary(), proxy.GetStatistics())
-		summaries = append(summaries, proxy.GetSummary())
-	}
-	resp.Summary = summaries
-	return &resp, nil
-}
-
 func (s *CacheProxyRegistryServer) GetCacheProxy(ctx context.Context, req *cppb.GetCacheProxyRequest) (*cppb.GetCacheProxyResponse, error) {
-	// As in GetCacheProxies, the group comes from the request context and
+	// As in ListCacheProxies, the group comes from the request context and
 	// the caller's access to it is checked below.
 	groupID := req.GetRequestContext().GetGroupId()
 	if groupID == "" {
@@ -587,10 +566,8 @@ func (s *CacheProxyRegistryServer) GetCacheProxy(ctx context.Context, req *cppb.
 		details.GetSummary().LastCheckInTime = timestamppb.New(s.clock.Now())
 	}
 	return &cppb.GetCacheProxyResponse{
-		Details: details,
-		UpgradePrompt: s.upgradePrompt([]*cppb.GetCacheProxiesResponse_CacheProxy{
-			{Summary: details.GetSummary()},
-		}, singularUpgradePromptMessage),
+		Details:       details,
+		UpgradePrompt: s.upgradePrompt([]*cppb.CacheProxySummary{details.GetSummary()}, singularUpgradePromptMessage),
 	}, nil
 }
 

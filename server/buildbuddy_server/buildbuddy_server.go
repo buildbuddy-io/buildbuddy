@@ -1852,14 +1852,6 @@ func (s *BuildBuddyServer) GetExecutor(ctx context.Context, req *scpb.GetExecuto
 	return ss.GetExecutor(ctx, req)
 }
 
-func (s *BuildBuddyServer) GetCacheProxies(ctx context.Context, req *cppb.GetCacheProxiesRequest) (*cppb.GetCacheProxiesResponse, error) {
-	cps := s.env.GetCacheProxyRegistryService()
-	if cps == nil {
-		return nil, status.UnimplementedError("Not implemented")
-	}
-	return cps.GetCacheProxies(ctx, req)
-}
-
 func (s *BuildBuddyServer) ListCacheProxies(ctx context.Context, req *cppb.ListCacheProxiesRequest) (*cppb.ListCacheProxiesResponse, error) {
 	cps := s.env.GetCacheProxyRegistryService()
 	if cps == nil {

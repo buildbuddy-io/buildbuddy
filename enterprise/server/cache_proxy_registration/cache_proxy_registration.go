@@ -324,14 +324,10 @@ func detailsResponse(summary *cppb.CacheProxySummary, rsp *cppb.RegisterCachePro
 	// The server stores the top-level statistics from every message, so they
 	// must always be set to avoid clobbering the stored stats.
 	// TODO(go/b/8433): remove once the server reads details.
-	stats := collectStatistics()
-	summary.Statistics = stats
-	if detailsReq.GetIncludeStatistics() {
-		details.Statistics = stats
-	}
+	summary.Statistics = collectStatistics()
 	return &cppb.RegisterCacheProxyRequest{
 		Summary:    summary,
-		Statistics: stats,
+		Statistics: summary.Statistics,
 		Details:    details,
 		RequestId:  rsp.GetRequestId(),
 	}
