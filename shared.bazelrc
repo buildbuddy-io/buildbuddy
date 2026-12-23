@@ -5,7 +5,8 @@
 # Use BLAKE3 digest function.
 startup --digest_function=BLAKE3
 
-startup --experimental_remote_repo_contents_cache
+# TODO(sluongng): retry this in 9.4.0
+# startup --experimental_remote_repo_contents_cache
 
 ################
 # COMMON FLAGS #
