@@ -4351,3 +4351,93 @@ func TestPublishOperation_RBECacheWrite(t *testing.T) {
 		}
 	})
 }
+
+func TestPublishOperation_UsedInputsDigest_StoredUnderResourceNameSentWithNextDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		instanceName  string
+		prevOutput    string
+		nextOutput    string
+		prevSalt      string
+		nextSalt      string
+		treeMaskInCAS bool
+		wantDigest    bool
+	}{
+		{name: "SameFirstOutput_FindsMask", prevOutput: "bazel-out/bin/a.o", nextOutput: "bazel-out/bin/a.o", treeMaskInCAS: true, wantDigest: true},
+		{name: "WithInstanceName_FindsMask", instanceName: "remote/instance", prevOutput: "bazel-out/bin/a.o", nextOutput: "bazel-out/bin/a.o", treeMaskInCAS: true, wantDigest: true},
+		{name: "DifferentFirstOutput_MaskNotFound", prevOutput: "bazel-out/bin/a.o", nextOutput: "bazel-out/bin/b.o", treeMaskInCAS: true, wantDigest: false},
+		{name: "TreeMaskNotInCAS_MaskNotFound", prevOutput: "bazel-out/bin/a.o", nextOutput: "bazel-out/bin/a.o", treeMaskInCAS: false, wantDigest: false},
+		{name: "SaltChanged_MaskNotFound", prevOutput: "bazel-out/bin/a.o", nextOutput: "bazel-out/bin/a.o", prevSalt: "1", nextSalt: "2", treeMaskInCAS: true, wantDigest: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "remote_execution.used_inputs_salt", tc.prevSalt)
+			env, conn, _ := setupEnv(t)
+			client := repb.NewExecutionClient(conn)
+			ctx, err := env.GetAuthenticator().(*testauth.TestAuthenticator).WithAuthenticatedUser(t.Context(), "US1")
+			require.NoError(t, err)
+
+			mask := &repb.TreeMask{IncludedPaths: []string{"a.c"}}
+			maskDigest, err := digest.ComputeForMessage(mask, repb.DigestFunction_SHA256)
+			require.NoError(t, err)
+			if tc.treeMaskInCAS {
+				_, err := cachetools.UploadProto(ctx, env.GetByteStreamClient(), tc.instanceName, repb.DigestFunction_SHA256, mask)
+				require.NoError(t, err)
+			}
+
+			arn := uploadActionWithCommand(ctx, t, env, tc.instanceName, repb.DigestFunction_SHA256, &repb.Action{}, &repb.Command{Arguments: []string{"test"}, OutputFiles: []string{tc.prevOutput}})
+			execStream, err := client.Execute(ctx, &repb.ExecuteRequest{InstanceName: tc.instanceName, ActionDigest: arn.GetDigest(), DigestFunction: arn.GetDigestFunction()})
+			require.NoError(t, err)
+			op, err := execStream.Recv()
+			require.NoError(t, err)
+			taskID := op.GetName()
+			pubStream, err := client.PublishOperation(ctx)
+			require.NoError(t, err)
+			completedOp, err := operation.Assemble(taskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{ExitCode: 0},
+			})
+			require.NoError(t, err)
+			err = pubStream.Send(completedOp)
+			require.NoError(t, err)
+			statsAny, err := anypb.New(&espb.PostCompletionStats{UsedInputsDigest: maskDigest})
+			require.NoError(t, err)
+			statsOp, err := operation.Assemble(taskID, operation.Metadata(repb.ExecutionStage_COMPLETED, arn.GetDigest()), &repb.ExecuteResponse{
+				Result: &repb.ActionResult{ExecutionMetadata: &repb.ExecutedActionMetadata{AuxiliaryMetadata: []*anypb.Any{statsAny}}},
+			})
+			require.NoError(t, err)
+			err = pubStream.Send(statsOp)
+			require.NoError(t, err)
+			_, err = pubStream.CloseAndRecv()
+			require.NoError(t, err)
+
+			flags.Set(t, "remote_execution.used_inputs_salt", tc.nextSalt)
+
+			// Give the second action a different timeout to change the action
+			// digest. If the digests matched, Execute would return the cached
+			// result instead of dispatching a second task.
+			nextARN := uploadActionWithCommand(ctx, t, env, tc.instanceName, repb.DigestFunction_SHA256, &repb.Action{Timeout: &durationpb.Duration{Seconds: 10}}, &repb.Command{Arguments: []string{"test"}, OutputFiles: []string{tc.nextOutput}})
+			nextExecStream, err := client.Execute(ctx, &repb.ExecuteRequest{InstanceName: tc.instanceName, ActionDigest: nextARN.GetDigest(), DigestFunction: nextARN.GetDigestFunction()})
+			require.NoError(t, err)
+			_, err = nextExecStream.Recv()
+			require.NoError(t, err)
+
+			scheduleReqs := env.GetSchedulerService().(*schedulerServerMock).getScheduleReqs()
+			require.Len(t, scheduleReqs, 2)
+			nextTask := &repb.ExecutionTask{}
+			err = proto.Unmarshal(scheduleReqs[1].GetSerializedTask(), nextTask)
+			require.NoError(t, err)
+
+			acRN, err := digest.ParseActionCacheResourceName(nextTask.GetUsedInputsResourceName())
+			require.NoError(t, err)
+			require.Equal(t, tc.instanceName, acRN.GetInstanceName())
+			ar, err := cachetools.GetActionResult(ctx, env.GetActionCacheClient(), acRN)
+			if !tc.wantDigest {
+				require.True(t, status.IsNotFoundError(err), "want NotFound, got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, ar.GetOutputFiles(), 1)
+			gotDigest := ar.GetOutputFiles()[0].GetDigest()
+			require.Empty(t, cmp.Diff(maskDigest, gotDigest, protocmp.Transform()))
+		})
+	}
+}

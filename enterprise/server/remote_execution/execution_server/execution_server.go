@@ -102,6 +102,8 @@ var (
 
 	enableWorkflowsQuota = expflag.Bool("remote_execution.enable_workflows_quota", false, "If true, enforce workflow quotas (such as snapshot saves) even if quota management is globally disabled.")
 
+	usedInputsSalt = expflag.String("remote_execution.used_inputs_salt", "", "Salt included in the action cache keys for used inputs masks. Change this value to stop executors from using masks stored under the old salt.", flag.Internal)
+
 	teeInstanceNamePrefix = flag.String("remote_execution.tee_instance_name_prefix", "", "Instance name prefix used to identify tee'ed actions", flag.Internal)
 )
 
@@ -180,6 +182,14 @@ func primaryOutputPath(cmd *repb.Command) string {
 		}
 	}
 	return ""
+}
+
+func usedInputsResourceName(ctx context.Context, outputPath, instanceName string, digestFunction repb.DigestFunction_Value) (*digest.ACResourceName, error) {
+	key, err := digest.Compute(strings.NewReader("used_inputs/"+usedInputsSalt.Get(ctx)+"/"+outputPath), digestFunction)
+	if err != nil {
+		return nil, err
+	}
+	return digest.NewACResourceName(key, instanceName, digestFunction), nil
 }
 
 func redisKeyForTaskStatusStream(taskID string) string {
@@ -1122,6 +1132,15 @@ func (s *ExecutionServer) dispatch(ctx context.Context, req *repb.ExecuteRequest
 		executionTask.Experiments = append(executionTask.Experiments, "remote_execution.publish_post_completion_stats")
 	}
 
+	if outputPath := primaryOutputPath(command); outputPath != "" {
+		rn, err := usedInputsResourceName(ctx, outputPath, req.GetInstanceName(), adInstanceDigest.GetDigestFunction())
+		if err != nil {
+			log.CtxWarningf(ctx, "Could not compute used inputs resource name: %s", err)
+		} else {
+			executionTask.UsedInputsResourceName = rn.ActionCacheString()
+		}
+	}
+
 	if efp != nil && platform.ContainerType(props.WorkloadIsolationType) == platform.FirecrackerContainerType {
 		if efp.Boolean(ctx, "executor.remote_container_image_reads_enabled", false) {
 			executionTask.Experiments = append(executionTask.Experiments, "executor.remote_container_image_reads_enabled")
@@ -1777,6 +1796,11 @@ func (s *ExecutionServer) PublishOperation(stream repb.Execution_PublishOperatio
 				if !isTeedTaskID(op.GetName()) {
 					s.recordSnapshotSaveQuota(ctx, cmd, stats.GetFirecrackerPostExecStats())
 				}
+				if d := stats.GetUsedInputsDigest(); d != nil {
+					if err := s.storeUsedInputsDigest(ctx, op.GetName(), cmd, d); err != nil {
+						log.CtxWarningf(ctx, "Failed to store used inputs digest: %s", err)
+					}
+				}
 				if flushExecutionsOnEOF {
 					if err := s.updateExecutionPostCompletion(ctx, taskID, stats); err != nil {
 						log.CtxErrorf(ctx, "PublishOperation: error updating PostCompletionStats: %s", err)
@@ -1973,6 +1997,39 @@ func (s *ExecutionServer) cacheExecuteResponse(ctx context.Context, taskID strin
 	}
 	ar := &repb.ActionResult{StdoutRaw: b}
 
+	return cachetools.UploadActionResult(ctx, s.actionCacheClient, arn, ar)
+}
+
+// storeUsedInputsDigest stores the used inputs mask digest under an action
+// cache resource name for the first output path in cmd. The app sends that
+// resource name for tasks with a matching first output path so the executor can
+// fetch the mask.
+//
+// This write is done on the app so that we can store the used inputs mask in
+// the AC even if the execution claims do not have AC write permissions.
+//
+// TODO: This AC write works for RBE-only keys but not CAS-only keys. Make it
+// work for CAS-only keys as well.
+func (s *ExecutionServer) storeUsedInputsDigest(ctx context.Context, taskID string, cmd *repb.Command, usedInputsDigest *repb.Digest) error {
+	outputPath := primaryOutputPath(cmd)
+	if outputPath == "" {
+		return nil
+	}
+	taskRN, err := digest.ParseUploadResourceName(taskID)
+	if err != nil {
+		return err
+	}
+	arn, err := usedInputsResourceName(ctx, outputPath, taskRN.GetInstanceName(), taskRN.GetDigestFunction())
+	if err != nil {
+		return err
+	}
+
+	ar := &repb.ActionResult{
+		OutputFiles: []*repb.OutputFile{{Path: "used_inputs", Digest: usedInputsDigest}},
+	}
+	// Unset invocation ID metadata so that this request doesn't affect
+	// invocation-level cache stats.
+	ctx = bazel_request.WithoutInvocationID(ctx)
 	return cachetools.UploadActionResult(ctx, s.actionCacheClient, arn, ar)
 }
 
