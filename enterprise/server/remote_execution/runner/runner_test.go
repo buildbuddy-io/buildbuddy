@@ -6,11 +6,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"os"
 	"path"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/oom"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/workspace"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/testutil/testregistry"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/oci"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
@@ -1479,6 +1482,91 @@ func TestImagePullError(t *testing.T) {
 				assert.True(t, status.IsUnavailableError(err), "expected Unavailable, got %s", err)
 			} else {
 				assert.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %s", err)
+			}
+			assert.Equal(t, tc.wantRetryable, rexec.Retryable(err))
+		})
+	}
+}
+
+func TestImageDigestResolutionError(t *testing.T) {
+	// Enable OCI isolation so we can use images, and resolve image tags to
+	// digests when creating a runner.
+	flags.Set(t, "executor.enable_oci", true)
+	flags.Set(t, "executor.resolve_image_digests", true)
+	flags.Set(t, "executor.container_registry_allowed_private_ips", []string{"127.0.0.0/8", "::1/128"})
+
+	for _, tc := range []struct {
+		name          string
+		registryCreds *testregistry.BasicAuthCreds
+		// Repository the task asks for. The registry only has "test-image".
+		repo string
+		// If set, the registry answers manifest lookups with this status.
+		manifestStatus int
+		wantRetryable  bool
+	}{
+		{
+			name:          "registry denied access",
+			registryCreds: &testregistry.BasicAuthCreds{Username: "user", Password: "pass"},
+			repo:          "test-image",
+		},
+		{
+			name: "image not found",
+			repo: "missing-image",
+		},
+		{
+			// A server error that the registry client doesn't retry itself,
+			// which keeps the test fast.
+			name:           "registry error",
+			repo:           "test-image",
+			manifestStatus: http.StatusNotImplemented,
+			wantRetryable:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Off until the image is pushed, so that the push isn't affected.
+			var failManifestLookups atomic.Bool
+			reg := testregistry.Run(t, testregistry.Opts{
+				Creds: tc.registryCreds,
+				HttpInterceptor: func(w http.ResponseWriter, r *http.Request) bool {
+					if failManifestLookups.Load() && r.Method == http.MethodHead && strings.Contains(r.URL.Path, "/manifests/") {
+						w.WriteHeader(tc.manifestStatus)
+						return false
+					}
+					return true
+				},
+			})
+			t.Cleanup(func() {
+				require.NoError(t, reg.Shutdown())
+			})
+			pushedImage, _ := reg.PushNamedImage(t, "test-image", tc.registryCreds)
+			image := strings.Replace(pushedImage, "test-image", tc.repo, 1)
+			failManifestLookups.Store(tc.manifestStatus != 0)
+
+			env := newTestEnv(t)
+			cfg := noLimitsCfg()
+			cfg.ContainerProvider = providerFunc(func(ctx context.Context, args *container.Init) (container.CommandContainer, error) {
+				ctr := NewFakeContainer()
+				ctr.Isolation = "oci"
+				return ctr, nil
+			})
+			pool := newRunnerPool(t, env, cfg)
+			ctx := withAuthenticatedUser(t, context.Background(), env, "US1")
+			task := newTask()
+			plat := task.ExecutionTask.Command.Platform
+			// The task sends no registry credentials.
+			plat.Properties = append(plat.Properties, []*repb.Platform_Property{
+				{Name: "container-image", Value: "docker://" + image},
+				{Name: "workload-isolation-type", Value: "oci"},
+			}...)
+
+			_, err := pool.Get(ctx, task)
+
+			require.Error(t, err)
+			if tc.wantRetryable {
+				assert.True(t, status.IsUnavailableError(err), "expected Unavailable, got %s", err)
+			} else {
+				assert.True(t, status.IsInvalidArgumentError(err), "expected InvalidArgument, got %s", err)
+				assert.Contains(t, err.Error(), "Error resolving container image")
 			}
 			assert.Equal(t, tc.wantRetryable, rexec.Retryable(err))
 		})

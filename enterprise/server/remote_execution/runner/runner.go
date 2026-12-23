@@ -1130,6 +1130,12 @@ func (p *pool) resolveImageDigest(ctx context.Context, props *platform.Propertie
 	}
 	imageNameWithDigest, err := p.resolver.ResolveImageDigest(ctx, props.ContainerImage, oci.RuntimePlatform(), creds)
 	if err != nil {
+		// As when pulling the image in PrepareForTask: failures that only the
+		// caller can fix won't succeed on retry, so report them as
+		// InvalidArgument.
+		if !container.ShouldCountImagePullError(err) {
+			return status.InvalidArgumentErrorf("Error resolving container image: %s", err)
+		}
 		return err
 	}
 	props.ContainerImage = imageNameWithDigest
