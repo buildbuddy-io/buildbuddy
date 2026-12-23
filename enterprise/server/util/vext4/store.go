@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"golang.org/x/sync/errgroup"
 )
 
 // Store serves reads and writes for an image created by DirectoryToImage or
@@ -88,6 +90,8 @@ func (s *Store) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	end := off + int64(len(p))
+	var eg errgroup.Group
+	eg.SetLimit(4)
 	for n := 0; n < len(p); {
 		// Read the following blocks along with this one for as long as they
 		// come from the same place, which is either the same virtual block
@@ -99,14 +103,19 @@ func (s *Store) ReadAt(p []byte, off int64) (int, error) {
 			chunkEnd = min(end, chunkEnd+blockSize)
 		}
 		chunk := p[n : chunkEnd-off]
-		if blockRange == nil {
-			if _, err := s.image.ReadAt(chunk, chunkStart); err != nil {
-				return n, fmt.Errorf("read image: %w", err)
+		eg.Go(func() error {
+			if blockRange != nil {
+				return blockRange.readAt(chunk, chunkStart)
 			}
-		} else if err := blockRange.readAt(chunk, chunkStart); err != nil {
-			return n, err
-		}
+			if _, err := s.image.ReadAt(chunk, chunkStart); err != nil {
+				return fmt.Errorf("read image: %w", err)
+			}
+			return nil
+		})
 		n += len(chunk)
+	}
+	if err := eg.Wait(); err != nil {
+		return 0, err
 	}
 	return len(p), nil
 }

@@ -21,8 +21,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/vbd"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ext4"
@@ -845,9 +847,12 @@ func TestStore_ReadBlockInInputFile_OpensOnlyThatFile(t *testing.T) {
 		fileCache.add("a", contentA, false),
 		fileCache.add("b", contentB, false),
 	}}}
+	var mu sync.Mutex
 	var openedPaths []string
 	openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+		mu.Lock()
 		openedPaths = append(openedPaths, path)
+		mu.Unlock()
 		return fileCache.open(path, node)
 	}
 	imagePath := filepath.Join(root, "image.ext4")
@@ -875,6 +880,43 @@ func TestStore_ReadBlockInInputFile_OpensOnlyThatFile(t *testing.T) {
 
 	require.Equal(t, []string{"b"}, openedPaths)
 	require.True(t, bytes.Equal(contentB[blockSize:2*blockSize], got), "second block of b differs")
+}
+
+func TestStore_ReadManyInputFiles_OpensFilesInParallel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := tmpfsTempDir(t)
+		fileCache := &fakeFileCache{t: t, dir: testfs.MakeDirAll(t, root, "filecache")}
+		rng := rand.New(rand.NewPCG(12, 0))
+		dir := &repb.Directory{}
+		for i := range 10 {
+			dir.Files = append(dir.Files, fileCache.add(fmt.Sprintf("file%d", i), randomBytes(rng, blockSize), false))
+		}
+		var opening atomic.Int32
+		unblock := make(chan struct{})
+		openFile := func(path string, node *repb.FileNode) (*os.File, error) {
+			opening.Add(1)
+			<-unblock
+			return fileCache.open(path, node)
+		}
+		imagePath := filepath.Join(root, "image.ext4")
+		store, err := vext4.InputTreeToImage(t.Context(), &repb.Tree{Root: dir}, repb.DigestFunction_SHA256, nil /*=extraDirs*/, openFile, imagePath, 0)
+		require.NoError(t, err)
+		defer store.Close()
+		size, err := store.SizeBytes()
+		require.NoError(t, err)
+		readErr := make(chan error, 1)
+
+		go func() {
+			_, err := store.ReadAt(make([]byte, size), 0)
+			readErr <- err
+		}()
+
+		synctest.Wait()
+		require.Equal(t, int32(4), opening.Load())
+		close(unblock)
+		require.NoError(t, <-readErr)
+		require.Equal(t, int32(10), opening.Load())
+	})
 }
 
 func TestStore_OpenInputFileFails_ReadFails(t *testing.T) {
