@@ -2464,6 +2464,47 @@ func TestFetchBlobSingleflightDifferentCredentials(t *testing.T) {
 	})
 }
 
+func TestFetchBlobConcurrentDownloadsNotLimited(t *testing.T) {
+	// One more than go-containerregistry's default limit per puller.
+	const numDownloads = 5
+
+	var blobGets atomic.Int32
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	reg, _ := setupRegistry(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
+			blobGets.Add(1)
+			<-unblock
+		}
+		return true
+	})
+	imageName, img := reg.PushNamedImageWithMultipleLayers(t, "test-image", nil)
+	layers, err := img.Layers()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(layers), numDownloads)
+
+	server := newTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer release()
+	errs := make([]error, numDownloads)
+	for i, layer := range layers[:numDownloads] {
+		digest, err := layer.Digest()
+		require.NoError(t, err)
+		req := &ofpb.FetchBlobRequest{Ref: imageName + "@" + digest.String()}
+		wg.Go(func() { errs[i] = server.FetchBlob(req, &mockFetchBlobServer{ctx: ctx}) })
+	}
+	require.Eventually(t, func() bool { return blobGets.Load() == numDownloads }, 10*time.Second, 10*time.Millisecond)
+
+	release()
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+}
+
 // TestPrivateImageManifestCacheRequiresCredentials confirms that a cached
 // manifest is not served to a caller with missing or wrong registry creds.
 func TestPrivateImageManifestCacheRequiresCredentials(t *testing.T) {
