@@ -129,6 +129,16 @@ function isFalseOptionValue(rawValue: string | undefined) {
   return rawValue !== undefined && ["0", "false", "no", "f", "n", "off"].includes(rawValue.trim().toLowerCase());
 }
 
+function isQueryWithoutBuildActions(model: InvocationModel) {
+  const command = model.getCommand();
+  if (command === "query") return true;
+  if (command !== "aquery" && command !== "cquery") return false;
+
+  // Both commands default to --nobuild, but users can override it with --build.
+  const build = model.optionsMap.get("build");
+  return build === undefined || isFalseOptionValue(build);
+}
+
 function isGuardAgainstConcurrentChangesDisabled(model: InvocationModel) {
   const rawValue =
     model.optionsMap.get("guard_against_concurrent_changes") ??
@@ -584,6 +594,7 @@ ${yamlSuggestions.map((s) => `      ${s}`).join("\n")}`}
   ({ model }) => {
     if (!capabilities.config.expandedSuggestionsEnabled) return null;
     if (!model.isBazelInvocation()) return null;
+    if (isQueryWithoutBuildActions(model)) return null;
 
     if (!model.optionsMap.get("remote_executor")) return null;
     if (model.optionsMap.get("jobs")) return null;
@@ -608,6 +619,7 @@ ${yamlSuggestions.map((s) => `      ${s}`).join("\n")}`}
 
     const version = model.getBazelVersion();
     const compactExecutionLogFlag =
+      !isQueryWithoutBuildActions(model) &&
       !hasAnyOption(model, [
         "execution_log_compact_file",
         "experimental_execution_log_compact_file",
@@ -661,6 +673,7 @@ ${yamlSuggestions.map((s) => `      ${s}`).join("\n")}`}
   ({ model }) => {
     if (!capabilities.config.expandedSuggestionsEnabled) return null;
     if (!model.isBazelInvocation()) return null;
+    if (isQueryWithoutBuildActions(model)) return null;
     if (!isRemoteCacheEnabled(model)) return null;
     const version = model.getBazelVersion();
     if (!shouldSuggestRemoteCacheRewinding(version)) return null;
