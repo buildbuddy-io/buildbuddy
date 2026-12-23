@@ -57,6 +57,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/rexec"
 	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/subdomain"
+	"github.com/go-redis/redis/v8"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/robfig/cron/v3"
 	"golang.org/x/oauth2"
@@ -172,14 +173,15 @@ func generateWebhookID() (string, error) {
 	return strings.ToLower(u.String()), nil
 }
 
-func instanceName(wf *tables.Workflow, wd *interfaces.WebhookData, workflowActionName string, gitCleanExclude []string) string {
-	// Webhook payloads typically use clone URLs, which may include a ".git"
-	// suffix. Normalize the URL and remove the suffix.
-	pushedRepoURL := wd.PushedRepoURL
-	if normalizedURL, err := gitutil.NormalizeRepoURL(pushedRepoURL); err == nil {
-		pushedRepoURL = normalizedURL.String()
+func normalizedPushedRepoURL(wd *interfaces.WebhookData) string {
+	// Webhook payloads typically use clone URLs with a ".git" suffix.
+	if u, err := gitutil.NormalizeRepoURL(wd.PushedRepoURL); err == nil {
+		return u.String()
 	}
+	return wd.PushedRepoURL
+}
 
+func instanceName(wf *tables.Workflow, wd *interfaces.WebhookData, workflowActionName string, gitCleanExclude []string) string {
 	// Use a unique remote instance name per repo URL and workflow action name, to help
 	// route workflow tasks to runners which previously executed the same workflow
 	// action.
@@ -192,7 +194,7 @@ func instanceName(wf *tables.Workflow, wd *interfaces.WebhookData, workflowActio
 	// existing runners for the workflow and cause subsequent workflows to be run
 	// from a clean runner.
 	keys := append([]string{
-		pushedRepoURL,
+		normalizedPushedRepoURL(wd),
 		workflowActionName,
 		wf.InstanceNameSuffix,
 	}, gitCleanExclude...)
@@ -206,6 +208,7 @@ func instanceName(wf *tables.Workflow, wd *interfaces.WebhookData, workflowActio
 // in the HTTP response to the webhook sender, in particular when there are
 // spikes in CAS or Execution service latency.
 type startWorkflowTask struct {
+	requestedAt time.Time
 	ctx         context.Context
 	gitProvider interfaces.GitProvider
 	webhookData *interfaces.WebhookData
@@ -258,6 +261,7 @@ func (ws *workflowService) startBackgroundWorkers() {
 
 func (ws *workflowService) enqueueStartWorkflowTask(ctx context.Context, gitProvider interfaces.GitProvider, wd *interfaces.WebhookData, wf *tables.Workflow) error {
 	t := &startWorkflowTask{
+		requestedAt: ws.env.GetClock().Now(),
 		ctx:         ctx,
 		gitProvider: gitProvider,
 		webhookData: wd,
@@ -280,7 +284,7 @@ func (ws *workflowService) runStartWorkflowTask(task *startWorkflowTask) {
 	ctx, cancel := background.ExtendContextForFinalization(task.ctx, webhookWorkerTimeout)
 	defer cancel()
 
-	if err := ws.startWorkflow(ctx, task.gitProvider, task.webhookData, task.workflow, nil /*env*/); err != nil {
+	if err := ws.startWorkflow(ctx, task.gitProvider, task.webhookData, task.workflow, task.requestedAt); err != nil {
 		log.CtxErrorf(ctx, "Failed to start workflow in the background: %s", err)
 	}
 }
@@ -444,6 +448,7 @@ func (ws *workflowService) GetLegacyWorkflows(ctx context.Context) (*wfpb.GetWor
 }
 
 func (ws *workflowService) ExecuteWorkflow(ctx context.Context, req *wfpb.ExecuteWorkflowRequest) (*wfpb.ExecuteWorkflowResponse, error) {
+	requestedAt := ws.env.GetClock().Now()
 	// Validate req
 	if req.GetWorkflowId() == "" {
 		return nil, status.InvalidArgumentError("Missing workflow_id")
@@ -546,7 +551,7 @@ func (ws *workflowService) ExecuteWorkflow(ctx context.Context, req *wfpb.Execut
 			// the BuildBuddy org that owns the workflow.
 			isTrusted := true
 			shouldRetry := !req.GetDisableRetry()
-			executionID, err := ws.executeWorkflowAction(executionCtx, apiKey, wf, wd, isTrusted, action, invocationID, extraCIRunnerArgs, req.GetEnv(), req.GetRemoteHeaders(), shouldRetry)
+			executionID, err := ws.executeWorkflowAction(executionCtx, apiKey, wf, wd, isTrusted, action, invocationID, extraCIRunnerArgs, req.GetEnv(), req.GetRemoteHeaders(), shouldRetry, requestedAt)
 			if err != nil {
 				statusErr = status.WrapErrorf(err, "failed to execute workflow action %q", action.Name)
 				log.CtxWarning(executionCtx, statusErr.Error())
@@ -1623,7 +1628,7 @@ func (ws *workflowService) getWorkflowActions(ctx context.Context, gitProvider i
 	return actions, isTrusted, nil
 }
 
-func (ws *workflowService) startWorkflow(ctx context.Context, gitProvider interfaces.GitProvider, wd *interfaces.WebhookData, wf *tables.Workflow, env map[string]string) error {
+func (ws *workflowService) startWorkflow(ctx context.Context, gitProvider interfaces.GitProvider, wd *interfaces.WebhookData, wf *tables.Workflow, requestedAt time.Time) error {
 	var actions []*config.Action
 	var isTrusted bool
 	var err error
@@ -1658,7 +1663,7 @@ func (ws *workflowService) startWorkflow(ctx context.Context, gitProvider interf
 			// Webhook triggered workflows should always be retried, because they
 			// don't have a client to retry for them
 			shouldRetry := true
-			if _, err := ws.executeWorkflowAction(ctx, apiKey, wf, wd, isTrusted, action, invocationID, nil /*=extraCIRunnerArgs*/, env, nil /*remoteHeaders*/, shouldRetry); err != nil {
+			if _, err := ws.executeWorkflowAction(ctx, apiKey, wf, wd, isTrusted, action, invocationID, nil /*=extraCIRunnerArgs*/, nil /*env*/, nil /*remoteHeaders*/, shouldRetry, requestedAt); err != nil {
 				log.CtxErrorf(ctx, "Failed to execute workflow %s (%s) action %q: %s", wf.WorkflowID, wf.RepoURL, action.Name, err)
 			}
 		})
@@ -1667,18 +1672,99 @@ func (ws *workflowService) startWorkflow(ctx context.Context, gitProvider interf
 	return nil
 }
 
-func (ws *workflowService) cancelInProgressWorkflowsOnSameBranch(ctx context.Context, action *config.Action, wf *tables.Workflow, wd *interfaces.WebhookData, newInvocationID string) error {
-	if wd.PushedBranch == "" || ws.env.GetInvocationSearchService() == nil || ws.env.GetRemoteExecutionService() == nil {
-		return nil
+// Order successful enqueues by request time, not by when concurrent webhook
+// workers finish dispatch. If a newer request already won, cancel the caller.
+// Remember the previous ID so retrying the script returns the same result.
+var registerWorkflowRunScript = redis.NewScript(`
+	local current = redis.call("HMGET", KEYS[1], "order", "id", "previous")
+	if current[1] and current[1] > ARGV[1] then
+		return ARGV[2]
+	end
+	if current[1] == ARGV[1] then
+		return current[3]
+	end
+	local previous = current[2] or ""
+	redis.call("HSET", KEYS[1], "order", ARGV[1], "id", ARGV[2], "previous", previous)
+	redis.call("EXPIRE", KEYS[1], ARGV[3])
+	return previous
+`)
+
+// Queued runners already have execution records, but aren't searchable until
+// their build-event streams have supplied the workflow metadata.
+func (ws *workflowService) registerWorkflowRun(ctx context.Context, wf *tables.Workflow, wd *interfaces.WebhookData, action *config.Action, invocationID string, requestedAt time.Time) string {
+	rdb := ws.env.GetRemoteExecutionRedisClient()
+	if rdb == nil {
+		return ""
+	}
+	scope := []string{wf.GroupID, wf.RepoURL, normalizedPushedRepoURL(wd), wd.PushedBranch, action.Name}
+	key := fmt.Sprintf("workflowRun/%x", sha256.Sum256(fmt.Appendf(nil, "%q", scope)))
+	// Fixed width for lexicographic comparison, with the UUID breaking ties.
+	order := fmt.Sprintf("%020d:%s", requestedAt.UnixNano(), invocationID)
+	// Match the scheduler's task TTL. No per-run cleanup is needed.
+	const ttl = 24 * time.Hour
+	id, err := registerWorkflowRunScript.Run(ctx, rdb, []string{key}, order, invocationID, int64(ttl.Seconds())).Text()
+	if err != nil {
+		log.CtxWarningf(ctx, "Failed to track queued workflow: %s", err)
+		return ""
+	}
+	return id
+}
+
+func (ws *workflowService) handleWorkflowQueued(ctx context.Context, action *config.Action, wf *tables.Workflow, wd *interfaces.WebhookData, invocationID string, requestedAt time.Time) {
+	cancelOlder := wd.PushedBranch != "" && ws.env.GetRemoteExecutionService() != nil &&
+		!action.AllowsConcurrentRunsOnBranch(wd.PushedBranch, wd.TargetRepoDefaultBranch)
+	var supersededID string
+	if cancelOlder {
+		supersededID = ws.registerWorkflowRun(ctx, wf, wd, action, invocationID, requestedAt)
+	}
+	// Don't let status API retries delay cancellation, and don't publish a
+	// stale queued status if a newer request already won.
+	var wg sync.WaitGroup
+	if supersededID != invocationID {
+		wg.Go(func() {
+			if err := ws.createQueuedStatus(ctx, wf, wd, action.Name, invocationID); err != nil {
+				log.CtxWarningf(ctx, "Failed to publish workflow action queued status to GitHub: %s", err)
+			}
+		})
+		defer wg.Wait()
+	}
+	if !cancelOlder {
+		return
 	}
 
-	if action.AllowsConcurrentRunsOnBranch(wd.PushedBranch, wd.TargetRepoDefaultBranch) {
-		return nil
+	cancel := func(id string) {
+		if err := ws.env.GetRemoteExecutionService().Cancel(ctx, id); err != nil {
+			emitCancellationMetric(wf.GroupID, action, "duplicate_cancel_error")
+			log.CtxWarningf(ctx, "Failed to cancel workflow %s on branch %q: %s", id, wd.PushedBranch, err)
+			return
+		}
+		emitCancellationMetric(wf.GroupID, action, "duplicate_cancel")
+		log.CtxInfof(ctx, "Cancelled superseded workflow %s on branch %q", id, wd.PushedBranch)
+	}
+	if supersededID == invocationID {
+		cancel(invocationID)
+		return
+	}
+	if supersededID != "" {
+		// A missing invocation means the runner may still be queued.
+		// Don't post a terminal status on its behalf: another branch can
+		// own the same commit and action, and Cancel is best effort.
+		inv, err := ws.env.GetInvocationDB().LookupInvocation(ctx, supersededID)
+		if db.IsRecordNotFound(err) || (err == nil && inv.InvocationStatus == int64(inspb.InvocationStatus_PARTIAL_INVOCATION_STATUS)) {
+			cancel(supersededID)
+		} else if err != nil {
+			log.CtxWarningf(ctx, "Failed to look up superseded workflow %s: %s", supersededID, err)
+			// Let the search below try this invocation too.
+			supersededID = ""
+		}
 	}
 
-	// TODO: It seems unlikely that there'd be many in-progress workflows on the same branch,
-	// but for correctness we could use page_token to make sure we don't miss any.
-	// By default, this query returns up to 15 invocations.
+	// Keep searching for older runs that weren't registered, such as
+	// those that allowed concurrency. Without their request times we can
+	// only safely cancel runners already visible when this request arrived.
+	if ws.env.GetInvocationSearchService() == nil {
+		return
+	}
 	searchResp, err := ws.env.GetInvocationSearchService().QueryInvocations(ctx, &inpb.SearchInvocationRequest{
 		Query: &inpb.InvocationQuery{
 			RepoUrl:    wf.RepoURL,
@@ -1689,28 +1775,15 @@ func (ws *workflowService) cancelInProgressWorkflowsOnSameBranch(ctx context.Con
 		},
 	})
 	if err != nil {
-		return status.WrapError(err, "search in-progress workflows")
+		log.CtxWarningf(ctx, "Failed to search in-progress workflows: %s", err)
+		return
 	}
-
-	cancelled := 0
 	for _, inv := range searchResp.GetInvocation() {
-		// Don't cancel the workflow that was just started.
-		if inv.GetInvocationId() == newInvocationID {
-			continue
+		id := inv.GetInvocationId()
+		if id != invocationID && id != supersededID && inv.GetCreatedAtUsec() < requestedAt.UnixMicro() {
+			cancel(id)
 		}
-		if err := ws.env.GetRemoteExecutionService().Cancel(ctx, inv.GetInvocationId()); err != nil {
-			emitCancellationMetric(wf.GroupID, action, "duplicate_cancel_error")
-			log.CtxWarningf(ctx, "Failed to cancel in-progress workflow %s on branch %q: %s", inv.GetInvocationId(), wd.PushedBranch, err)
-			continue
-		}
-		emitCancellationMetric(wf.GroupID, action, "duplicate_cancel")
-		cancelled++
 	}
-
-	if cancelled > 0 {
-		log.CtxInfof(ctx, "Cancelled %d in-progress workflow invocation(s) for repo %q branch %q", cancelled, wf.RepoURL, wd.PushedBranch)
-	}
-	return nil
 }
 
 func emitCancellationMetric(groupID string, action *config.Action, stage string) {
@@ -1761,7 +1834,7 @@ func (ws *workflowService) checkWorkflowGroupAllowed(ctx context.Context) error 
 }
 
 // Starts a CI runner execution to execute a single workflow action, and returns the execution ID.
-func (ws *workflowService) executeWorkflowAction(ctx context.Context, key *tables.APIKey, wf *tables.Workflow, wd *interfaces.WebhookData, isTrusted bool, action *config.Action, invocationID string, extraCIRunnerArgs []string, env map[string]string, remoteHeaders []string, shouldRetry bool) (string, error) {
+func (ws *workflowService) executeWorkflowAction(ctx context.Context, key *tables.APIKey, wf *tables.Workflow, wd *interfaces.WebhookData, isTrusted bool, action *config.Action, invocationID string, extraCIRunnerArgs []string, env map[string]string, remoteHeaders []string, shouldRetry bool, requestedAt time.Time) (string, error) {
 	ctx = ws.env.GetAuthenticator().AuthContextFromAPIKey(ctx, key.Value)
 	if err := ws.checkWorkflowGroupAllowed(ctx); err != nil {
 		errorMessage := fmt.Sprintf("Failed to start workflow action %q: %s", action.Name, status.Message(err))
@@ -1797,10 +1870,7 @@ func (ws *workflowService) executeWorkflowAction(ctx context.Context, key *table
 			continue // retry
 		}
 
-		if err := ws.cancelInProgressWorkflowsOnSameBranch(ctx, action, wf, wd, invocationID); err != nil {
-			log.CtxWarningf(ctx, "Failed to cancel in-progress workflow invocations on branch %q: %s", wd.PushedBranch, err)
-		}
-
+		ws.handleWorkflowQueued(ctx, action, wf, wd, invocationID, requestedAt)
 		return executionID, nil
 	}
 
@@ -1886,10 +1956,6 @@ func (ws *workflowService) attemptExecuteWorkflowAction(ctx context.Context, key
 	metrics.WebhookHandlerWorkflowsStarted.With(prometheus.Labels{
 		metrics.WebhookEventName: wd.EventName,
 	}).Inc()
-
-	if err := ws.createQueuedStatus(ctx, wf, wd, workflowAction.Name, invocationID); err != nil {
-		log.CtxWarningf(ctx, "Failed to publish workflow action queued status to GitHub: %s", err)
-	}
 
 	return op.GetName(), nil
 }
@@ -2242,6 +2308,7 @@ func (ws *workflowService) getWorkflowForScheduledDispatch(ctx context.Context, 
 }
 
 func (ws *workflowService) dispatchScheduledWorkflow(ctx context.Context, scheduled *tables.ScheduledRun) error {
+	requestedAt := ws.env.GetClock().Now()
 	wf, app, err := ws.getWorkflowForScheduledDispatch(ctx, scheduled.GroupID, scheduled.RepoURL)
 	if err != nil {
 		return err
@@ -2307,7 +2374,7 @@ func (ws *workflowService) dispatchScheduledWorkflow(ctx context.Context, schedu
 	if err != nil {
 		return err
 	}
-	if _, err := ws.executeWorkflowAction(ctx, apiKey, wf, wd, true /*isTrusted*/, action, invocationUUID.String(), nil /*extraCIRunnerArgs*/, nil /*env*/, nil /*remoteHeaders*/, true /*shouldRetry*/); err != nil {
+	if _, err := ws.executeWorkflowAction(ctx, apiKey, wf, wd, true /*isTrusted*/, action, invocationUUID.String(), nil /*extraCIRunnerArgs*/, nil /*env*/, nil /*remoteHeaders*/, true /*shouldRetry*/, requestedAt); err != nil {
 		return status.WrapErrorf(err, "failed to start scheduled workflow action %q", scheduled.ActionName)
 	}
 	return ws.advanceScheduledWorkflow(ctx, scheduled)

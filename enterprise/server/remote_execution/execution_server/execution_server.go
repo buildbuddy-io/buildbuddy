@@ -2400,6 +2400,11 @@ func (s *ExecutionServer) Cancel(ctx context.Context, invocationID string) error
 
 	if numCancelled > 0 {
 		inv, err := s.markInvocationAsDisconnected(ctx, invocationID)
+		// A queued workflow can be cancelled before the runner publishes
+		// its first build event. There is no invocation to disconnect yet.
+		if db.IsRecordNotFound(err) {
+			return nil
+		}
 		if err != nil {
 			return status.WrapErrorf(err, "Could not mark invocation %q as disconnected", invocationID)
 		}

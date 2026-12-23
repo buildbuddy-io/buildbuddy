@@ -52,6 +52,7 @@ go_library(
         "//server/util/rexec",
         "//server/util/status",
         "//server/util/subdomain",
+        "@com_github_go_redis_redis_v8//:redis",
         "@com_github_google_go_github_v59//github",
         "@com_github_google_uuid//:uuid",
         "@com_github_prometheus_client_golang//prometheus",

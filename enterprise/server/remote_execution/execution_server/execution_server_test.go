@@ -1018,6 +1018,20 @@ func TestCancel(t *testing.T) {
 	require.Equal(t, int32(perms.OTHERS_READ), inv.Perms)
 }
 
+func TestCancel_BeforeInvocationCreated(t *testing.T) {
+	env, _, _ := setupEnv(t)
+	ctx := context.Background()
+	execution := &tables.Execution{
+		ExecutionID:  "blobs/1111111111111111111111111111111111111111111111111111111111111111/100",
+		InvocationID: uuid.NewString(),
+		Stage:        int64(repb.ExecutionStage_QUEUED),
+	}
+	createExecution(ctx, t, env.GetDBHandle(), execution)
+
+	require.NoError(t, env.GetRemoteExecutionService().Cancel(ctx, execution.InvocationID))
+	require.Equal(t, 1, env.GetSchedulerService().(*schedulerServerMock).canceledCount)
+}
+
 func TestCancel_SkipCompletedExecution(t *testing.T) {
 	env, _, _ := setupEnv(t)
 	ctx := context.Background()
