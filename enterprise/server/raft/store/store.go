@@ -175,6 +175,12 @@ type Store struct {
 	mu      sync.Mutex // protects stopped
 	stopped bool
 
+	pebbleFS    pebble.FS
+	splitSSTDir string
+
+	rangeOpMu    sync.Mutex
+	rangeOpLocks map[uint64]*rangeOpLock
+
 	maxSingleOpTimeout time.Duration
 
 	zone string
@@ -345,16 +351,16 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	if pebbleOpts.Cache != nil {
 		defer pebbleOpts.Cache.Unref()
 	}
+	pebbleFS := pebbleOpts.FS
+	if pebbleFS == nil {
+		pebbleFS = pebble.DefaultFS
+	}
 	if *enableAutoRatchet {
 		pebbleOpts.FormatMajorVersion = ratchetFormat
-		fs := pebbleOpts.FS
-		if fs == nil {
-			fs = pebble.DefaultFS
-		}
 		// Peek requires RootDir to exist. Callers create it before New, and
 		// dragonboat.NewNodeHost creates subdirectories under it.
 		// Peek is only used for logging; pebble.Open reports real errors.
-		if desc, err := pebble.Peek(cfg.RootDir, fs); err != nil {
+		if desc, err := pebble.Peek(cfg.RootDir, pebbleFS); err != nil {
 			log.Warningf("Raft store: failed to read pebble format before open: %s", err)
 		} else if desc.Exists && desc.FormatMajorVersion < pebbleOpts.FormatMajorVersion {
 			log.Infof("Raft store: upgrading pebble format from %s to %s", desc.FormatMajorVersion, pebbleOpts.FormatMajorVersion)
@@ -385,9 +391,20 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 			zone = "local"
 		}
 	}
+	splitSSTDir := pebbleFS.PathJoin(cfg.RootDir, "split_sst_tmp")
+	if err := pebbleFS.RemoveAll(splitSSTDir); err != nil {
+		return nil, status.WrapErrorf(err, "failed to clear split SST temp dir %q", splitSSTDir)
+	}
+	if err := pebbleFS.MkdirAll(splitSSTDir, 0o755); err != nil {
+		return nil, status.WrapErrorf(err, "failed to create split SST temp dir %q", splitSSTDir)
+	}
+
 	s := &Store{
 		env:                 env,
 		rootDir:             cfg.RootDir,
+		pebbleFS:            pebbleFS,
+		splitSSTDir:         splitSSTDir,
+		rangeOpLocks:        make(map[uint64]*rangeOpLock),
 		grpcAddr:            cfg.GRPCAddr,
 		zone:                zone,
 		nodeHost:            nodeHost,
@@ -436,7 +453,7 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	txnCoordinator := txn.NewCoordinator(s, apiClient, clock)
 	s.txnCoordinator = txnCoordinator
 
-	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer, s.hasLocalRange)
+	usages, err := usagetracker.New(s.sender, s.leaser, cfg.GossipManager, s.NodeDescriptor(), cfg.Partitions, clock, cfg.FileStorer, s.localPartitionReplicas, s.hasLocalReplica, s.replicaInitStatusWaiter.ReadyCh())
 
 	if *enableDriver {
 		s.driverQueue = driver.NewQueue(s, s.sender, cfg.GossipManager, nhLog, apiClient, clock, env.GetExperimentFlagProvider())
@@ -448,6 +465,10 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 		return nil, err
 	}
 	s.usages = usages
+
+	if err := s.sweepOrphanedReplicas(); err != nil {
+		return nil, err
+	}
 
 	grpcOptions := grpc_server.CommonGRPCServerOptionsWithConfig(s.env, o.grpcServerConfig)
 	s.grpcServer = grpc.NewServer(grpcOptions...)
@@ -516,6 +537,9 @@ func New(env environment.Env, cfg *raftConfig.ServerConfig, opts ...Option) (*St
 	}
 
 	err = egStarter.Wait()
+	if err == nil {
+		s.replicaInitStatusWaiter.MarkAllScheduled()
+	}
 	close(s.existingReplicasStarted)
 
 	ctx = context.Background()
@@ -1352,13 +1376,51 @@ func (s *Store) GetRange(rangeID uint64) *rfpb.RangeDescriptor {
 	return rd
 }
 
-// hasLocalRange reports whether this store has an open replica of the range
-// that contains key.
-func (s *Store) hasLocalRange(key []byte) bool {
+// localPartitionReplicas returns the open local replicas belonging to
+// partitionID.
+func (s *Store) localPartitionReplicas(partitionID string) []usagetracker.LocalReplica {
 	s.rangeMu.RLock()
 	defer s.rangeMu.RUnlock()
-	_, found := s.rangeMap.Lookup(key)
-	return found
+	var res []usagetracker.LocalReplica
+	for rangeID, rd := range s.openRanges {
+		partID := rd.GetPartitionId()
+		if partID == "" {
+			partID = keys.PartitionIDFromRangeStart(rd.GetStart())
+		}
+		if partID != partitionID {
+			continue
+		}
+		v, ok := s.replicas.Load(rangeID)
+		if !ok {
+			continue
+		}
+		res = append(res, usagetracker.LocalReplica{
+			RangeID:   rangeID,
+			ReplicaID: v.(*replica.Replica).ReplicaID(),
+			Start:     rd.GetStart(),
+			End:       rd.GetEnd(),
+		})
+	}
+	return res
+}
+
+// hasLocalReplica reports whether this store hosts open replica (rangeID,
+// replicaID) and whether its current descriptor contains logicalKey.
+func (s *Store) hasLocalReplica(rangeID, replicaID uint64, logicalKey []byte) usagetracker.LocalReplicaStatus {
+	v, ok := s.replicas.Load(rangeID)
+	if !ok || v.(*replica.Replica).ReplicaID() != replicaID {
+		return usagetracker.LocalReplicaNotOpen
+	}
+	s.rangeMu.RLock()
+	rd := s.openRanges[rangeID]
+	s.rangeMu.RUnlock()
+	if rd == nil || rd.GetStart() == nil || rd.GetEnd() == nil {
+		return usagetracker.LocalReplicaNotOpen
+	}
+	if bytes.Compare(logicalKey, rd.GetStart()) >= 0 && bytes.Compare(logicalKey, rd.GetEnd()) < 0 {
+		return usagetracker.LocalReplicaPresent
+	}
+	return usagetracker.LocalReplicaKeyOutOfRange
 }
 
 func (s *Store) UpdateRange(rd *rfpb.RangeDescriptor, r *replica.Replica) {
@@ -1380,6 +1442,10 @@ func (s *Store) UpdateRange(rd *rfpb.RangeDescriptor, r *replica.Replica) {
 		}
 	}
 	s.rangeMu.Unlock()
+
+	// MarkCompleted after publishing to openRanges so listeners woken by
+	// ReadyCh (such as usagetracker's atimeIndexPass) always see this replica.
+	s.replicaInitStatusWaiter.MarkCompleted(rd.GetRangeId(), r.ReplicaID())
 
 	if err != nil {
 		s.log.Warningf("failed to add range %d: [%q, %q) gen %d failed: %s", rd.GetRangeId(), rd.GetStart(), rd.GetEnd(), rd.GetGeneration(), err)
@@ -1775,7 +1841,109 @@ func (s *Store) getLeasedReplicas(ctx context.Context) []*replica.Replica {
 	return res
 }
 
+type rangeOpLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (s *Store) SSTTempDir() string {
+	return s.splitSSTDir
+}
+
+func (s *Store) lockRangeOp(rangeID uint64) func() {
+	s.rangeOpMu.Lock()
+	l, ok := s.rangeOpLocks[rangeID]
+	if !ok {
+		l = &rangeOpLock{}
+		s.rangeOpLocks[rangeID] = l
+	}
+	l.refs++
+	s.rangeOpMu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		s.rangeOpMu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(s.rangeOpLocks, rangeID)
+		}
+		s.rangeOpMu.Unlock()
+	}
+}
+
+func (s *Store) removeSSTFiles(paths []string) {
+	for _, p := range paths {
+		_ = s.pebbleFS.Remove(p)
+	}
+}
+
+const splitAtimeBatchSize = 4096
+
+func writeAtimeIndexKeys(db pebble.IPebbleDB, atimeKeys [][]byte) error {
+	for i := 0; i < len(atimeKeys); i += splitAtimeBatchSize {
+		end := min(i+splitAtimeBatchSize, len(atimeKeys))
+		wb := db.NewBatch()
+		for _, k := range atimeKeys[i:end] {
+			if err := wb.Set(k, nil, nil /*ignored write options*/); err != nil {
+				wb.Close()
+				return err
+			}
+		}
+		wo := pebble.NoSync
+		if end == len(atimeKeys) {
+			wo = pebble.Sync
+		}
+		err := wb.Commit(wo)
+		wb.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteAtimeIndexKeys(db pebble.IPebbleDB, atimeKeys [][]byte) error {
+	for i := 0; i < len(atimeKeys); i += splitAtimeBatchSize {
+		end := min(i+splitAtimeBatchSize, len(atimeKeys))
+		wb := db.NewBatch()
+		for _, k := range atimeKeys[i:end] {
+			if err := wb.Delete(k, nil /*ignored write options*/); err != nil {
+				wb.Close()
+				return err
+			}
+		}
+		wo := pebble.NoSync
+		if end == len(atimeKeys) {
+			wo = pebble.Sync
+		}
+		err := wb.Commit(wo)
+		wb.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*rfpb.StartShardResponse, error) {
+	return s.StartShardWithIngest(ctx, req, nil, nil)
+}
+
+// StartShardWithIngest atomically guards SST ingestion and split atime-index
+// writes against concurrent or prior starts/removals of the target range.
+// atimeKeys are full Pebble atime-index keys (from keys.AtimeIndexKey)
+// referencing the destination replica's storage keys
+// (c<rangeID>n<replicaID>-<logicalKey>). StartShardWithIngest takes ownership
+// of sstPaths and removes any files that are skipped or fail to ingest.
+func (s *Store) StartShardWithIngest(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (*rfpb.StartShardResponse, error) {
+	ingested := false
+	defer func() {
+		if !ingested {
+			s.removeSSTFiles(sstPaths)
+		}
+	}()
+
 	select {
 	case <-s.existingReplicasStarted:
 	case <-ctx.Done():
@@ -1784,20 +1952,22 @@ func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*r
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx)
 	}
-	s.log.Infof("Starting new raft node c%dn%d", req.GetRangeId(), req.GetReplicaId())
-	rc := raftConfig.GetRaftConfig(req.GetRangeId(), req.GetReplicaId())
-	rc.IsNonVoting = req.GetIsNonVoting()
-	startShardErr := s.nodeHost.StartOnDiskReplica(req.GetInitialMember(), req.GetJoin(), s.ReplicaFactoryFn, rc)
+
+	rangeID := req.GetRangeId()
+	replicaID := req.GetReplicaId()
+
+	var startShardErr error
+	ingested, startShardErr = s.startShardLocked(ctx, req, sstPaths, atimeKeys)
 	if startShardErr != nil {
 		if !errors.Is(startShardErr, dragonboat.ErrShardAlreadyExist) {
-			return nil, status.WrapErrorf(startShardErr, "failed to start node c%dn%d on dragonboat", req.GetRangeId(), req.GetReplicaId())
+			return nil, status.WrapErrorf(startShardErr, "failed to start node c%dn%d on dragonboat", rangeID, replicaID)
 		}
-		nu, nuErr := s.nodeHost.GetNodeUser(req.GetRangeId())
+		nu, nuErr := s.nodeHost.GetNodeUser(rangeID)
 		if nuErr != nil {
 			return nil, status.WrapErrorf(startShardErr, "failed to get node user")
 		}
-		if nu.ReplicaID() != req.GetReplicaId() {
-			return nil, status.InternalErrorf("cannot start c%dn%d because c%dn%d already exists", nu.ShardID(), nu.ReplicaID(), req.GetRangeId(), req.GetReplicaId())
+		if nu.ReplicaID() != replicaID {
+			return nil, status.InternalErrorf("cannot start c%dn%d because c%dn%d already exists", nu.ShardID(), nu.ReplicaID(), rangeID, replicaID)
 		}
 
 		// If the shard already exists, we want to wait for the replica to catch up
@@ -1806,13 +1976,111 @@ func (s *Store) StartShard(ctx context.Context, req *rfpb.StartShardRequest) (*r
 	}
 
 	if req.GetLastAppliedIndex() > 0 {
-		if err := s.waitForReplicaToCatchUp(ctx, req.GetRangeId(), req.GetLastAppliedIndex()); err != nil {
-			return nil, status.WrapErrorf(err, "failed to wait for c%dn%d to catch up", req.GetRangeId(), req.GetReplicaId())
+		if err := s.waitForReplicaToCatchUp(ctx, rangeID, req.GetLastAppliedIndex()); err != nil {
+			return nil, status.WrapErrorf(err, "failed to wait for c%dn%d to catch up", rangeID, replicaID)
 		}
 	}
 
 	rsp := &rfpb.StartShardResponse{}
 	return rsp, startShardErr
+}
+
+func (s *Store) startShardLocked(ctx context.Context, req *rfpb.StartShardRequest, sstPaths []string, atimeKeys [][]byte) (ingested bool, err error) {
+	rangeID := req.GetRangeId()
+	replicaID := req.GetReplicaId()
+
+	unlock := s.lockRangeOp(rangeID)
+	defer unlock()
+
+	var wroteAtime bool
+	if len(sstPaths) > 0 || len(atimeKeys) > 0 {
+		ingested, wroteAtime, err = s.ingestSplitData(ctx, rangeID, replicaID, sstPaths, atimeKeys)
+		if err != nil {
+			return ingested, err
+		}
+	}
+
+	s.log.Infof("Starting new raft node c%dn%d", rangeID, replicaID)
+	rc := raftConfig.GetRaftConfig(rangeID, replicaID)
+	rc.IsNonVoting = req.GetIsNonVoting()
+	err = s.nodeHost.StartOnDiskReplica(req.GetInitialMember(), req.GetJoin(), s.ReplicaFactoryFn, rc)
+	if err != nil && (ingested || wroteAtime) {
+		// StartOnDiskReplica failed (e.g. ErrReplicaRemoved); clean up the
+		// copied keys before releasing the lock so no orphans remain.
+		if db, dbErr := s.leaser.DB(); dbErr == nil {
+			s.cleanupSplitCopy(db, rangeID, replicaID, sstPaths, atimeKeys, wroteAtime)
+			db.Close()
+		}
+	}
+	return ingested, err
+}
+
+func (s *Store) isReplicaStarted(rangeID, replicaID uint64) (bool, error) {
+	if s.nodeHost.HasNodeInfo(rangeID, replicaID) {
+		return true, nil
+	}
+	_, err := s.nodeHost.GetNodeUser(rangeID)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, dragonboat.ErrShardNotFound) {
+		return false, nil
+	}
+	// NodeHost may be closing (e.g. ErrClosed); never ingest or run cleanup
+	// against a replica whose state we cannot verify.
+	return false, err
+}
+
+func (s *Store) ingestSplitData(ctx context.Context, rangeID, replicaID uint64, sstPaths []string, atimeKeys [][]byte) (ingested, wroteAtime bool, err error) {
+	if ctx.Err() != nil {
+		return false, false, status.FromContextError(ctx)
+	}
+	started, err := s.isReplicaStarted(rangeID, replicaID)
+	if err != nil {
+		return false, false, status.WrapErrorf(err, "failed to check node user for c%dn%d before ingest", rangeID, replicaID)
+	}
+	if started {
+		return false, false, nil
+	}
+
+	db, err := s.leaser.DB()
+	if err != nil {
+		return false, false, status.WrapErrorf(err, "failed to lease DB for SST ingest of c%dn%d", rangeID, replicaID)
+	}
+	defer db.Close()
+
+	var ingestDur, atimeDur time.Duration
+	if len(sstPaths) > 0 {
+		ingestStart := time.Now()
+		if err := db.Ingest(ctx, sstPaths); err != nil {
+			return false, false, status.WrapErrorf(err, "failed to ingest split SSTs for c%dn%d", rangeID, replicaID)
+		}
+		ingestDur = time.Since(ingestStart)
+		ingested = true
+	}
+	if len(atimeKeys) > 0 {
+		atimeStart := time.Now()
+		if err := writeAtimeIndexKeys(db, atimeKeys); err != nil {
+			s.cleanupSplitCopy(db, rangeID, replicaID, sstPaths, atimeKeys, true)
+			return ingested, false, status.WrapErrorf(err, "failed to write split atime index entries for c%dn%d", rangeID, replicaID)
+		}
+		atimeDur = time.Since(atimeStart)
+		wroteAtime = true
+	}
+	s.log.Infof("Copied split data for c%dn%d: ingested %d SST(s) in %s, wrote %d atime index entries in %s", rangeID, replicaID, len(sstPaths), ingestDur, len(atimeKeys), atimeDur)
+	return ingested, wroteAtime, nil
+}
+
+func (s *Store) cleanupSplitCopy(db pebble.IPebbleDB, rangeID, replicaID uint64, sstPaths []string, atimeKeys [][]byte, wroteAtime bool) {
+	lower, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
+	if delErr := replica.DeleteRangeDataAndAtimeIndexEntries(db, lower, upper, pebble.Sync); delErr != nil {
+		s.log.Errorf("failed to clean up ingested data for c%dn%d: %s", rangeID, replicaID, delErr)
+	}
+	if wroteAtime && len(atimeKeys) > 0 && len(sstPaths) == 0 {
+		if delErr := deleteAtimeIndexKeys(db, atimeKeys); delErr != nil {
+			s.log.Errorf("failed to clean up split atime keys for c%dn%d: %s", rangeID, replicaID, delErr)
+		}
+	}
 }
 
 func (s *Store) syncRequestDeleteReplica(ctx context.Context, rangeID, replicaID uint64) error {
@@ -1894,6 +2162,84 @@ func (s *Store) syncRemoveData(ctx context.Context, rangeID, replicaID uint64) e
 	return nil
 }
 
+// sweepOrphanedReplicas deletes Pebble data, atime index entries, and local
+// keys for any c<rangeID>n<replicaID>- data prefix that has no Dragonboat node
+// info on disk (for example, after a crash between syncRemoveData and
+// deleteReplicaPebbleData, or between split SST ingest and StartOnDiskReplica
+// when the split rolled back). It jumps prefix-to-prefix via SeekGE(upper), so
+// normal restarts with no orphans do O(#replicas) seeks.
+func (s *Store) sweepOrphanedReplicas() error {
+	start := time.Now()
+	db, err := s.leaser.DB()
+	if err != nil {
+		return err
+	}
+	// Every replica's data keys are prefixed with "c<rangeID>n<replicaID>-"
+	// (keys.ReplicaDataPrefix), so ["c", "d") covers all replica data keys
+	// while skipping \x01-prefixed local and atime-index keys.
+	iter, err := db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte("c"),
+		UpperBound: []byte("d"),
+	})
+	if err != nil {
+		db.Close()
+		return err
+	}
+	checked := 0
+	var orphans []usagetracker.LocalReplica
+	for valid := iter.First(); valid; {
+		rangeID, replicaID, _, ok := keys.ParseReplicaDataKey(iter.Key())
+		if !ok {
+			valid = iter.Next()
+			continue
+		}
+		checked++
+		if !s.nodeHost.HasNodeInfo(rangeID, replicaID) {
+			orphans = append(orphans, usagetracker.LocalReplica{
+				RangeID:   rangeID,
+				ReplicaID: replicaID,
+			})
+		}
+		_, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
+		valid = iter.SeekGE(upper)
+	}
+	iterErr := iter.Error()
+	iter.Close()
+	db.Close()
+	if iterErr != nil {
+		return iterErr
+	}
+	for _, orphan := range orphans {
+		s.log.Warningf("Cleaning up orphaned Pebble data for c%dn%d (no Dragonboat node info)", orphan.RangeID, orphan.ReplicaID)
+		if err := s.deleteReplicaPebbleData(orphan.RangeID, orphan.ReplicaID); err != nil {
+			return err
+		}
+	}
+	s.log.Infof("Startup orphan replica sweep checked %d replica prefix(es) and cleaned up %d orphan(s) in %s", checked, len(orphans), time.Since(start))
+	return nil
+}
+
+func (s *Store) deleteReplicaPebbleData(rangeID, replicaID uint64) error {
+	db, err := s.leaser.DB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	// Use Sync, not NoSync: a machine crash can drop NoSync writes. Once
+	// the replica is cleared from the removed list, neither Raft replay,
+	// RemoveData retries, nor the zombie janitor will redo these deletes, so
+	// lost deletes leave orphaned keys.
+	lower, upper := keys.ReplicaDataPrefixBounds(rangeID, replicaID)
+	if err := replica.DeleteRangeDataAndAtimeIndexEntries(db, lower, upper, pebble.Sync); err != nil {
+		return status.InternalErrorf("failed to delete data of c%dn%d from pebble: %w", rangeID, replicaID, err)
+	}
+	localStart, localEnd := keys.Range(replica.LocalKeyPrefix(rangeID, replicaID))
+	if err := db.DeleteRange(localStart, localEnd, pebble.Sync); err != nil {
+		return status.InternalErrorf("failed to delete data of local range of c%dn%d from pebble: %w", rangeID, replicaID, err)
+	}
+	return nil
+}
+
 // RemoveData tries to remove all data associated with the specified node (shard,
 // replica). It waits for the node (shard, replica) to be fully offloaded or the
 // context is cancelled. This method should only be used after the node is
@@ -1907,7 +2253,13 @@ func (s *Store) RemoveData(ctx context.Context, req *rfpb.RemoveDataRequest) (*r
 		return nil, status.InvalidArgumentError("replica_id is not specified")
 	}
 	if req.GetRangeId() != 0 {
-		if err := s.syncRemoveData(ctx, req.GetRangeId(), req.GetReplicaId()); err != nil {
+		unlock := s.lockRangeOp(req.GetRangeId())
+		err := s.syncRemoveData(ctx, req.GetRangeId(), req.GetReplicaId())
+		if err == nil {
+			err = s.deleteReplicaPebbleData(req.GetRangeId(), req.GetReplicaId())
+		}
+		unlock()
+		if err != nil {
 			return nil, err
 		}
 		return &rfpb.RemoveDataResponse{}, nil
@@ -1943,29 +2295,17 @@ func (s *Store) RemoveData(ctx context.Context, req *rfpb.RemoveDataRequest) (*r
 			return nil, err
 		}
 	}
-	if err := s.syncRemoveData(ctx, rd.GetRangeId(), req.GetReplicaId()); err != nil {
-		return nil, err
+	unlock := s.lockRangeOp(rd.GetRangeId())
+	err = s.syncRemoveData(ctx, rd.GetRangeId(), req.GetReplicaId())
+	if err == nil {
+		// Replica data is isolated under c<rangeID>n<replicaID>-, so always
+		// clean it up once Dragonboat removes the replica (including zombies
+		// that are no longer listed in remoteRD.Removed).
+		err = s.deleteReplicaPebbleData(rd.GetRangeId(), req.GetReplicaId())
 	}
-
-	if shouldDeleteRange {
-		db, err := s.leaser.DB()
-		if err != nil {
-			return nil, err
-		}
-		defer db.Close()
-		// Use Sync, not NoSync: a machine crash can drop NoSync writes. Once
-		// the replica is cleared from the removed list below, neither Raft
-		// replay, RemoveData retries, nor the zombie janitor will redo these
-		// deletes, so lost deletes leave orphaned keys.
-		if err := replica.DeleteRangeDataAndAtimeIndexEntries(db, remoteRD.GetStart(), remoteRD.GetEnd(), pebble.Sync); err != nil {
-			return nil, status.InternalErrorf("failed to delete data of c%dn%d from pebble: %w", req.GetRange().GetRangeId(), req.GetReplicaId(), err)
-		}
-
-		// Remove the local range of the replica.
-		localStart, localEnd := keys.Range(replica.LocalKeyPrefix(rd.GetRangeId(), req.GetReplicaId()))
-		if err := db.DeleteRange(localStart, localEnd, pebble.Sync); err != nil {
-			return nil, status.InternalErrorf("failed to delete data of local range of c%dn%d from pebble: %w", req.GetRange().GetRangeId(), req.GetReplicaId(), err)
-		}
+	unlock()
+	if err != nil {
+		return nil, err
 	}
 
 	// update range descriptor: remove the replica descriptor from the removed list.
@@ -2756,9 +3096,10 @@ func replicaKey(rangeID, replicaID uint64) string {
 }
 
 type replicaStatusWaiter struct {
-	initStates sync.Map     // map of replicaKey(rangeID-replicaID) -> replica init status
-	mu         sync.RWMutex // protects allReady
-	allReady   bool
+	initStates sync.Map // map of replicaKey(rangeID-replicaID) -> replica init status
+	scheduled  atomic.Bool
+	readyOnce  sync.Once
+	readyCh    chan struct{}
 
 	log          log.Logger
 	listener     *listener.RaftListener
@@ -2769,11 +3110,25 @@ type replicaStatusWaiter struct {
 
 func newReplicaStatusWaiter(listener *listener.RaftListener, log log.Logger) *replicaStatusWaiter {
 	return &replicaStatusWaiter{
+		readyCh:      make(chan struct{}),
 		log:          log,
 		listener:     listener,
 		nodeReady:    listener.AddNodeReadyListener(listenerID),
 		nodeUnloaded: listener.AddNodeUnloadedListener(listenerID),
 	}
+}
+
+// ReadyCh returns a channel that is closed once all replicas scheduled at
+// startup have finished opening.
+func (w *replicaStatusWaiter) ReadyCh() <-chan struct{} {
+	return w.readyCh
+}
+
+// MarkAllScheduled marks that every replica present at startup has been
+// registered via MarkStarted.
+func (w *replicaStatusWaiter) MarkAllScheduled() {
+	w.scheduled.Store(true)
+	w.checkAllReady(false /*verbose*/)
 }
 
 func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
@@ -2787,9 +3142,21 @@ func (w *replicaStatusWaiter) MarkStarted(rangeID, replicaID uint64) error {
 	return nil
 }
 
+// MarkCompleted marks a startup replica as ready. Called both from NodeReady
+// events and directly from UpdateRange so a dropped listener event cannot keep
+// ReadyCh blocked.
+func (w *replicaStatusWaiter) MarkCompleted(rangeID, replicaID uint64) {
+	key := replicaKey(rangeID, replicaID)
+	if _, ok := w.initStates.Load(key); ok {
+		w.initStates.Store(key, replicaInitStatusCompleted)
+		w.checkAllReady(false /*verbose*/)
+	}
+}
+
 // StopWaiting stops waiting for a replica that was removed or unloaded.
 func (w *replicaStatusWaiter) StopWaiting(rangeID, replicaID uint64) {
 	w.initStates.Delete(replicaKey(rangeID, replicaID))
+	w.checkAllReady(false /*verbose*/)
 }
 
 func (w *replicaStatusWaiter) InitStatus(rangeID, replicaID uint64) string {
@@ -2816,11 +3183,7 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 				// channel was closed and drained
 				continue
 			}
-			key := replicaKey(info.ShardID, info.ReplicaID)
-			_, ok = w.initStates.Load(key)
-			if ok {
-				w.initStates.Store(key, replicaInitStatusCompleted)
-			}
+			w.MarkCompleted(info.ShardID, info.ReplicaID)
 		case info, ok := <-w.nodeUnloaded:
 			if !ok {
 				// channel was closed and drained
@@ -2836,15 +3199,20 @@ func (w *replicaStatusWaiter) Start(ctx context.Context) {
 }
 
 func (w *replicaStatusWaiter) Done() bool {
-	w.mu.RLock()
-	allReady := w.allReady
-	w.mu.RUnlock()
+	return w.checkAllReady(true /*verbose*/)
+}
 
-	if allReady {
+func (w *replicaStatusWaiter) checkAllReady(verbose bool) bool {
+	select {
+	case <-w.readyCh:
 		return true
+	default:
+	}
+	if !w.scheduled.Load() {
+		return false
 	}
 
-	allReady = true
+	allReady := true
 	w.initStates.Range(func(key, value any) bool {
 		if status, ok := value.(replicaInitStatus); ok {
 			if status == replicaInitStatusCompleted {
@@ -2852,16 +3220,16 @@ func (w *replicaStatusWaiter) Done() bool {
 			}
 
 			allReady = false
-			log.Infof("replica %s is not ready", key.(string))
+			if verbose {
+				log.Infof("replica %s is not ready", key.(string))
+			}
 			return false
 		}
 		return true
 	})
 
 	if allReady {
-		w.mu.Lock()
-		w.allReady = true
-		w.mu.Unlock()
+		w.readyOnce.Do(func() { close(w.readyCh) })
 		return true
 	}
 	return false
@@ -3208,6 +3576,8 @@ func (s *Store) BuildTxnForRangeSplit(leftRange *rfpb.RangeDescriptor, newRangeI
 	leftStmt.AddPostCommitHook(rfpb.TransactionHook_PREPARE, &rfpb.StartShardHook{
 		RangeId:       newRangeID,
 		InitialMember: initialMembers,
+		CopyStart:     splitKey,
+		CopyEnd:       leftRange.GetEnd(),
 	})
 	// Range Validation is required on the existing range to make sure that the
 	// existing leader/range lease holder has the update-to-date range descriptor.

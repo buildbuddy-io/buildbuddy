@@ -263,6 +263,11 @@ const (
 	// Raft Driver Action
 	RaftDriverAction = "driver_action"
 
+	// Reason why an atime-index entry was skipped during eviction because no
+	// local replica owned the key ("replica_not_open", "key_outside_range", or
+	// "invalid_key").
+	RaftAtimeIndexSkipReasonLabel = "reason"
+
 	// Raft Driver Requeue Type
 	RaftDriverRequeueType = "driver_requeue_type"
 
@@ -3554,6 +3559,15 @@ var (
 		StatusHumanReadableLabel,
 	})
 
+	RaftSplitCopyErrors = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: bbNamespace,
+		Subsystem: "raft",
+		Name:      "split_copy_errors",
+		Help:      "The total number of errors copying split data to a new replica.",
+	}, []string{
+		StatusHumanReadableLabel,
+	})
+
 	RaftRangeLockDurationMsec = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: bbNamespace,
 		Subsystem: "raft",
@@ -3709,9 +3723,10 @@ var (
 		Namespace: bbNamespace,
 		Subsystem: "raft",
 		Name:      "atime_index_entries_without_range",
-		Help:      "Atime-index entries that eviction skipped because this node has no replica of the record's range. An entry is counted each time eviction sees it. Should stay at zero.",
+		Help:      "Atime-index entries that eviction skipped because this node has no open replica owning the record's key. An entry is counted each time eviction sees it.",
 	}, []string{
 		PartitionID,
+		RaftAtimeIndexSkipReasonLabel,
 	})
 
 	RaftAtimeUpdateGCSCount = promauto.NewCounterVec(prometheus.CounterOpts{
