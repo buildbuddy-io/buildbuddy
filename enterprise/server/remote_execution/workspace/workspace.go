@@ -117,9 +117,12 @@ type Workspace struct {
 	// A nil mask means prefetch all inputs. An empty mask means skip prefetch.
 	InputFetchMask *repb.TreeMask
 
-	mu          sync.Mutex // protects(removing, treeFetcher)
+	mu          sync.Mutex // protects(removing, treeFetcher, unpinInputs)
 	removing    bool
 	treeFetcher *dirtools.TreeFetcher
+	// unpinInputs unpins the inputs that DownloadInputs pinned in the file
+	// cache for the current task. It is nil if DownloadInputs didn't pin any.
+	unpinInputs func()
 
 	// State for reusing the workspace through Opts.Pool, which we set when
 	// setting up inputs. It records the input tree that the workspace holds,
@@ -412,6 +415,11 @@ func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileS
 		}
 	}
 
+	if ws.unpinInputs != nil {
+		ws.unpinInputs()
+		ws.unpinInputs = nil
+	}
+
 	inputPrefetchMode := ws.Opts.InputPrefetchMode
 	usesVFS := ws.SupportsInputPrefetch()
 	if inputPrefetchMode == InputPrefetchModeNone {
@@ -435,6 +443,10 @@ func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileS
 			opts.PrefetchPaths[fspath.NewKey(filepath.FromSlash(path), ws.Opts.CaseInsensitive)] = struct{}{}
 		}
 	}
+	// Pin prefetched inputs so that the VM can read them without downloading
+	// them again. Don't pin them for host VFS workspaces, since those can stay
+	// in the runner pool for a long time between tasks.
+	opts.PinFiles = usesVFS && ws.vfs == nil
 	opts.ChunkedInputFiles = slices.Contains(ws.task.GetExperiments(), "executor.download_inputs_chunked")
 	opts.RecordInputFetchMetadata = execution_experiments.RecordInputFetchMetadata.Get(ctx)
 	if ws.Opts.Preserve {
@@ -486,6 +498,9 @@ func (ws *Workspace) DownloadInputs(ctx context.Context, layout *container.FileS
 	inputsState, err := tf.Start()
 	if err != nil {
 		return status.WrapErrorf(err, "could not start tree fetcher")
+	}
+	if opts.PinFiles {
+		ws.unpinInputs = tf.UnpinFiles
 	}
 
 	// Inform VFS about the layout of the input tree and give it access to the
@@ -759,9 +774,17 @@ func (ws *Workspace) stopVFS(ctx context.Context) error {
 func (ws *Workspace) Remove(ctx context.Context) error {
 	ws.mu.Lock()
 	ws.removing = true
+	unpinInputs := ws.unpinInputs
+	ws.unpinInputs = nil
 	// No need to keep the lock held while removing; other operations will
 	// immediately fail since we've set the removing bit.
 	ws.mu.Unlock()
+
+	// The runner removes the container before the workspace, so no VM reads the
+	// inputs anymore.
+	if unpinInputs != nil {
+		unpinInputs()
+	}
 
 	if ws.overlay != nil {
 		return ws.overlay.Remove(ctx)

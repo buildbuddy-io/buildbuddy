@@ -516,6 +516,11 @@ type FileSystemLayout struct {
 // should instead download those files on-demand.
 type InputFetcher interface {
 	Fetch(ctx context.Context, node *repb.FileNode) error
+
+	// PinnedPath returns the path of the file in the local file cache if the
+	// fetcher pinned the file. A pinned file must be opened at this path, since
+	// the file cache may have evicted it while keeping it on disk.
+	PinnedPath(node *repb.FileNode) (path string, ok bool)
 }
 
 // CommandContainer provides an execution environment for commands.
