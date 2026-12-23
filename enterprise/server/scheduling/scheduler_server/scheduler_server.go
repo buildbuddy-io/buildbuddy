@@ -226,34 +226,41 @@ var (
 			return {11, 0}
 		end
 
-		-- If the client supports reconnect, validate reconnectToken if
-		-- the lease is still in its reconnection grace period.
+		-- If the client supports reconnect, check whether it is the previous
+		-- lease holder reconnecting.
 		local isNewAttempt = true
 		if ARGV[1] == "true" then
+			local validToken = false
+
+			-- Temporarily accept either reconnectToken or leaseId.
+
+			-- TODO(vadim): remove after clients use leaseId as reconnect
+			-- token.
+			local token = redis.call("hget", KEYS[1], "reconnectToken")
+			if token ~= nil and token ~= "" and token == ARGV[2] then
+				validToken = true
+			end
+
+			local leaseId = redis.call("hget", KEYS[1], "leaseId")
+			if leaseId ~= nil and leaseId ~= "" and leaseId == ARGV[2] then
+				validToken = true
+			end
+
+			-- The previous lease holder is still running the task, so its
+			-- reconnect continues the same attempt. That holds even if it
+			-- reconnects after the grace period, which only decides how long
+			-- other clients have to wait before they can claim the task.
+			if validToken then
+				isNewAttempt = false
+			end
+
 			-- Redis hget returns false if the field is missing, and
 			-- tonumber(false) returns nil.
 			local periodEndNanos = tonumber(redis.call("hget", KEYS[1], "reconnectPeriodEnd"))
 			if periodEndNanos ~= nil and periodEndNanos > tonumber(ARGV[3]) then
-				local validToken = false
-
-				-- Temporarily accept either reconnectToken or leaseId.
-				
-				-- TODO(vadim): remove after clients use leaseId as reconnect
-				-- token.
-				local token = redis.call("hget", KEYS[1], "reconnectToken")
-				if token ~= nil and token ~= "" and token == ARGV[2] then
-					validToken = true
-				end
-
-				local leaseId = redis.call("hget", KEYS[1], "leaseId")
-				if leaseId ~= nil and leaseId ~= "" and leaseId == ARGV[2] then
-					validToken = true
-				end
-
 				if not validToken then
 					return {12, 0}
 				end
-				isNewAttempt = false
 
 				-- Clear the grace period timer now that the client has
 				-- successfully reconnected within the grace period.

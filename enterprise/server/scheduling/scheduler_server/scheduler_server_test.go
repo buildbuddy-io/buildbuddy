@@ -1641,6 +1641,36 @@ func TestLeaseReconnect_AnotherExecutorClaimsTaskAfterGracePeriod(t *testing.T) 
 	require.NoError(t, otherLease.Finalize())
 }
 
+func TestLeaseReconnect_SameExecutorReconnectsAfterGracePeriod(t *testing.T) {
+	gracePeriod := 200 * time.Millisecond
+	flags.Set(t, "remote_execution.lease_reconnect_grace_period", gracePeriod)
+	env, ctx := getEnv(t, &schedulerOpts{}, "user1")
+	s := env.GetSchedulerService().(*SchedulerServer)
+	holder := newFakeExecutorWithId(ctx, t, "holder", env.GetSchedulerClient())
+	holder.Register()
+
+	taskID := scheduleTask(ctx, t, env, map[string]string{})
+	holder.WaitForTask(taskID)
+	lease := holder.Claim(taskID)
+	holder.ResetTasks()
+
+	// The lease stream breaks, and the scheduler re-enqueues the task, delayed
+	// by the grace period.
+	lease.Drop()
+	holder.WaitForTaskWithDelay(taskID, gracePeriod)
+
+	// "holder" only reconnects once the grace period has ended. No other
+	// executor has claimed the task, and "holder" is still running it, so
+	// this continues the same attempt.
+	time.Sleep(gracePeriod)
+	reconnectedLease, err := holder.Reconnect(taskID, lease.leaseID)
+	require.NoError(t, err)
+	task, err := s.readTask(ctx, taskID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, task.attemptCount)
+	require.NoError(t, reconnectedLease.Finalize())
+}
+
 func TestLeaseReconnect_BrokenStreamFailsTaskThatCannotBeRetried(t *testing.T) {
 	for _, testCase := range []struct {
 		name  string
