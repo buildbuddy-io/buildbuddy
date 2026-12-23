@@ -4,7 +4,10 @@ package(default_visibility = ["//cli:__subpackages__"])
 
 go_library(
     name = "login",
-    srcs = ["login.go"],
+    srcs = [
+        "credential_helper.go",
+        "login.go",
+    ],
     importpath = "github.com/buildbuddy-io/buildbuddy/cli/login",
     deps = [
         "//cli/arg",
@@ -21,7 +24,10 @@ go_library(
 
 go_test(
     name = "login_test",
-    srcs = ["login_test.go"],
+    srcs = [
+        "credential_helper_test.go",
+        "login_test.go",
+    ],
     embed = [":login"],
     deps = [
         "//cli/arg",
