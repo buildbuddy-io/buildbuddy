@@ -863,6 +863,12 @@ func ResetInputDownloadLimiterForTest() {
 	inputDownloadLimit = &inputDownloadLimiter{}
 }
 
+// pinnedFile is a file cache entry that can't be deleted until unpin is called.
+type pinnedFile struct {
+	path  string
+	unpin func()
+}
+
 type BatchFileFetcher struct {
 	ctx                     context.Context
 	env                     environment.Env
@@ -878,6 +884,8 @@ type BatchFileFetcher struct {
 	mu               sync.Mutex
 	remainingFetches map[fetchKey]struct{}
 	fetchWaiters     map[fetchKey][]chan struct{}
+	pinnedFiles      map[fetchKey]pinnedFile
+	unpinned         bool // Set by unpinFiles.
 
 	bitmapMu        sync.Mutex
 	downloadsBitmap *roaring.Bitmap
@@ -915,8 +923,61 @@ func newBatchFileFetcher(ctx context.Context, env environment.Env, instanceName 
 		failed:                  make(chan struct{}),
 		remainingFetches:        remainingFetches,
 		fetchWaiters:            make(map[fetchKey][]chan struct{}),
+		pinnedFiles:             make(map[fetchKey]pinnedFile),
 		downloadsBitmap:         downloadsBitmap,
 	}, nil
+}
+
+// pinFile pins the file in the file cache until unpinFiles is called. It
+// returns NotFound if the file isn't in the file cache.
+func (ff *BatchFileFetcher) pinFile(ctx context.Context, node *repb.FileNode) error {
+	path, unpin, err := ff.env.GetFileCache().PinFile(ctx, node)
+	if err != nil {
+		return err
+	}
+	fk := newFetchKey(node.GetDigest(), node.GetIsExecutable())
+	ff.mu.Lock()
+	defer ff.mu.Unlock()
+	// The file can already be pinned here, because batchDownloadFiles adds both
+	// the executable and the non-executable file for a digest, even if one of
+	// them was in the file cache.
+	if _, ok := ff.pinnedFiles[fk]; ok || ff.unpinned {
+		unpin()
+		return nil
+	}
+	ff.pinnedFiles[fk] = pinnedFile{path: path, unpin: unpin}
+	return nil
+}
+
+// addToFileCache calls add to add the file to the file cache, and then pins the
+// file if opts.PinFiles is set.
+func (ff *BatchFileFetcher) addToFileCache(ctx context.Context, node *repb.FileNode, add func() error) error {
+	// The file cache can evict the file before we pin it, so try a few times. A
+	// file larger than the whole file cache is always evicted right away.
+	for range 3 {
+		if err := add(); err != nil {
+			return err
+		}
+		if !ff.opts.PinFiles {
+			return nil
+		}
+		if err := ff.pinFile(ctx, node); !status.IsNotFoundError(err) {
+			return err
+		}
+	}
+	log.CtxWarningf(ctx, "Input %s was evicted from the file cache before it could be pinned", digest.String(node.GetDigest()))
+	return nil
+}
+
+func (ff *BatchFileFetcher) unpinFiles() {
+	ff.mu.Lock()
+	files := ff.pinnedFiles
+	ff.pinnedFiles = nil
+	ff.unpinned = true
+	ff.mu.Unlock()
+	for _, f := range files {
+		f.unpin()
+	}
 }
 
 func (ff *BatchFileFetcher) notifyFetchCompleted(fk fetchKey) {
@@ -1005,7 +1066,10 @@ func (ff *BatchFileFetcher) batchDownloadFiles(ctx context.Context, req *repb.Ba
 			}
 			ptr := ptrs[0]
 			if ff.onlyDownloadToFileCache {
-				if err := ff.writeToFileCache(ptr.FileNode, res.Data); err != nil {
+				err := ff.addToFileCache(ctx, ptr.FileNode, func() error {
+					return ff.writeToFileCache(ptr.FileNode, res.Data)
+				})
+				if err != nil {
 					return err
 				}
 			} else {
@@ -1037,7 +1101,11 @@ func (ff *BatchFileFetcher) checkAndMaybeLinkFromFileCache(ctx context.Context, 
 		// All the file pointers refer to the same artifact so we only need to
 		// check once.
 		fp := filePointers[0]
-		if !ff.env.GetFileCache().ContainsFile(ctx, fp.FileNode) {
+		if opts.PinFiles {
+			if err := ff.pinFile(ctx, fp.FileNode); err != nil {
+				return err
+			}
+		} else if !ff.env.GetFileCache().ContainsFile(ctx, fp.FileNode) {
 			return status.NotFoundErrorf("File %s not found in cache", fp.FileNode.Digest.Hash)
 		}
 	} else {
@@ -1181,7 +1249,14 @@ func (ff *BatchFileFetcher) FetchFiles(opts *DownloadTreeOpts) (retErr error) {
 					}
 					dedupeKey := downloadDedupeKey{groupID: groupIDStringFromContext(ctx), fetchKey: f.key}
 					if ff.onlyDownloadToFileCache {
-						return ff.bytestreamReadToFilecache(ctx, ff.env.GetByteStreamClient(), dedupeKey, f.fps)
+						err := ff.addToFileCache(ctx, f.fps[0].FileNode, func() error {
+							return ff.bytestreamReadToFilecache(ctx, ff.env.GetByteStreamClient(), dedupeKey, f.fps)
+						})
+						if err != nil {
+							return err
+						}
+						ff.completeRemoteFetch(f.key, f.fps)
+						return nil
 					} else {
 						return ff.bytestreamReadToFilesystem(ctx, ff.env.GetByteStreamClient(), dedupeKey, f.fps, opts)
 					}
@@ -1407,13 +1482,7 @@ func (ff *BatchFileFetcher) bytestreamReadToFilecache(ctx context.Context, bsCli
 
 		return fp0, nil
 	})
-	if err != nil {
-		return err
-	}
-
-	ff.completeRemoteFetch(dedupeKey.fetchKey, fps)
-
-	return nil
+	return err
 }
 
 // Fetch blocks until the specified input has been fetched.
@@ -1575,6 +1644,10 @@ type DownloadTreeOpts struct {
 	// callers serving inputs from the file cache can fetch skipped files on
 	// demand.
 	PrefetchPaths map[fspath.Key]struct{}
+	// PinFiles specifies whether to pin each fetched file in the file cache, so
+	// that the file stays on disk until the caller calls TreeFetcher.UnpinFiles.
+	// It only applies if RootDir is empty.
+	PinFiles bool
 	// TrackTransfers specifies whether to record the full set of files downloaded
 	// and return them in TransferInfo.Transfers.
 	TrackTransfers bool
@@ -2060,6 +2133,22 @@ func (f *TreeFetcher) Wait() (*TransferInfo, error) {
 // demand if it was skipped or evicted.
 func (f *TreeFetcher) Fetch(ctx context.Context, node *repb.FileNode) error {
 	return f.ff.Fetch(ctx, node)
+}
+
+// PinnedPath returns the path of the file in the file cache if the fetcher
+// pinned it. The path is valid until UnpinFiles is called.
+func (f *TreeFetcher) PinnedPath(node *repb.FileNode) (path string, ok bool) {
+	f.ff.mu.Lock()
+	defer f.ff.mu.Unlock()
+	file, ok := f.ff.pinnedFiles[newFetchKey(node.GetDigest(), node.GetIsExecutable())]
+	return file.path, ok
+}
+
+// UnpinFiles unpins the files that the fetcher pinned because of
+// DownloadTreeOpts.PinFiles. If the fetcher is still running, it doesn't pin
+// any more files. UnpinFiles must be called after Start.
+func (f *TreeFetcher) UnpinFiles() {
+	f.ff.unpinFiles()
 }
 
 func nodesEqual(a *repb.FileNode, b *repb.FileNode) bool {
