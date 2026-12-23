@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
+	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testgrpc"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testkeys"
@@ -20,26 +22,33 @@ import (
 	authpb "github.com/buildbuddy-io/buildbuddy/proto/auth"
 )
 
+func newTestService(t *testing.T, users map[string]interfaces.UserInfo) AuthService {
+	t.Helper()
+	env := real_environment.NewBatchEnv()
+	env.SetAuthenticator(testauth.NewTestAuthenticator(t, users))
+	return New(env)
+}
+
 func contextWithApiKey(t *testing.T, key string) context.Context {
 	ctx := metadata.AppendToOutgoingContext(t.Context(), authutil.APIKeyHeader, key)
 	return testgrpc.OutgoingToIncomingContext(t, ctx)
 }
 
 func TestAuthenticateNoCreds(t *testing.T) {
-	service := AuthService{authenticator: testauth.NewTestAuthenticator(t, testauth.TestUsers("foo", "bar"))}
+	service := newTestService(t, testauth.TestUsers("foo", "bar"))
 	_, err := service.Authenticate(t.Context(), &authpb.AuthenticateRequest{})
 	assert.True(t, status.IsUnauthenticatedError(err))
 }
 
 func TestAuthenticate(t *testing.T) {
-	service := AuthService{authenticator: testauth.NewTestAuthenticator(t, testauth.TestUsers("foo", "bar"))}
+	service := newTestService(t, testauth.TestUsers("foo", "bar"))
 	resp, err := service.Authenticate(contextWithApiKey(t, "foo"), &authpb.AuthenticateRequest{})
 	assert.NoError(t, err)
 	assert.NotEqual(t, 0, len(*resp.Jwt))
 }
 
 func TestAuthenticate_HS256SigningMethod(t *testing.T) {
-	service := AuthService{authenticator: testauth.NewTestAuthenticator(t, testauth.TestUsers("foo", "bar"))}
+	service := newTestService(t, testauth.TestUsers("foo", "bar"))
 	resp, err := service.Authenticate(contextWithApiKey(t, "foo"),
 		&authpb.AuthenticateRequest{})
 	assert.NoError(t, err)
@@ -60,7 +69,7 @@ func TestAuthenticate_ES256SigningMethod(t *testing.T) {
 	flags.Set(t, "auth.jwt_es256_private_key", keyPair.PrivateKeyPEM)
 	require.NoError(t, claims.Init())
 
-	service := AuthService{authenticator: testauth.NewTestAuthenticator(t, testauth.TestUsers("foo", "bar"))}
+	service := newTestService(t, testauth.TestUsers("foo", "bar"))
 
 	authResp, err := service.Authenticate(contextWithApiKey(t, "foo"),
 		&authpb.AuthenticateRequest{
@@ -93,8 +102,7 @@ func TestAuthenticate_JWTExpirationIsNotExtended(t *testing.T) {
 	require.NoError(t, claims.Init())
 
 	testUsers := testauth.TestUsers("foo", "GR1")
-	authenticator := testauth.NewTestAuthenticator(t, testUsers)
-	service := AuthService{authenticator: authenticator}
+	service := newTestService(t, testUsers)
 	originalClaims := testUsers["foo"].(*claims.Claims)
 	originalExpiration := time.Now().Add(time.Hour).Unix()
 	originalClaims.ExpiresAt = originalExpiration
@@ -114,14 +122,34 @@ func TestAuthenticate_JWTExpirationIsNotExtended(t *testing.T) {
 }
 
 func TestAuthenticateWrongCreds(t *testing.T) {
-	service := AuthService{authenticator: testauth.NewTestAuthenticator(t, testauth.TestUsers("foo", "bar"))}
+	service := newTestService(t, testauth.TestUsers("foo", "bar"))
 	_, err := service.Authenticate(contextWithApiKey(t, "baz"), &authpb.AuthenticateRequest{})
 	assert.True(t, status.IsUnauthenticatedError(err))
 }
 
+type fakeClientIdentityService struct {
+	interfaces.ClientIdentityService
+	keys []*authpb.PublicKey
+}
+
+func (s *fakeClientIdentityService) PublicKeys() []*authpb.PublicKey {
+	return s.keys
+}
+
+func TestGetPublicKeys_ClientIdentity(t *testing.T) {
+	env := real_environment.NewBatchEnv()
+	key := testkeys.GenerateES384KeyPair(t)
+	keys := []*authpb.PublicKey{{Key: &key.PublicKeyPEM}}
+	env.SetClientIdentityService(&fakeClientIdentityService{keys: keys})
+
+	resp, err := New(env).GetPublicKeys(t.Context(), &authpb.GetPublicKeysRequest{})
+	require.NoError(t, err)
+	require.Equal(t, keys, resp.GetClientIdentityPublicKeys())
+}
+
 func TestGetPublicKeys_NoKeys(t *testing.T) {
 	require.NoError(t, claims.Init())
-	service := AuthService{}
+	service := New(real_environment.NewBatchEnv())
 	resp, err := service.GetPublicKeys(t.Context(), &authpb.GetPublicKeysRequest{})
 	require.NoError(t, err)
 	assert.Empty(t, resp.PublicKeys)
@@ -131,7 +159,7 @@ func TestGetPublicKeys_OnlyOldKey(t *testing.T) {
 	keys := testkeys.GenerateES256KeyPair(t)
 	flags.Set(t, "auth.jwt_es256_private_key", keys.PrivateKeyPEM)
 	require.NoError(t, claims.Init())
-	service := AuthService{}
+	service := New(real_environment.NewBatchEnv())
 	resp, err := service.GetPublicKeys(t.Context(), &authpb.GetPublicKeysRequest{})
 	require.NoError(t, err)
 	require.Len(t, resp.PublicKeys, 1)
@@ -142,7 +170,7 @@ func TestGetPublicKeys_OnlyNewKey(t *testing.T) {
 	keys := testkeys.GenerateES256KeyPair(t)
 	flags.Set(t, "auth.new_jwt_es256_private_key", keys.PrivateKeyPEM)
 	require.NoError(t, claims.Init())
-	service := AuthService{}
+	service := New(real_environment.NewBatchEnv())
 	resp, err := service.GetPublicKeys(t.Context(), &authpb.GetPublicKeysRequest{})
 	require.NoError(t, err)
 	require.Len(t, resp.PublicKeys, 1)
@@ -155,7 +183,7 @@ func TestGetPublicKeys_BothKeys(t *testing.T) {
 	flags.Set(t, "auth.jwt_es256_private_key", oldKeys.PrivateKeyPEM)
 	flags.Set(t, "auth.new_jwt_es256_private_key", newKeys.PrivateKeyPEM)
 	require.NoError(t, claims.Init())
-	service := AuthService{}
+	service := New(real_environment.NewBatchEnv())
 	resp, err := service.GetPublicKeys(t.Context(), &authpb.GetPublicKeysRequest{})
 	require.NoError(t, err)
 	require.Len(t, resp.PublicKeys, 2)

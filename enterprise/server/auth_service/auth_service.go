@@ -3,6 +3,7 @@ package auth_service
 import (
 	"context"
 
+	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
@@ -15,19 +16,19 @@ import (
 )
 
 type AuthService struct {
-	authenticator interfaces.GRPCAuthenticator
+	authenticator         interfaces.GRPCAuthenticator
+	clientIdentityService interfaces.ClientIdentityService
 }
 
-func New(authenticator interfaces.Authenticator) AuthService {
-	return AuthService{authenticator: authenticator}
-}
-
-func Register(env *real_environment.RealEnv) error {
-	if err := claims.Init(); err != nil {
-		return err
+func New(env environment.Env) AuthService {
+	return AuthService{
+		authenticator:         env.GetAuthenticator(),
+		clientIdentityService: env.GetClientIdentityService(),
 	}
-	env.SetAuthService(New(env.GetAuthenticator()))
-	return nil
+}
+
+func Register(env *real_environment.RealEnv) {
+	env.SetAuthService(New(env))
 }
 
 func (a AuthService) Authenticate(ctx context.Context, req *authpb.AuthenticateRequest) (*authpb.AuthenticateResponse, error) {
@@ -68,5 +69,9 @@ func (a AuthService) GetPublicKeys(ctx context.Context, req *authpb.GetPublicKey
 	for i, key := range keys {
 		publicKeys[i] = &authpb.PublicKey{Key: &key}
 	}
-	return &authpb.GetPublicKeysResponse{PublicKeys: publicKeys}, nil
+	rsp := &authpb.GetPublicKeysResponse{PublicKeys: publicKeys}
+	if a.clientIdentityService != nil {
+		rsp.ClientIdentityPublicKeys = a.clientIdentityService.PublicKeys()
+	}
+	return rsp, nil
 }

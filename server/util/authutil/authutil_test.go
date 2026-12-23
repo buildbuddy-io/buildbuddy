@@ -20,6 +20,7 @@ type mockEnv struct {
 func (m *mockEnv) GetClientIdentityService() interfaces.ClientIdentityService { return m.cis }
 
 type mockCIS struct {
+	interfaces.ClientIdentityService
 	identity *interfaces.ClientIdentity
 	err      error
 }

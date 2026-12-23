@@ -108,6 +108,7 @@ func TestGetConnectionPool_DedupesConcurrentDialsForSameTarget(t *testing.T) {
 // fakeIdentityService records the identity it was asked to sign and returns a
 // canned header.
 type fakeIdentityService struct {
+	interfaces.ClientIdentityService
 	mu         sync.Mutex
 	lastClient string
 	header     string

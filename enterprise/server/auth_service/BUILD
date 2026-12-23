@@ -8,6 +8,7 @@ go_library(
     importpath = "github.com/buildbuddy-io/buildbuddy/enterprise/server/auth_service",
     deps = [
         "//proto:auth_go_proto",
+        "//server/environment",
         "//server/interfaces",
         "//server/real_environment",
         "//server/util/authutil",
@@ -25,6 +26,8 @@ go_test(
     embed = [":auth_service"],
     deps = [
         "//proto:auth_go_proto",
+        "//server/interfaces",
+        "//server/real_environment",
         "//server/testutil/testauth",
         "//server/testutil/testgrpc",
         "//server/testutil/testkeys",
