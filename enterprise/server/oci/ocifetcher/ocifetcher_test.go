@@ -527,7 +527,8 @@ func TestServerMissingAndInvalidCredentials(t *testing.T) {
 				http.MethodHead + " /v2/test-image/manifests/latest": 2,
 			})
 
-			// FetchManifest (uses HEAD to resolve tag to digest first, then fails on auth)
+			// FetchManifest is denied without asking the registry again,
+			// because the denial above is remembered for these credentials.
 			counter.Reset()
 			_, err = server.FetchManifest(context.Background(), &ofpb.FetchManifestRequest{
 				Ref:         imageName,
@@ -535,10 +536,7 @@ func TestServerMissingAndInvalidCredentials(t *testing.T) {
 			})
 			require.Error(t, err)
 			require.True(t, status.IsUnauthenticatedError(err), "FetchManifest: expected Unauthenticated, got: %v", err)
-			assertRequests(t, counter, map[string]int{
-				http.MethodGet + " /v2/":                             2,
-				http.MethodHead + " /v2/test-image/manifests/latest": 2,
-			})
+			assertRequests(t, counter, map[string]int{})
 
 			// FetchBlobMetadata
 			counter.Reset()
@@ -658,6 +656,130 @@ func TestPrivateRegistryCacheHitsRequireValidCredentials(t *testing.T) {
 			}, stream)
 			require.Error(t, err)
 			require.True(t, status.IsUnauthenticatedError(err), "FetchBlob: expected Unauthenticated, got: %v", err)
+		})
+	}
+}
+
+func TestManifestAccessDenialCache(t *testing.T) {
+	registryCreds := &testregistry.BasicAuthCreds{Username: "testuser", Password: "testpass"}
+	validCreds := &rgpb.Credentials{Username: "testuser", Password: "testpass"}
+	wrongCreds := &rgpb.Credentials{Username: "wrong", Password: "wrong"}
+	fetch := func(server ofpb.OCIFetcherServer, ref string, creds *rgpb.Credentials) error {
+		_, err := server.FetchManifestMetadata(context.Background(), &ofpb.FetchManifestMetadataRequest{
+			Ref:         ref,
+			Credentials: creds,
+		})
+		return err
+	}
+
+	t.Run("UnauthorizedIsRemembered", func(t *testing.T) {
+		reg, counter := setupRegistry(t, registryCreds, nil)
+		imageName, img := reg.PushNamedImage(t, "test-image", registryCreds)
+		otherImageName, _ := reg.PushNamedImage(t, "other-image", registryCreds)
+		layers, err := img.Layers()
+		require.NoError(t, err)
+		require.NotEmpty(t, layers)
+		layerDigest, err := layers[0].Digest()
+		require.NoError(t, err)
+		server := newTestServer(t)
+
+		counter.Reset()
+		firstErr := fetch(server, imageName, wrongCreds)
+		require.True(t, status.IsUnauthenticatedError(firstErr), "expected Unauthenticated, got: %v", firstErr)
+		require.NotEmpty(t, counter.Snapshot())
+
+		// The same repository and credentials get the same answer without
+		// another registry request, for any manifest request.
+		counter.Reset()
+		err = fetch(server, imageName, wrongCreds)
+		require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated, got: %v", err)
+		require.Equal(t, status.Message(firstErr), status.Message(err))
+		_, err = server.FetchManifest(context.Background(), &ofpb.FetchManifestRequest{
+			Ref:         imageName,
+			Credentials: wrongCreds,
+		})
+		require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated, got: %v", err)
+		assertRequests(t, counter, map[string]int{})
+
+		// Blob requests still ask the registry.
+		counter.Reset()
+		_, err = server.FetchBlobMetadata(context.Background(), &ofpb.FetchBlobMetadataRequest{
+			Ref:         imageName + "@" + layerDigest.String(),
+			Credentials: wrongCreds,
+		})
+		require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated, got: %v", err)
+		require.NotEmpty(t, counter.Snapshot())
+
+		// So do the same credentials for another repository.
+		counter.Reset()
+		err = fetch(server, otherImageName, wrongCreds)
+		require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated, got: %v", err)
+		require.NotEmpty(t, counter.Snapshot())
+
+		// And other credentials for the same repository.
+		counter.Reset()
+		require.NoError(t, fetch(server, imageName, validCreds))
+		require.NotEmpty(t, counter.Snapshot())
+	})
+
+	t.Run("ForbiddenIsRemembered", func(t *testing.T) {
+		reg, counter := setupRegistry(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
+			// Let the image push through; deny reads of the manifest.
+			if r.Method == http.MethodHead && strings.Contains(r.URL.Path, "/manifests/") {
+				w.WriteHeader(http.StatusForbidden)
+				return false
+			}
+			return true
+		})
+		imageName, _ := reg.PushNamedImage(t, "test-image", nil)
+		server := newTestServer(t)
+
+		counter.Reset()
+		err := fetch(server, imageName, nil)
+		require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDenied, got: %v", err)
+		require.NotEmpty(t, counter.Snapshot())
+
+		counter.Reset()
+		err = fetch(server, imageName, nil)
+		require.True(t, status.IsPermissionDeniedError(err), "expected PermissionDenied, got: %v", err)
+		assertRequests(t, counter, map[string]int{})
+	})
+
+	t.Run("NotFoundIsNotRemembered", func(t *testing.T) {
+		reg, counter := setupRegistry(t, nil, nil)
+		imageName, _ := reg.PushNamedImage(t, "test-image", nil)
+		missingImageName := strings.Replace(imageName, "test-image", "missing-image", 1)
+		server := newTestServer(t)
+
+		for range 2 {
+			counter.Reset()
+			err := fetch(server, missingImageName, nil)
+			require.True(t, status.IsNotFoundError(err), "expected NotFound, got: %v", err)
+			require.NotEmpty(t, counter.Snapshot())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		ttl  time.Duration
+		wait time.Duration
+	}{
+		{name: "ForgottenAfterTTL", ttl: 20 * time.Millisecond, wait: 200 * time.Millisecond},
+		{name: "Disabled", ttl: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags.Set(t, "ocifetcher.access_denial_cache_ttl", tc.ttl)
+			reg, counter := setupRegistry(t, registryCreds, nil)
+			imageName, _ := reg.PushNamedImage(t, "test-image", registryCreds)
+			server := newTestServer(t)
+
+			for range 2 {
+				counter.Reset()
+				err := fetch(server, imageName, wrongCreds)
+				require.True(t, status.IsUnauthenticatedError(err), "expected Unauthenticated, got: %v", err)
+				require.NotEmpty(t, counter.Snapshot())
+				time.Sleep(tc.wait)
+			}
 		})
 	}
 }
