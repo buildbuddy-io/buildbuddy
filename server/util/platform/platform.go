@@ -27,7 +27,7 @@ import (
 )
 
 // IMPORTANT: If adding any non-hermetic platform properties, update
-// validateRBEOnlyKeyTask in execution_server.go
+// validateNoSharedState in execution_server.go
 
 const (
 	// CIRunnerExecutableBaseName is the platform-independent CI runner binary name.
