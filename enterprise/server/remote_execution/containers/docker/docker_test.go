@@ -197,17 +197,22 @@ func TestDockerRun_Timeout_StdoutStderrStillVisible(t *testing.T) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	waitErr := make(chan error, 1)
 	go func() {
 		// Wait for output file to be created, then cancel the context.
 		defer cancel()
 		opts := disk.WaitOpts{Timeout: -1}
 		err := disk.WaitUntilExists(ctx, filepath.Join(workDir, "output.txt"), opts)
-		require.NoError(t, err)
-		// Wait a little bit for stdout/stderr to be flushed to docker logs.
-		time.Sleep(500 * time.Millisecond)
+		if err == nil {
+			// Wait a little bit for stdout/stderr to be flushed to docker logs.
+			time.Sleep(500 * time.Millisecond)
+		}
+		waitErr <- err
 	}()
 
 	res := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	cancel() // Unblock the wait if Run returned before writing the file.
+	require.NoError(t, <-waitErr, "wait for output before canceling Run: %v", res.Error)
 
 	assert.True(
 		t, status.IsUnavailableError(res.Error),

@@ -5142,19 +5142,26 @@ func TestFirecrackerExec_Timeout_DebugOutputIsAvailable(t *testing.T) {
 	// Use an exec context that is canceled as soon as we get a message on
 	// stderr, simulating a timeout.
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	expectedStderr := "stderr\n"
+	b := make([]byte, len(expectedStderr))
+	readErr := make(chan error, 1)
 	go func() {
-		defer cancel()
-		expectedStderr := "stderr\n"
-		b := make([]byte, len(expectedStderr))
+		defer stderrReader.Close()
 		_, err := io.ReadFull(stderrReader, b)
-		require.NoError(t, err)
-		require.Equal(t, expectedStderr, string(b))
+		cancel()
+		// Keep draining stderr so writes cannot block Exec during shutdown.
+		_, _ = io.Copy(io.Discard, stderrReader)
+		readErr <- err
 	}()
 
 	res := c.Exec(ctx, cmd, &interfaces.Stdio{
 		// Write stderr to the pipe but buffer stdout in the result as usual.
 		Stderr: stderrWriter,
 	})
+	require.NoError(t, stderrWriter.Close())
+	require.NoError(t, <-readErr, "read stderr before canceling Exec: %v", res.Error)
+	require.Equal(t, expectedStderr, string(b))
 
 	require.True(
 		t, status.IsCanceledError(res.Error),
@@ -6065,19 +6072,21 @@ func testFirecrackerGenericSnapshot(t *testing.T, experiments []string, erofsRoo
 	t.Run("pooled", func(t *testing.T) {
 		flags.Set(t, "executor.firecracker_generic_vm_pool_max_size", 1)
 		// The executor starts the pool without task credentials.
-		restores := func() uint64 {
+		restores := func(t require.TestingT) uint64 {
 			m := &dto.Metric{}
 			require.NoError(t, metrics.FirecrackerGenericVMPoolRestoreDurationUsec.Write(m))
 			return m.GetHistogram().GetSampleCount()
 		}
-		restoresBefore := restores()
+		restoresBefore := restores(t)
 		poolOpts := firecracker.ContainerOpts{ExecutorConfig: cfg, VMConfiguration: vmConfig(1, off)}
 		t.Cleanup(firecracker.StartGenericVMPool(context.Background(), env, experiments, poolOpts))
 		hits := func() float64 {
 			return testmetrics.CounterValueForLabels(t, metrics.FirecrackerGenericVMPoolTakes, prometheus.Labels{metrics.CacheHitMissStatus: metrics.HitStatusLabel})
 		}
 		t.Run("lease", func(t *testing.T) {
-			require.Eventually(t, func() bool { return restores() > restoresBefore }, 30*time.Second, 10*time.Millisecond)
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				require.Greater(c, restores(c), restoresBefore)
+			}, 30*time.Second, 10*time.Millisecond)
 			leaser := env.GetCPULeaser().(*cpuset.CPULeaser)
 			require.Eventually(t, func() bool { return len(leaser.TestOnlyGetOpenLeases()) == 0 }, 30*time.Second, 10*time.Millisecond, "idle VM must not hold a lease")
 			hitsBefore := hits()

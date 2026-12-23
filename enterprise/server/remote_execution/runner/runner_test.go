@@ -1048,13 +1048,26 @@ func TestRunnerPool_ActiveRunnersTakenFromPool_NotRemovedOnShutdown(t *testing.T
 	ctx := withAuthenticatedUser(t, context.Background(), env, "US1")
 
 	task := newTask()
-	task.ExecutionTask.Command.Arguments = []string{"sh", "-c", "touch foo.txt && sleep infinity"}
+	task.ExecutionTask.Command.Arguments = []string{"sh", "-c", "touch foo.txt && while test -e foo.txt; do sleep 0.1; done"}
 	r, err := get(ctx, pool, task)
 
 	require.NoError(t, err)
 
+	runCtx, cancel := context.WithCancel(ctx)
+	result := make(chan *interfaces.CommandResult, 1)
 	go func() {
-		mustRun(t, r)
+		defer close(result)
+		result <- r.Run(runCtx, &repb.IOStats{})
+	}()
+	defer func() {
+		// Stop and join the runner even if an assertion fails before we
+		// remove the marker. The channel is closed on normal completion.
+		cancel()
+		select {
+		case <-result:
+		case <-time.After(5 * time.Second):
+			t.Error("runner did not exit after cancellation")
+		}
 	}()
 	fooPath := path.Join(r.Workspace.Path(), "foo.txt")
 	err = disk.WaitUntilExists(ctx, fooPath, disk.WaitOpts{Timeout: 5 * time.Second})
@@ -1067,8 +1080,17 @@ func TestRunnerPool_ActiveRunnersTakenFromPool_NotRemovedOnShutdown(t *testing.T
 
 	require.NoError(t, err)
 	require.Equal(t, 1, pool.ActiveRunnerCount())
-	_, err = os.Stat(path.Join(r.Workspace.Path(), "foo.txt"))
+	// Removing the marker both verifies the workspace is still present and
+	// lets the active command finish.
+	err = os.Remove(fooPath)
 	require.NoError(t, err, "runner should not have been removed on shutdown")
+	select {
+	case res := <-result:
+		require.NoError(t, res.Error)
+		require.Zero(t, res.ExitCode)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not exit after removing the marker")
+	}
 }
 
 func TestRunnerPool_GetSameRunnerForSameAffinityKey(t *testing.T) {

@@ -665,14 +665,21 @@ func TestShardsMigration(t *testing.T) {
 
 	// Write random keys again. Eventually, one of them should land on the
 	// second shard now that it's enabled.
+	var pollErr error
 	require.Eventually(t, func() bool {
 		key := "test:" + rand.Text()
-		err := rdb.Set(ctx, key, "1", 0).Err()
-		require.NoError(t, err)
+		if err := rdb.Set(ctx, key, "1", 0).Err(); err != nil {
+			pollErr = fmt.Errorf("write key: %w", err)
+			return true
+		}
 		keys1, err := rdb1.Keys(ctx, "test:*").Result()
-		require.NoError(t, err)
+		if err != nil {
+			pollErr = fmt.Errorf("read keys from the second shard: %w", err)
+			return true
+		}
 		return len(keys1) > 0
 	}, 10*time.Second, 100*time.Millisecond)
+	require.NoError(t, pollErr)
 }
 
 func BenchmarkCommandBuffer_Flush_HIncrBy(b *testing.B) {

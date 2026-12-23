@@ -18,9 +18,11 @@ go_web_test_suite(
         "//server/testutil/testclickhouse",
         "//server/testutil/testfs",
         "//server/testutil/webtester",
+        "//server/util/bazel",
         "//server/util/shlex",
         "//server/util/uuid",
         "@com_github_stretchr_testify//require",
+        "@com_github_tebeka_selenium//:selenium",
         "@org_golang_x_sync//errgroup",
     ],
 )

@@ -700,16 +700,26 @@ func TestSignal(t *testing.T) {
 		sleep 999999999
 	`}}
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	signalErr := make(chan error, 1)
 	go func() {
-		// Wait for command to start
-		err := disk.WaitUntilExists(ctx, filepath.Join(workDir, ".STARTED"), disk.WaitOpts{Timeout: -1})
-		require.NoError(t, err)
-		// Send SIGTERM
-		err = c.Signal(ctx, syscall.SIGTERM)
-		require.NoError(t, err)
+		if err := disk.WaitUntilExists(runCtx, filepath.Join(workDir, ".STARTED"), disk.WaitOpts{Timeout: -1}); err != nil {
+			signalErr <- fmt.Errorf("wait for command to start: %w", err)
+			cancel()
+			return
+		}
+		// Do not cancel the signal itself when Run exits after receiving it.
+		err := c.Signal(ctx, syscall.SIGTERM)
+		signalErr <- err
+		if err != nil {
+			cancel()
+		}
 	}()
 
-	result := c.Run(ctx, cmd, workDir, oci.Credentials{})
+	result := c.Run(runCtx, cmd, workDir, oci.Credentials{})
+	cancel() // Unblock the wait if Run returned before writing the file.
+	require.NoError(t, <-signalErr, "signal running command: %v", result.Error)
 	assert.NoError(t, result.Error)
 	assert.Empty(t, string(result.Stderr))
 	assert.Equal(t, "Got SIGTERM\n", string(result.Stdout))

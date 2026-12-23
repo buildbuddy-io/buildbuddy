@@ -1445,16 +1445,26 @@ func TestSignal(t *testing.T) {
 		sleep 999999999
 	`}}
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	signalErr := make(chan error, 1)
 	go func() {
-		// Wait for command to start
-		err := disk.WaitUntilExists(ctx, filepath.Join(wd, ".STARTED"), disk.WaitOpts{Timeout: -1})
-		require.NoError(t, err)
-		// Send SIGTERM
-		err = c.Signal(ctx, syscall.SIGTERM)
-		require.NoError(t, err)
+		if err := disk.WaitUntilExists(runCtx, filepath.Join(wd, ".STARTED"), disk.WaitOpts{Timeout: -1}); err != nil {
+			signalErr <- fmt.Errorf("wait for command to start: %w", err)
+			cancel()
+			return
+		}
+		// Do not cancel the signal itself when Run exits after receiving it.
+		err := c.Signal(ctx, syscall.SIGTERM)
+		signalErr <- err
+		if err != nil {
+			cancel()
+		}
 	}()
 
-	res := c.Run(ctx, cmd, wd, oci.Credentials{})
+	res := c.Run(runCtx, cmd, wd, oci.Credentials{})
+	cancel() // Unblock the wait if Run returned before writing the file.
+	require.NoError(t, <-signalErr, "signal running command: %v", res.Error)
 	assert.NoError(t, res.Error)
 	assert.Equal(t, "Got SIGTERM\n", string(res.Stdout))
 	assert.Empty(t, string(res.Stderr))
@@ -2676,12 +2686,15 @@ func TestCancelRun(t *testing.T) {
 	// Wait for the command to write the file "DONE" which means it is done
 	// writing to stdout.
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	waitErr := make(chan error, 1)
 	go func() {
 		defer cancel()
-		err := disk.WaitUntilExists(ctx, filepath.Join(wd, "DONE"), disk.WaitOpts{Timeout: -1})
-		require.NoError(t, err)
+		waitErr <- disk.WaitUntilExists(ctx, filepath.Join(wd, "DONE"), disk.WaitOpts{Timeout: -1})
 	}()
 	res := c.Run(ctx, cmd, wd, oci.Credentials{})
+	cancel() // Unblock the wait if the command returned before writing the file.
+	require.NoError(t, <-waitErr, "wait for output before canceling command: %v", res.Error)
 	assert.True(t, status.IsCanceledError(res.Error), "expected CanceledError, got %+#v", res.Error)
 	assert.Equal(t, "Hello world!\n", string(res.Stdout))
 	assert.Empty(t, string(res.Stderr))
@@ -2739,12 +2752,15 @@ func TestCancelExec(t *testing.T) {
 	// Wait for the command to write the file "DONE" which means it is done
 	// writing to stdout.
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	waitErr := make(chan error, 1)
 	go func() {
 		defer cancel()
-		err := disk.WaitUntilExists(ctx, filepath.Join(wd, "DONE"), disk.WaitOpts{Timeout: -1})
-		require.NoError(t, err)
+		waitErr <- disk.WaitUntilExists(ctx, filepath.Join(wd, "DONE"), disk.WaitOpts{Timeout: -1})
 	}()
 	res := c.Exec(ctx, cmd, &interfaces.Stdio{})
+	cancel() // Unblock the wait if the command returned before writing the file.
+	require.NoError(t, <-waitErr, "wait for output before canceling command: %v", res.Error)
 	assert.True(t, status.IsCanceledError(res.Error), "expected CanceledError, got %+#v", res.Error)
 	assert.Equal(t, "Hello world!\n", string(res.Stdout))
 	assert.Empty(t, string(res.Stderr))

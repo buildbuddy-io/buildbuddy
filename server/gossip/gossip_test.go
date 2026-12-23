@@ -168,13 +168,18 @@ func TestUserQuery(t *testing.T) {
 		}
 	}
 
+	respondErr := make(chan error, 1)
 	for i, nodeAddr := range addrs {
 		b := &testBroker{
 			onEvent: func(eventType serf.EventType, event serf.Event) {
-				if query, ok := event.(*serf.Query); ok {
-					if query.Name == "letters" {
-						err := query.Respond([]byte(strings.Join(data[nodeAddr], ",")))
-						require.NoError(t, err)
+				query, ok := event.(*serf.Query)
+				if !ok || query.Name != "letters" {
+					return
+				}
+				if err := query.Respond([]byte(strings.Join(data[nodeAddr], ","))); err != nil {
+					select {
+					case respondErr <- err:
+					default: // The test already has an error to report.
 					}
 				}
 			},
@@ -183,41 +188,29 @@ func TestUserQuery(t *testing.T) {
 		defer n.Shutdown()
 	}
 
-	mu := sync.Mutex{}
-	receivedLetters := make([]string, 0)
 	n := newGossipManager(t, localAddr(t), addrs, &testBroker{})
 	defer n.Shutdown()
-	go func() {
-		rsp, err := n.Query("letters", nil, nil)
-		require.NoError(t, err)
-		for nodeResponse := range rsp.ResponseCh() {
-			mu.Lock()
-			letters := strings.Split(string(nodeResponse.Payload), ",")
-			receivedLetters = append(receivedLetters, letters...)
-			mu.Unlock()
-		}
-	}()
+	rsp, err := n.Query("letters", nil, nil)
+	require.NoError(t, err)
 
-	seenItAll := make(chan struct{})
-	go func() {
-		for {
-			mu.Lock()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	var receivedLetters []string
+	for {
+		select {
+		case err := <-respondErr:
+			require.NoError(t, err, "respond to gossip query")
+		case nodeResponse, ok := <-rsp.ResponseCh():
+			require.True(t, ok, "query ended before all letters were received: %v", receivedLetters)
+			receivedLetters = append(receivedLetters, strings.Split(string(nodeResponse.Payload), ",")...)
 			letters := removeDuplicates(receivedLetters)
-			mu.Unlock()
-
 			sort.Strings(letters)
 			if strings.Join(letters, "") == "abcdefghijklmnopqrstuvwxy" {
-				close(seenItAll)
-				break
+				return
 			}
+		case <-timer.C:
+			t.Fatalf("Timed out waiting for tags to be received: %+v", receivedLetters)
 		}
-	}()
-
-	select {
-	case <-time.After(3 * time.Second):
-		t.Fatalf("Timed out waiting for tags to be received: %+v", receivedLetters)
-	case <-seenItAll:
-		break
 	}
 }
 

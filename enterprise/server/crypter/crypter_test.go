@@ -3,16 +3,17 @@ package crypter_test
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/crypter"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testdata"
 	"github.com/buildbuddy-io/buildbuddy/server/util/ioutil"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 )
@@ -145,38 +146,45 @@ func TestEncryptDecryptConcurrentClose(t *testing.T) {
 	// the encrypt-in-place buf across flushes.
 	sizes := []int{1, 100, 1023, 1024, 4096, 32 * 1024}
 
-	var wg sync.WaitGroup
-	wg.Add(goroutines)
+	var eg errgroup.Group
 	for g := range goroutines {
-		go func(g int) {
-			defer wg.Done()
+		eg.Go(func() error {
 			for i := range iterations {
 				size := sizes[(g+i)%len(sizes)]
 				testData := make([]byte, size)
-				_, err := rand.Read(testData)
-				require.NoError(t, err)
+				if _, err := rand.Read(testData); err != nil {
+					return fmt.Errorf("generate test data: %w", err)
+				}
 
 				out := bytes.NewBuffer(nil)
 				e, err := crypter.NewEncryptor(t.Context(), key, digest, ioutil.NewCustomCommitWriteCloser(out), groupID, 1024)
-				require.NoError(t, err)
-				_, err = e.Write(testData)
-				require.NoError(t, err)
-				require.NoError(t, e.Commit())
-				require.NoError(t, e.Close())
+				if err != nil {
+					return fmt.Errorf("create encryptor: %w", err)
+				}
+				if _, err := e.Write(testData); err != nil {
+					return fmt.Errorf("write plaintext: %w", errors.Join(err, e.Close()))
+				}
+				if err := errors.Join(e.Commit(), e.Close()); err != nil {
+					return fmt.Errorf("finish encryption: %w", err)
+				}
 
 				d, err := crypter.NewDecryptor(t.Context(), key, digest, io.NopCloser(out), groupID, 1024)
-				require.NoError(t, err)
+				if err != nil {
+					return fmt.Errorf("create decryptor: %w", err)
+				}
 				decrypted, err := io.ReadAll(d)
-				require.NoError(t, err)
-				require.NoError(t, d.Close())
+				if err := errors.Join(err, d.Close()); err != nil {
+					return fmt.Errorf("finish decryption: %w", err)
+				}
 
 				if !bytes.Equal(decrypted, testData) {
-					require.FailNowf(t, "mismatch", "goroutine=%d iter=%d size=%d", g, i, size)
+					return fmt.Errorf("mismatch: goroutine=%d iter=%d size=%d", g, i, size)
 				}
 			}
-		}(g)
+			return nil
+		})
 	}
-	wg.Wait()
+	require.NoError(t, eg.Wait())
 }
 
 // TestDoubleClose verifies that calling Close twice is safe and does not

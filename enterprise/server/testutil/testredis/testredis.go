@@ -18,7 +18,6 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testport"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/go-redis/redis/v8"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +44,6 @@ type Handle struct {
 }
 
 func (h *Handle) start() {
-	var redisBinPath string
 	osArchKey := runtime.GOOS + "_" + runtime.GOARCH
 	switch osArchKey {
 	case "linux_amd64":
@@ -60,13 +58,9 @@ func (h *Handle) start() {
 	}
 
 	redisBinPath, err := runfiles.Rlocation(redisBinRunfilePath)
-	if err != nil {
-		assert.FailNow(h.t, "redis binary not found in runfiles", err.Error())
-	}
+	require.NoError(h.t, err, "redis binary not found in runfiles")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	h.cancel = cancel
-	h.done = make(chan struct{})
 
 	args := []string{}
 	if h.port != 0 {
@@ -87,22 +81,22 @@ func (h *Handle) start() {
 	log.Infof("Starting redis server: %s", cmd)
 	cmd.Stdout = &logWriter{}
 	cmd.Stderr = &logWriter{}
-	err = cmd.Start()
-	if err != nil {
-		assert.FailNowf(h.t, "redis binary could not be started", err.Error())
+	if err := cmd.Start(); err != nil {
+		cancel()
+		h.t.Fatalf("redis binary could not be started: %s", err)
 	}
-	h.t.Cleanup(func() {
-		h.Shutdown()
-	})
+	done := make(chan struct{})
+	h.cancel, h.done = cancel, done
+	h.t.Cleanup(h.Shutdown)
 	go func() {
-		status := cmd.Wait()
+		defer close(done)
+		err := cmd.Wait()
 		if ctx.Err() == nil {
 			// Context was *not* cancelled, meaning the Redis process terminated
 			// due to something other than calling Shutdown(). This is
 			// unexpected; fail the test proactively.
-			h.t.Fatalf("redis process terminated unexpectedly: %s", status)
+			h.t.Errorf("redis process terminated unexpectedly: %v", err)
 		}
-		close(h.done)
 	}()
 }
 
@@ -111,7 +105,7 @@ func (h *Handle) start() {
 func (h *Handle) Restart() {
 	h.Shutdown()
 	h.start()
-	waitUntilHealthy(h.t, h.Target)
+	h.waitUntilHealthy()
 }
 
 // Shutdown kills the Redis process and waits for the process to terminate.
@@ -136,6 +130,12 @@ func (h *Handle) KeyCount(pattern string) int {
 
 // Start spawns a Redis server for the given test and returns a handle to the running process.
 func Start(t testing.TB) *Handle {
+	h := startUnix(t)
+	h.waitUntilHealthy()
+	return h
+}
+
+func startUnix(t testing.TB) *Handle {
 	// redis socket must be in /tmp, redis won't read socket files in arbitrary locations
 	socketPath := testfs.MakeSocket(t, "redis.sock")
 	target := fmt.Sprintf("unix://%s", socketPath)
@@ -146,8 +146,6 @@ func Start(t testing.TB) *Handle {
 		t:          t,
 	}
 	handle.start()
-	waitUntilHealthy(t, target)
-
 	return handle
 }
 
@@ -155,6 +153,12 @@ func Start(t testing.TB) *Handle {
 // Most uses should prefer the Start function. This function should be used for cases where a unix socket is not
 // acceptable (i.e. Ring client).
 func StartTCP(t testing.TB) *Handle {
+	h := startTCP(t)
+	h.waitUntilHealthy()
+	return h
+}
+
+func startTCP(t testing.TB) *Handle {
 	port := testport.FindFree(t)
 	target := fmt.Sprintf("localhost:%d", port)
 
@@ -164,8 +168,6 @@ func StartTCP(t testing.TB) *Handle {
 		t:      t,
 	}
 	handle.start()
-	waitUntilHealthy(t, target)
-
 	return handle
 }
 
@@ -176,34 +178,28 @@ type RingHandle struct {
 // StartSharded starts a ring of redis servers with the given number of shards.
 // Set the shard count to 0 to use a reasonable default.
 func StartSharded(t testing.TB, count int) *RingHandle {
-	if count <= 0 {
-		count = DefaultShardCount
-	}
-	ch := make(chan *Handle)
-	for range count {
-		go func() { ch <- Start(t) }()
-	}
-	shards := make([]*Handle, 0, count)
-	for range count {
-		shards = append(shards, <-ch)
-	}
-	return &RingHandle{Shards: shards}
+	return startSharded(t, count, startUnix)
 }
 
 // StartShardedTCP starts a ring of redis servers with the given number of
 // shards, using TCP addresses.
 // Set the shard count to 0 to use a reasonable default.
 func StartShardedTCP(t testing.TB, count int) *RingHandle {
+	return startSharded(t, count, startTCP)
+}
+
+func startSharded(t testing.TB, count int, start func(testing.TB) *Handle) *RingHandle {
 	if count <= 0 {
 		count = DefaultShardCount
 	}
-	ch := make(chan *Handle)
-	for range count {
-		go func() { ch <- StartTCP(t) }()
-	}
+	// Start all processes before waiting for readiness so the shards can
+	// initialize in parallel without calling fatal assertions off the test goroutine.
 	shards := make([]*Handle, 0, count)
 	for range count {
-		shards = append(shards, <-ch)
+		shards = append(shards, start(t))
+	}
+	for _, shard := range shards {
+		shard.waitUntilHealthy()
 	}
 	return &RingHandle{Shards: shards}
 }
@@ -243,10 +239,10 @@ func (h *RingHandle) Client() redis.UniversalClient {
 	return redis.NewRing(ringOptions)
 }
 
-func waitUntilHealthy(t testing.TB, target string) {
+func (h *Handle) waitUntilHealthy() {
 	start := time.Now()
 	ctx := context.Background()
-	r := redis.NewClient(redisutil.TargetToOptions(target))
+	r := redis.NewClient(redisutil.TargetToOptions(h.Target))
 	defer r.Close()
 	for {
 		err := r.Ping(ctx).Err()
@@ -254,9 +250,13 @@ func waitUntilHealthy(t testing.TB, target string) {
 			return
 		}
 		if time.Since(start) > startupTimeout {
-			assert.FailNowf(t, "Failed to connect to redis", "Health check still failing after %s: %s", startupTimeout, err)
+			h.t.Fatalf("redis health check still failing after %s: %s", startupTimeout, err)
 		}
-		time.Sleep(startupPingInterval)
+		select {
+		case <-h.done:
+			h.t.Fatal("redis process exited before it became healthy")
+		case <-time.After(startupPingInterval):
+		}
 	}
 }
 
