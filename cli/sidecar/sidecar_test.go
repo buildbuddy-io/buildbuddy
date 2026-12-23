@@ -1,6 +1,7 @@
 package sidecar
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -126,4 +127,33 @@ func TestAppendSynchronousProxyArgs(t *testing.T) {
 			require.Equal(t, test.want, appendSynchronousProxyArgs(nil, test.synchronousWrites, test.synchronousBESProxy))
 		})
 	}
+}
+
+func TestSocketDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	wantDir := filepath.Join(tmpDir, fmt.Sprintf("bb-sidecar-%d", os.Getuid()))
+
+	dir, err := socketDir()
+	require.NoError(t, err)
+	require.Equal(t, wantDir, dir)
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0700), info.Mode().Perm())
+
+	// An existing private directory is reused.
+	dir, err = socketDir()
+	require.NoError(t, err)
+	require.Equal(t, wantDir, dir)
+
+	// A directory that other users can access is rejected.
+	require.NoError(t, os.Chmod(dir, 0755))
+	_, err = socketDir()
+	require.Error(t, err)
+
+	// So is a symlink, even to a private directory.
+	require.NoError(t, os.Remove(dir))
+	require.NoError(t, os.Symlink(t.TempDir(), dir))
+	_, err = socketDir()
+	require.Error(t, err)
 }
