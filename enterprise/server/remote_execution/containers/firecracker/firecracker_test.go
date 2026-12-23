@@ -683,6 +683,73 @@ func TestFirecrackerRun_LazyInputs_ServesInputsAndCopiesOutputs(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestFirecrackerRun_LazyInputs_PrefetchedInputEvicted_ReadsWithoutDownloading(t *testing.T) {
+	ctx := t.Context()
+	env := getTestEnv(ctx, t, envOpts{})
+	authenticator := testauth.NewTestAuthenticator(t, testauth.TestUsers("US1", "GR1"))
+	env.SetAuthenticator(authenticator)
+	ctx, err := authenticator.WithAuthenticatedUser(ctx, "US1")
+	require.NoError(t, err)
+	ctx, err = prefix.AttachUserPrefixToContext(ctx, authenticator)
+	require.NoError(t, err)
+	inputResource, inputContents := testdigest.RandomCASResourceBuf(t, 32)
+	err = env.GetCache().Set(ctx, inputResource, inputContents)
+	require.NoError(t, err)
+	inputNode := &repb.FileNode{Name: "input.txt", Digest: inputResource.GetDigest()}
+	layout := &container.FileSystemLayout{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Inputs:         &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{inputNode}}},
+	}
+	ws, err := workspace.New(env, testfs.MakeTempDir(t), &workspace.Opts{
+		InputPrefetchMode:     workspace.InputPrefetchModeAll,
+		InputPrefetchBlocking: true,
+	})
+	require.NoError(t, err)
+	cmd := &repb.Command{Arguments: []string{"cat", "input.txt"}}
+	task := &repb.ExecutionTask{Command: cmd}
+	ws.SetTask(ctx, task)
+	err = ws.DownloadInputs(ctx, layout)
+	require.NoError(t, err)
+	path, ok := layout.InputFetcher.PinnedPath(inputNode)
+	require.True(t, ok)
+
+	// Evict the input from the file cache, and delete it from the CAS so that
+	// downloading it again would fail.
+	evicted := env.GetFileCache().DeleteFile(ctx, inputNode)
+	require.True(t, evicted)
+	err = env.GetCache().Delete(ctx, inputResource)
+	require.NoError(t, err)
+
+	opts := firecracker.ContainerOpts{
+		ContainerImage:         busyboxImage,
+		ActionWorkingDirectory: ws.Path(),
+		VMConfiguration: &fcpb.VMConfiguration{
+			NumCpus:           1,
+			MemSizeMb:         2500,
+			NetworkMode:       fcpb.NetworkMode_NETWORK_MODE_OFF,
+			ScratchDiskSizeMb: 100,
+		},
+		ExecutorConfig: getExecutorConfig(t),
+	}
+	c, err := firecracker.NewContainer(ctx, env, task, opts)
+	require.NoError(t, err)
+	c.SetTaskFileSystemLayout(layout)
+
+	res := c.Run(ctx, cmd, ws.Path(), oci.Credentials{})
+
+	err = c.Remove(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, res.Error)
+	require.Equal(t, 0, res.ExitCode)
+	require.Equal(t, inputContents, res.Stdout)
+	require.Zero(t, res.VfsStats.GetFileDownloadCount())
+	// The evicted input should stay on disk until the workspace is removed.
+	require.FileExists(t, path)
+	err = ws.Remove(ctx)
+	require.NoError(t, err)
+	require.NoFileExists(t, path)
+}
+
 func TestFirecrackerRun_LazyInputDownloadFails_ReturnsDownloadError(t *testing.T) {
 	ctx := t.Context()
 	env := getTestEnv(ctx, t, envOpts{})

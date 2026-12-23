@@ -1140,6 +1140,11 @@ func (cf *casFetcher) Fetch(ctx context.Context, node *repb.FileNode) error {
 	return nil
 }
 
+// PinnedPath implements container.InputFetcher. casFetcher doesn't pin files.
+func (cf *casFetcher) PinnedPath(node *repb.FileNode) (path string, ok bool) {
+	return "", false
+}
+
 func (cf *casFetcher) UpdateIOStats(stats *repb.VfsStats) {
 	cf.mu.Lock()
 	defer cf.mu.Unlock()
@@ -1191,6 +1196,9 @@ func (o *InputFileOpener) Open(ctx context.Context, node *repb.FileNode) (*os.Fi
 			return nil, err
 		}
 	} else {
+		if path, ok := o.inputFetcher.PinnedPath(node); ok {
+			return os.Open(path)
+		}
 		f, err := o.env.GetFileCache().Open(ctx, node)
 		if err == nil {
 			return f, nil

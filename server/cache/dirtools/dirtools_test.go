@@ -2177,6 +2177,135 @@ func TestNewTreeFetcher_PrefetchPathsWithRootDir_ReturnsInvalidArgument(t *testi
 	require.True(t, status.IsInvalidArgumentError(err))
 }
 
+func TestTreeFetcher_PinFiles_KeepsEvictedFilesUntilUnpinned(t *testing.T) {
+	env, ctx := testEnv(t)
+	fc := env.GetFileCache()
+	addToFileCache(t, ctx, env, testfs.MakeTempDir(t), "cached")
+	cachedDigest := setFile(t, env, ctx, "", "cached")
+	largeRN, largeContents := testdigest.RandomCASResourceBuf(t, rpcutil.GRPCMaxSizeBytes+1)
+	err := env.GetCache().Set(ctx, largeRN, largeContents)
+	require.NoError(t, err)
+	files := []*repb.FileNode{
+		{Name: "cached", Digest: cachedDigest},
+		// The file cache only has the non-executable file. Downloading the
+		// executable one adds both of them, but each should be pinned once.
+		{Name: "cached_executable", Digest: cachedDigest, IsExecutable: true},
+		{Name: "large", Digest: largeRN.GetDigest()},
+		{Name: "small", Digest: setFile(t, env, ctx, "", "small")},
+	}
+	tree := &repb.Tree{Root: &repb.Directory{Files: files}}
+	tf, err := dirtools.NewTreeFetcher(ctx, env, "", repb.DigestFunction_SHA256, tree, &dirtools.DownloadTreeOpts{PinFiles: true})
+	require.NoError(t, err)
+	_, err = tf.Start()
+	require.NoError(t, err)
+	_, err = tf.Wait()
+	require.NoError(t, err)
+
+	// Every file should stay on disk after it is evicted.
+	var paths []string
+	for _, node := range files {
+		path, ok := tf.PinnedPath(node)
+		require.True(t, ok, node.GetName())
+		evicted := fc.DeleteFile(ctx, node)
+		require.True(t, evicted, node.GetName())
+		require.FileExists(t, path, node.GetName())
+		paths = append(paths, path)
+	}
+
+	tf.UnpinFiles()
+
+	// The evicted files should be deleted now that nothing pins them.
+	for i, node := range files {
+		require.NoFileExists(t, paths[i], node.GetName())
+		_, ok := tf.PinnedPath(node)
+		require.False(t, ok, node.GetName())
+	}
+}
+
+// evictBeforePinFileCache evicts files right before the first PinFile calls that
+// would find them.
+type evictBeforePinFileCache struct {
+	interfaces.FileCache
+	evictions int
+}
+
+func (fc *evictBeforePinFileCache) PinFile(ctx context.Context, node *repb.FileNode) (string, func(), error) {
+	if fc.evictions > 0 && fc.DeleteFile(ctx, node) {
+		fc.evictions--
+	}
+	return fc.FileCache.PinFile(ctx, node)
+}
+
+func TestTreeFetcher_PinFiles_EvictedBeforePin_AddsFileAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sizeBytes  int64
+		evictions  int
+		wantPinned bool
+	}{
+		{name: "Batch", sizeBytes: 10, evictions: 1, wantPinned: true},
+		{name: "ByteStream", sizeBytes: rpcutil.GRPCMaxSizeBytes + 1, evictions: 1, wantPinned: true},
+		// The fetch should still succeed, since the file can be downloaded
+		// again when it is opened.
+		{name: "AlwaysEvicted", sizeBytes: 10, evictions: 100, wantPinned: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, ctx := testEnv(t)
+			env.SetFileCache(&evictBeforePinFileCache{FileCache: env.GetFileCache(), evictions: tc.evictions})
+			rn, contents := testdigest.RandomCASResourceBuf(t, tc.sizeBytes)
+			err := env.GetCache().Set(ctx, rn, contents)
+			require.NoError(t, err)
+			node := &repb.FileNode{Name: "input", Digest: rn.GetDigest()}
+			tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{node}}}
+			tf, err := dirtools.NewTreeFetcher(ctx, env, "", repb.DigestFunction_SHA256, tree, &dirtools.DownloadTreeOpts{PinFiles: true})
+			require.NoError(t, err)
+			_, err = tf.Start()
+			require.NoError(t, err)
+			defer tf.UnpinFiles()
+
+			_, err = tf.Wait()
+
+			require.NoError(t, err)
+			path, ok := tf.PinnedPath(node)
+			require.Equal(t, tc.wantPinned, ok)
+			if tc.wantPinned {
+				b, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(contents, b))
+			}
+		})
+	}
+}
+
+func TestTreeFetcher_UnpinFilesDuringFetch_LeavesNoFilesPinned(t *testing.T) {
+	env, ctx := testEnv(t)
+	fc := env.GetFileCache()
+	rn, contents := testdigest.RandomCASResourceBuf(t, rpcutil.GRPCMaxSizeBytes+1)
+	err := env.GetCache().Set(ctx, rn, contents)
+	require.NoError(t, err)
+	node := &repb.FileNode{Name: "input", Digest: rn.GetDigest()}
+	tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{node}}}
+	unblockRead := env.GetCache().(*controlledCache).InjectReaderPause(digest.NewKey(rn.GetDigest()))
+	tf, err := dirtools.NewTreeFetcher(ctx, env, "", repb.DigestFunction_SHA256, tree, &dirtools.DownloadTreeOpts{PinFiles: true})
+	require.NoError(t, err)
+	_, err = tf.Start()
+	require.NoError(t, err)
+
+	tf.UnpinFiles()
+	unblockRead()
+	_, err = tf.Wait()
+	require.NoError(t, err)
+
+	// Get the path of the file, then evict it. The file should be deleted right
+	// away, because the fetcher should not have pinned it.
+	path, unpin, err := fc.PinFile(ctx, node)
+	require.NoError(t, err)
+	unpin()
+	evicted := fc.DeleteFile(ctx, node)
+	require.True(t, evicted)
+	require.NoFileExists(t, path)
+}
+
 func TestDownloadTreeDirectlyToFileCache(t *testing.T) {
 	env, ctx := testEnv(t)
 

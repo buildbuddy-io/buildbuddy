@@ -1,7 +1,9 @@
 package vfs_server_test
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -283,6 +285,47 @@ func TestInputFileOpener_OpenForTask_RecordsAccessedPaths(t *testing.T) {
 	// The file should appear exactly once in the list.
 	paths := opener.AccessedPaths()
 	require.Equal(t, []string{"dir/input.txt"}, paths)
+}
+
+func TestInputFileOpener_PinnedInputEvicted_OpensWithoutDownloading(t *testing.T) {
+	ctx, env, _, _ := newServerWithEnv(t)
+	fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 100_000 /*=maxSizeBytes*/, false)
+	require.NoError(t, err)
+	fc.WaitForDirectoryScanToComplete()
+	env.SetFileCache(fc)
+	node := &repb.FileNode{Name: "input.txt", Digest: setFile(t, env, ctx, "", "contents")}
+	tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{node}}}
+	tf, err := dirtools.NewTreeFetcher(ctx, env, "", repb.DigestFunction_SHA256, tree, &dirtools.DownloadTreeOpts{PinFiles: true})
+	require.NoError(t, err)
+	_, err = tf.Start()
+	require.NoError(t, err)
+	_, err = tf.Wait()
+	require.NoError(t, err)
+
+	// Add files to the file cache until it evicts the input.
+	for i := range 10 {
+		contents := bytes.Repeat([]byte{byte(i)}, 50_000)
+		d, err := digest.Compute(bytes.NewReader(contents), repb.DigestFunction_SHA256)
+		require.NoError(t, err)
+		_, err = fc.Write(ctx, &repb.FileNode{Digest: d}, contents)
+		require.NoError(t, err)
+	}
+	require.False(t, fc.ContainsFile(ctx, node))
+	client := &failingByteStreamClient{err: status.UnavailableError("cache unavailable"), failures: 100}
+	env.SetByteStreamClient(client)
+	opener := vfs_server.NewInputFileOpener(env, "" /*=remoteInstanceName*/, repb.DigestFunction_SHA256, tf)
+
+	f, err := opener.OpenForTask(ctx, "input.txt", node)
+
+	require.NoError(t, err)
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	require.NoError(t, err)
+	require.Equal(t, "contents", string(b))
+	require.Equal(t, 0, client.attempts)
+	// The evicted file should be deleted once it is unpinned.
+	tf.UnpinFiles()
+	require.NoFileExists(t, f.Name())
 }
 
 func TestFailedPrefetchRetriedFromCAS(t *testing.T) {

@@ -914,6 +914,8 @@ func testLazyInputPrefetch(t *testing.T, mode, enableVFS string) {
 	require.Equal(t, "unused.txt", inputs[1].GetName())
 	usedCached := fc.ContainsFile(ctx, inputs[0])
 	require.True(t, usedCached)
+	_, usedPinned := vm.fsLayout.InputFetcher.PinnedPath(inputs[0])
+	require.True(t, usedPinned)
 	unusedCached := fc.ContainsFile(ctx, inputs[1])
 	require.Equal(t, mode == platform.InputPrefetchModeAll, unusedCached)
 	entries, err := os.ReadDir(r.Workspace.Path())

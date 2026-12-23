@@ -946,6 +946,77 @@ func TestDownloadInputs_InputPrefetchMode(t *testing.T) {
 	}
 }
 
+func TestDownloadInputs_LazyInputs_PinsInputsUntilRemoveOrNextTask(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// inputMissing adds an input that isn't in the CAS, so that
+		// DownloadInputs fails after it pinned the other input.
+		inputMissing bool
+		nextTask     bool
+	}{
+		{name: "Remove"},
+		{name: "RemoveAfterFailedDownload", inputMissing: true},
+		{name: "NextTask", nextTask: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			te := testenv.GetTestEnv(t)
+			_, runServer, lis := testenv.RegisterLocalGRPCServer(t, te)
+			testcache.Setup(t, te, lis)
+			go runServer()
+			fc, err := filecache.NewFileCache(testfs.MakeTempDir(t), 1e9, false)
+			require.NoError(t, err)
+			fc.WaitForDirectoryScanToComplete()
+			te.SetFileCache(fc)
+			inputDigest, err := digest.Compute(strings.NewReader("input"), repb.DigestFunction_SHA256)
+			require.NoError(t, err)
+			inputNode := &repb.FileNode{Name: "input.txt", Digest: inputDigest}
+			_, err = fc.Write(ctx, inputNode, []byte("input"))
+			require.NoError(t, err)
+			files := []*repb.FileNode{inputNode}
+			if tc.inputMissing {
+				missingDigest, err := digest.Compute(strings.NewReader("missing"), repb.DigestFunction_SHA256)
+				require.NoError(t, err)
+				files = append(files, &repb.FileNode{Name: "missing.txt", Digest: missingDigest})
+			}
+			layout := &container.FileSystemLayout{
+				DigestFunction: repb.DigestFunction_SHA256,
+				Inputs:         &repb.Tree{Root: &repb.Directory{Files: files}},
+			}
+			ws, err := workspace.New(te, testfs.MakeTempDir(t), &workspace.Opts{
+				InputPrefetchMode:     workspace.InputPrefetchModeAll,
+				InputPrefetchBlocking: true,
+			})
+			require.NoError(t, err)
+			ws.SetTask(ctx, &repb.ExecutionTask{})
+			err = ws.DownloadInputs(ctx, layout)
+			require.Equal(t, tc.inputMissing, err != nil, "%v", err)
+
+			// The input should stay on disk after it is evicted, even though the
+			// task's downloads are finished.
+			_, _ = ws.TaskFinished()
+			path, ok := layout.InputFetcher.PinnedPath(inputNode)
+			require.True(t, ok)
+			evicted := fc.DeleteFile(ctx, inputNode)
+			require.True(t, evicted)
+			require.FileExists(t, path)
+
+			if tc.nextTask {
+				ws.SetTask(ctx, &repb.ExecutionTask{})
+				err = ws.DownloadInputs(ctx, &container.FileSystemLayout{
+					DigestFunction: repb.DigestFunction_SHA256,
+					Inputs:         &repb.Tree{Root: &repb.Directory{}},
+				})
+			} else {
+				err = ws.Remove(ctx)
+			}
+
+			require.NoError(t, err)
+			require.NoFileExists(t, path)
+		})
+	}
+}
+
 func TestDownloadInputs_InputMissingFromCAS_FailsOnlyIfPrefetchIsBlocking(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
