@@ -112,6 +112,12 @@ const (
 	defaultGitRemoteName = "origin"
 	forkGitRemoteName    = "fork"
 
+	// Marker file written inside .git after cleaning the working tree before
+	// snapshotting. If the next invocation resumes that snapshot with the same
+	// git_clean_exclude patterns, ws.sync can skip running git clean on a cold
+	// filesystem cache.
+	cleanRepoMarkerFile = "buildbuddy_clean_marker"
+
 	// If smart fetch depth is enabled, the runner will try to fetch the minimum
 	// depth required.
 	smartFetchDepth = -1
@@ -2161,18 +2167,13 @@ func (ws *workspace) sync(ctx context.Context) error {
 		return status.WrapError(err, "fetch pushed ref")
 	}
 
-	// Clean up in case a previous workflow made a mess.
-	cleanArgs := []string{
-		"clean",
-		"-x", /* include ignored files */
-		"-d", /* recurse into directories */
-		"--force",
-	}
-	for _, path := range *gitCleanExclude {
-		cleanArgs = append(cleanArgs, "-e", path)
-	}
-	if _, err := git(ctx, ws.log, cleanArgs...); err != nil {
-		return err
+	// Clean up in case a previous workflow made a mess, unless the previous
+	// invocation already cleaned the repo with the same exclusions right before
+	// snapshotting.
+	if !ws.consumeCleanRepoMarker() {
+		if err := ws.gitClean(ctx); err != nil {
+			return err
+		}
 	}
 
 	if err := ws.checkoutRef(ctx); err != nil {
@@ -3360,8 +3361,53 @@ func cacheStartupOptions(bazelCmd []string, rootDir string) error {
 }
 
 // Attempts to free up disk space.
+func cleanExcludeKey(excludes []string) string {
+	sorted := slices.Clone(excludes)
+	slices.Sort(sorted)
+	b, _ := json.Marshal(sorted)
+	return string(b)
+}
+
+func cleanRepoMarkerPath() string {
+	return filepath.Join(".git", cleanRepoMarkerFile)
+}
+
+func (ws *workspace) gitClean(ctx context.Context) error {
+	cleanArgs := []string{
+		"clean",
+		"-x", /* include ignored files */
+		"-d", /* recurse into directories */
+		"--force",
+	}
+	for _, path := range *gitCleanExclude {
+		cleanArgs = append(cleanArgs, "-e", path)
+	}
+	_, err := git(ctx, ws.log, cleanArgs...)
+	return err
+}
+
+func (ws *workspace) consumeCleanRepoMarker() bool {
+	markerPath := cleanRepoMarkerPath()
+	b, err := os.ReadFile(markerPath)
+	if err != nil {
+		return false
+	}
+	_ = os.Remove(markerPath)
+	return string(b) == cleanExcludeKey(*gitCleanExclude)
+}
+
+func (ws *workspace) cleanRepoForNextInvocation(ctx context.Context) error {
+	if err := ws.gitClean(ctx); err != nil {
+		return err
+	}
+	return os.WriteFile(cleanRepoMarkerPath(), []byte(cleanExcludeKey(*gitCleanExclude)), 0644)
+}
+
 func (ws *workspace) reclaimDiskSpace(ctx context.Context, recycle bool) error {
 	if recycle {
+		if err := ws.cleanRepoForNextInvocation(ctx); err != nil {
+			ws.log.Printf("WARNING: git clean failed: %s", err)
+		}
 		if err := ws.runGitMaintenance(ctx); err != nil {
 			ws.log.Printf("WARNING: git maintenance failed: %s", err)
 		}
