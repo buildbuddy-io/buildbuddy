@@ -386,7 +386,9 @@ export function formatGitUrl(url: string) {
   return url
     ?.replace("https://", "")
     .replace("ssh://", "")
-    .replace(".git", "")
+    // Only the suffix: a repo can have ".git" in its own name (foo.github.io), and replacing the first
+    // occurrence anywhere in the URL turned foo.github.io into foohub.io.
+    .replace(/\.git$/, "")
     .replace("git@", "")
     .replace("github.com/", "")
     .replace("github.com:", "");
