@@ -17,6 +17,14 @@ load("//rules/go/analyzer:def.bzl", "MODERNIZE_ANALYZERS", "MODERNIZE_CONFIG")
 
 package(default_visibility = ["//visibility:public"])
 
+filegroup(
+    name = "licenses",
+    srcs = [
+        "LICENSE",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 string_flag(
     name = "version",
     build_setting_default = "",
