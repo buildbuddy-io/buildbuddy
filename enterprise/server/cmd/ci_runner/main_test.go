@@ -246,6 +246,59 @@ func TestGitMaintenanceRestoresAutoGC(t *testing.T) {
 	require.Equal(t, "true", strings.TrimSpace(testshell.Run(t, repoDir, "git config --local gc.autoDetach")))
 }
 
+func TestCleanRepoForNextInvocation_SkipsCleanOnNextSync(t *testing.T) {
+	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored.txt\n"), 0644))
+	testshell.Run(t, repoDir, "git add .gitignore && git commit -m 'add gitignore'")
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "untracked.txt"), []byte("x"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "ignored.txt"), []byte("x"), 0644))
+
+	require.NoError(t, ws.cleanRepoForNextInvocation(t.Context()))
+	require.NoFileExists(t, filepath.Join(repoDir, "untracked.txt"))
+	require.NoFileExists(t, filepath.Join(repoDir, "ignored.txt"))
+	require.FileExists(t, filepath.Join(repoDir, cleanRepoMarkerPath()))
+
+	// First sync consumes the marker and skips git clean; a subsequent sync
+	// without another cleanup sees no marker and must clean.
+	require.True(t, ws.consumeCleanRepoMarker())
+	require.NoFileExists(t, filepath.Join(repoDir, cleanRepoMarkerPath()))
+	require.False(t, ws.consumeCleanRepoMarker())
+}
+
+func TestCleanRepoForNextInvocation_ExcludeMismatchForcesClean(t *testing.T) {
+	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(repoDir, "keep"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "keep", "file.txt"), []byte("x"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "drop.txt"), []byte("x"), 0644))
+
+	flags.Set(t, "git_clean_exclude", []string{"keep/", "other/"})
+	require.NoError(t, ws.cleanRepoForNextInvocation(t.Context()))
+	require.FileExists(t, filepath.Join(repoDir, "keep", "file.txt"))
+	require.NoFileExists(t, filepath.Join(repoDir, "drop.txt"))
+
+	// Same exclusions in a different order still match.
+	flags.Set(t, "git_clean_exclude", []string{"other/", "keep/"})
+	require.True(t, ws.consumeCleanRepoMarker())
+
+	// Different exclusions force a fresh git clean on startup.
+	flags.Set(t, "git_clean_exclude", []string{"keep/"})
+	require.NoError(t, ws.cleanRepoForNextInvocation(t.Context()))
+	flags.Set(t, "git_clean_exclude", []string{})
+	require.False(t, ws.consumeCleanRepoMarker())
+	require.NoFileExists(t, filepath.Join(repoDir, cleanRepoMarkerPath()))
+	require.NoError(t, ws.gitClean(t.Context()))
+	require.NoFileExists(t, filepath.Join(repoDir, "keep", "file.txt"))
+}
+
+func TestReclaimDiskSpace_SkipsCleanWhenNotRecycling(t *testing.T) {
+	ws, repoDir := newGitMaintenanceTestWorkspace(t)
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "untracked.txt"), []byte("x"), 0644))
+
+	require.NoError(t, ws.reclaimDiskSpace(t.Context(), false))
+	require.FileExists(t, filepath.Join(repoDir, "untracked.txt"))
+	require.NoFileExists(t, filepath.Join(repoDir, cleanRepoMarkerPath()))
+}
+
 func TestGitFetchRetriesSlowTransfer(t *testing.T) {
 	flags.Set(t, "git_fetch_low_speed_retries", 1)
 	flags.Set(t, "git_fetch_low_speed_limit", 1)
