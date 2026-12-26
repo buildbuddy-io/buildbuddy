@@ -21,11 +21,12 @@ import (
 )
 
 var (
-	fix      = flag.Bool("fix", false, "If true, attempt to fix lint errors automatically.")
-	tool     = flag.Slice("tool", []string{}, "If set, only run the given tool. Can be specified multiple times.")
-	exclude  = flag.Slice("exclude", []string{}, "If set, exclude the given tool. Can be specified multiple times.")
-	force    = flag.Bool("force", false, "If true, run on all files, not just files changed since the diff base.")
-	diffBase = flag.String("diff_base", "", "If set, use the given git rev as the diff base when determining changed files.")
+	fix             = flag.Bool("fix", false, "If true, attempt to fix lint errors automatically.")
+	tool            = flag.Slice("tool", []string{}, "If set, only run the given tool. Can be specified multiple times.")
+	exclude         = flag.Slice("exclude", []string{}, "If set, exclude the given tool. Can be specified multiple times.")
+	force           = flag.Bool("force", false, "If true, run on all files, not just files changed since the diff base.")
+	diffBase        = flag.String("diff_base", "", "If set, use the given git rev as the diff base when determining changed files.")
+	bazelOutputBase = flag.String("bazel_output_base", "", "If set, use the given directory as the output base when running bazel.")
 
 	legacyAllFlag = flag.Bool("a", false, "Has no effect (kept for backwards compatibility but will be removed soon)")
 )
@@ -356,6 +357,9 @@ func runBazelModDeps(ctx context.Context, stdout, stderr io.Writer, fix bool, fi
 	cmd, err := getRunfileToolCommand(ctx, bbCLIRlocationpath)
 	if err != nil {
 		return fmt.Errorf("get bb command: %w", err)
+	}
+	if *bazelOutputBase != "" {
+		cmd.Args = append(cmd.Args, "--output_base", *bazelOutputBase)
 	}
 	cmd.Args = append(cmd.Args, "mod", "deps")
 	if fix {
