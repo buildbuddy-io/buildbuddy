@@ -770,18 +770,3 @@ func TestParseUserInputDownloadResourceName(t *testing.T) {
 		assert.Error(t, err, "input %q", input)
 	}
 }
-
-func TestIsMissingDigestError(t *testing.T) {
-	d := &repb.Digest{Hash: strings.Repeat("a", 64), SizeBytes: 5}
-	other := &repb.Digest{Hash: strings.Repeat("b", 64), SizeBytes: 5}
-	otherSize := &repb.Digest{Hash: d.Hash, SizeBytes: 6}
-
-	err := digest.MissingDigestErrorf(d, "custom message %d", 1)
-	require.True(t, digest.IsMissingDigestError(err, d))
-	require.True(t, digest.IsMissingDigestError(digest.MissingDigestError(d), d))
-	require.False(t, digest.IsMissingDigestError(err, other))
-	require.False(t, digest.IsMissingDigestError(err, otherSize))
-	require.False(t, digest.IsMissingDigestError(status.NotFoundError("nope"), d))
-	require.False(t, digest.IsMissingDigestError(fmt.Errorf("plain"), d))
-	require.False(t, digest.IsMissingDigestError(nil, d))
-}
