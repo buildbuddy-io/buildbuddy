@@ -855,10 +855,8 @@ func (c *ociContainer) Create(ctx context.Context, workDir string) error {
 	// https://github.com/containers/crun/blob/f44da38333321335611d45638401e99f5f9548f2/src/libcrun/container.c#L2459C9-L2459C36
 	// https://github.com/containers/crun/blob/f44da38333321335611d45638401e99f5f9548f2/src/libcrun/linux.c#L4950
 	// https://github.com/containers/crun/blob/f44da38333321335611d45638401e99f5f9548f2/src/libcrun/container.c#L1548
-	// By default, exec.Cmd.Wait() will wait until both the process has exited and the stdout and
-	// stderr pipes have been closed. But since these pipes are inherited by the sleep pid1 process,
-	// they are never closed. We use a very short waitDelay to forcibly close the pipes right after
-	// the process exit.
+	// Don't wait for EOF from pid1. As with exec, invokeRuntime drains
+	// output queued at process exit before closing the inherited pipes.
 	result := c.invokeRuntime(ctx, &repb.Command{}, &interfaces.Stdio{}, 1*time.Nanosecond, "create", "--bundle="+c.bundlePath(), c.cid)
 	if err := asError(result); err != nil {
 		return status.UnavailableErrorf("create container: %s", err)
@@ -1594,6 +1592,124 @@ func asError(res *interfaces.CommandResult) error {
 	return nil
 }
 
+func copyOutput(dst io.Writer, r *os.File) error {
+	defer r.Close()
+	_, err := io.Copy(dst, r)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return drainOutput(r, dst)
+	}
+	return err
+}
+
+// Limit the drain to one snapshot, even if a descendant keeps writing.
+// A blocking io.CopyN could hang if another reader consumes those bytes.
+func drainOutput(r *os.File, dst io.Writer) error {
+	fd := int(r.Fd())
+	n, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
+	if err != nil || n == 0 {
+		return err
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return err
+	}
+	buf := make([]byte, n)
+	for len(buf) > 0 {
+		n, err := unix.Read(fd, buf)
+		if err == unix.EINTR {
+			continue
+		}
+		if err == unix.EAGAIN || (err == nil && n == 0) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := dst.Write(buf[:n]); err != nil {
+			return err
+		}
+		buf = buf[n:]
+	}
+	return nil
+}
+
+// runWithOutput runs a crun command and captures its output.
+//
+// For crun create and exec, set mayInheritPipes because container processes
+// can outlive crun and keep its stdout and stderr pipes open. By default,
+// Cmd.Wait waits for the output copiers to see EOF, which may never come.
+// Cmd.WaitDelay avoids the hang but can close the pipes before the copiers
+// have read all of crun's output.
+//
+// For internally captured streams, we interrupt our copiers after crun exits
+// and drain only the bytes already queued in each pipe, without waiting for EOF.
+func runWithOutput(cmd *exec.Cmd, stdio *interfaces.Stdio, mayInheritPipes bool) ([]byte, []byte, error) {
+	if stdio == nil {
+		return nil, nil, cmd.Run()
+	}
+
+	var readers, writers []*os.File
+	var copies errgroup.Group
+	output := func(provided io.Writer, buf *bytes.Buffer) (io.Writer, error) {
+		if provided != nil {
+			return provided, nil
+		}
+		var dst io.Writer = buf
+		if *commandutil.DebugStreamCommandOutputs {
+			dst = io.MultiWriter(buf, log.Writer("[crun] "))
+		}
+		if !mayInheritPipes {
+			return dst, nil
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			return nil, err
+		}
+		// Check that we can interrupt a blocked read before starting it.
+		if err := r.SetReadDeadline(time.Time{}); err != nil {
+			r.Close()
+			w.Close()
+			return nil, err
+		}
+		readers = append(readers, r)
+		writers = append(writers, w)
+		copies.Go(func() error { return copyOutput(dst, r) })
+		return w, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	var err error
+	cmd.Stdin = stdio.Stdin
+	cmd.Stdout, err = output(stdio.Stdout, &stdout)
+	if err == nil {
+		cmd.Stderr, err = output(stdio.Stderr, &stderr)
+	}
+	if err == nil {
+		err = cmd.Start()
+	}
+
+	// If setup or Start failed, closing the writers gives the copiers EOF.
+	for _, w := range writers {
+		w.Close()
+	}
+	if err != nil {
+		copies.Wait()
+		return nil, nil, err
+	}
+
+	err = cmd.Wait()
+	for _, r := range readers {
+		if err := r.SetReadDeadline(time.Now()); err != nil {
+			r.Close()
+		}
+	}
+	// As in os/exec, a process error takes precedence over a copy error.
+	copyErr := copies.Wait()
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+		err = copyErr
+	}
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
 func (c *ociContainer) invokeRuntime(ctx context.Context, command *repb.Command, stdio *interfaces.Stdio, waitDelay time.Duration, args ...string) *interfaces.CommandResult {
 	start := time.Now()
 	defer func() {
@@ -1631,32 +1747,6 @@ func (c *ociContainer) invokeRuntime(ctx context.Context, command *repb.Command,
 	for key, value := range RuntimeEnv {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
-	var stdout *bytes.Buffer
-	var stderr *bytes.Buffer
-	// If stdio is nil, the output will be discarded.
-	if stdio != nil {
-		cmd.Stdin = stdio.Stdin
-		if stdio.Stdout == nil {
-			stdout = &bytes.Buffer{}
-			cmd.Stdout = stdout
-			if *commandutil.DebugStreamCommandOutputs {
-				cmd.Stdout = io.MultiWriter(stdout, log.Writer("[crun] "))
-			}
-		} else {
-			stdout = nil
-			cmd.Stdout = stdio.Stdout
-		}
-		if stdio.Stderr == nil {
-			stderr = &bytes.Buffer{}
-			cmd.Stderr = stderr
-			if *commandutil.DebugStreamCommandOutputs {
-				cmd.Stderr = io.MultiWriter(stderr, log.Writer("[crun] "))
-			}
-		} else {
-			stderr = nil
-			cmd.Stderr = stdio.Stderr
-		}
-	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// In the "run" case, start the runtime in its own pid namespace so that
 	// when it is killed, the container process gets killed automatically
@@ -1667,13 +1757,8 @@ func (c *ociContainer) invokeRuntime(ctx context.Context, command *repb.Command,
 	}
 
 	cmd.WaitDelay = waitDelay
-	runError := cmd.Run()
-	if errors.Is(runError, exec.ErrWaitDelay) {
-		// The stdio streams were forcibly closed after a non-zero waitDelay. Any error from the
-		// process takes precedence over ErrWaitDelay, so we can ignore the error here without
-		// a risk of shadowing a more important error.
-		runError = nil
-	}
+	mayInheritPipes := args[0] == "create" || args[0] == "exec"
+	stdout, stderr, runError := runWithOutput(cmd, stdio, mayInheritPipes)
 	code, err := commandutil.ExitCode(ctx, cmd, runError)
 
 	// Some actions are prone to SIGSEGV when running on an executor that is close to its memory limits.
@@ -1684,17 +1769,12 @@ func (c *ociContainer) invokeRuntime(ctx context.Context, command *repb.Command,
 		err = errSIGSEGV
 	}
 
-	result := &interfaces.CommandResult{
+	return &interfaces.CommandResult{
 		ExitCode: code,
 		Error:    err,
+		Stdout:   stdout,
+		Stderr:   stderr,
 	}
-	if stdout != nil {
-		result.Stdout = stdout.Bytes()
-	}
-	if stderr != nil {
-		result.Stderr = stderr.Bytes()
-	}
-	return result
 }
 
 func getUser(ctx context.Context, image *Image, rootfsPath string, dockerUserProp string, dockerForceRootProp bool) (*specs.User, error) {

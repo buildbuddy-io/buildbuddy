@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -722,12 +723,12 @@ cat /sys/fs/cgroup/memory.events
 	assert.Empty(t, string(res.Stderr))
 }
 
-func TestCreateExecRemove(t *testing.T) {
+func createBusyboxContainer(t *testing.T, ctx context.Context) container.CommandContainer {
+	t.Helper()
 	setupNetworking(t)
 
 	image := busyboxImage(t)
 
-	ctx := context.Background()
 	env := testenv.GetTestEnv(t)
 	installLeaserInEnv(t, env)
 	installFileCacheInEnv(t, env)
@@ -753,9 +754,14 @@ func TestCreateExecRemove(t *testing.T) {
 	err = c.Create(ctx, wd)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		err = c.Remove(ctx)
-		require.NoError(t, err)
+		require.NoError(t, c.Remove(ctx))
 	})
+	return c
+}
+
+func TestCreateExecRemove(t *testing.T) {
+	ctx := context.Background()
+	c := createBusyboxContainer(t, ctx)
 
 	// Exec
 	cmd := &repb.Command{Arguments: []string{"sh", "-c", "cat && pwd"}}
@@ -768,6 +774,34 @@ func TestCreateExecRemove(t *testing.T) {
 	assert.Equal(t, 0, res.ExitCode)
 	assert.Empty(t, string(res.Stderr))
 	assert.Equal(t, "buildbuddy was here: /buildbuddy-execroot\n", string(res.Stdout))
+}
+
+func TestExec_BackgroundProcess_KeepsOutput(t *testing.T) {
+	ctx := context.Background()
+	c := createBusyboxContainer(t, ctx)
+
+	// Make the output copiers compete with a busy goroutine so crun can
+	// exit before they read the shell's output.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var done atomic.Bool
+	defer done.Store(true)
+	// Stop spinning even if Exec hangs.
+	timer := time.AfterFunc(10*time.Second, func() { done.Store(true) })
+	defer timer.Stop()
+	go func() {
+		for !done.Load() {
+		}
+	}()
+
+	for range 10 {
+		// The background process keeps both pipes open after the shell exits.
+		cmd := &repb.Command{Arguments: []string{"sh", "-c", "sleep 2 & echo hello; echo diagnostic >&2"}}
+		res := c.Exec(ctx, cmd, &interfaces.Stdio{})
+		require.NoError(t, res.Error)
+		require.Equal(t, 0, res.ExitCode)
+		require.Equal(t, "hello\n", string(res.Stdout))
+		require.Equal(t, "diagnostic\n", string(res.Stderr))
+	}
 }
 
 func TestTini_Run(t *testing.T) {
