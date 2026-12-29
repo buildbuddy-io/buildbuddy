@@ -1570,20 +1570,11 @@ func asError(res *interfaces.CommandResult) error {
 	return nil
 }
 
-// Container init and background processes can inherit the output pipes of
-// create and exec. Waiting for EOF can hang, but Cmd.WaitDelay can discard
-// output the runtime already wrote. Stop copying at exit and drain only
-// the bytes still queued in each pipe.
-type outputPipe struct {
-	r, w *os.File
-	dst  io.Writer
-}
-
-func (p outputPipe) copy() error {
-	defer p.r.Close()
-	_, err := io.Copy(p.dst, p.r)
+func copyOutput(dst io.Writer, r *os.File) error {
+	defer r.Close()
+	_, err := io.Copy(dst, r)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return drainOutput(p.r, p.dst)
+		return drainOutput(r, dst)
 	}
 	return err
 }
@@ -1619,12 +1610,23 @@ func drainOutput(r *os.File, dst io.Writer) error {
 	return nil
 }
 
+// runWithOutput runs a crun command and captures its output.
+//
+// For crun create and exec, set mayInheritPipes because container processes
+// can outlive crun and keep its stdout and stderr pipes open. By default,
+// Cmd.Wait waits for the output copiers to see EOF, which may never come.
+// Cmd.WaitDelay avoids the hang but can close the pipes before the copiers
+// have read all of crun's output.
+//
+// For internally captured streams, we interrupt our copiers after crun exits
+// and drain only the bytes already queued in each pipe, without waiting for EOF.
 func runWithOutput(cmd *exec.Cmd, stdio *interfaces.Stdio, mayInheritPipes bool) ([]byte, []byte, error) {
 	if stdio == nil {
 		return nil, nil, cmd.Run()
 	}
 
-	var pipes []outputPipe
+	var readers, writers []*os.File
+	var copies errgroup.Group
 	output := func(provided io.Writer, buf *bytes.Buffer) (io.Writer, error) {
 		if provided != nil {
 			return provided, nil
@@ -1640,9 +1642,16 @@ func runWithOutput(cmd *exec.Cmd, stdio *interfaces.Stdio, mayInheritPipes bool)
 		if err != nil {
 			return nil, err
 		}
-		pipes = append(pipes, outputPipe{r, w, dst})
 		// Check that we can interrupt a blocked read before starting it.
-		return w, r.SetReadDeadline(time.Time{})
+		if err := r.SetReadDeadline(time.Time{}); err != nil {
+			r.Close()
+			w.Close()
+			return nil, err
+		}
+		readers = append(readers, r)
+		writers = append(writers, w)
+		copies.Go(func() error { return copyOutput(dst, r) })
+		return w, nil
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -1656,25 +1665,19 @@ func runWithOutput(cmd *exec.Cmd, stdio *interfaces.Stdio, mayInheritPipes bool)
 		err = cmd.Start()
 	}
 
-	// Close the parent's writers immediately, even if setup or Start failed.
-	for _, p := range pipes {
-		p.w.Close()
+	// If setup or Start failed, closing the writers gives the copiers EOF.
+	for _, w := range writers {
+		w.Close()
 	}
 	if err != nil {
-		for _, p := range pipes {
-			p.r.Close()
-		}
+		copies.Wait()
 		return nil, nil, err
 	}
 
-	var copies errgroup.Group
-	for _, p := range pipes {
-		copies.Go(p.copy)
-	}
 	err = cmd.Wait()
-	for _, p := range pipes {
-		if err := p.r.SetReadDeadline(time.Now()); err != nil {
-			p.r.Close()
+	for _, r := range readers {
+		if err := r.SetReadDeadline(time.Now()); err != nil {
+			r.Close()
 		}
 	}
 	// As in os/exec, a process error takes precedence over a copy error.
