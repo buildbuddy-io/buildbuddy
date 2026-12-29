@@ -2261,10 +2261,11 @@ func TestActionMerging_ExecutionRetriedByScheduler(t *testing.T) {
 	failFirstAttempt := sync.OnceFunc(func() { close(firstAttemptMayFail) })
 	secondAttemptStarted := make(chan struct{})
 	release := make(chan struct{})
-	t.Cleanup(func() {
+	// Unblock both attempts before executor cleanup waits for them to finish.
+	defer func() {
 		failFirstAttempt()
 		close(release)
-	})
+	}()
 	rbe.AddExecutorWithOptions(t, &rbetest.ExecutorOptions{
 		RunInterceptor: func(ctx context.Context, original rbetest.RunFunc) *interfaces.CommandResult {
 			switch attempts.Add(1) {
