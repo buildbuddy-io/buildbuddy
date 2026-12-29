@@ -107,6 +107,11 @@ func TestDiscoveryDifferentSecretKeys(t *testing.T) {
 }
 
 func TestSendTag(t *testing.T) {
+	// SetTags waits for memberlist to finish broadcasting. With just one peer,
+	// four sends at 200ms intervals leave little room for a missed gossip tick
+	// before the 1s broadcast deadline. Keep a second send for redundancy.
+	flags.Set(t, "gossip.retransmit_mult", 2)
+
 	node1Addr := localAddr(t)
 	broker1 := &testBroker{}
 	node1 := newGossipManager(t, node1Addr, nil /*=seeds*/, broker1)
