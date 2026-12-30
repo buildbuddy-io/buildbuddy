@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,43 @@ import (
 	opb "github.com/buildbuddy-io/buildbuddy/proto/oidc"
 	gstatus "google.golang.org/grpc/status"
 )
+
+// githubActionsClaims mimics the claims of a GitHub Actions OIDC token for a
+// push to main, run on a GitHub-hosted runner. GitHub encodes IDs, counters
+// and booleans as strings.
+const githubActionsClaims = `{
+	"jti": "6f3b0b1e-8c1a-4f2e-9d3c-2a7e5b4c1d09",
+	"sub": "repo:octo-org/octo-repo:ref:refs/heads/main",
+	"aud": "https://github.com/octo-org",
+	"ref": "refs/heads/main",
+	"ref_type": "branch",
+	"ref_protected": "true",
+	"sha": "d6cd1e2bd19e03a81132a23b2025920577f84e37",
+	"repository": "octo-org/octo-repo",
+	"repository_id": "74",
+	"repository_owner": "octo-org",
+	"repository_owner_id": "65",
+	"repository_visibility": "private",
+	"run_id": "9876543210",
+	"run_number": "10",
+	"run_attempt": "1",
+	"runner_environment": "github-hosted",
+	"actor": "octocat",
+	"actor_id": "12",
+	"workflow": "CI",
+	"workflow_ref": "octo-org/octo-repo/.github/workflows/ci.yml@refs/heads/main",
+	"workflow_sha": "d6cd1e2bd19e03a81132a23b2025920577f84e37",
+	"job_workflow_ref": "octo-org/octo-repo/.github/workflows/ci.yml@refs/heads/main",
+	"job_workflow_sha": "d6cd1e2bd19e03a81132a23b2025920577f84e37",
+	"check_run_id": "24681357924",
+	"head_ref": "",
+	"base_ref": "",
+	"event_name": "push",
+	"iss": "https://token.actions.githubusercontent.com",
+	"nbf": 1765800000,
+	"exp": 1765800900,
+	"iat": 1765800300
+}`
 
 func TestCreateListUpdateDelete(t *testing.T) {
 	svc, env := setup(t)
@@ -838,7 +876,7 @@ func TestRulesForIssuer_WritesInvalidateCache(t *testing.T) {
 	require.Empty(t, ruleIDsForIssuer(t, svc, groupID, GitHubActionsIssuer))
 }
 
-func TestVerifyToken(t *testing.T) {
+func TestVerifySignature(t *testing.T) {
 	svc, env := setup(t)
 	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
 	_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
@@ -898,7 +936,7 @@ func TestVerifyToken(t *testing.T) {
 
 // Rules for the same issuer can use different keys, so a token is only
 // verified for the rules whose keys signed it.
-func TestVerifyToken_UsesEachRulesKeys(t *testing.T) {
+func TestVerifySignature_UsesEachRulesKeys(t *testing.T) {
 	svc, env := setup(t)
 	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
 	// discovered has no jwks_url, so it uses the keys from the issuer's
@@ -938,7 +976,7 @@ func TestVerifyToken_UsesEachRulesKeys(t *testing.T) {
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
 }
 
-func TestVerifyToken_ReturnsClaims(t *testing.T) {
+func TestVerifySignature_ReturnsClaims(t *testing.T) {
 	svc, env := setup(t)
 	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
 	_, err := svc.CreateTrustRule(ctx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
@@ -951,6 +989,46 @@ func TestVerifyToken_ReturnsClaims(t *testing.T) {
 	require.Equal(t, "repo:octo-org/octo-repo:ref:refs/heads/main", claims["sub"])
 	require.Equal(t, "74", claims["repository_id"])
 	require.Equal(t, json.Number("12345678901234567890"), claims["large_id"])
+}
+
+func TestExchangeToken_IssuerKeysUnavailable(t *testing.T) {
+	svc, env := setup(t)
+	ctx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	// A rule whose keys can't be fetched, as if the issuer went down after
+	// the rule was created. It's written to the database directly, since
+	// creating a rule checks its keys.
+	issuerURL := "https://" + missingIssuerHost
+	conditions, err := marshalConditions(mainBranchRule().GetConditions())
+	require.NoError(t, err)
+	err = env.GetDBHandle().NewQuery(ctx, "create_rule").Create(&tables.OIDCTrustRule{
+		TrustRuleID: "OT1",
+		GroupID:     groupID,
+		IssuerURL:   issuerURL,
+		JWKSURL:     issuerURL + "/jwks",
+		Conditions:  conditions,
+	})
+	require.NoError(t, err)
+	exchange := func(claims jwt.MapClaims) error {
+		_, err := svc.ExchangeToken(context.Background(), &opb.ExchangeTokenRequest{
+			OidcToken: signToken(t, jwt.SigningMethodES256, issuerKey, claims),
+			GroupId:   groupID,
+		})
+		return err
+	}
+
+	// Keys that can't be fetched get the same error as any other rejected
+	// token, so callers can't tell that the group trusts the issuer.
+	claims := validTokenClaims()
+	claims["iss"] = issuerURL
+	err = exchange(claims)
+	require.Equal(t, errTokenNotAccepted.Error(), err.Error())
+
+	// Checks that don't depend on the keys still say what's wrong, even
+	// though the keys are unavailable.
+	claims["exp"] = env.GetClock().Now().Add(-time.Minute).Unix()
+	err = exchange(claims)
+	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+	require.ErrorContains(t, err, "expired")
 }
 
 // Callers shouldn't be able to tell which issuers a group trusts.
@@ -983,8 +1061,321 @@ func TestExchangeToken_SameErrorWhetherOrNotIssuerIsTrusted(t *testing.T) {
 	require.ErrorContains(t, untrustedErr, "expired")
 }
 
-func TestVerifyToken_NoRules(t *testing.T) {
+func TestVerifySignature_NoRules(t *testing.T) {
 	svc, _ := setup(t)
 	_, _, err := svc.verifySignature(context.Background(), signToken(t, jwt.SigningMethodES256, issuerKey, validTokenClaims()), GitHubActionsIssuer, nil /*=rules*/)
 	require.True(t, status.IsUnauthenticatedError(err), "got %v", err)
+}
+
+func cond(claim []string, op opb.ConditionOperator, values ...string) *opb.Condition {
+	return &opb.Condition{Claim: claim, Operator: op, Values: values}
+}
+
+func path(keys ...string) []string { return keys }
+
+func TestMatchesConditions_GitHubActions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		conditions []*opb.Condition
+		want       bool
+	}{
+		{
+			name: "no conditions",
+			want: false,
+		},
+		{
+			name:       "IN matches one value",
+			conditions: []*opb.Condition{cond(path("repository_owner_id"), opb.ConditionOperator_IN, "99", "65")},
+			want:       true,
+		},
+		{
+			name:       "IN no match",
+			conditions: []*opb.Condition{cond(path("repository_owner_id"), opb.ConditionOperator_IN, "99")},
+			want:       false,
+		},
+		{
+			name:       "IN is case sensitive",
+			conditions: []*opb.Condition{cond(path("repository"), opb.ConditionOperator_IN, "Octo-Org/Octo-Repo")},
+			want:       false,
+		},
+		{
+			name:       "IN on missing claim",
+			conditions: []*opb.Condition{cond(path("environment"), opb.ConditionOperator_IN, "prod")},
+			want:       false,
+		},
+		{
+			name:       "IN on empty string",
+			conditions: []*opb.Condition{cond(path("head_ref"), opb.ConditionOperator_IN, "")},
+			want:       true,
+		},
+		{
+			name:       "NOT_IN matches",
+			conditions: []*opb.Condition{cond(path("runner_environment"), opb.ConditionOperator_NOT_IN, "self-hosted")},
+			want:       true,
+		},
+		{
+			name:       "NOT_IN with value present",
+			conditions: []*opb.Condition{cond(path("event_name"), opb.ConditionOperator_NOT_IN, "pull_request_target", "push")},
+			want:       false,
+		},
+		{
+			name:       "NOT_IN on missing claim",
+			conditions: []*opb.Condition{cond(path("environment"), opb.ConditionOperator_NOT_IN, "prod")},
+			want:       false,
+		},
+		{
+			name:       "MATCHES_ANY matches a pattern",
+			conditions: []*opb.Condition{cond(path("ref"), opb.ConditionOperator_MATCHES_ANY, "refs/heads/release-*", "refs/heads/main")},
+			want:       true,
+		},
+		{
+			name:       "MATCHES_ANY no match",
+			conditions: []*opb.Condition{cond(path("ref"), opb.ConditionOperator_MATCHES_ANY, "refs/tags/*")},
+			want:       false,
+		},
+		{
+			name:       "MATCHES_ANY on sub",
+			conditions: []*opb.Condition{cond(path("sub"), opb.ConditionOperator_MATCHES_ANY, "repo:octo-org/*:ref:refs/heads/main")},
+			want:       true,
+		},
+		{
+			name:       "MATCHES_ANY on missing claim",
+			conditions: []*opb.Condition{cond(path("environment"), opb.ConditionOperator_MATCHES_ANY, "*")},
+			want:       false,
+		},
+		{
+			name:       "unknown operator",
+			conditions: []*opb.Condition{cond(path("repository"), opb.ConditionOperator_UNKNOWN_CONDITION_OPERATOR, "octo-org/octo-repo")},
+			want:       false,
+		},
+		{
+			name:       "empty claim path",
+			conditions: []*opb.Condition{cond(nil, opb.ConditionOperator_NOT_IN, "x")},
+			want:       false,
+		},
+		{
+			name: "main branch rule",
+			conditions: []*opb.Condition{
+				cond(path("repository_owner_id"), opb.ConditionOperator_IN, "65"),
+				cond(path("repository_id"), opb.ConditionOperator_IN, "74"),
+				cond(path("ref"), opb.ConditionOperator_IN, "refs/heads/main"),
+				cond(path("ref_protected"), opb.ConditionOperator_IN, "true"),
+				cond(path("runner_environment"), opb.ConditionOperator_IN, "github-hosted"),
+			},
+			want: true,
+		},
+		{
+			name: "release branch rule on main",
+			conditions: []*opb.Condition{
+				cond(path("repository_owner_id"), opb.ConditionOperator_IN, "65"),
+				cond(path("ref"), opb.ConditionOperator_MATCHES_ANY, "refs/heads/release-*"),
+			},
+			want: false,
+		},
+		{
+			name: "rule for another org's repo with the same name",
+			conditions: []*opb.Condition{
+				cond(path("repository_owner_id"), opb.ConditionOperator_IN, "99"),
+				cond(path("repository"), opb.ConditionOperator_IN, "octo-org/octo-repo"),
+			},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := decodeClaims(t, githubActionsClaims)
+			require.Equal(t, tc.want, matchesConditions(claims, tc.conditions))
+		})
+	}
+}
+
+// claimTypesFixture covers claim types and nesting that GitHub Actions tokens
+// don't use.
+const claimTypesFixture = `{
+	"repository_id": 123456789,
+	"fork": false,
+	"large_id": 12345678901234567890,
+	"ratio": 1.5,
+	"null_claim": null,
+	"groups": ["admins"],
+	"kubernetes.io": {"namespace": "ci", "pod": {"name": "builder"}}
+}`
+
+func TestMatchesConditions_ClaimTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		condition *opb.Condition
+		want      bool
+	}{
+		{
+			name:      "integer claim",
+			condition: cond(path("repository_id"), opb.ConditionOperator_IN, "123456789"),
+			want:      true,
+		},
+		{
+			name:      "bool claim",
+			condition: cond(path("fork"), opb.ConditionOperator_IN, "false"),
+			want:      true,
+		},
+		{
+			name:      "null claim",
+			condition: cond(path("null_claim"), opb.ConditionOperator_NOT_IN, "x"),
+			want:      false,
+		},
+		{
+			name:      "list claim",
+			condition: cond(path("groups"), opb.ConditionOperator_NOT_IN, "x"),
+			want:      false,
+		},
+		{
+			name:      "object claim",
+			condition: cond(path("kubernetes.io"), opb.ConditionOperator_NOT_IN, "x"),
+			want:      false,
+		},
+		{
+			name:      "nested claim",
+			condition: cond(path("kubernetes.io", "namespace"), opb.ConditionOperator_IN, "ci"),
+			want:      true,
+		},
+		{
+			name:      "deeply nested claim",
+			condition: cond(path("kubernetes.io", "pod", "name"), opb.ConditionOperator_IN, "builder"),
+			want:      true,
+		},
+		{
+			name:      "nested key is not split on dots",
+			condition: cond(path("kubernetes", "io", "namespace"), opb.ConditionOperator_IN, "ci"),
+			want:      false,
+		},
+		{
+			name:      "path through a non-object",
+			condition: cond(path("repository_id", "name"), opb.ConditionOperator_NOT_IN, "x"),
+			want:      false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := decodeClaims(t, claimTypesFixture)
+			require.Equal(t, tc.want, matchesConditions(claims, []*opb.Condition{tc.condition}))
+		})
+	}
+}
+
+func TestMatchesConditions_Numbers(t *testing.T) {
+	claims := decodeClaims(t, claimTypesFixture)
+	// Numbers are compared by their exact text, so large IDs aren't rounded.
+	require.True(t, matchesConditions(claims, []*opb.Condition{cond(path("large_id"), opb.ConditionOperator_IN, "12345678901234567890")}))
+	require.False(t, matchesConditions(claims, []*opb.Condition{cond(path("large_id"), opb.ConditionOperator_IN, "12345678901234567000")}))
+	require.True(t, matchesConditions(claims, []*opb.Condition{cond(path("ratio"), opb.ConditionOperator_IN, "1.5")}))
+
+	// float64 claims aren't compared, since they can be rounded.
+	require.False(t, matchesConditions(map[string]any{"id": float64(74)}, []*opb.Condition{cond(path("id"), opb.ConditionOperator_IN, "74")}))
+}
+
+// decodeClaims decodes claims like verifyWithKeys does.
+func decodeClaims(t *testing.T, s string) map[string]any {
+	d := json.NewDecoder(strings.NewReader(s))
+	d.UseNumber()
+	var claims map[string]any
+	require.NoError(t, d.Decode(&claims))
+	return claims
+}
+
+func TestMatchesGlob(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		s       string
+		want    bool
+	}{
+		{"refs/heads/main", "refs/heads/main", true},
+		{"refs/heads/main", "refs/heads/main2", false},
+		{"refs/heads/main", "refs/heads/mai", false},
+		{"", "", true},
+		{"", "a", false},
+		{"*", "", true},
+		{"*", "anything/at/all", true},
+		{"refs/heads/*", "refs/heads/main", true},
+		{"refs/heads/*", "refs/heads/feature/nested", true},
+		{"refs/heads/*", "refs/tags/v1", false},
+		{"*/main", "refs/heads/main", true},
+		{"*/main", "refs/heads/main2", false},
+		{"refs/*/main", "refs/heads/main", true},
+		{"refs/*/main", "refs/main", false},
+		{"a*a", "a", false},
+		{"a*a", "aa", true},
+		{"a*b*c", "abc", true},
+		{"a*b*c", "aXbYbZc", true},
+		{"a*b*c", "acb", false},
+		{"a**b", "ab", true},
+		{"*b*b*", "abab", true},
+		{"*b*b*", "ab", false},
+		{"repo:octo-org/*:ref:refs/heads/main", "repo:octo-org/octo-repo:ref:refs/heads/main", true},
+		{"repo:octo-org/*:ref:refs/heads/main", "repo:octo-org/octo-repo:ref:refs/heads/dev", false},
+		// Only "*" is special.
+		{"release-?", "release-1", false},
+		{"release-?", "release-?", true},
+		{"[ab]", "a", false},
+		{"[ab]", "[ab]", true},
+		{`\*`, "x", false},
+	} {
+		require.Equal(t, tc.want, matchesGlob(tc.pattern, tc.s), "matchesGlob(%q, %q)", tc.pattern, tc.s)
+	}
+}
+
+func TestExchangeToken_ChecksConditions(t *testing.T) {
+	svc, env := setup(t)
+	adminCtx, groupID := authenticatedAdmin(t, env, "org1.invalid")
+	_, err := svc.CreateTrustRule(adminCtx, &opb.CreateTrustRuleRequest{TrustRule: mainBranchRule()})
+	require.NoError(t, err)
+	exchange := func(ref string) error {
+		claims := validTokenClaims()
+		claims["repository_owner_id"] = "12345"
+		claims["ref"] = ref
+		_, err := svc.ExchangeToken(context.Background(), &opb.ExchangeTokenRequest{
+			OidcToken: signToken(t, jwt.SigningMethodES256, issuerKey, claims),
+			GroupId:   groupID,
+		})
+		return err
+	}
+
+	// A token that satisfies the rule's conditions gets past matching, to
+	// the parts of the exchange that aren't implemented yet.
+	err = exchange("refs/heads/main")
+	require.True(t, status.IsUnimplementedError(err), "got %v", err)
+
+	// A verified token that doesn't satisfy them is rejected like any other.
+	err = exchange("refs/heads/dev")
+	require.Equal(t, errTokenNotAccepted.Error(), err.Error())
+}
+
+func TestGrantedCapabilities(t *testing.T) {
+	rule := func(caps ...cappb.Capability) *opb.TrustRule {
+		return &opb.TrustRule{Capabilities: caps}
+	}
+	for _, tc := range []struct {
+		name  string
+		rules []*opb.TrustRule
+		want  []cappb.Capability
+	}{
+		{name: "no rules"},
+		{name: "rule without capabilities", rules: []*opb.TrustRule{rule()}},
+		{
+			name:  "one rule",
+			rules: []*opb.TrustRule{rule(cappb.Capability_CAS_WRITE, cappb.Capability_CACHE_WRITE)},
+			want:  []cappb.Capability{cappb.Capability_CACHE_WRITE, cappb.Capability_CAS_WRITE},
+		},
+		{
+			name: "union of rules",
+			rules: []*opb.TrustRule{
+				rule(cappb.Capability_SEND_NOTIFICATION),
+				rule(cappb.Capability_CACHE_WRITE, cappb.Capability_SEND_NOTIFICATION),
+				rule(cappb.Capability_CAS_WRITE),
+			},
+			want: []cappb.Capability{cappb.Capability_CAS_WRITE, cappb.Capability_CACHE_WRITE, cappb.Capability_SEND_NOTIFICATION},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := grantedCapabilities(tc.rules)
+			require.ElementsMatch(t, tc.want, got)
+			require.True(t, slices.IsSorted(got), "got %v", got)
+		})
+	}
 }
