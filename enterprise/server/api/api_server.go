@@ -23,8 +23,11 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/http/protolet"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/byte_stream_server"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/chunking"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
+	"github.com/buildbuddy-io/buildbuddy/server/util/bytebufferpool"
 	"github.com/buildbuddy-io/buildbuddy/server/util/capabilities"
 	"github.com/buildbuddy-io/buildbuddy/server/util/claims"
 	"github.com/buildbuddy-io/buildbuddy/server/util/clickhouse/schema"
@@ -639,7 +642,14 @@ func (s *APIServer) GetFileRange(ctx context.Context, req *apipb.GetFileRangeReq
 
 	reader, err := s.env.GetCache().Reader(ctx, rn.ToProto(), start, limit)
 	if err != nil {
-		return nil, err
+		if status.IsNotFoundError(err) && rn.GetDigest().GetSizeBytes() > chunking.MinChunkedReadFallbackSizeBytes() {
+			bufferPool := bytebufferpool.VariableSize(int(chunking.MaxCompressedChunkReadSizeBytes()))
+			reader, err = byte_stream_server.ChunkedCASReader(ctx, s.env.GetCache(), bufferPool, rn, start)
+		}
+		if err != nil {
+			return nil, err
+		}
+		reader = io.NopCloser(io.LimitReader(reader, limit))
 	}
 	data, readErr := io.ReadAll(reader)
 	closeErr := reader.Close()

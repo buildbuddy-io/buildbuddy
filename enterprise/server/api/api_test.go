@@ -19,6 +19,7 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/proto/failure_details"
 	"github.com/buildbuddy-io/buildbuddy/server/build_event_protocol/build_event_handler"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
+	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/chunking"
 	"github.com/buildbuddy-io/buildbuddy/server/remote_cache/digest"
 	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/testutil/testauth"
@@ -42,6 +43,7 @@ import (
 	cappb "github.com/buildbuddy-io/buildbuddy/proto/capability"
 	grpb "github.com/buildbuddy-io/buildbuddy/proto/group"
 	pepb "github.com/buildbuddy-io/buildbuddy/proto/publish_build_event"
+	repb "github.com/buildbuddy-io/buildbuddy/proto/remote_execution"
 	rspb "github.com/buildbuddy-io/buildbuddy/proto/resource"
 	uidpb "github.com/buildbuddy-io/buildbuddy/proto/user_id"
 	dto "github.com/prometheus/client_model/go"
@@ -375,6 +377,51 @@ func TestGetFileRange(t *testing.T) {
 			require.Equal(t, testCase.wantData, rsp.GetData())
 		})
 	}
+}
+
+func TestGetFileRange_ChunkedBlob(t *testing.T) {
+	env, authCtx := getEnvAndCtx(t, "user1")
+	prefixedCtx, err := prefix.AttachUserPrefixToContext(authCtx, env.GetAuthenticator())
+	require.NoError(t, err)
+
+	chunkSize := int64(1024 * 1024)
+	chunk1RN, chunk1 := testdigest.RandomCASResourceBuf(t, chunkSize)
+	chunk2RN, chunk2 := testdigest.RandomCASResourceBuf(t, chunkSize)
+	chunk3RN, chunk3 := testdigest.RandomCASResourceBuf(t, chunkSize)
+	chunk4RN, chunk4 := testdigest.RandomCASResourceBuf(t, chunkSize)
+	chunk5RN, chunk5 := testdigest.RandomCASResourceBuf(t, chunkSize)
+	fullBlob := append(append(append(append(chunk1, chunk2...), chunk3...), chunk4...), chunk5...)
+
+	blobDigest, err := digest.Compute(bytes.NewReader(fullBlob), repb.DigestFunction_SHA256)
+	require.NoError(t, err)
+
+	require.NoError(t, env.GetCache().Set(prefixedCtx, chunk1RN, chunk1))
+	require.NoError(t, env.GetCache().Set(prefixedCtx, chunk2RN, chunk2))
+	require.NoError(t, env.GetCache().Set(prefixedCtx, chunk3RN, chunk3))
+	require.NoError(t, env.GetCache().Set(prefixedCtx, chunk4RN, chunk4))
+	require.NoError(t, env.GetCache().Set(prefixedCtx, chunk5RN, chunk5))
+
+	manifest := &chunking.Manifest{
+		BlobDigest:     blobDigest,
+		ChunkDigests:   []*repb.Digest{chunk1RN.GetDigest(), chunk2RN.GetDigest(), chunk3RN.GetDigest(), chunk4RN.GetDigest(), chunk5RN.GetDigest()},
+		InstanceName:   "",
+		DigestFunction: repb.DigestFunction_SHA256,
+	}
+	require.NoError(t, manifest.Store(prefixedCtx, env.GetCache()))
+
+	blobRN := digest.NewCASResourceName(blobDigest, "", repb.DigestFunction_SHA256)
+	downloadString := blobRN.DownloadString()
+
+	s := NewAPIServer(env)
+	start := int64(7)
+	end := int64(31)
+	rsp, err := s.GetFileRange(authCtx, &apipb.GetFileRangeRequest{
+		Uri:   "bytestream://localhost/" + downloadString,
+		Start: start,
+		End:   end,
+	})
+	require.NoError(t, err)
+	require.Equal(t, fullBlob[start:end], rsp.GetData())
 }
 
 func TestDeleteFile_CAS(t *testing.T) {
