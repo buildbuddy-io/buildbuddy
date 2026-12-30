@@ -213,7 +213,7 @@ func (s *ByteStreamServer) ReadCASResource(ctx context.Context, r *digest.CASRes
 	reader, err := s.cache.Reader(ctx, cacheRN.ToProto(), offset, limit)
 	if err != nil {
 		if status.IsNotFoundError(err) && chunking.ShouldReadChunked(cacheRN.GetDigest().GetSizeBytes(), offset, limit) {
-			reader, err = s.attemptReadChunked(ctx, cacheRN, offset)
+			reader, err = ChunkedCASReader(ctx, s.cache, s.bufferPool, cacheRN, offset)
 		}
 		if err != nil {
 			if htErr := ht.TrackMiss(r.GetDigest()); htErr != nil {
@@ -270,8 +270,9 @@ func (s *ByteStreamServer) ReadCASResource(ctx context.Context, r *digest.CASRes
 	return err
 }
 
-func (s *ByteStreamServer) attemptReadChunked(ctx context.Context, rn *digest.CASResourceName, offset int64) (io.ReadCloser, error) {
-	manifest, err := chunking.LoadManifest(ctx, s.cache, rn.GetDigest(), rn.GetInstanceName(), rn.GetDigestFunction())
+// ChunkedCASReader opens a reader for a chunked blob at the given offset.
+func ChunkedCASReader(ctx context.Context, cache interfaces.Cache, bufferPool *bytebufferpool.VariableSizePool, rn *digest.CASResourceName, offset int64) (io.ReadCloser, error) {
+	manifest, err := chunking.LoadManifest(ctx, cache, rn.GetDigest(), rn.GetInstanceName(), rn.GetDigestFunction())
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +296,7 @@ func (s *ByteStreamServer) attemptReadChunked(ctx context.Context, rn *digest.CA
 		chunkRN.SetCompressor(rn.GetCompressor())
 		rns = append(rns, chunkRN.ToProto())
 	}
-	if missing, err := s.cache.FindMissing(findmissing.ContextWithPurpose(ctx, repb.FindMissingBlobsRequest_BYTESTREAM_CHUNKING), rns); err != nil {
+	if missing, err := cache.FindMissing(findmissing.ContextWithPurpose(ctx, repb.FindMissingBlobsRequest_BYTESTREAM_CHUNKING), rns); err != nil {
 		metrics.ByteStreamServerChunkedReadFailures.With(prometheus.Labels{
 			metrics.ChunkedFailureReasonLabel: "chunk_find_missing_error",
 			metrics.StatusHumanReadableLabel:  status.MetricsLabel(err),
@@ -311,7 +312,7 @@ func (s *ByteStreamServer) attemptReadChunked(ctx context.Context, rn *digest.CA
 		return nil, status.NotFoundErrorf("chunks missing from manifest for %q: %q", rn.DownloadString(), chunking.DigestsSummary(missing))
 	}
 
-	return newChunkedBlobReader(ctx, s.cache, s.bufferPool, rns, remainingOffset, offsetRead), nil
+	return newChunkedBlobReader(ctx, cache, bufferPool, rns, remainingOffset, offsetRead), nil
 }
 
 type chunkReadResult struct {
