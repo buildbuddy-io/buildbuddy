@@ -228,6 +228,10 @@ message FrontendConfig {
   // The buildbuddy commit to link the footer version to. May be empty or a
   // placeholder like "unknown" if the build wasn't stamped with one.
   string commit = 75;
+
+  // Whether OIDC trust rules, which let OIDC tokens be exchanged for
+  // BuildBuddy credentials, are enabled.
+  bool oidc_trust_enabled = 76;
 }
 
 message Region {

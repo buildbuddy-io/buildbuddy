@@ -22,6 +22,7 @@ ts_library(
         "//enterprise/app/api_keys",
         "//enterprise/app/encryption",
         "//enterprise/app/iprules",
+        "//enterprise/app/oidc_trust",
         "//enterprise/app/org:edit_org",
         "//enterprise/app/org:org_join_requests",
         "//enterprise/app/org:org_members",
