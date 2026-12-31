@@ -33,6 +33,12 @@ const (
 	// How long to wait before retrying a failed refresh.
 	keyRefreshRetryInterval = 1 * time.Minute
 
+	// How often a token that none of an issuer's cached keys verify can make us
+	// fetch the issuer's keys again, in case the issuer started signing with a
+	// new key. Anyone can send tokens that fail to verify, so this limits how
+	// many requests they can make us send to the issuer.
+	minKeyRefetchInterval = 5 * time.Minute
+
 	// The longest keys can be used without a successful refresh. Past this, tokens
 	// from the issuer are rejected until its keys can be fetched again.
 	maxKeyAge = 24 * time.Hour
@@ -66,6 +72,9 @@ type Cache struct {
 	clock      clockwork.Clock
 	issuers    lru.LRU[*Issuer]
 	lookups    singleflight.Group[string, *Issuer]
+	// refetches is separate from lookups because a refetch can return no
+	// issuer without an error, which a Get must never return.
+	refetches singleflight.Group[string, *Issuer]
 }
 
 // Issuer holds the public keys fetched for an OIDC issuer.
@@ -74,11 +83,19 @@ type Issuer struct {
 	jwksURL string
 	keys    *oidc.StaticKeySet
 
+	issuerCache *Cache
+
 	// refreshAt is when to refresh the keys, in Unix microseconds.
 	refreshAt atomic.Int64
+
+	// refetchAllowedAt is when a token that these keys don't verify may next
+	// make us fetch the keys again, in Unix microseconds.
+	refetchAllowedAt atomic.Int64
 }
 
-// Verifier returns a verifier for tokens from the issuer.
+// Verifier returns a verifier for tokens from the issuer. If none of the
+// cached keys verify a token's signature, the verifier fetches the issuer's
+// keys again, at most once every minKeyRefetchInterval, and retries.
 func (i *Issuer) Verifier(config *oidc.Config) *oidc.IDTokenVerifier {
 	if len(config.SupportedSigningAlgs) == 0 {
 		// Without this, go-oidc only accepts RS256.
@@ -86,7 +103,27 @@ func (i *Issuer) Verifier(config *oidc.Config) *oidc.IDTokenVerifier {
 		cp.SupportedSigningAlgs = SigningAlgorithms
 		config = &cp
 	}
-	return oidc.NewVerifier(i.url, i.keys, config)
+	return oidc.NewVerifier(i.url, &refetchingKeySet{issuer: i}, config)
+}
+
+// refetchingKeySet verifies signatures with an issuer's cached keys, and
+// fetches the keys again if they don't verify a token.
+type refetchingKeySet struct {
+	issuer *Issuer
+}
+
+func (k *refetchingKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
+	payload, err := k.issuer.keys.VerifySignature(ctx, jwt)
+	if err == nil {
+		return payload, nil
+	}
+	// If the issuer's cached keys don't verify the token, refetch the keys from the issuer.
+	// This may be necessary if an issuer started signing with a new key.
+	refetched, ok := k.issuer.issuerCache.refetch(ctx, k.issuer)
+	if !ok {
+		return nil, err
+	}
+	return refetched.keys.VerifySignature(ctx, jwt)
 }
 
 type Options struct {
@@ -207,14 +244,43 @@ func (c *Cache) maybeRefresh(key string, iss *Issuer) {
 	}()
 }
 
+// refetch fetches an issuer's keys again, for a token that none of them verify. It
+// returns false without fetching if the keys were fetched within
+// minKeyRefetchInterval, or if the fetch fails. Concurrent refetches share one
+// fetch.
+func (c *Cache) refetch(ctx context.Context, iss *Issuer) (*Issuer, bool) {
+	key := issuerKey(iss.url, iss.jwksURL)
+	refetched, _, err := c.refetches.Do(ctx, key, func(ctx context.Context) (*Issuer, error) {
+		// The keys may have been fetched again since the caller got iss.
+		if latest, ok := c.issuers.Get(key); ok && latest != iss {
+			return latest, nil
+		}
+		now := c.clock.Now()
+		if now.UnixMicro() < iss.refetchAllowedAt.Load() {
+			return nil, nil
+		}
+		// Failed fetches count toward the limit too, so an unreachable issuer
+		// isn't contacted for every token.
+		iss.refetchAllowedAt.Store(now.Add(minKeyRefetchInterval).UnixMicro())
+		return c.fetch(ctx, key, iss.url, iss.jwksURL)
+	})
+	if err != nil {
+		log.Warningf("Failed to fetch keys again for OIDC issuer %q: %s", iss.url, err)
+		return nil, false
+	}
+	return refetched, refetched != nil
+}
+
 // fetch fetches an issuer's keys and caches them.
 func (c *Cache) fetch(ctx context.Context, key, issuerURL, jwksURL string) (*Issuer, error) {
 	keys, err := c.fetchKeys(ctx, issuerURL, jwksURL)
 	if err != nil {
 		return nil, err
 	}
-	iss := &Issuer{url: issuerURL, jwksURL: jwksURL, keys: keys}
-	iss.refreshAt.Store(c.clock.Now().Add(keyRefreshInterval).UnixMicro())
+	iss := &Issuer{issuerCache: c, url: issuerURL, jwksURL: jwksURL, keys: keys}
+	now := c.clock.Now()
+	iss.refreshAt.Store(now.Add(keyRefreshInterval).UnixMicro())
+	iss.refetchAllowedAt.Store(now.Add(minKeyRefetchInterval).UnixMicro())
 	c.issuers.Add(key, iss)
 	return iss, nil
 }
