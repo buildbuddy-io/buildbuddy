@@ -361,8 +361,24 @@ func runCommand(name string, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
+// diffForPatch runs `git diff`, overriding user config that would change the
+// output into something the runner's `git apply` rejects or misapplies.
+func diffForPatch(args ...string) (string, error) {
+	return runGit(append([]string{
+		"-c", "diff.relative=false",
+		"diff",
+		"--no-color",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
+		"--unified=3",
+		"--submodule=short",
+	}, args...)...)
+}
+
 func diffUntrackedFile(path string) (string, error) {
-	patch, err := runGit("diff", "--no-index", "--binary", "/dev/null", path)
+	patch, err := diffForPatch("--no-index", "--binary", "/dev/null", path)
 	if err != nil {
 		// `git diff` returns exit code 1 if there is (valid) diff. Explicitly
 		// check for this case.
@@ -560,7 +576,7 @@ func generatePatches(baseCommit string) ([][]byte, error) {
 	}()
 
 	// `--binary` is inert for a text diff and the only applyable form for a binary one.
-	patch, err := runGit("diff", "--binary", baseCommit)
+	patch, err := diffForPatch("--binary", baseCommit)
 	if err != nil {
 		return nil, status.WrapError(err, "git diff")
 	}

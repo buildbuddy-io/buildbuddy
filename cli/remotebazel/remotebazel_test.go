@@ -1152,6 +1152,73 @@ func TestGeneratingPatches(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(runnerRepoPath, "deleted.bin"))
 }
 
+func TestGeneratingPatchesIgnoresUserDiffConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		workDir       string
+		untrackedFile string
+	}{
+		{name: "repo root", untrackedFile: "pkg/bye.txt"},
+		// Untracked files are only listed relative to the working directory.
+		{name: "subdirectory", workDir: "pkg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			submoduleRepoPath, _ := testgit.MakeTempRepo(t, map[string]string{"lib.txt": "lib"})
+			remoteRepoPath, _ := testgit.MakeTempRepo(t, map[string]string{
+				"pkg/hello.txt":  "1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+				".gitattributes": "*.txt diff=numbered\n",
+			})
+			testshell.Run(t, remoteRepoPath, fmt.Sprintf(`
+				git -c protocol.file.allow=always submodule add file://%q sub
+				git commit -m "Add submodule"
+			`, submoduleRepoPath))
+			localRepoPath := testgit.MakeTempRepoClone(t, remoteRepoPath)
+			testshell.Run(t, localRepoPath, `
+				git -c protocol.file.allow=always submodule update --init
+				git -C sub -c user.name=Test -c user.email=test@buildbuddy.io commit --allow-empty -m "Bump"
+
+				git config diff.noprefix true
+				git config diff.context 0
+				git config diff.relative true
+				git config diff.submodule log
+				git config diff.external true
+				git config diff.numbered.textconv "cat -n"
+				git config color.diff always
+
+				printf '1\n2\n3\n4\nfive\n6\n7\n8\n9\n' > pkg/hello.txt
+			`)
+			if tc.untrackedFile != "" {
+				testfs.WriteAllFileContents(t, localRepoPath, map[string]string{tc.untrackedFile: "bye\n"})
+			}
+			t.Chdir(filepath.Join(localRepoPath, tc.workDir))
+			resetRepoRootPathForTest(t)
+
+			config, err := Config()
+			require.NoError(t, err)
+
+			runnerRepoPath := testgit.MakeTempRepoClone(t, remoteRepoPath)
+			all := ""
+			for i, patchBytes := range config.Patches {
+				all += string(patchBytes)
+				patchPath := filepath.Join(t.TempDir(), fmt.Sprintf("%d.patch", i))
+				require.NoError(t, os.WriteFile(patchPath, patchBytes, 0644))
+				testshell.Run(t, runnerRepoPath, fmt.Sprintf("git apply %q", patchPath))
+			}
+			require.Contains(t, all, "+Subproject commit")
+			for _, file := range []string{"pkg/hello.txt", tc.untrackedFile} {
+				if file == "" {
+					continue
+				}
+				want, err := os.ReadFile(filepath.Join(localRepoPath, file))
+				require.NoError(t, err)
+				got, err := os.ReadFile(filepath.Join(runnerRepoPath, file))
+				require.NoError(t, err)
+				require.Equal(t, string(want), string(got), "%s should match the local working tree", file)
+			}
+		})
+	}
+}
+
 func TestWorkingDirectory(t *testing.T) {
 	rootDir := t.TempDir()
 	repoRoot := filepath.Join(rootDir, "repo")
