@@ -361,8 +361,8 @@ func runCommand(name string, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
-func diffUntrackedFile(path string) (string, error) {
-	patch, err := runGit("diff", "--no-index", "--binary", "/dev/null", path)
+func diffUntrackedFile(repoRoot, path string) (string, error) {
+	patch, err := runGit("-C", repoRoot, "diff", "--no-index", "--binary", "--", "/dev/null", path)
 	if err != nil {
 		// `git diff` returns exit code 1 if there is (valid) diff. Explicitly
 		// check for this case.
@@ -568,23 +568,31 @@ func generatePatches(baseCommit string) ([][]byte, error) {
 		patches = append(patches, []byte(patch))
 	}
 
-	// Generate patches for non-tracked files
-	untrackedFiles, err := runGit("ls-files", "--others", "--exclude-standard")
+	// Generate patches for non-tracked files. List and diff them from the repo
+	// root, because the runner applies patches there.
+	repoRoot, err := storage.RepoRootPath()
+	if err != nil {
+		return nil, status.WrapError(err, "get repo root")
+	}
+	untrackedFiles, err := runGit("-C", repoRoot, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, status.WrapError(err, "get untracked files")
 	}
-	untrackedFiles = strings.Trim(untrackedFiles, "\n")
-	if untrackedFiles != "" {
-		for uf := range strings.SplitSeq(untrackedFiles, "\n") {
-			if strings.HasPrefix(uf, BuildBuddyArtifactDir+"/") {
-				continue
-			}
-			patch, err := diffUntrackedFile(uf)
-			if err != nil {
-				return nil, status.WrapError(err, "diff untracked file")
-			}
-			patches = append(patches, []byte(patch))
+	for uf := range strings.SplitSeq(untrackedFiles, "\x00") {
+		// bb-out is created in the bazel workspace, which may be below the repo root.
+		if uf == "" || strings.Contains("/"+uf, "/"+BuildBuddyArtifactDir+"/") {
+			continue
 		}
+		// Nested git repos and symlinks to directories can't be diffed as files.
+		if info, err := os.Stat(filepath.Join(repoRoot, uf)); err == nil && info.IsDir() {
+			log.Warnf("Not mirroring untracked directory %q", uf)
+			continue
+		}
+		patch, err := diffUntrackedFile(repoRoot, uf)
+		if err != nil {
+			return nil, status.WrapError(err, "diff untracked file")
+		}
+		patches = append(patches, []byte(patch))
 	}
 
 	return patches, nil
