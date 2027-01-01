@@ -374,6 +374,7 @@ func diffForPatch(args ...string) (string, error) {
 		"--dst-prefix=b/",
 		"--unified=3",
 		"--submodule=short",
+		"--ignore-submodules=none",
 	}, args...)...)
 }
 

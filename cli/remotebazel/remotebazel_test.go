@@ -1181,6 +1181,7 @@ func TestGeneratingPatchesIgnoresUserDiffConfig(t *testing.T) {
 				git config diff.context 0
 				git config diff.relative true
 				git config diff.submodule log
+				git config diff.ignoreSubmodules all
 				git config diff.external true
 				git config diff.numbered.textconv "cat -n"
 				git config color.diff always
