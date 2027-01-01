@@ -1081,6 +1081,53 @@ func TestGitConfig_FetchURL(t *testing.T) {
 	}
 }
 
+func TestGeneratingPatchesForUntrackedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		workDir string
+	}{
+		{name: "repo root"},
+		{name: "subdirectory", workDir: "pkg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remoteRepoPath, _ := testgit.MakeTempRepo(t, map[string]string{"pkg/a.txt": "a\n"})
+			localRepoPath := testgit.MakeTempRepoClone(t, remoteRepoPath)
+			mirrored := []string{"-dash.txt", "café.txt", "other/new.txt", "pkg/new file.txt", "pkg/new\nline.txt"}
+			for _, file := range mirrored {
+				testfs.WriteAllFileContents(t, localRepoPath, map[string]string{file: file + "\n"})
+			}
+			// Downloaded outputs, a nested git repo and a directory symlink are skipped.
+			testfs.WriteAllFileContents(t, localRepoPath, map[string]string{
+				"bb-out/output":     "output",
+				"pkg/bb-out/output": "output",
+				"nested/file":       "nested",
+			})
+			testshell.Run(t, localRepoPath, `git init -q nested && ln -s pkg link`)
+			t.Chdir(filepath.Join(localRepoPath, tc.workDir))
+			storage.RepoRootPath = sync.OnceValues(func() (string, error) {
+				return localRepoPath, nil
+			})
+
+			config, err := Config()
+			require.NoError(t, err)
+
+			runnerRepoPath := testgit.MakeTempRepoClone(t, remoteRepoPath)
+			for i, patchBytes := range config.Patches {
+				patchPath := filepath.Join(t.TempDir(), fmt.Sprintf("%d.patch", i))
+				require.NoError(t, os.WriteFile(patchPath, patchBytes, 0644))
+				testshell.Run(t, runnerRepoPath, fmt.Sprintf("git apply %q", patchPath))
+			}
+			applied := testshell.Run(t, runnerRepoPath, "git ls-files --others -z")
+			require.ElementsMatch(t, mirrored, strings.Split(strings.TrimSuffix(applied, "\x00"), "\x00"))
+			for _, file := range mirrored {
+				got, err := os.ReadFile(filepath.Join(runnerRepoPath, file))
+				require.NoError(t, err)
+				require.Equal(t, file+"\n", string(got))
+			}
+		})
+	}
+}
+
 func TestGeneratingPatches(t *testing.T) {
 	// Setup the "remote" repo
 	remoteRepoPath, _ := testgit.MakeTempRepo(t, map[string]string{
