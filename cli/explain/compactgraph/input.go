@@ -589,6 +589,10 @@ type Spawn struct {
 	RemoteCacheable bool
 	// The action digest, which is only known if a disk or remote cache was used.
 	Digest *spawn.Digest
+
+	// Metrics only, not relevant for diffing.
+	CacheHit      bool
+	ExecutionTime time.Duration
 }
 
 const testRunnerXmlGeneration = "TestRunner (XML generation)"
@@ -735,6 +739,8 @@ func protoToSpawn(s *spawn.ExecLogEntry_Spawn, previousInputs map[uint32]Input, 
 		Cacheable:       s.Cacheable,
 		RemoteCacheable: s.RemoteCacheable,
 		Digest:          s.Digest,
+		CacheHit:        s.CacheHit,
+		ExecutionTime:   s.GetMetrics().GetExecutionWallTime().AsDuration(),
 	}, outputPaths
 }
 

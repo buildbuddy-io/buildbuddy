@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/buildbuddy-io/buildbuddy/cli/arg"
 	"github.com/buildbuddy-io/buildbuddy/cli/explain/compactgraph"
@@ -221,6 +222,7 @@ func Diff(oldPath, newPath string, nondeterministicOnly bool) (*spawn_diff.DiffR
 	if err != nil {
 		return nil, err
 	}
+	compactgraph.SortByImpact(result.SpawnDiffs)
 	if nondeterministicOnly {
 		result.SpawnDiffs = filterNondeterministicSpawns(result.SpawnDiffs)
 	}
@@ -335,6 +337,7 @@ func WriteText(w io.Writer, diffResult *spawn_diff.DiffResult, verbose bool) {
 func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 	// Diffs come in the order "old only", "new only", then "modified".
 	var oldOnly, newOnly map[string]uint32
+	var withExecutionTime []*spawn_diff.SpawnDiff
 	previousState := initialState
 	// Append a nil diff as a sentinel to ensure the final state is processed.
 	for _, d := range append(diffs, nil) {
@@ -407,17 +410,177 @@ func writeSpawnDiffs(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
 				continue
 			}
 
-			_, _ = fmt.Fprintf(w, "%s\n", spawnHeader(d))
+			similarSpawns := td.Modified.GetSimilarSpawns()
+			_, _ = fmt.Fprintf(w, "%s%s\n", spawnHeader(d), similarSpawnsSuffix(len(similarSpawns)))
 			for _, sd := range td.Modified.Diffs {
 				writeSingleDiff(w, sd)
+			}
+			if verbose && len(similarSpawns) > 0 {
+				_, _ = fmt.Fprintln(w, "  similar spawns:")
+				for _, s := range similarSpawns {
+					_, _ = fmt.Fprintf(w, "    %s\n", formatSpawn(s.Mnemonic, s.TargetLabel, s.PrimaryOutput))
+				}
 			}
 			if len(td.Modified.TransitivelyInvalidated) > 0 {
 				_, _ = fmt.Fprintf(w, "  transitively invalidated:\n")
 				writeMnemonicCounts(w, td.Modified.TransitivelyInvalidated, "    ")
 			}
 			_, _ = fmt.Fprintln(w)
+			if td.Modified.GetUncachedExecutionTime().AsDuration() > 0 {
+				withExecutionTime = append(withExecutionTime, d)
+			}
 		}
 	}
+	writeExecutionTimeByCause(w, withExecutionTime, verbose)
+}
+
+// maxCausesByExecutionTime is the number of causes listed by execution time unless --verbose is passed.
+const maxCausesByExecutionTime = 10
+
+// writeExecutionTimeByCause summarizes the execution time attributed to each of the given root causes, including the
+// spawns they transitively invalidated, together with a short description of the change. The diffs are expected to be
+// sorted by decreasing impact.
+func writeExecutionTimeByCause(w io.Writer, diffs []*spawn_diff.SpawnDiff, verbose bool) {
+	if len(diffs) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(w, "execution time by cause:")
+	for i, d := range diffs {
+		if !verbose && i == maxCausesByExecutionTime {
+			_, _ = fmt.Fprintf(w, "  ... and %d more (pass --verbose to see all)\n", len(diffs)-i)
+			break
+		}
+		m := d.GetModified()
+		label := d.TargetLabel
+		if label == "" {
+			label = "<unknown target>"
+		}
+		_, _ = fmt.Fprintf(
+			w,
+			"  %8s %s (%s %s%s)\n",
+			formatDuration(m.GetUncachedExecutionTime().AsDuration()),
+			summarizeDiffs(m.GetDiffs()),
+			d.Mnemonic,
+			label,
+			similarSpawnsSuffix(len(m.GetSimilarSpawns())),
+		)
+	}
+}
+
+func similarSpawnsSuffix(n int) string {
+	switch n {
+	case 0:
+		return ""
+	case 1:
+		return " and 1 similar spawn"
+	default:
+		return fmt.Sprintf(" and %d similar spawns", n)
+	}
+}
+
+// summarizeDiffs returns a single line describing the given diffs, using the same terms as writeSingleDiff.
+func summarizeDiffs(diffs []*spawn_diff.Diff) string {
+	parts := make([]string, 0, len(diffs))
+	for _, diff := range diffs {
+		parts = append(parts, summarizeDiff(diff))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// maxSummarizedArgsLength is the maximum length of the changed args shown in the summary of a diff.
+const maxSummarizedArgsLength = 60
+
+func summarizeDiff(diff *spawn_diff.Diff) string {
+	switch d := diff.Diff.(type) {
+	case *spawn_diff.Diff_ToolPaths:
+		return "tool paths: " + summarizeStringSetDiff(d.ToolPaths)
+	case *spawn_diff.Diff_InputPaths:
+		return "input paths: " + summarizeStringSetDiff(d.InputPaths)
+	case *spawn_diff.Diff_InputContents:
+		return "inputs: " + summarizeFileSetDiff(d.InputContents)
+	case *spawn_diff.Diff_Env:
+		return "env: " + summarizeItems(changedKeys(d.Env))
+	case *spawn_diff.Diff_ExecProperties:
+		return "exec properties: " + summarizeItems(changedKeys(d.ExecProperties))
+	case *spawn_diff.Diff_Args:
+		args := formatListDiff(d.Args)
+		if len(args) > maxSummarizedArgsLength {
+			return "args"
+		}
+		return "args: " + args
+	case *spawn_diff.Diff_ParamFilePaths:
+		return "param file paths: " + summarizeStringSetDiff(d.ParamFilePaths)
+	case *spawn_diff.Diff_ParamFileContents:
+		return "param files: " + summarizeFileSetDiff(d.ParamFileContents)
+	case *spawn_diff.Diff_OutputPaths:
+		return "output paths: " + summarizeStringSetDiff(d.OutputPaths)
+	case *spawn_diff.Diff_OutputContents:
+		return "outputs (action is non-hermetic): " + summarizeFileSetDiff(d.OutputContents)
+	case *spawn_diff.Diff_ExitCode:
+		return fmt.Sprintf("exit code (action is flaky): %d -> %d", d.ExitCode.Old, d.ExitCode.New)
+	case *spawn_diff.Diff_ActionDigest:
+		return "action digest (cause not recorded in the execution log)"
+	case *spawn_diff.Diff_Timeout:
+		return fmt.Sprintf("timeout: %s -> %s", d.Timeout.GetOld().AsDuration(), d.Timeout.GetNew().AsDuration())
+	case *spawn_diff.Diff_Remotable:
+		return fmt.Sprintf("remotable: %t -> %t", d.Remotable.GetOld(), d.Remotable.GetNew())
+	case *spawn_diff.Diff_Cacheable:
+		return fmt.Sprintf("cacheable: %t -> %t", d.Cacheable.GetOld(), d.Cacheable.GetNew())
+	case *spawn_diff.Diff_RemoteCacheable:
+		return fmt.Sprintf("remote cacheable: %t -> %t", d.RemoteCacheable.GetOld(), d.RemoteCacheable.GetNew())
+	default:
+		panic(fmt.Sprintf("unknown diff type: %T", diff.Diff))
+	}
+}
+
+func summarizeStringSetDiff(d *spawn_diff.StringSetDiff) string {
+	items := make([]string, 0, len(d.OldOnly)+len(d.NewOnly))
+	for _, s := range d.OldOnly {
+		items = append(items, "-"+s)
+	}
+	for _, s := range d.NewOnly {
+		items = append(items, "+"+s)
+	}
+	return summarizeItems(items)
+}
+
+func summarizeFileSetDiff(d *spawn_diff.FileSetDiff) string {
+	paths := make([]string, 0, len(d.FileDiffs))
+	for _, f := range d.FileDiffs {
+		paths = append(paths, f.LogicalPath)
+	}
+	return summarizeItems(paths)
+}
+
+// maxSummarizedItems is the maximum number of items, such as paths or env vars, shown in the summary of a diff.
+const maxSummarizedItems = 3
+
+func summarizeItems(items []string) string {
+	if len(items) <= maxSummarizedItems {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(items[:maxSummarizedItems], ", "), len(items)-maxSummarizedItems)
+}
+
+// changedKeys returns the sorted keys whose values differ in the given diff.
+func changedKeys(d *spawn_diff.DictDiff) []string {
+	allKeys := make([]string, 0, len(d.OldChanged)+len(d.NewChanged))
+	allKeys = slices.AppendSeq(allKeys, maps.Keys(d.OldChanged))
+	allKeys = slices.AppendSeq(allKeys, maps.Keys(d.NewChanged))
+	slices.Sort(allKeys)
+	allKeys = slices.Compact(allKeys)
+	return slices.DeleteFunc(allKeys, func(k string) bool {
+		oldV, oldOk := d.OldChanged[k]
+		newV, newOk := d.NewChanged[k]
+		return oldOk && newOk && oldV == newV
+	})
+}
+
+func formatDuration(d time.Duration) string {
+	if d >= time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return d.Round(time.Millisecond).String()
 }
 
 func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, indent string) {
@@ -443,11 +606,14 @@ func writeMnemonicCounts(w io.Writer, mnemonicsAndCounts map[string]uint32, inde
 }
 
 func spawnHeader(d *spawn_diff.SpawnDiff) string {
-	label := d.TargetLabel
+	return formatSpawn(d.Mnemonic, d.TargetLabel, d.PrimaryOutput)
+}
+
+func formatSpawn(mnemonic, label, primaryOutput string) string {
 	if label == "" {
 		label = "<unknown target>"
 	}
-	return fmt.Sprintf("%s %s (%s)", d.Mnemonic, label, d.PrimaryOutput)
+	return fmt.Sprintf("%s %s (%s)", mnemonic, label, primaryOutput)
 }
 
 func writeSingleDiff(w io.Writer, diff *spawn_diff.Diff) {
@@ -512,12 +678,13 @@ func writeStringSetDiff(w io.Writer, d *spawn_diff.StringSetDiff) {
 // writeListDiff writes the differing elements on a single line, together with
 // the unchanged elements next to them. All other elements are shown as "...".
 func writeListDiff(w io.Writer, d *spawn_diff.ListDiff) {
-	_, _ = fmt.Fprintf(
-		w,
-		"    %s -> %s\n",
-		formatListExcerpt(d.Old, int(d.CommonPrefixLength), int(d.CommonSuffixLength)),
-		formatListExcerpt(d.New, int(d.CommonPrefixLength), int(d.CommonSuffixLength)),
-	)
+	_, _ = fmt.Fprintf(w, "    %s\n", formatListDiff(d))
+}
+
+func formatListDiff(d *spawn_diff.ListDiff) string {
+	return formatListExcerpt(d.Old, int(d.CommonPrefixLength), int(d.CommonSuffixLength)) +
+		" -> " +
+		formatListExcerpt(d.New, int(d.CommonPrefixLength), int(d.CommonSuffixLength))
 }
 
 // listDiffContext is the number of unchanged elements shown before and after
@@ -575,19 +742,11 @@ func quoteListElement(s string) string {
 }
 
 func writeDictDiff(w io.Writer, d *spawn_diff.DictDiff) {
-	allKeys := make([]string, 0, len(d.OldChanged)+len(d.NewChanged))
-	allKeys = slices.AppendSeq(allKeys, maps.Keys(d.OldChanged))
-	allKeys = slices.AppendSeq(allKeys, maps.Keys(d.NewChanged))
-	slices.Sort(allKeys)
-	allKeys = slices.Compact(allKeys)
-
-	for _, k := range allKeys {
+	for _, k := range changedKeys(d) {
 		oldV, oldOk := d.OldChanged[k]
 		newV, newOk := d.NewChanged[k]
 		if oldOk && newOk {
-			if oldV != newV {
-				_, _ = fmt.Fprintf(w, "    %q: %q -> %q\n", k, oldV, newV)
-			}
+			_, _ = fmt.Fprintf(w, "    %q: %q -> %q\n", k, oldV, newV)
 		} else if oldOk {
 			_, _ = fmt.Fprintf(w, "    %q: %q ->\n", k, oldV)
 		} else {
